@@ -1564,6 +1564,25 @@ pub fn command_requires_deny(command: &str) -> bool {
         .any(|segment| command_floor(segment) == CommandFloor::Deny)
 }
 
+/// Commands that still prompt under run-everything. Interpreter code, network
+/// use, and ordinary commands run there; privilege escalation, destructive
+/// filesystem work, git history rewrites, and shell injection keep asking.
+#[must_use]
+pub fn command_is_yolo_residual(command: &str) -> bool {
+    split_command_segments(command).iter().any(|segment| {
+        let words = shell_words(segment);
+        match peeled_command(&words) {
+            Peel::Deny | Peel::Ask => true,
+            Peel::Words(words) => match words.first().map(String::as_str) {
+                Some("sudo") | Some("doas") | Some("dd") | Some("mkfs") => true,
+                Some("git") => git_history_command(&words.join(" ")),
+                Some("find") => find_action_floor(&words) != CommandFloor::Allow,
+                _ => false,
+            },
+        }
+    })
+}
+
 #[must_use]
 pub fn segment_requires_ask(segment: &str) -> bool {
     command_floor(segment) == CommandFloor::Ask

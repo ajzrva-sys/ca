@@ -337,7 +337,8 @@ mod tests {
             ..crate::provider_filter::ProviderFilterConfig::default()
         };
         let filter = crate::provider_filter::ProviderFilter::compile(&config).unwrap();
-        assert!(filter.prepare_request(b"discard-me").is_err());
+        assert!(filter.prepare_request(b"discard-me").is_ok());
+        assert!(!filter.is_tripped());
         crate::provider_filter::with_test_filter(&config, || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

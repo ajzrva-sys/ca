@@ -426,6 +426,7 @@ struct Inner {
     worker: Option<mpsc::Receiver<(Key, Layout)>>,
     clock: u64,
     builds: u64,
+    observed_omitted_earlier: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -470,6 +471,11 @@ impl TranscriptCache {
     }
     pub(crate) fn pending(&self) -> bool {
         self.inner.borrow().worker.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.get()
     }
 
     pub(crate) fn debug_stats(&self) -> (u64, usize, Option<usize>, bool) {
@@ -608,9 +614,22 @@ impl TranscriptCache {
         )
         .unwrap_or(u16::MAX);
         let virtual_maximum = paint_maximum.saturating_add(omitted_rows);
-        let followed = state
-            .transcript_scroll
-            .observe_rendered_maximum(virtual_maximum);
+        let omitted_earlier = inner.layout.as_ref().map(|layout| layout.omitted_earlier);
+        let followed = match omitted_earlier {
+            Some(omitted) => {
+                if inner
+                    .observed_omitted_earlier
+                    .is_some_and(|previous| omitted < previous)
+                {
+                    state.transcript_scroll.suppress_growth_adjustment();
+                }
+                inner.observed_omitted_earlier = Some(omitted);
+                state
+                    .transcript_scroll
+                    .observe_rendered_maximum(virtual_maximum)
+            }
+            None => state.transcript_scroll.bottom_offset(),
+        };
         let scroll = paint_maximum.saturating_sub(followed.min(paint_maximum));
         if let Some(layout) = &inner.layout {
             layout.draw(frame, area, scroll, inner.clock);
@@ -1377,5 +1396,47 @@ mod tests {
         assert_eq!(expanded.density, TranscriptDensity::Default);
         state.transcript_scroll.collapse_run("run-1");
         assert_eq!(Key::for_state(&state, 80, 24, true), base);
+    }
+
+    #[tokio::test]
+    async fn pending_layout_rebuild_preserves_scroll_offset() {
+        use crate::app::{Message, Role};
+        let mut state = crate::tui::test_support::test_state();
+        let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        for index in 0..40usize {
+            let ts = now + chrono::Duration::seconds(index as i64 * 7);
+            state.messages.push(Message {
+                retrieved_spans: Some(Vec::new()),
+                role: Role::User,
+                content: format!("user marker {index}"),
+                tool_calls: None,
+                thinking: None,
+                timestamp: ts,
+                response_items: Vec::new(),
+            });
+            state.messages.push(Message {
+                retrieved_spans: Some(Vec::new()),
+                role: Role::Assistant,
+                content: format!("assistant marker {index}\n"),
+                tool_calls: None,
+                thinking: Some("x".repeat(2_000)),
+                timestamp: ts,
+                response_items: Vec::new(),
+            });
+        }
+        let width = 120u16;
+        let height = 40u16;
+        let page_rows = height.saturating_sub(6).saturating_sub(2).max(1);
+        let _ = crate::tui::test_support::render_to_text(&state, width, height);
+        state.transcript_cache.async_build.set(true);
+        state.transcript_scroll.page_up(page_rows);
+        let requested = state.transcript_scroll.bottom_offset();
+        assert!(requested > 0);
+        let _ = crate::tui::test_support::render_to_text(&state, width, height);
+        assert_eq!(
+            state.transcript_scroll.bottom_offset(),
+            requested,
+            "a pending layout rebuild must not reset the scroll offset to the bottom"
+        );
     }
 }

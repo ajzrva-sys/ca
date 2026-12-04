@@ -13,47 +13,47 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 
 
 
-
-
-
-
-
-
 ┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                                  │
 │  Approve tool [1/3] — write_file                                                                 │
-│    Reason: workspace write · [g] this file for this run                                          │
+│    Reason: workspace write                                                                       │
 │    {"path":"src/foo.rs"}                                                                         │
-│  [y] run  [n] deny                                                                               │
-│  [e] edit  [s] tool always  [g] this run  [p] path always  [x] always deny  [a] yolo             │
+│    ▸ 1  run once  [y]                                                                            │
+│      2  grant this file for this run  [g]                                                        │
+│      3  this tool always  [s]                                                                    │
+│      4  this path always  [p]                                                                    │
+│      5  edit the command  [e]                                                                    │
+│      6  yolo, stop asking  [a]                                                                   │
+│      7  always deny  [x]                                                                         │
+│      8  deny  [n]                                                                                │
+│    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny · v more                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-8 pick · Esc deny
 -- narrow --
 
  › Edit multiple files
 
 
 
-
-
-
-
-
-
 ┌ Approval ────────────────────────────────────────────────┐
-│                                                          │
 │  Approve tool [1/3] — write_file                         │
-│    Reason: workspace write · [g] this file for this run  │
+│    Reason: workspace write                               │
 │    {"path":"src/foo.rs"}                                 │
-│  [y] run  [n] deny                                       │
-│  [e] edit  [s] tool always  [g] this run  [p] path always│
+│    ▸ 1  run once  [y]                                    │
+│      2  grant this file for this run  [g]                │
+│      3  this tool always  [s]                            │
+│      4  this path always  [p]                            │
+│      5  edit the command  [e]                            │
+│      6  yolo, stop asking  [a]                           │
+│      7  always deny  [x]                                 │
+│      8  deny  [n]                                        │
+│    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny…│
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-8 pick · Esc deny

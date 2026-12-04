@@ -767,6 +767,8 @@ diff --git a/Cargo.lock b/Cargo.lock
             approved: true,
             findings: Vec::new(),
             summary: "session logs only".into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
         };
         bind_approval(&mut report, receipts.as_slice(), false);
         assert!(!report.approved);

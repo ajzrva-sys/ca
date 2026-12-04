@@ -16,8 +16,8 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 ││BBBBBBBBBBBBBBBBBBBB│                                                                            │
 ││BBBBBBBBBBBBBBBBBBBB│                                                                            │
 ││BMMMMMMMMMMKKKKKKKKK│                                                                            │
-│I Instructions · S Skills · B Built-in tools · M MCP tools                                        │
-│K Checkpoint · C Conversation · A Attachments · · Empty                                           │
+│C Conversation · B Built-in tools · I Instructions · S Skills                                     │
+│M MCP tools · K Checkpoint · A Attachments · · Empty                                              │
 │                                                                                                  │
 │Categories (estimated tokens)                                                                     │
 │Instructions: 120                                                                                 │
@@ -47,13 +47,13 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 ││BBBBBBBBBBBBBBBBBBBB│                                    │
 ││BBBBBBBBBBBBBBBBBBBB│                                    │
 ││BMMMMMMMMMMKKKKKKKKK│                                    │
-│I Instructions · S Skills · B Built-in tools · M MCP tools│
-│K Checkpoint · C Conversation · A Attachments · · Empty   │
+│C Conversation · B Built-in tools · I Instructions · S    │
+│Skills                                                    │
+│M MCP tools · K Checkpoint · A Attachments · · Empty      │
 │                                                          │
 │Categories (estimated tokens)                             │
 │Instructions: 120                                         │
 │Skills: 30                                                │
 │Built-in tools: 210                                       │
 │MCP tools: 45                                             │
-│                                                          │
 └──────────────────────────────────────────────────────────┘

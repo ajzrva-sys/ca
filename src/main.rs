@@ -168,6 +168,7 @@ mod pricing;
 mod privacy;
 mod privilege;
 mod proactive_delegation;
+mod process_runtime;
 mod process_watch;
 mod project_init;
 mod prompt_cache_warm;
@@ -298,10 +299,9 @@ fn main() {
     if isolated_worker::claims_worker_launch(std::env::args_os()) {
         std::process::exit(isolated_worker::run_inherited());
     }
-    tokio_main();
+    process_runtime::run(tokio_main());
 }
 
-#[tokio::main]
 async fn tokio_main() {
     let launch = match parse_launch_args(std::env::args_os()) {
         Ok(launch) => launch,
@@ -7240,7 +7240,65 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                 }
                                 if let tui::Event::Key(code, modifiers) = &event {
                                     if tui::input::approval_card_owns_key(&state, *code, *modifiers) {
-                                        if matches!(code, KeyCode::Char('y' | 'a' | 'g' | 's' | 'p'))
+                                        let rows = crate::app::approval_rows(&state);
+                                        let selected = state.approval_queue.selected_index(&rows);
+                                        let resolved = match *code {
+                                            KeyCode::Up => {
+                                                state
+                                                    .approval_queue
+                                                    .move_selection(rows.len(), false);
+                                                tui.draw(&state)?;
+                                                continue;
+                                            }
+                                            KeyCode::Down => {
+                                                state.approval_queue.move_selection(rows.len(), true);
+                                                tui.draw(&state)?;
+                                                continue;
+                                            }
+                                            KeyCode::Enter => {
+                                                let mut draft = state.input.trim().chars();
+                                                let typed = match (draft.next(), draft.next()) {
+                                                    (Some(one), None) => {
+                                                        crate::app::ApprovalAction::from_key(one)
+                                                    }
+                                                    _ => None,
+                                                };
+                                                let action = typed
+                                                    .or_else(|| rows.get(selected).copied())
+                                                    .unwrap_or(crate::app::ApprovalAction::RunOnce);
+                                                if typed.is_some() {
+                                                    state.input.clear();
+                                                }
+                                                state.approval_queue.remember_action(action);
+                                                KeyCode::Char(action.key())
+                                            }
+                                            KeyCode::Char('v') => {
+                                                state.approval_queue.toggle_preview_expanded();
+                                                tui.draw(&state)?;
+                                                continue;
+                                            }
+                                            KeyCode::Char(digit @ '1'..='8') => {
+                                                let index = usize::from(digit as u8 - b'1');
+                                                let action = rows
+                                                    .get(index)
+                                                    .copied()
+                                                    .unwrap_or(crate::app::ApprovalAction::RunOnce);
+                                                state.approval_queue.remember_action(action);
+                                                KeyCode::Char(action.key())
+                                            }
+                                            other => {
+                                                if let Some(action) = crate::app::ApprovalAction::from_key(
+                                                    match other {
+                                                        KeyCode::Char(key) => key,
+                                                        _ => '\0',
+                                                    },
+                                                ) {
+                                                    state.approval_queue.remember_action(action);
+                                                }
+                                                other
+                                            }
+                                        };
+                                        if matches!(resolved, KeyCode::Char('y' | 'a' | 'g' | 's' | 'p'))
                                             && pending_command_denied(&state, &config)
                                         {
                                             state.status_message = Some("Current permission rules deny this command; edit or deny it".into());
@@ -7256,7 +7314,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             .current_privilege()
                                             .is_some();
                                         if (email_approval || privilege_approval)
-                                            && !matches!(code, KeyCode::Char('y' | 'n') | KeyCode::Esc)
+                                            && !matches!(resolved, KeyCode::Char('y' | 'n') | KeyCode::Esc)
                                         {
                                             state.status_message = Some(if privilege_approval {
                                                 "Administrator access accepts only exact one-use [y]es or [n]o"
@@ -7267,7 +7325,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             tui.draw(&state)?;
                                             continue;
                                         }
-                                        match code {
+                                        match resolved {
                                             KeyCode::Char('y') => {
                                                 // Approve: take current, mark in_flight, spawn async execution
                                                 let card_id = state.approval_queue.current_card_id();
@@ -24228,6 +24286,51 @@ fn start_next_workflow_step(
             return Err(error.to_string());
         }
     };
+    if step.command.is_some() {
+        let workspace = state
+            .workspace
+            .primary()
+            .map(|root| root.path.clone())
+            .unwrap_or_else(|| std::path::PathBuf::from(&state.cwd));
+        let completion = {
+            let run = state.workflow_run.as_mut().expect("checked workflow run");
+            run.run_ready_host_command(&loaded.definition, &workspace, chrono::Utc::now())
+                .map_err(|error| error.to_string())?
+        };
+        state.workflow_execution = None;
+        state.workflow_control_prompt = None;
+        return match completion {
+            crate::workflow::WorkflowStepCompletion::StepComplete
+            | crate::workflow::WorkflowStepCompletion::Retry => {
+                if let Err(error) = save_current_session(state, session_store) {
+                    if let Some(run) = state.workflow_run.as_mut() {
+                        run.pause(
+                            crate::workflow::WorkflowPauseReason::PersistenceFailed,
+                            chrono::Utc::now(),
+                        );
+                    }
+                    Err(format!("workflow paused; session save failed: {error}"))
+                } else {
+                    start_next_workflow_step(state, config, session_store, stream_tx, cancel_handle)
+                }
+            }
+            crate::workflow::WorkflowStepCompletion::WorkflowComplete => {
+                state.status_message = Some("Workflow complete".into());
+                let _ = save_current_session(state, session_store);
+                Ok(())
+            }
+            crate::workflow::WorkflowStepCompletion::WorkflowFailed => {
+                state.status_message = Some("Workflow failed its evidence gate".into());
+                let _ = save_current_session(state, session_store);
+                Ok(())
+            }
+            crate::workflow::WorkflowStepCompletion::WorkflowBlocked => {
+                state.status_message = Some("Workflow blocked because a dependency failed".into());
+                let _ = save_current_session(state, session_store);
+                Ok(())
+            }
+        };
+    }
     let (provider, model) = if let Some(route) = step.model.as_deref() {
         route
             .split_once('/')
@@ -31732,8 +31835,12 @@ fn apply_agent_activity_snapshot(
             changed = true;
         }
     }
+    let activity_changed = state.live_agent_activity != snapshots;
+    state.child_approval_card.sync(&snapshots);
     state.live_agent_activity = snapshots;
-    state.transcript_cache.invalidate();
+    if changed || activity_changed {
+        state.transcript_cache.invalidate();
+    }
     changed
 }
 
@@ -34258,7 +34365,10 @@ fn open_usage_modal(state: &mut AppState, config: &CaConfig, tab: tui::dashboard
         if limit == 0 {
             None
         } else {
-            Some(used.saturating_mul(100).checked_div(limit).unwrap_or(0) as u8)
+            Some(
+                u16::try_from(used.saturating_mul(100).checked_div(limit).unwrap_or(0))
+                    .unwrap_or(u16::MAX),
+            )
         }
     });
     let current_provider = state
@@ -34275,7 +34385,7 @@ fn open_usage_modal(state: &mut AppState, config: &CaConfig, tab: tui::dashboard
         limit_body: usage_limit_body(&graph, &snapshot),
         session_body: session_report(state, config),
         context_percent,
-        limit_percent: Some(graph.percent),
+        limit_percent: graph.percent,
         limit_title: graph.title,
         limit_reset: graph.caption,
     });
@@ -34318,7 +34428,7 @@ fn apply_usage_limit_graph(
     let graph = provider_usage::usage_limit_graph(Some(report), current_provider, false);
     modal.limit_body = usage_limit_body(&graph, snapshot);
     modal.limit_title = graph.title;
-    modal.limit_percent = Some(graph.percent);
+    modal.limit_percent = graph.percent;
     modal.limit_reset = graph.caption;
 }
 
@@ -34385,7 +34495,7 @@ pub(crate) fn context_dashboard(state: &AppState, config: &CaConfig) -> String {
         )
     };
     format!(
-        "Context\n\nModel: {model}\nEstimate source: {source}\nEstimator: {estimator}\nRequest context: {occupancy}\n\nContext map (5×20 cells)\n{grid}\nI Instructions · S Skills · B Built-in tools · M MCP tools\nK Checkpoint · C Conversation · A Attachments · · Empty\n\nCategories (estimated tokens)\nInstructions: {}\nSkills: {}\nBuilt-in tools: {}\nMCP tools: {mcp}\nCheckpoint: {}\nConversation: {}\nAttachments: {}\n\nAutomatic threshold: {}\nCheckpoint coverage: {checkpoint}\nSession usage total: {session_total} tokens\nCanonical transcript: {} messages (preserved){pruning_text}\n\nThis sitting\n{usage}\n\nWorkspace\n{workspace}\n\nLSP\n{lsp}\n\nTasks\n{tasks}{summary}",
+        "Context\n\nModel: {model}\nEstimate source: {source}\nEstimator: {estimator}\nRequest context: {occupancy}\n\nContext map (5×20 cells)\n{grid}\nC Conversation · B Built-in tools · I Instructions · S Skills\nM MCP tools · K Checkpoint · A Attachments · · Empty\n\nCategories (estimated tokens)\nInstructions: {}\nSkills: {}\nBuilt-in tools: {}\nMCP tools: {mcp}\nCheckpoint: {}\nConversation: {}\nAttachments: {}\n\nAutomatic threshold: {}\nCheckpoint coverage: {checkpoint}\nSession usage total: {session_total} tokens\nCanonical transcript: {} messages (preserved){pruning_text}\n\nThis sitting\n{usage}\n\nWorkspace\n{workspace}\n\nLSP\n{lsp}\n\nTasks\n{tasks}{summary}",
         breakdown.instructions,
         breakdown.skills,
         breakdown.built_in_tools,
@@ -37919,45 +38029,56 @@ fn start_completed_tool_batch(
             url.contains("127.0.0.1") || url.contains("localhost") || url.contains("[::1]")
         });
     let finish = state.local_finish.clone();
-    Some(owned_tools::spawn_owned(owned_tools, async move {
-        let run = async move {
-            execute_pending_tools_async_with_email(
-                &tool_calls,
-                &approval,
-                &workspace,
-                timeout,
-                command_output_policy,
-                &approval_rules,
-                &permission_rules,
-                &session_grants,
-                sandbox_mode,
-                job_owner,
-                &skills,
-                &work_state,
-                agents.as_ref(),
-                mcp_manager.as_ref(),
-                lsp_manager.as_ref(),
-                email_manager.as_ref(),
-                privilege_enabled,
-                &hook_runner,
-                session_id.as_deref(),
-                workflow_exact_invocations.as_deref(),
-            )
-            .await
-        };
-        let outcome = local_finish::scope(finish, async move {
-            local_copy_span::scope(local_copy, async move {
-                if let Some(index) = loop_index {
-                    loop_refine::scope_index(index, run).await
-                } else {
-                    run.await
-                }
-            })
-            .await
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("ca-tool-batch".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let _entered = runtime.enter();
+            let outcome = owned_tools::run_owned(owned_tools, async move {
+                let run = async move {
+                    execute_pending_tools_async_with_email(
+                        &tool_calls,
+                        &approval,
+                        &workspace,
+                        timeout,
+                        command_output_policy,
+                        &approval_rules,
+                        &permission_rules,
+                        &session_grants,
+                        sandbox_mode,
+                        job_owner,
+                        &skills,
+                        &work_state,
+                        agents.as_ref(),
+                        mcp_manager.as_ref(),
+                        lsp_manager.as_ref(),
+                        email_manager.as_ref(),
+                        privilege_enabled,
+                        &hook_runner,
+                        session_id.as_deref(),
+                        workflow_exact_invocations.as_deref(),
+                    )
+                    .await
+                };
+                let outcome = local_finish::scope(finish, async move {
+                    local_copy_span::scope(local_copy, async move {
+                        if let Some(index) = loop_index {
+                            loop_refine::scope_index(index, run).await
+                        } else {
+                            run.await
+                        }
+                    })
+                    .await
+                })
+                .await;
+                outcome
+            });
+            let _ = tx.send(StreamMsg::ToolBatch(outcome, generation));
+            runtime.spawn(async {})
         })
-        .await;
-        let _ = tx.send(StreamMsg::ToolBatch(outcome, generation));
-    }))
+        .ok()
+        .and_then(|thread| thread.join().ok())
 }
 
 fn start_completed_tool_batch_or_pause(
@@ -38792,6 +38913,8 @@ mod hrs293_tests {
                     approved,
                     findings: Vec::new(),
                     summary: "review evidence".into(),
+                    verification_ran: false,
+                    verification_ran_unverified: false,
                 }),
             },
             integrate,
@@ -39015,6 +39138,27 @@ mod hrs293_tests {
         );
         assert_eq!(state.turn_lifecycle.outcome, activity::TurnOutcome::Failed);
         assert!(!state.automatic_review.finalization_ready);
+    }
+
+    #[test]
+    fn hrs293_turn_exhaustion_holds_completion_with_an_actionable_message() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = state_at(root.path());
+        state.automatic_review.pending = true;
+        let mut result = response(&state, false, true, 1);
+        result.outcome.result = Err(
+            "reviewer ran out of turns — raise agent.subagent_max_turns or /continue to retry"
+                .into(),
+        );
+        assert_eq!(
+            apply_interactive_final_review(&mut state, result),
+            InteractiveReviewDisposition::Blocked
+        );
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Completion held: reviewer ran out of turns — raise agent.subagent_max_turns or /continue to retry")
+        );
+        assert_eq!(state.turn_lifecycle.outcome, activity::TurnOutcome::Failed);
     }
 
     #[tokio::test]
@@ -40576,6 +40720,8 @@ async fn execute_pending_tools_in_privacy_context(
                 });
                 continue;
             }
+            crate::approval::BrokerDecision::ExplicitPrompt
+                if yolo_runs_explicit_ask(approval, &tc.name, &args) => {}
             crate::approval::BrokerDecision::ExplicitPrompt => {
                 pending.push(PendingManualResolution::Approval(PendingApproval {
                     tool_name: tc.name.clone(),
@@ -41714,6 +41860,25 @@ fn pane_execution_requires_focus(execution: &crate::interaction::PendingExecutio
             })
 }
 
+/// Run-everything covers interpreter code, network use, and ordinary commands.
+/// A shell-floor Ask still prompts when it names privilege escalation, a
+/// destructive filesystem operation, a git history rewrite, or shell injection.
+/// Only `run_command` reaches this: an Ask on any other tool is a user rule and
+/// stays a ceiling. Every other approval mode keeps prompting.
+fn yolo_runs_explicit_ask(
+    approval: &ApprovalMode,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) -> bool {
+    if *approval != ApprovalMode::RunEverything || tool_name != "run_command" {
+        return false;
+    }
+    let Some(command) = arguments.get("command").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    !crate::parity_backend::command_is_yolo_residual(command)
+}
+
 fn explicit_ask_blocks_yolo(config: &CaConfig, arguments: &serde_json::Value) -> bool {
     let command = arguments
         .get("command")
@@ -41924,6 +42089,11 @@ fn reclassify_pending_approval(
         crate::approval::BrokerDecision::Prompt
             if !tool_needs_approval(&approval.tool_name, &arguments, &state.approval)
                 && !outside_rm =>
+        {
+            None
+        }
+        crate::approval::BrokerDecision::ExplicitPrompt
+            if yolo_runs_explicit_ask(&state.approval, &approval.tool_name, &arguments) =>
         {
             None
         }
@@ -44495,7 +44665,7 @@ async fn perform_multi_run_start(
             isolation: agent::subagent::AgentIsolation::Shared,
 
         admitted: None,
-        reads_only: plan_reads_only,};
+        reads_only: plan_reads_only, max_turns: None,};
         match manager
             .spawn_with_origin(request, agent::subagent::AgentRunOrigin::MultiRun)
             .await
@@ -45046,7 +45216,7 @@ async fn perform_agent_graph_tick_inner(
                 (&snapshot.status).into(),
                 snapshot.successful_tools.clone(),
                 snapshot.result_summary.as_deref(),
-                snapshot.events.last().map(|event| event.sequence),
+                snapshot.events.back().map(|event| event.sequence),
                 snapshot.provider_summary.as_deref(),
                 host_verification,
                 snapshot.graph_budget_usage.clone().unwrap_or_default(),
@@ -45399,6 +45569,7 @@ async fn perform_agent_graph_tick_inner(
 
             admitted: None,
             reads_only: plan_reads_only,
+            max_turns: None,
         };
         let reservation = agent::subagent::AgentId(uuid::Uuid::new_v4());
         if let Some(persistence) = persistence.as_deref_mut() {
@@ -47014,6 +47185,65 @@ mod tests {
         assert!(message.content.contains("fixture is valid"));
         assert!(state.pending_agent_completions.is_empty());
         assert!(drain_pending_agent_completion_message(&mut state).is_none());
+    }
+
+    #[test]
+    fn agent_activity_publish_invalidates_the_transcript_only_on_change() {
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        let origin_turn = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        state
+            .transcript_annotations
+            .push(crate::app::TranscriptMessageAnnotation {
+                message_timestamp: now,
+                turn_id: origin_turn,
+                reasoning_duration_ms: None,
+                provider: None,
+                model: None,
+                total_turn_duration_ms: None,
+                terminal_outcome: None,
+            });
+        let snapshot = agent::subagent::AgentActivitySnapshot {
+            id: agent::subagent::AgentId::new(),
+            parent_turn: origin_turn,
+            parent: None,
+            origin: agent::subagent::AgentRunOrigin::Conversation,
+            purpose: agent::subagent::AgentRunPurpose::Subagent,
+            status: agent::subagent::AgentStatus::Completed,
+            task: "inspect the bounded fixture".into(),
+            role: None,
+            model: None,
+            provider: None,
+            phase: agent::subagent::AgentExecutionPhase::Finished,
+            current_action: None,
+            created_at: now,
+            updated_at: now,
+            result_summary: Some("fixture is valid".into()),
+            recent_output: String::new(),
+            events: Vec::new(),
+        };
+        assert!(apply_agent_activity_snapshot(
+            &mut state,
+            vec![snapshot.clone()]
+        ));
+        let published = state.transcript_cache.revision();
+        assert!(published > 0);
+        assert!(!apply_agent_activity_snapshot(
+            &mut state,
+            vec![snapshot.clone()]
+        ));
+        assert_eq!(
+            state.transcript_cache.revision(),
+            published,
+            "a second publish with no change must not force a transcript rebuild"
+        );
+        let mut grown = snapshot;
+        grown.result_summary = Some("fixture is valid and measured".into());
+        assert!(apply_agent_activity_snapshot(&mut state, vec![grown]));
+        assert!(
+            state.transcript_cache.revision() > published,
+            "a changed row must force a transcript rebuild"
+        );
     }
 
     #[test]
@@ -55017,6 +55247,8 @@ command = "printf secret-command-marker"
                         output: Some("first_result".into()),
                         evidence: vec![crate::workflow::WorkflowEvidenceGate::AssistantOutput],
                         when: None,
+                        command: None,
+                        requires_transcript_of: None,
                     },
                     crate::workflow::WorkflowStep {
                         id: "second".into(),
@@ -55029,6 +55261,8 @@ command = "printf secret-command-marker"
                         output: Some("second_result".into()),
                         evidence: vec![crate::workflow::WorkflowEvidenceGate::AssistantOutput],
                         when: None,
+                        command: None,
+                        requires_transcript_of: None,
                     },
                 ],
             }
@@ -57014,7 +57248,7 @@ model = "base"
         let modal = state.usage_modal.as_ref().expect("usage modal");
         assert!(!state.pager_open);
         assert_eq!(modal.limit_title, "Usage limit");
-        assert_eq!(modal.limit_percent, Some(0));
+        assert_eq!(modal.limit_percent, None);
         assert_eq!(
             modal.limit_reset.as_deref(),
             Some("Loading configured provider accounts…")
@@ -57054,7 +57288,7 @@ model = "base"
         assert!(!state.provider_usage_running);
         let cached = state.usage_modal.as_ref().expect("usage modal");
         assert_eq!(cached.limit_title, "Usage limit");
-        assert_eq!(cached.limit_percent, Some(0));
+        assert_eq!(cached.limit_percent, None);
         assert_eq!(
             cached.limit_reset.as_deref(),
             Some("No configured providers")
@@ -61384,6 +61618,8 @@ tools = ["read_file", "search_files", "list_dir"]
                 output: None,
                 evidence: vec![crate::workflow::WorkflowEvidenceGate::AssistantOutput],
                 when: None,
+                command: None,
+                requires_transcript_of: None,
             }],
         }
         .validate()
@@ -63642,6 +63878,94 @@ tools = ["read_file", "search_files", "list_dir"]
         assert!(denied.pending.is_empty());
         assert_eq!(denied.results.len(), 1);
         assert!(denied.results[0].output.contains("Denied"));
+    }
+
+    #[tokio::test]
+    async fn yolo_runs_shell_floor_code_and_keeps_prompting_for_destructive_ops() {
+        assert!(!crate::parity_backend::command_is_yolo_residual(
+            "python3 - <<'PY'\nprint(1)\nPY"
+        ));
+        assert!(!crate::parity_backend::command_is_yolo_residual(
+            "bash -c 'printf ok'"
+        ));
+        assert!(!crate::parity_backend::command_is_yolo_residual(
+            "curl https://example.com"
+        ));
+        assert!(crate::parity_backend::command_is_yolo_residual("sudo ls"));
+        assert!(crate::parity_backend::command_is_yolo_residual("doas ls"));
+        assert!(crate::parity_backend::command_is_yolo_residual(
+            "dd if=/dev/zero of=/dev/disk"
+        ));
+        assert!(crate::parity_backend::command_is_yolo_residual(
+            "git reset --hard"
+        ));
+        assert!(crate::parity_backend::command_is_yolo_residual(
+            "git push --force"
+        ));
+        assert!(crate::parity_backend::command_is_yolo_residual(
+            "LD_PRELOAD=/tmp/x.so ./prog"
+        ));
+        assert!(crate::parity_backend::command_is_yolo_residual(
+            "find . -name target -delete"
+        ));
+        assert!(!yolo_runs_explicit_ask(
+            &ApprovalMode::Allowlist,
+            "run_command",
+            &serde_json::json!({"command": "bash -c 'printf ok'"})
+        ));
+        assert!(!yolo_runs_explicit_ask(
+            &ApprovalMode::RunEverything,
+            "write_file",
+            &serde_json::json!({"command": "bash -c 'printf ok'"})
+        ));
+        assert!(yolo_runs_explicit_ask(
+            &ApprovalMode::RunEverything,
+            "run_command",
+            &serde_json::json!({"command": "bash -c 'printf ok'"})
+        ));
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let shell = ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "call-code".into(),
+            name: "run_command".into(),
+            arguments: serde_json::json!({"command": "bash -c 'printf ran'"}).to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        };
+        let outcome = execute_pending_tools_async(
+            &[shell],
+            &ApprovalMode::RunEverything,
+            &workspace,
+            5,
+            &[],
+            &[],
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            &test_hook_runner(),
+            None,
+        )
+        .await;
+        assert!(
+            outcome.pending.is_empty(),
+            "run-everything runs shell-floor code: {:?}",
+            outcome.pending
+        );
+        assert_eq!(outcome.results.len(), 1);
+        assert!(
+            outcome.results[0].output.contains("ran"),
+            "{}",
+            outcome.results[0].output
+        );
     }
 
     #[tokio::test]
@@ -67182,6 +67506,7 @@ tools = ["read_file", "search_files", "list_dir"]
 
                 admitted: None,
                 reads_only: state.mode == AgentMode::Plan,
+                max_turns: None,
             })
             .await
             .unwrap();

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::process::Stdio;
 use std::str::FromStr;
@@ -12,6 +12,13 @@ use tokio::sync::{broadcast, Mutex, Notify};
 use uuid::Uuid;
 
 const DEFAULT_BUFFER_BYTES: usize = 64 * 1024;
+/// How many finished jobs stay readable after they stop being live. Past this
+/// the oldest retired records are dropped, so a long session cannot grow the
+/// registry without bound.
+const FINISHED_RETAINED: usize = 64;
+/// Upper bound on waiting for pipe readers after a child exits. A reader that
+/// outlives this window must not pin the terminal transition forever.
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 tokio::task_local! {
     /// Supplied by ca's validated automation coordinator, outside tool grants.
     pub(crate) static AUTOMATION_PRIVATE_PATHS: Vec<std::path::PathBuf>;
@@ -770,6 +777,9 @@ struct JobState {
     timeout_forced: bool,
     keep_awake_lease: Option<crate::keep_awake::KeepAwakeLease>,
     workspace_activity_lease: Option<crate::recovery::WorkspaceActivityLease>,
+    /// Immutable snapshot taken once the job is terminal and its readers have
+    /// drained. Read paths return this instead of re-rendering live buffers.
+    retired: Option<Box<JobInfo>>,
 }
 
 #[derive(Debug)]
@@ -789,6 +799,9 @@ struct JobRecord {
 #[derive(Debug)]
 struct Inner {
     jobs: Mutex<HashMap<JobId, Arc<JobRecord>>>,
+    /// Retirement order of finished records, bounding how many stay readable
+    /// after they stop being live. Oldest entries are evicted past the cap.
+    finished_order: Mutex<VecDeque<JobId>>,
     events: broadcast::Sender<JobEvent>,
     buffer_bytes: usize,
 }
@@ -896,6 +909,7 @@ impl JobManager {
         Self {
             inner: Arc::new(Inner {
                 jobs: Mutex::new(HashMap::new()),
+                finished_order: Mutex::new(VecDeque::new()),
                 events,
                 buffer_bytes: buffer_bytes.max(1),
             }),
@@ -1242,6 +1256,7 @@ impl JobManager {
                     .then(crate::keep_awake::acquire_process)
                     .flatten(),
                 workspace_activity_lease: Some(workspace_activity_lease),
+                retired: None,
             }),
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(stdin),
@@ -1304,6 +1319,7 @@ impl JobManager {
             }
             record.readers_remaining.fetch_sub(1, Ordering::AcqRel);
             record.readers_notify.notify_waiters();
+            inner.retire_finished(id, &record).await;
         });
     }
 
@@ -1324,13 +1340,7 @@ impl JobManager {
                     Ok(Some(exit)) => {
                         *record.child.lock().await = None;
                         *record.stdin.lock().await = None;
-                        while record.readers_remaining.load(Ordering::Acquire) != 0 {
-                            let notified = record.readers_notify.notified();
-                            if record.readers_remaining.load(Ordering::Acquire) == 0 {
-                                break;
-                            }
-                            notified.await;
-                        }
+                        drain_readers(&record).await;
                         let status = if let Some(status) = forced_status {
                             status
                         } else {
@@ -1888,6 +1898,9 @@ impl Default for JobManager {
 
 async fn snapshot_record(id: JobId, record: &JobRecord) -> JobInfo {
     let state = record.state.lock().await;
+    if let Some(retired) = &state.retired {
+        return (**retired).clone();
+    }
     JobInfo {
         id,
         command: state.command.clone(),
@@ -1927,19 +1940,61 @@ async fn ensure_owner(record: &JobRecord, owner: JobOwner) -> Result<(), String>
     }
 }
 
-async fn set_terminal_status(inner: &Inner, id: JobId, record: &JobRecord, status: JobStatus) {
+async fn set_terminal_status(inner: &Inner, id: JobId, record: &Arc<JobRecord>, status: JobStatus) {
     if let Some(capture) = &record.log_capture {
         capture.finish_terminal(status).await;
     }
     let mut state = record.state.lock().await;
     state.status = status;
-    let _ = (id, inner);
     state.finished_at = Some(Instant::now());
     state.keep_awake_lease.take();
     state.workspace_activity_lease.take();
     drop(state);
+    inner.retire_finished(id, record).await;
     record.notify.notify_waiters();
     let _ = inner.events.send(JobEvent::Status { id, status });
+}
+
+impl Inner {
+    /// Replace a terminal, fully drained record with its immutable snapshot so
+    /// the registry stays bounded and a finished job cannot pin live capture
+    /// state. Retirement is idempotent and races with a concurrent snapshot.
+    async fn retire_finished(&self, id: JobId, record: &Arc<JobRecord>) {
+        if record.readers_remaining.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        if !record.state.lock().await.status.is_terminal() {
+            return;
+        }
+        let info = snapshot_record(id, record).await;
+        {
+            let mut state = record.state.lock().await;
+            if !state.status.is_terminal() || state.retired.is_some() {
+                return;
+            }
+            if record.readers_remaining.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            state.retired = Some(Box::new(info));
+            state.stdout = BoundedText::new(0);
+            state.stderr = BoundedText::new(0);
+        }
+        let mut jobs = self.jobs.lock().await;
+        if !jobs
+            .get(&id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, record))
+        {
+            return;
+        }
+        let mut finished_order = self.finished_order.lock().await;
+        finished_order.push_back(id);
+        while finished_order.len() > FINISHED_RETAINED {
+            let Some(oldest) = finished_order.pop_front() else {
+                break;
+            };
+            jobs.remove(&oldest);
+        }
+    }
 }
 
 async fn wait_for_terminal(record: &JobRecord) {
@@ -1949,6 +2004,28 @@ async fn wait_for_terminal(record: &JobRecord) {
             return;
         }
         notified.await;
+    }
+}
+
+/// Wait for both pipe readers to finish after the child exits. Bounded so a
+/// reader that never returns cannot hold the terminal transition open.
+async fn drain_readers(record: &JobRecord) {
+    let wait = async {
+        while record.readers_remaining.load(Ordering::Acquire) != 0 {
+            let notified = record.readers_notify.notified();
+            if record.readers_remaining.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    };
+    if tokio::time::timeout(READER_DRAIN_TIMEOUT, wait)
+        .await
+        .is_err()
+    {
+        if let Some(capture) = &record.log_capture {
+            capture.mark_read_error().await;
+        }
     }
 }
 
@@ -2890,6 +2967,130 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(job.status, JobStatus::Cancelled);
+    }
+
+    /// Open descriptors of this process. `/dev/fd` is a live view on both
+    /// macOS and Linux; the listing handle is counted in both readings.
+    fn open_fd_count() -> usize {
+        std::fs::read_dir("/dev/fd")
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    /// Start a job that captures its output under an isolated owner, so the
+    /// per-session command-log quota cannot be drained by sibling tests.
+    async fn start_capture_job(
+        manager: &JobManager,
+        owner: JobOwner,
+        command: &str,
+        background: bool,
+        timeout: Duration,
+    ) -> Result<JobId, String> {
+        manager
+            .start_sandboxed_owned_with_policy_and_origin(
+                command,
+                "/tmp",
+                background,
+                timeout,
+                Vec::new(),
+                false,
+                crate::sandbox::SandboxMode::PolicyOnly,
+                owner,
+                JobExecutionPolicy::default(),
+                JobOrigin::DirectShell,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn capture_handles_close_when_a_job_finishes() {
+        let manager = JobManager::new();
+        let owner = JobOwner::new(Some(Uuid::new_v4()));
+        let warm = start_capture_job(&manager, owner, "true", true, Duration::from_secs(5))
+            .await
+            .unwrap();
+        manager.await_job_owned(warm, owner).await.unwrap();
+        let baseline = open_fd_count();
+        let id = start_capture_job(&manager, owner, "read line", true, Duration::from_secs(10))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let during = open_fd_count();
+        assert!(
+            during > baseline,
+            "a live capture must hold descriptors: baseline {baseline}, live {during}"
+        );
+        manager.write_stdin_owned(id, "x\n", owner).await.unwrap();
+        let job = manager.await_job_owned(id, owner).await.unwrap();
+        assert_eq!(job.status, JobStatus::Completed { exit_code: 0 });
+        let after = open_fd_count();
+        assert!(
+            after <= baseline,
+            "finished job leaked descriptors: baseline {baseline}, after {after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_jobs_release_their_capture_descriptors() {
+        let manager = JobManager::new();
+        let owner = JobOwner::new(Some(Uuid::new_v4()));
+        let warm = start_capture_job(&manager, owner, "true", true, Duration::from_secs(5))
+            .await
+            .unwrap();
+        manager.await_job_owned(warm, owner).await.unwrap();
+        let baseline = open_fd_count();
+        for _ in 0..50 {
+            let id = start_capture_job(&manager, owner, "true", true, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let job = manager.await_job_owned(id, owner).await.unwrap();
+            assert_eq!(job.status, JobStatus::Completed { exit_code: 0 });
+            assert!(
+                job.log_artifact
+                    .as_ref()
+                    .is_some_and(|artifact| artifact.complete),
+                "job must have a committed capture for this test to mean anything"
+            );
+        }
+        let after = open_fd_count();
+        assert!(
+            after <= baseline + 4,
+            "open descriptors grew from {baseline} to {after} across 50 finished jobs"
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_job_records_are_bounded() {
+        let manager = JobManager::new();
+        let owner = JobOwner::new(Some(Uuid::new_v4()));
+        let total = FINISHED_RETAINED + 10;
+        for index in 0..total {
+            let id = start_capture_job(
+                &manager,
+                owner,
+                &format!("printf '%s' {index}"),
+                true,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let job = manager.await_job_owned(id, owner).await.unwrap();
+            assert_eq!(job.status, JobStatus::Completed { exit_code: 0 });
+        }
+        let retained = manager.list_owned(owner).await;
+        assert!(
+            retained.len() <= FINISHED_RETAINED,
+            "registry kept {} finished records, bound is {FINISHED_RETAINED}",
+            retained.len()
+        );
+        let newest = retained
+            .iter()
+            .max_by_key(|job| job.elapsed)
+            .expect("a finished record survives");
+        assert!(newest
+            .log_artifact
+            .as_ref()
+            .is_some_and(|artifact| artifact.complete));
     }
 
     #[tokio::test]

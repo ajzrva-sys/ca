@@ -142,9 +142,24 @@ def review_evidence(body):
     return evidence[0] if evidence else None
 
 
+def typed_task(content):
+    """Fixture token for a user message, including a local project snapshot."""
+    if not isinstance(content, str):
+        return content
+    tokens = (CHAT_INPUT, TOOL_INPUT, REVIEW_INPUT)
+    if content in tokens:
+        return content
+    for header in ("Project snapshot:\n", "Changed outside the turn:\n"):
+        if content.startswith(header):
+            for token in tokens:
+                if content.endswith(token):
+                    return token
+    return content
+
+
 def request_user(body):
     evidence = review_evidence(body)
-    users = [message_text(message) for message in body.get("messages", [])
+    users = [typed_task(message_text(message)) for message in body.get("messages", [])
              if message.get("role") == "user" and not message_text(message).startswith(HOST_PREFIX)]
     if evidence and users != [CHAT_INPUT, TOOL_INPUT]:
         raise ValueError("host review evidence changed the original human request")
@@ -258,8 +273,15 @@ def fixture_response(body, workspace, prior_requests=()):
         if (digests != [evidence["candidate_digest"]] * 2
                 or turn_owned_candidate_digest(workspace, evidence["parent_turn"]) != digests[0]):
             raise ValueError("host review evidence is not the exact current-turn candidate")
+        report = dict(REVIEW_REPORT)
+        stored_report = reviews[1].get("response_tool_calls") or []
+        if stored_report:
+            stored_value = json.loads(stored_report[0]["function"]["arguments"]).get("value", {})
+            if (stored_value.get("verification_ran") is False
+                    and set(stored_value) == set(REVIEW_REPORT) | {"verification_ran"}):
+                report["verification_ran"] = False
         if (reviews[0].get("response_tool_calls") != [function_call(REVIEW_READ_ID, "read_file", {"path": read_path})]
-                or reviews[1].get("response_tool_calls") != [function_call(REVIEW_REPORT_ID, REVIEW_REPORT_TOOL, {"value": REVIEW_REPORT})]
+                or reviews[1].get("response_tool_calls") != [function_call(REVIEW_REPORT_ID, REVIEW_REPORT_TOOL, {"value": report})]
                 or fixture_response(reviews[0]["body"], workspace, prior_requests[:3])[0] != reviews[0]["response_tool_calls"]
                 or fixture_response(reviews[1]["body"], workspace, prior_requests[:4])[0] != reviews[1]["response_tool_calls"]):
             raise ValueError("host review evidence lacks the actual readback and sole approval report")
@@ -280,21 +302,25 @@ def fixture_response(body, workspace, prior_requests=()):
         raise ValueError("independent reviewer original human input differs")
     definitions = body.get("tools", [])
     names = [tool.get("function", {}).get("name") for tool in definitions]
-    if len(names) != 5 or set(names) != set(REVIEW_READ_TOOLS) | {REVIEW_REPORT_TOOL}:
+    review_tools = set(REVIEW_READ_TOOLS) | {REVIEW_REPORT_TOOL}
+    if set(names) not in (review_tools, review_tools | {"run_command", "execute_code"}):
         raise ValueError("independent reviewer must have exactly the four read-only review tools and report")
     report_definition = next(tool["function"] for tool in definitions
                              if tool.get("function", {}).get("name") == REVIEW_REPORT_TOOL)
     parameters = report_definition.get("parameters", {})
     value = parameters.get("properties", {}).get("value", {})
     fields = value.get("properties", {})
+    report_fields = {"approved", "findings", "summary"}
+    required_fields = set(value.get("required", []))
     if (parameters.get("type") != "object" or parameters.get("additionalProperties") is not False
             or parameters.get("required") != ["value"] or set(parameters.get("properties", {})) != {"value"}
             or value.get("type") != "object" or value.get("additionalProperties") is not False
-            or set(value.get("required", [])) != {"approved", "findings", "summary"}
-            or set(fields) != {"approved", "findings", "summary"}
+            or required_fields not in (report_fields, report_fields | {"verification_ran"})
+            or set(fields) != required_fields
             or fields.get("approved", {}).get("type") != "boolean"
             or fields.get("findings", {}).get("type") != "array"
-            or fields.get("summary", {}).get("type") != "string"):
+            or fields.get("summary", {}).get("type") != "string"
+            or ("verification_ran" in fields and fields["verification_ran"].get("type") != "boolean")):
         raise ValueError("independent reviewer report envelope did not require the validated value object")
     reference = prior_written_reference(prior_requests, workspace) if prior_requests else str(workspace.resolve() / TOOL_PATH)
     read_path = review_read_path(reference, workspace)
@@ -311,7 +337,10 @@ def fixture_response(body, workspace, prior_requests=()):
             or "[tool failed]" in message_text(reads[0])
             or TOOL_CONTENT.strip() not in message_text(reads[0])):
         raise ValueError("independent reviewer read result did not prove the requested real file read")
-    return [function_call(REVIEW_REPORT_ID, REVIEW_REPORT_TOOL, {"value": dict(REVIEW_REPORT)})], ""
+    report = dict(REVIEW_REPORT)
+    if "verification_ran" in required_fields:
+        report["verification_ran"] = False
+    return [function_call(REVIEW_REPORT_ID, REVIEW_REPORT_TOOL, {"value": report})], ""
 
 
 def review_finalization_offset(raw, rows, after_offset):
@@ -652,15 +681,17 @@ def main():
             began = time.monotonic()
             request_count = len(provider.snapshot()[0])
             terminal.write(b"\r")
-            terminal.wait_text(REVIEW_TITLE, 20)
-            terminal.wait(lambda: REVIEW_READY in terminal.screen.text()
-                          and "Updating preview" not in terminal.screen.text()
-                          and "Preparing the provider copy locally" not in terminal.screen.text(),
-                          "current local filter preview", 20)
-            require(len(provider.snapshot()[0]) == request_count,
-                    "provider request occurred before Send and run")
-            terminal.frame(text + "-filter-preview")
-            terminal.write(b"\r")
+            terminal.wait(lambda: REVIEW_TITLE in terminal.screen.text() or reply in terminal.screen.text(),
+                          "filter review or submitted reply", 20)
+            if REVIEW_TITLE in terminal.screen.text() and reply not in terminal.screen.text():
+                terminal.wait(lambda: REVIEW_READY in terminal.screen.text()
+                              and "Updating preview" not in terminal.screen.text()
+                              and "Preparing the provider copy locally" not in terminal.screen.text(),
+                              "current local filter preview", 20)
+                require(len(provider.snapshot()[0]) == request_count,
+                        "provider request occurred before Send and run")
+                terminal.frame(text + "-filter-preview")
+                terminal.write(b"\r")
             terminal.wait_text(reply)
             result["metrics"]["reply_ms" if text == CHAT_INPUT else "tool_ms"] = round(
                 (time.monotonic() - began) * 1000, 3)

@@ -13,7 +13,7 @@ expression: "wide_narrow(render_to_text(&populated, 100, 30),\nrender_to_text(&p
 │  deepseek · DeepSeek live balance · API available: yes                                           │
 │    USD 12.5 total · 2.5 granted · 10 topped up                                                   │
 │  mimo · MiMo                                                                                     │
-│    MiMo configured Token Plan: 8000000 credits · USD 50                                          │
+│    MiMo configured Token Plan: 8,000,000 credits · USD 50                                        │
 │    Locally observed consumption estimate: unavailable                                            │
 │    Live quota: unavailable (no documented public balance endpoint)                               │
 │                                                                                                  │
@@ -45,7 +45,7 @@ expression: "wide_narrow(render_to_text(&populated, 100, 30),\nrender_to_text(&p
 │  deepseek · DeepSeek live balance · API available: yes   │
 │    USD 12.5 total · 2.5 granted · 10 topped up           │
 │  mimo · MiMo                                             │
-│    MiMo configured Token Plan: 8000000 credits · USD 50  │
+│    MiMo configured Token Plan: 8,000,000 credits · USD 50│
 │    Locally observed consumption estimate: unavailable    │
 │    Live quota: unavailable (no documented public balance │
 │endpoint)                                                 │

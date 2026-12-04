@@ -1,10 +1,10 @@
-This is the named continuation. M4 and M5 are unstarted. Do not start another file in `active/` unless the task names it.
+Complete at M3. M4 and M5 were closed with no edit gate and no visible stop.
 
 # verify-drive — Proof an agent can rerun
 
-Status: ACTIVE
+Status: COMPLETE
 Owner/session: current session
-Last updated: 2026-11-18
+Last updated: 2026-12-03
 
 ## Goal
 
@@ -12,7 +12,7 @@ An agent can drive an isolated in-process ca, press Shift+Tab through the mode c
 
 ## Non-Goals
 
-- M4 file-edit gate and M5 visible stop. Those stay unstarted.
+- An opt-in edit gate and a visible stop. Those headings had no behavior, no failing test, and no allowed files. They were closed without adding either rule.
 - Spawning the installed binary inside the driver. The proof driver is `in_process`.
 - Cursor cloud agents, pstack skill imports, approval changes, session-file schema changes.
 - A worktree per interactive agent.
@@ -77,14 +77,6 @@ Interfaces and dependencies: opt-in workflow evidence kind `artifact`. CLI `ca v
 - The mode-cycle skill files and a maintain test that runs every feature script it finds.
 - Validation: the maintain test, then one `python3 scripts/check-change.py` and `bash tools/bug257_install.sh`.
 
-### M4 — Opt-in edit gate
-
-Not started.
-
-### M5 — Visible stop
-
-Not started.
-
 ## Acceptance Criteria
 
 - A workflow whose only gate is `assistant_output` still completes.
@@ -107,8 +99,7 @@ Blocked checks: `./scripts/verify.sh` is not required. No spawned-PTY proof. No 
 - [x] M2 isolated driver
 - [x] M3 `ca verify` and the mode-cycle feature
 - [x] Focused check and install
-- [ ] M4 unstarted
-- [ ] M5 unstarted
+- [x] Closed at M3. No edit gate and no visible stop were added.
 
 ## Decisions
 
@@ -132,7 +123,7 @@ Recovery: the installer wrote the previous binary to `/Users/aji/.local/bin/.ca-
 
 ## Completion Record
 
-M1, M2, and M3 are in ca 0.1.187. This plan stays ACTIVE. M4 and M5 are not started.
+M1, M2, and M3 are in ca 0.1.187. This plan is complete at M3. M4 and M5 were closed without an edit gate or a visible stop.
 
 Changed files:
 - `src/workflow.rs`
@@ -155,6 +146,6 @@ Artifacts:
 - Installed binary `/Users/aji/.local/bin/ca`, same hash
 - Recovery of 0.1.186 at the path in Recovery and Rollback
 
-Remaining risks: the library driver does not spawn a PTY, so crossterm delivery in a separate process is unproved. The manual check ran the installed binary's `ca verify drive`, which uses that same in-process driver. M4 and M5 are not implemented. `./scripts/verify.sh` has not been run. A process started before this install still runs 0.1.186 until it is restarted.
+Remaining risks: the library driver does not spawn a PTY, so crossterm delivery in a separate process is unproved. The manual check ran the installed binary's `ca verify drive`, which uses that same in-process driver. No edit gate and no visible stop were added. `./scripts/verify.sh` had not been run for the 0.1.187 install. A process started before that install still ran 0.1.186 until it was restarted.
 
-Harness updates: `CONTINUITY.md` leads with the 0.1.187 receipt. `NEXT_STEPS.md` says M1 through M3 are in 0.1.187 and M4 and M5 stay unstarted. This file stays in `docs/exec-plans/active/`.
+Harness updates: `CONTINUITY.md` leads with the 0.1.187 receipt. The queue no longer names this plan as the continuation. This file is in `docs/exec-plans/completed/`.

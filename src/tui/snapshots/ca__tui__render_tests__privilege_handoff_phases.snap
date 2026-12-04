@@ -21,26 +21,25 @@ expression: "wide_narrow(wide, narrow)"
 
 
 
-
-
 │ Checking administrator authorization…
 ┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                                  │
 │  Approve tool [1/1] — run_privileged                                                             │
 │    Program: "/usr/bin/id"                                                                        │
 │    argv[0]: "space value"                                                                        │
 │    argv[1]: "$(literal);&|"                                                                      │
 │    cwd: "/Users/example/project"                                                                 │
+│    Filesystem authority: system-wide · Network: OS-denied                                        │
+│    Invocation digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa           │
+│  [y] authorize once  [n/Esc] deny                                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 === MASKED INPUT ===
 
  › Apply the approved system change
-
 
 
 
@@ -66,6 +65,7 @@ ca · model auto · 1 messages
 │                                                                                                  │
 │  Secret:                                                                                         │
 │  ••••••••••••••••••••••••••                                                                      │
+│                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
@@ -91,22 +91,22 @@ Enter submit · Esc cancel
 
 
 
-
-
 │ Cancelling administrator authentication…
 ┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                                  │
 │  Approve tool [1/1] — run_privileged                                                             │
 │    Program: "/usr/bin/id"                                                                        │
 │    argv[0]: "space value"                                                                        │
 │    argv[1]: "$(literal);&|"                                                                      │
 │    cwd: "/Users/example/project"                                                                 │
+│    Filesystem authority: system-wide · Network: OS-denied                                        │
+│    Invocation digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa           │
+│  [y] authorize once  [n/Esc] deny                                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 === AUTH FAILURE ===
 
  › Apply the approved system change
@@ -126,22 +126,22 @@ ca · model auto · 1 messages
 
 
 
-
-
 │ Administrator authentication failed · Esc dismiss
 ┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                                  │
 │  Approve tool [1/1] — run_privileged                                                             │
 │    Program: "/usr/bin/id"                                                                        │
 │    argv[0]: "space value"                                                                        │
 │    argv[1]: "$(literal);&|"                                                                      │
 │    cwd: "/Users/example/project"                                                                 │
+│    Filesystem authority: system-wide · Network: OS-denied                                        │
+│    Invocation digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa           │
+│  [y] authorize once  [n/Esc] deny                                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 === EXECUTION ===
 
  › Apply the approved system change
@@ -161,22 +161,22 @@ ca · model auto · 1 messages
 
 
 
-
-
 │ Executing approved administrator command…
 ┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                                  │
 │  Approve tool [1/1] — run_privileged                                                             │
 │    Program: "/usr/bin/id"                                                                        │
 │    argv[0]: "space value"                                                                        │
 │    argv[1]: "$(literal);&|"                                                                      │
 │    cwd: "/Users/example/project"                                                                 │
+│    Filesystem authority: system-wide · Network: OS-denied                                        │
+│    Invocation digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa           │
+│  [y] authorize once  [n/Esc] deny                                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 === COMPLETION ===
 
  › Apply the approved system change
@@ -196,22 +196,22 @@ ca · model auto · 1 messages
 
 
 
-
-
 │ Administrator command completed
 ┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                                  │
 │  Approve tool [1/1] — run_privileged                                                             │
 │    Program: "/usr/bin/id"                                                                        │
 │    argv[0]: "space value"                                                                        │
 │    argv[1]: "$(literal);&|"                                                                      │
 │    cwd: "/Users/example/project"                                                                 │
+│    Filesystem authority: system-wide · Network: OS-denied                                        │
+│    Invocation digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa           │
+│  [y] authorize once  [n/Esc] deny                                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 -- narrow --
 === CACHE CHECKING ===
 
@@ -228,26 +228,25 @@ ca · model auto · 1 messages
 
 
 
-
-
 │ Checking administrator authorization…
 ┌ Approval ────────────────────────────────────────────────┐
-│                                                          │
 │  Approve tool [1/1] — run_privileged                     │
 │    Program: "/usr/bin/id"                                │
 │    argv[0]: "space value"                                │
 │    argv[1]: "$(literal);&|"                              │
 │    cwd: "/Users/example/project"                         │
+│    Filesystem authority: system-wide · Network: OS-denied│
+│    Invocation digest:                                    │
+│aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa│
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 === MASKED INPUT ===
 
  › Apply the approved system change
-
 
 
 
@@ -269,6 +268,7 @@ ca · model auto · 1 messages
 │aaaaaa                                                    │
 │                                                          │
 │  Secret:                                                 │
+│  ••••••••••••••••••••••••••                              │
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
@@ -290,22 +290,22 @@ Enter submit · Esc cancel
 
 
 
-
-
 │ Cancelling administrator authentication…
 ┌ Approval ────────────────────────────────────────────────┐
-│                                                          │
 │  Approve tool [1/1] — run_privileged                     │
 │    Program: "/usr/bin/id"                                │
 │    argv[0]: "space value"                                │
 │    argv[1]: "$(literal);&|"                              │
 │    cwd: "/Users/example/project"                         │
+│    Filesystem authority: system-wide · Network: OS-denied│
+│    Invocation digest:                                    │
+│aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa│
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 === AUTH FAILURE ===
 
  › Apply the approved system change
@@ -321,22 +321,22 @@ ca · model auto · 1 messages
 
 
 
-
-
 │ Administrator authentication failed · Esc dismiss
 ┌ Approval ────────────────────────────────────────────────┐
-│                                                          │
 │  Approve tool [1/1] — run_privileged                     │
 │    Program: "/usr/bin/id"                                │
 │    argv[0]: "space value"                                │
 │    argv[1]: "$(literal);&|"                              │
 │    cwd: "/Users/example/project"                         │
+│    Filesystem authority: system-wide · Network: OS-denied│
+│    Invocation digest:                                    │
+│aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa│
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 === EXECUTION ===
 
  › Apply the approved system change
@@ -352,22 +352,22 @@ ca · model auto · 1 messages
 
 
 
-
-
 │ Executing approved administrator command…
 ┌ Approval ────────────────────────────────────────────────┐
-│                                                          │
 │  Approve tool [1/1] — run_privileged                     │
 │    Program: "/usr/bin/id"                                │
 │    argv[0]: "space value"                                │
 │    argv[1]: "$(literal);&|"                              │
 │    cwd: "/Users/example/project"                         │
+│    Filesystem authority: system-wide · Network: OS-denied│
+│    Invocation digest:                                    │
+│aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa│
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 === COMPLETION ===
 
  › Apply the approved system change
@@ -383,19 +383,19 @@ ca · model auto · 1 messages
 
 
 
-
-
 │ Administrator command completed
 ┌ Approval ────────────────────────────────────────────────┐
-│                                                          │
 │  Approve tool [1/1] — run_privileged                     │
 │    Program: "/usr/bin/id"                                │
 │    argv[0]: "space value"                                │
 │    argv[1]: "$(literal);&|"                              │
 │    cwd: "/Users/example/project"                         │
+│    Filesystem authority: system-wide · Network: OS-denied│
+│    Invocation digest:                                    │
+│aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa│
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny

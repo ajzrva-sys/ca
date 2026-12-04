@@ -442,17 +442,24 @@ impl ChatCompletionsDecoder {
         }
     }
 
-    fn append_reasoning_content(&mut self, reasoning: &str) -> Result<(), ProviderError> {
+    fn append_reasoning_content(&mut self, reasoning: &str) {
         if self.reasoning_source.is_none() {
-            return Ok(());
+            return;
         }
-        if self.reasoning_content.len().saturating_add(reasoning.len()) > MAX_CHAT_REASONING_BYTES {
-            return Err(ProviderError::EventTooLarge {
-                limit: MAX_CHAT_REASONING_BYTES,
-            });
+        let remaining = MAX_CHAT_REASONING_BYTES.saturating_sub(self.reasoning_content.len());
+        if remaining == 0 {
+            return;
         }
-        self.reasoning_content.push_str(reasoning);
-        Ok(())
+        let end = if reasoning.len() <= remaining {
+            reasoning.len()
+        } else {
+            let mut end = remaining;
+            while !reasoning.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
+        };
+        self.reasoning_content.push_str(&reasoning[..end]);
     }
 
     fn process_line(&mut self, line: &[u8]) -> Result<Option<Vec<ProviderEvent>>, ProviderError> {
@@ -526,7 +533,7 @@ impl ChatCompletionsDecoder {
         )?;
         for event in &events {
             match event {
-                ProviderEvent::Reasoning(reasoning) => self.append_reasoning_content(reasoning)?,
+                ProviderEvent::Reasoning(reasoning) => self.append_reasoning_content(reasoning),
                 ProviderEvent::Finish { reason, .. } => {
                     self.replayable_finish = *reason == FinishReason::ToolCalls
                         || self.retain_final_reasoning && *reason == FinishReason::Stop;
@@ -2605,7 +2612,7 @@ fn chat_completions_request(
     // tools array, and any tool-call history, into TOOL_CALL text in the
     // transcript. Send the spoken messages only.
     let plain_chat = crate::chatgpt_plan_auth::consumer_chat_shim(&source.provider);
-    let messages = request
+    let mut messages = request
         .messages
         .iter()
         .filter(|message| !plain_chat || message.role != "tool")
@@ -2622,6 +2629,17 @@ fn chat_completions_request(
             Some(chat_completions_message(message, contract, source))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let mut replay_budget = MAX_CHAT_REASONING_BYTES;
+    for message in messages.iter_mut().rev() {
+        let Some(reasoning) = message.reasoning_content.as_mut() else {
+            continue;
+        };
+        if reasoning.len() <= replay_budget {
+            replay_budget = replay_budget.saturating_sub(reasoning.len());
+        } else {
+            message.reasoning_content = None;
+        }
+    }
     Ok(ChatCompletionsRequest {
         model: request.model.clone(),
         messages,
@@ -2684,14 +2702,6 @@ fn chat_completions_message(
             return Err(ProviderError::Protocol(
                 "assistant message contains duplicate Chat reasoning state".into(),
             ));
-        }
-        if reasoning_content
-            .as_ref()
-            .is_some_and(|content| content.len() > MAX_CHAT_REASONING_BYTES)
-        {
-            return Err(ProviderError::EventTooLarge {
-                limit: MAX_CHAT_REASONING_BYTES,
-            });
         }
         reasoning_content
     } else {
@@ -6201,13 +6211,100 @@ mod tests {
         ));
         assert_eq!(decoder.reasoning_content.len(), fragment.len());
 
-        assert_eq!(
-            decoder.push(event.as_bytes()).unwrap_err(),
-            ProviderError::EventTooLarge {
-                limit: MAX_CHAT_REASONING_BYTES
-            }
+        let overflow = decoder.push(event.as_bytes()).unwrap();
+        assert!(matches!(
+            overflow.as_slice(),
+            [ProviderEvent::Reasoning(reasoning)] if reasoning == &fragment
+        ));
+        assert_eq!(decoder.reasoning_content.len(), MAX_CHAT_REASONING_BYTES);
+    }
+
+    #[test]
+    fn replayable_chat_reasoning_keeps_streaming_past_the_replay_cap() {
+        let source = ProviderStateSourceV1::from_route(
+            "deepseek",
+            ProviderProtocol::ChatCompletions,
+            "https://api.deepseek.com/v1",
+        )
+        .unwrap();
+        let mut decoder = ChatCompletionsDecoder::with_reasoning_provider(
+            Some("reasoning_content".into()),
+            Some(source),
         );
-        assert_eq!(decoder.reasoning_content.len(), fragment.len());
+        let fragment = "λ".repeat(MAX_CHAT_REASONING_BYTES / 4 + 1);
+        let event = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
+            serde_json::to_string(&fragment).unwrap()
+        );
+        assert!(decoder.push(event.as_bytes()).is_ok());
+        assert!(decoder.push(event.as_bytes()).is_ok());
+        assert!(decoder.push(event.as_bytes()).is_ok());
+        assert_eq!(decoder.reasoning_content.len(), MAX_CHAT_REASONING_BYTES);
+    }
+
+    #[test]
+    fn chat_reasoning_replay_is_aggregate_budgeted_newest_first() {
+        let request = first_party_request("mimo", "mimo-v2.6-pro", Some(ReasoningEffort::High));
+        let source = test_state_source_for_request(&request, ProviderProtocol::ChatCompletions);
+        let mut messages = vec![ChatMessage {
+            role: "user".into(),
+            content: crate::image_content::ModelContent::text("hello"),
+            tool_calls: None,
+            tool_call_id: None,
+            response_items: Vec::new(),
+        }];
+        let blob = "r".repeat(MAX_CHAT_REASONING_BYTES / 2);
+        for index in 0..4usize {
+            messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: crate::image_content::ModelContent::text(""),
+                tool_calls: Some(vec![crate::agent::client::ToolCallMsg {
+                    id: format!("call-{index}"),
+                    call_type: "function".into(),
+                    function: crate::agent::client::FunctionCall {
+                        name: "run_command".into(),
+                        arguments: "{}".into(),
+                        arguments_retrieved_spans: Vec::new(),
+                    },
+                }]),
+                tool_call_id: None,
+                response_items: vec![crate::agent::stream::ProviderResponseItem::ChatReasoning {
+                    source: source.clone(),
+                    content: blob.clone(),
+                }],
+            });
+            messages.push(ChatMessage {
+                role: "tool".into(),
+                content: crate::image_content::ModelContent::text("ok"),
+                tool_calls: None,
+                tool_call_id: Some(format!("call-{index}")),
+                response_items: Vec::new(),
+            });
+        }
+        let request = crate::request::PreparedModelRequest::new(
+            crate::request::RequestKind::MainTurn,
+            "mimo",
+            "mimo-v2.6-pro",
+            messages,
+            Vec::new(),
+            crate::agent::client::ChatRequestOptions::default(),
+        );
+        let body = chat_completions_json_for_test(&request);
+        let mut total = 0usize;
+        let mut newest_has_reasoning = false;
+        for (index, message) in body["messages"].as_array().unwrap().iter().enumerate() {
+            if let Some(reasoning) = message.get("reasoning_content").and_then(|v| v.as_str()) {
+                total += reasoning.len();
+                if index + 1 == body["messages"].as_array().unwrap().len() - 1 {
+                    newest_has_reasoning = true;
+                }
+            }
+        }
+        assert!(
+            total <= MAX_CHAT_REASONING_BYTES,
+            "replayed reasoning must fit the request budget, got {total}"
+        );
+        assert!(newest_has_reasoning, "the newest replay must survive");
     }
 
     #[test]

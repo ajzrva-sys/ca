@@ -34,6 +34,7 @@ enum FirstPartyModel {
     Mimo25,
     Mimo25Pro,
     Mimo26Pro,
+    Mimo26ProUltraspeed,
     DeepSeekV4,
     Grok45,
     Grok46,
@@ -528,6 +529,9 @@ pub fn resolve(
         FirstPartyProvider::Mimo if model == "mimo-v2.5" => FirstPartyModel::Mimo25,
         FirstPartyProvider::Mimo if model == "mimo-v2.5-pro" => FirstPartyModel::Mimo25Pro,
         FirstPartyProvider::Mimo if model == "mimo-v2.6-pro" => FirstPartyModel::Mimo26Pro,
+        FirstPartyProvider::Mimo if model == "mimo-v2.6-pro-ultraspeed" => {
+            FirstPartyModel::Mimo26ProUltraspeed
+        }
         FirstPartyProvider::DeepSeek
             if matches!(model, "deepseek-v4-flash" | "deepseek-v4-pro") =>
         {
@@ -1080,6 +1084,28 @@ mod tests {
         );
         assert_eq!(
             profile.reasoning_efforts,
+            vec![ReasoningEffort::None, ReasoningEffort::High]
+        );
+    }
+
+    #[test]
+    fn mimo_v26_pro_ultraspeed_resolves_with_the_v26_pro_contract() {
+        let contract = resolve(
+            "mimo",
+            &provider(
+                "https://token-plan-sgp.xiaomimimo.com/v1",
+                ProviderProtocol::ChatCompletions,
+            ),
+            "mimo-v2.6-pro-ultraspeed",
+        )
+        .expect("mimo-v2.6-pro-ultraspeed must resolve on official token-plan endpoints");
+        assert!(contract.replays_chat_reasoning());
+        assert_eq!(
+            contract.chat_reasoning_wire(None),
+            ChatReasoningWire::Mimo { enabled: true }
+        );
+        assert_eq!(
+            contract.model_profile().reasoning_efforts,
             vec![ReasoningEffort::None, ReasoningEffort::High]
         );
     }

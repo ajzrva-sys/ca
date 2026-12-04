@@ -331,6 +331,7 @@ mod tests {
             isolation: AgentIsolation::Shared,
             admitted: None,
             reads_only: false,
+            max_turns: None,
         }
     }
 

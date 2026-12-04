@@ -1336,7 +1336,16 @@ fn summarize_sitting_usage_from_totals(
     }
 }
 
-fn reported_cost(
+fn token_plan_billing<'a>(
+    billing: &'a HashMap<String, crate::pricing::ProviderBillingConfig>,
+    provider: &str,
+) -> Option<&'a crate::pricing::ProviderBillingConfig> {
+    billing
+        .get(provider)
+        .filter(|billing| billing.mimo_allocation().is_some())
+}
+
+pub(crate) fn reported_cost(
     record: &UsageRecord,
     legacy: &HashMap<String, UsagePricing>,
     official: Option<&crate::pricing::OfficialPriceCatalog>,
@@ -1366,12 +1375,16 @@ fn reported_cost(
             catalog.find(&record.provider, &record.model)
         }
     });
-    if let Some(card) = card {
-        if !card.fresh_at(now) {
-            return None;
-        }
+    let _ = now;
+    let builtin = if card.is_none() {
+        token_plan_billing(billing, &record.provider)
+            .and_then(|_| crate::pricing::published_mimo_token_plan_card(&record.model))
+    } else {
+        None
+    };
+    if let Some(card) = card.cloned().or(builtin) {
         return crate::pricing::actual_cost_for(
-            card,
+            &card,
             billing.get(&record.provider),
             usage,
             record.started_at,
@@ -2263,6 +2276,92 @@ mod tests {
             ),
             Some(crate::pricing::ActualCost::SubscriptionAllocation { .. })
         ));
+    }
+
+    #[test]
+    fn stale_catalog_still_prices_mimo_and_ultraspeed_uses_published_rates() {
+        let started_at = chrono::DateTime::parse_from_rfc3339("2026-08-15T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let stale = chrono::DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let mut record = UsageRecord {
+            id: 1,
+            kind: UsageKind::MainTurn,
+            provider: "mimo".into(),
+            model: "mimo-v2.5".into(),
+            duration: Duration::from_secs(1),
+            generation_duration: Some(Duration::from_secs(1)),
+            started_at,
+            finished_at: Some(started_at + chrono::Duration::seconds(1)),
+            usage: Some(UsageInfo {
+                prompt_tokens: 10,
+                completion_tokens: 2,
+                total_tokens: 12,
+                cached_prompt_tokens: Some(4),
+                cache_write_tokens: Some(0),
+                reasoning_tokens: None,
+                response_metadata: None,
+                cache_usage_override: None,
+            }),
+            outcome: UsageOutcome::Completed,
+        };
+        let catalog = crate::pricing::OfficialPriceCatalog::seeded();
+        let billing = HashMap::from([(
+            "mimo".into(),
+            crate::pricing::ProviderBillingConfig::mimo_token_plan(
+                crate::pricing::MimoRegion::Singapore,
+                crate::pricing::MimoPlanTier::Pro,
+                crate::pricing::MimoPlanTerm::Annual,
+                "528".parse().unwrap(),
+                true,
+            )
+            .unwrap(),
+        )]);
+        let providers = HashMap::from([(
+            "mimo".into(),
+            crate::config::ProviderConfig {
+                google: None,
+                tool_schema_policy: Default::default(),
+                base_url: crate::pricing::MimoRegion::Singapore
+                    .token_plan_url()
+                    .into(),
+                api_key: "tp-test".into(),
+                protocol: crate::agent::ProviderProtocol::ChatCompletions,
+                prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
+                models: vec!["mimo-v2.5".into(), "mimo-v2.6-pro-ultraspeed".into()],
+                timeout: crate::config::ProviderTimeoutConfig::default(),
+            },
+        )]);
+        let priced = reported_cost(
+            &record,
+            &HashMap::new(),
+            Some(&catalog),
+            &billing,
+            Some(&providers),
+            stale,
+        );
+        let Some(crate::pricing::ActualCost::SubscriptionAllocation { credits, .. }) = priced
+        else {
+            panic!("stale catalog dropped the local MiMo estimate: {priced:?}");
+        };
+        assert_eq!(credits.to_string(), "1008");
+
+        record.model = "mimo-v2.6-pro-ultraspeed".into();
+        let priced = reported_cost(
+            &record,
+            &HashMap::new(),
+            Some(&catalog),
+            &billing,
+            Some(&providers),
+            stale,
+        );
+        let Some(crate::pricing::ActualCost::SubscriptionAllocation { credits, .. }) = priced
+        else {
+            panic!("ultraspeed has no local credit estimate: {priced:?}");
+        };
+        assert_eq!(credits.to_string(), "30100");
     }
 
     #[test]

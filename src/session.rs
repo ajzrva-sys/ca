@@ -5840,6 +5840,8 @@ mod tests {
                     output: None,
                     evidence: vec![crate::workflow::WorkflowEvidenceGate::AssistantOutput],
                     when: None,
+                    command: None,
+                    requires_transcript_of: None,
                 }],
             }
             .validate()

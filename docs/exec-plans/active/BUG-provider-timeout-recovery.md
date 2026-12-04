@@ -2,6 +2,8 @@ Do not start this plan unless the task names it. The continuation is [verify-dri
 
 # Provider timeout and continuation recovery
 
+Status: HELD — October 11 transport recovery; transport implementation and fresh failure-first evidence in progress. Not the continuation.
+
 ## User request and scope
 
 Fix the timeout/transport failure shown in the supplied October 11 screenshots for `/Volumes/projects/ca`. Do not read previous ca session content. Investigate source and deterministic loopback fixtures only. Preserve existing dirty changes, settings, sessions, running processes, and credentials.

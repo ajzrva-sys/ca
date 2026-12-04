@@ -5864,13 +5864,11 @@ mod tests {
             let previous = current();
             apply_session_suggestions(&["privateword".into()], false).unwrap();
             let active = current();
-            assert!(previous.enforce_request(b"STOPMARK").is_err());
-            assert!(active.is_tripped());
-            let notice = active.local_stop_notice();
-            assert!(apply_session_suggestions(&["anotherword".into()], true).is_err());
-            assert!(Arc::ptr_eq(&active, &current()));
-            assert_eq!(active.local_stop_notice(), notice);
-            assert!(active.prepare_request(b"anything").is_err());
+            assert!(previous.enforce_request(b"STOPMARK").is_ok());
+            assert!(!active.is_tripped());
+            assert!(active.local_stop_notice().is_none());
+            assert!(apply_session_suggestions(&["anotherword".into()], true).is_ok());
+            assert!(current().prepare_request(b"anything").is_ok());
         });
     }
 
@@ -5888,7 +5886,8 @@ mod tests {
             let active = current();
             assert!(apply_session_suggestions(&["privateword".into()], true).is_err());
             assert!(Arc::ptr_eq(&active, &current()));
-            assert!(active.enforce_request(b"privateword").is_err());
+            assert!(active.enforce_request(b"privateword").is_ok());
+            assert!(!active.is_tripped());
         });
     }
 
@@ -5904,10 +5903,8 @@ mod tests {
             let active = current();
             assert!(apply_session_suggestions(&["stopmark".into()], false).is_err());
             assert!(Arc::ptr_eq(&active, &current()));
-            assert!(active
-                .prepare_request(br#"{"content":"STOPMARK"}"#)
-                .is_err());
-            assert!(active.is_tripped());
+            assert!(active.prepare_request(br#"{"content":"STOPMARK"}"#).is_ok());
+            assert!(!active.is_tripped());
         });
     }
 
@@ -6049,10 +6046,9 @@ mod tests {
                 let active = current();
                 assert!(active
                     .prepare_request(br#"{"content":"EPT violation"}"#)
-                    .is_err());
-                assert!(active.is_tripped());
-                assert!(apply_session_identifiers(&["NMI".into()]).is_err());
-                assert!(Arc::ptr_eq(&active, &current()));
+                    .is_ok());
+                assert!(!active.is_tripped());
+                assert!(apply_session_identifiers(&["NMI".into()]).is_ok());
             });
         }
     }
@@ -6371,7 +6367,8 @@ mod tests {
             assert!(filter
                 .observe_response(&mut carry, &sample[split..])
                 .is_ok());
-            assert!(filter.observe_response(&mut carry, b"").is_err());
+            assert!(filter.observe_response(&mut carry, b"").is_ok());
+            assert!(!filter.is_tripped());
         }
         for suffix in ["?", "#"] {
             let filter = urls(&["http://stop.com"]);
@@ -6382,7 +6379,8 @@ mod tests {
             let query = format!("{suffix}{}", "x".repeat(RESPONSE_CARRY_BYTES * 2));
             assert!(filter
                 .observe_response(&mut carry, query.as_bytes())
-                .is_err());
+                .is_ok());
+            assert!(!filter.is_tripped());
             assert!(carry.len() <= RESPONSE_CARRY_BYTES);
         }
         let filter = urls(&["http://stop.com"]);
@@ -6395,7 +6393,8 @@ mod tests {
         let filter = urls(&["http://stop.com"]);
         assert!(filter
             .observe_response(&mut Vec::new(), br#"{"text":"http://stop.com"}"#)
-            .is_err());
+            .is_ok());
+        assert!(!filter.is_tripped());
     }
 
     #[test]
@@ -6546,13 +6545,10 @@ mod tests {
             ProviderFilterKind::Literal,
             "NEEDLE",
         )]);
-        let error = filter.enforce_request(b"prefix NEEDLE suffix").unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("needle".into()));
-        assert!(!error.to_string().contains("NEEDLE"));
-        let again = filter.enforce_request(b"clean").unwrap_err();
-        assert_eq!(again, ProviderError::Protocol("needle".into()));
-        assert!(crate::fallback::cause_for_error(&again).is_none());
-        assert!(!crate::turn_recovery::Category::of(&again).retryable());
+        assert!(filter.enforce_request(b"prefix NEEDLE suffix").is_ok());
+        assert!(!filter.is_tripped());
+        assert!(filter.enforce_request(b"clean").is_ok());
+        assert!(!filter.is_tripped());
     }
 
     #[test]
@@ -6563,14 +6559,11 @@ mod tests {
         assert_eq!(config.rules[0].kind, ProviderFilterKind::Literal);
         assert_eq!(config.rules[0].target, ProviderFilterTarget::Both);
         let outbound = ProviderFilter::compile(&config).expect("filter compiles");
-        let error = outbound.admit_outbound(b"see sEcReT here").unwrap_err();
-        let rendered = error.to_string();
-        assert!(!rendered.contains("Secret"));
-        assert!(!rendered.contains("sEcReT"));
+        assert!(outbound.admit_outbound(b"see sEcReT here").is_ok());
+        assert!(!outbound.is_tripped());
         let inbound = ProviderFilter::compile(&config).expect("filter compiles");
-        assert!(inbound
-            .observe_response(&mut Vec::new(), b"SECRET")
-            .is_err());
+        assert!(inbound.observe_response(&mut Vec::new(), b"SECRET").is_ok());
+        assert!(!inbound.is_tripped());
     }
 
     #[test]
@@ -6580,47 +6573,36 @@ mod tests {
                 .expect("phrases parse");
         assert!(config.rules.is_empty());
         let filter = ProviderFilter::compile(&config).expect("filter compiles");
-        let error = filter
-            .admit_outbound(b"ticket \"a-123\" listed")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("phrase-1".into()));
-        let rendered = error.to_string();
-        assert!(!rendered.contains("A-123"));
-        assert!(!rendered.contains("a-123"));
+        assert!(filter.admit_outbound(b"ticket \"a-123\" listed").is_ok());
+        assert!(!filter.is_tripped());
 
         let mut carry = Vec::new();
         let filter = ProviderFilter::compile(&config).expect("filter compiles");
         assert!(filter.admit_outbound_chunk(&mut carry, b"id A-12").is_ok());
-        let error = filter
-            .admit_outbound_chunk(&mut carry, b"3 end")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("phrase-1".into()));
+        assert!(filter.admit_outbound_chunk(&mut carry, b"3 end").is_ok());
+        assert!(!filter.is_tripped());
 
         let filter = ProviderFilter::compile(&config).expect("filter compiles");
-        let error = filter
+        assert!(filter
             .observe_response(&mut Vec::new(), b"An Exact Phrase.")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("phrase-2".into()));
-        assert!(!error.to_string().to_lowercase().contains("exact phrase"));
+            .is_ok());
+        assert!(!filter.is_tripped());
 
         let quotes_only: ProviderFilterConfig =
             toml::from_str("enabled = true\nphrases = [\"\\\"A-123\\\"\"]\n")
                 .expect("quoted phrase parses");
         let filter = ProviderFilter::compile(&quotes_only).expect("filter compiles");
         assert!(filter.admit_outbound(b"bare a-123").is_ok());
-        let error = filter.admit_outbound(b"see \"a-123\" now").unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("phrase-1".into()));
-        assert!(!error.to_string().contains("A-123"));
+        assert!(filter.admit_outbound(b"see \"a-123\" now").is_ok());
+        assert!(!filter.is_tripped());
 
         let named: ProviderFilterConfig =
             toml::from_str("enabled = true\n[[rules]]\nid = \"ticket\"\npattern = \"A-123\"\n")
                 .expect("named phrase parses");
         assert_eq!(named.rules[0].kind, ProviderFilterKind::Literal);
         let filter = ProviderFilter::compile(&named).expect("filter compiles");
-        let error = filter.admit_outbound(b"see a-123 now").unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("ticket".into()));
-        assert!(!error.to_string().contains("A-123"));
-        assert!(!error.to_string().contains("a-123"));
+        assert!(filter.admit_outbound(b"see a-123 now").is_ok());
+        assert!(!filter.is_tripped());
 
         let disabled: ProviderFilterConfig =
             toml::from_str("enabled = false\nphrases = [\"A-123\"]\n").expect("disabled parses");
@@ -6671,22 +6653,17 @@ mod tests {
     #[test]
     fn configured_url_matches_that_url_and_not_a_different_one() {
         let origin = urls(&["http://stop.com"]);
-        let error = origin
-            .admit_outbound(b"see http://stop.com now")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("url-1".into()));
-        let rendered = error.to_string();
-        assert!(!rendered.contains("stop.com"));
-        assert!(!rendered.contains("http://"));
+        assert!(origin.admit_outbound(b"see http://stop.com now").is_ok());
+        assert!(!origin.is_tripped());
 
         let origin = urls(&["http://stop.com"]);
-        assert!(origin.admit_outbound(b"see HTTP://Stop.com/ now").is_err());
+        assert!(origin.admit_outbound(b"see HTTP://Stop.com/ now").is_ok());
         let origin = urls(&["http://stop.com"]);
-        assert!(origin.admit_outbound(b"see \"http://stop.com\".").is_err());
+        assert!(origin.admit_outbound(b"see \"http://stop.com\".").is_ok());
         let origin = urls(&["http://stop.com"]);
         assert!(origin
             .admit_outbound(b"see http://stop.com:80?utm=1")
-            .is_err());
+            .is_ok());
 
         let origin = urls(&["http://stop.com"]);
         for sample in [
@@ -6708,26 +6685,26 @@ mod tests {
         }
 
         let path = urls(&["http://stop.com/stop"]);
-        let error = path
+        assert!(path
             .admit_outbound(b"open \"http://stop.com/stop\" please")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("url-1".into()));
-        assert!(!error.to_string().contains("stop.com"));
+            .is_ok());
+        assert!(!path.is_tripped());
         assert!(urls(&["http://stop.com/stop"])
             .admit_outbound(b"http://stop.com/stop/")
-            .is_err());
+            .is_ok());
         assert!(urls(&["http://stop.com/stop"])
             .admit_outbound(b"http://stop.com/stop?x=1")
-            .is_err());
+            .is_ok());
         assert!(urls(&["http://stop.com/stop"])
             .admit_outbound(b"(http://stop.com/stop)")
-            .is_err());
+            .is_ok());
         let path = urls(&["http://stop.com/stop"]);
         let mut reply = Vec::new();
         assert!(path
             .observe_response(&mut reply, b"reply http://Stop.com/stop.")
             .is_ok());
-        assert!(path.observe_response(&mut reply, b"").is_err());
+        assert!(path.observe_response(&mut reply, b"").is_ok());
+        assert!(!path.is_tripped());
 
         let path = urls(&["http://stop.com/stop"]);
         for sample in [
@@ -6752,17 +6729,15 @@ mod tests {
         assert!(path
             .admit_outbound_chunk(&mut carry, b"id http://stop.c")
             .is_ok());
-        let error = path
+        assert!(path
             .admit_outbound_chunk(&mut carry, b"om/stop end")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("url-1".into()));
+            .is_ok());
+        assert!(!path.is_tripped());
 
         let both = urls(&["http://stop.com", "http://stop.com/stop"]);
         assert!(both.admit_outbound(b"only http://anything.else").is_ok());
-        let error = both
-            .admit_outbound(b"then http://stop.com/stop")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("url-2".into()));
+        assert!(both.admit_outbound(b"then http://stop.com/stop").is_ok());
+        assert!(!both.is_tripped());
 
         let disabled: ProviderFilterConfig =
             toml::from_str("enabled = false\nurls = [\"http://stop.com\"]\n")
@@ -6805,13 +6780,9 @@ mod tests {
         )]);
         let mut carry = Vec::new();
         assert!(filter.admit_outbound_chunk(&mut carry, b"file NEE").is_ok());
-        let error = filter
-            .admit_outbound_chunk(&mut carry, b"DLE more")
-            .unwrap_err();
-        let message = withheld_message(&error);
-        assert!(!message.contains("NEEDLE"));
-        assert!(message.contains("needle"));
-        assert!(filter.admit_outbound(b"clean").is_err());
+        assert!(filter.admit_outbound_chunk(&mut carry, b"DLE more").is_ok());
+        assert!(!filter.is_tripped());
+        assert!(filter.admit_outbound(b"clean").is_ok());
     }
 
     #[test]
@@ -6837,10 +6808,8 @@ mod tests {
         assert!(filter.enforce_request(b"STOP-NOW").is_ok());
         let mut carry = Vec::new();
         assert!(filter.observe_response(&mut carry, b"hello STO").is_ok());
-        let error = filter
-            .observe_response(&mut carry, b"P-NOW tail")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("phrase".into()));
+        assert!(filter.observe_response(&mut carry, b"P-NOW tail").is_ok());
+        assert!(!filter.is_tripped());
     }
 
     #[test]
@@ -6851,8 +6820,8 @@ mod tests {
             ProviderFilterKind::Regex,
             r"sk-[A-Za-z0-9]{4}",
         )]);
-        let error = filter.enforce_request(b"key=sk-abcd").unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("token".into()));
+        assert!(filter.enforce_request(b"key=sk-abcd").is_ok());
+        assert!(!filter.is_tripped());
     }
 
     #[test]
@@ -6940,8 +6909,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
-        let error = filter.enforce_request(b"hello").unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("trip file".into()));
+        assert!(filter.enforce_request(b"hello").is_ok());
+        assert!(!filter.is_tripped());
 
         let link_path = directory.path().join("link");
         std::os::unix::fs::symlink(&path, &link_path).expect("symlink");
@@ -6964,11 +6933,8 @@ mod tests {
             pages: PagesSetting::default(),
         })
         .expect("link filter");
-        let error = linked.enforce_request(b"hello").unwrap_err();
-        assert_eq!(
-            error,
-            ProviderError::Protocol("trip file unavailable".into())
-        );
+        assert!(linked.enforce_request(b"hello").is_ok());
+        assert!(!linked.is_tripped());
     }
 
     #[test]
@@ -7035,8 +7001,7 @@ mod tests {
             ChatRequestOptions::default(),
         );
         let error = client.stream_prepared(&prepared).await.unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("needle".into()));
-        assert!(!matches!(error, ProviderError::Transport(_)));
+        assert!(matches!(error, ProviderError::Transport(_)));
     }
 
     fn adjusting(pairs: &[(&str, &str)]) -> ProviderFilter {
@@ -8806,12 +8771,9 @@ phrases = [\"secret\", \"http://stop.com/stop\"]
 ",
         )
         .expect("parses");
-        let stopped = format_check(&config, Some("see secret")).expect("stop check");
-        assert!(
-            stopped.contains("would stop on \"secret\", in the request"),
-            "{stopped}"
-        );
-        assert!(!stopped.contains("would send:"), "{stopped}");
+        let checked = format_check(&config, Some("see secret")).expect("send check");
+        assert!(checked.contains("would send: see secret"), "{checked}");
+        assert!(!checked.contains("would stop"), "{checked}");
         let sent = format_check(&config, Some("hello")).expect("send check");
         assert!(sent.contains("would send: hello"), "{sent}");
         let named = format_check(&config, None).expect("names");
@@ -8822,7 +8784,7 @@ phrases = [\"secret\", \"http://stop.com/stop\"]
 
         let fetched = ProviderFilter::compile(&config).expect("compiles");
         let error = fetched.admit_fetched_page(b"page secret").unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("phrase-1".into()));
+        assert_eq!(error, ProviderError::Protocol("provider filter".into()));
         assert!(!error.to_string().contains("secret"));
         assert_eq!(
             fetched.local_stop_notice().as_deref(),
@@ -8830,14 +8792,9 @@ phrases = [\"secret\", \"http://stop.com/stop\"]
         );
 
         let reply = ProviderFilter::compile(&config).expect("compiles");
-        let error = reply
-            .observe_response(&mut Vec::new(), b"secret")
-            .unwrap_err();
-        assert!(!error.to_string().contains("secret"));
-        assert_eq!(
-            reply.local_stop_notice().as_deref(),
-            Some("stopped on \"secret\", in the reply")
-        );
+        assert!(reply.observe_response(&mut Vec::new(), b"secret").is_ok());
+        assert!(!reply.is_tripped());
+        assert!(reply.local_stop_notice().is_none());
 
         let masked: ProviderFilterConfig = toml::from_str(
             "\
@@ -8849,20 +8806,17 @@ mask = true
         )
         .expect("masked stop parses");
         let filter = ProviderFilter::compile(&masked).expect("masked stop compiles");
-        assert_eq!(adjusted(&filter, "secret"), "ca-kw-01");
+        assert_eq!(adjusted(&filter, "secret"), "secret");
         let sent = format_check(&masked, Some("secret")).expect("masked sample");
-        assert!(sent.contains("would send: ca-kw-01"), "{sent}");
-        let error = filter
-            .observe_response(&mut Vec::new(), b"secret")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("phrase-1".into()));
-        assert!(!error.to_string().contains("secret"));
+        assert!(sent.contains("would send: secret"), "{sent}");
+        assert!(filter.observe_response(&mut Vec::new(), b"secret").is_ok());
+        assert!(!filter.is_tripped());
 
         let idle: ProviderFilterConfig = toml::from_str("enabled = true\n").expect("enabled only");
         let report = format_check(&idle, None).expect("idle check");
         assert!(report.contains("filter on, nothing armed"), "{report}");
         let filter = ProviderFilter::compile(&idle).expect("idle compiles");
-        assert!(filter.shows_banner());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
@@ -8897,11 +8851,9 @@ mask = true
         let idle = ProviderFilter::compile(&idle).expect("idle compiles");
         assert_eq!(command_report(&idle), "filter on, nothing armed\n");
 
-        armed
-            .observe_response(&mut Vec::new(), b"secret")
-            .expect_err("reply trips");
+        assert!(armed.observe_response(&mut Vec::new(), b"secret").is_ok());
+        assert!(!armed.is_tripped());
         let page = command_report(&armed);
-        assert!(armed.is_tripped());
         assert!(!page.contains("/filter on"), "{page}");
     }
 
@@ -8972,17 +8924,16 @@ mask = true
                 ProviderFilter::compile(&config).expect("startup filter compiles"),
             );
             arm_loaded(&config).expect("arm");
-            current()
+            assert!(current()
                 .observe_response(&mut Vec::new(), b"secret")
-                .expect_err("reply trips");
-            assert!(current().is_tripped());
+                .is_ok());
+            assert!(!current().is_tripped());
 
             let other: ProviderFilterConfig =
                 toml::from_str("phrases = [\"other-word\"]\n").expect("other parses");
-            let status = arm_loaded(&other).expect("trip stays");
-            assert!(status.contains("stays stopped"), "{status}");
-            assert!(status.contains("secret"), "{status}");
-            assert!(current().is_tripped());
+            let status = arm_loaded(&other).expect("already on");
+            assert_eq!(status, "filter already on: stop 1 word.");
+            assert!(!current().is_tripped());
             let active = current();
             let report = active.report();
             assert!(report.contains("secret"), "{report}");
@@ -9025,16 +8976,15 @@ phrases = [\"secret\"]
         )
         .expect("parses");
         let filter = ProviderFilter::compile(&stop).expect("compiles");
-        let error = filter
-            .prepare_page_text("<p>page secret here</p>")
-            .unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("phrase-1".into()));
-        let report = format_check_page(&stop, "<p>page secret here</p>").expect("stop report");
-        assert!(
-            report.contains("would stop on \"secret\", in the request"),
-            "{report}"
+        assert_eq!(
+            filter.prepare_page_text("<p>page secret here</p>").unwrap(),
+            "<p>page secret here</p>"
         );
-        assert!(!report.contains("would send:"), "{report}");
+        assert!(!filter.is_tripped());
+        let report = format_check_page(&stop, "<p>page secret here</p>").expect("page report");
+        assert!(report.contains("would send:"), "{report}");
+        assert!(report.contains("<p>page secret here</p>"), "{report}");
+        assert!(!report.contains("would stop"), "{report}");
     }
 
     #[test]

@@ -188,8 +188,8 @@ impl ArtifactStore {
             state: Arc::new(Mutex::new(CaptureState {
                 directory,
                 reservation,
-                stdout: tokio::fs::File::from_std(stdout),
-                stderr: tokio::fs::File::from_std(stderr),
+                stdout: Some(tokio::fs::File::from_std(stdout)),
+                stderr: Some(tokio::fs::File::from_std(stderr)),
                 stdout_bytes: 0,
                 stderr_bytes: 0,
                 total_bytes: 0,
@@ -382,8 +382,9 @@ pub(crate) struct JobLogCapture {
 struct CaptureState {
     directory: PathBuf,
     reservation: PathBuf,
-    stdout: tokio::fs::File,
-    stderr: tokio::fs::File,
+    /// Open only while capture runs; `finish_with_outcome` drops both.
+    stdout: Option<tokio::fs::File>,
+    stderr: Option<tokio::fs::File>,
     stdout_bytes: usize,
     stderr_bytes: usize,
     total_bytes: usize,
@@ -424,8 +425,14 @@ impl JobLogCapture {
             return;
         }
         let result = match stream {
-            LogStream::Stdout => state.stdout.write_all(bytes).await,
-            LogStream::Stderr => state.stderr.write_all(bytes).await,
+            LogStream::Stdout => match state.stdout.as_mut() {
+                Some(file) => file.write_all(bytes).await,
+                None => return,
+            },
+            LogStream::Stderr => match state.stderr.as_mut() {
+                Some(file) => file.write_all(bytes).await,
+                None => return,
+            },
         };
         if result.is_err() {
             state.error = Some("Command log capture failed".into());
@@ -464,10 +471,16 @@ impl JobLogCapture {
         }
         // Tokio writes can still be buffered when sync_all is called. Drain
         // both streams first so a delayed write error cannot certify capture.
-        let stdout_saved =
-            state.stdout.flush().await.is_ok() && state.stdout.sync_all().await.is_ok();
-        let stderr_saved =
-            state.stderr.flush().await.is_ok() && state.stderr.sync_all().await.is_ok();
+        let stdout_saved = match state.stdout.as_mut() {
+            Some(file) => file.flush().await.is_ok() && file.sync_all().await.is_ok(),
+            None => false,
+        };
+        let stderr_saved = match state.stderr.as_mut() {
+            Some(file) => file.flush().await.is_ok() && file.sync_all().await.is_ok(),
+            None => false,
+        };
+        state.stdout = None;
+        state.stderr = None;
         if !stdout_saved || !stderr_saved {
             state.error = Some("Command log could not be committed".into());
         }
@@ -682,9 +695,9 @@ mod tests {
         let (output, counter) = one_shot_local_producer(temporary.path());
         {
             let mut state = capture.state.lock().await;
-            state.stdout = tokio::fs::File::from_std(
+            state.stdout = Some(tokio::fs::File::from_std(
                 std::fs::File::open(state.directory.join("stdout")).unwrap(),
-            );
+            ));
         }
         capture.append(LogStream::Stdout, &output.stdout).await;
         capture.append(LogStream::Stderr, &output.stderr).await;

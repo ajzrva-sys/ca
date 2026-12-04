@@ -10,7 +10,7 @@ ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l]                               
  ▾ Ina│Context usage  Usage limit  Session info                                           [x]│     │
  ◇ bsd│──────────────────────────────────────────────────────────────────────────────────────│     │
    /Vo│Token plan (MiMo)                                                                     │     │
- ◇ Rev│███████████░░░░░░░░░░░░░  47%                                                         │     │
+ ◇ Rev│██████████████████████████████████████───────────────────────────────────────────  47%│     │
    /Vo│3760000 of 8000000 credits used                                                       │     │
       │                                                                                      │     │
       │MiMo  8000000 credits · USD 50                                                        │     │
@@ -39,7 +39,7 @@ ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l] :: 1 working
  ::│Context usage  Usage limit  Session info         [x]│ 0s
    │────────────────────────────────────────────────────│
  ▾ │Token plan (MiMo)                                   │──
- ◇ │███████████░░░░░░░░░░░░░  47%                       │ 3h
+ ◇ │██████████████████████─────────────────────────  47%│ 3h
    │3760000 of 8000000 credits used                     │
  ◇ │                                                    │ 2d
    │MiMo  8000000 credits · USD 50                      │

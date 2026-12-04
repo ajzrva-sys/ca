@@ -658,6 +658,7 @@ pub async fn poll(
 
         admitted: None,
         reads_only: state.mode == crate::app::AgentMode::Plan,
+        max_turns: None,
     };
     // Retain the exact input and an admission nonce before the manager can
     // start network traffic. A crash here restores paused, never replayed.

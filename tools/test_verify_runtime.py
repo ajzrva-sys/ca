@@ -69,6 +69,14 @@ class IndependentReviewFixtureTests(unittest.TestCase):
                               json.dumps(evidence)}]}
         self.assertEqual(runtime.request_user(body), runtime.TOOL_INPUT)
 
+    def test_project_snapshot_user_message_is_the_typed_chat_request(self):
+        body = {"messages": [{"role": "user", "content":
+                              "Project snapshot:\nCargo.toml\nVERIFY_CHAT_REQUEST"}]}
+        self.assertEqual(runtime.request_user(body), runtime.CHAT_INPUT)
+        calls, reply = runtime.fixture_response(body, self.workspace)
+        self.assertEqual(calls, [])
+        self.assertEqual(reply, runtime.CHAT_REPLY)
+
     def approved_parent(self):
         write = runtime.function_call(runtime.TOOL_ID, "write_file",
                                       {"path": str(self.path), "content": runtime.TOOL_CONTENT})

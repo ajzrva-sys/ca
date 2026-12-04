@@ -1061,6 +1061,57 @@ pub fn mimo_plan_list_price(tier: MimoPlanTier, term: MimoPlanTerm) -> DecimalUs
     mimo_plan_terms(tier, term).0
 }
 
+/// Published Token Plan credit rates. v2.6-pro matches the stored v2.5-pro
+/// card, v2.6-flash matches v2.5, and ultraspeed is ten times the pro rate.
+/// Source: the Token Plan subscription page, checked 2026-11-30.
+pub(crate) fn published_mimo_token_rates(model: &str) -> Option<MimoTokenRates> {
+    let (hit, miss, output) = match model {
+        "mimo-v2.5" | "mimo-v2.6-flash" => ((2, 1), 100, 200),
+        "mimo-v2.5-pro" | "mimo-v2.6-pro" => ((5, 2), 300, 600),
+        "mimo-v2.6-pro-ultraspeed" => ((25, 1), 3_000, 6_000),
+        _ => return None,
+    };
+    Some(MimoTokenRates {
+        cache_hit_credits_per_token: ExactRational::new(hit.0, hit.1)?,
+        cache_miss_credits_per_token: ExactRational::new(miss, 1)?,
+        output_credits_per_token: ExactRational::new(output, 1)?,
+    })
+}
+
+pub(crate) struct MimoTokenRates {
+    pub cache_hit_credits_per_token: ExactRational,
+    pub cache_miss_credits_per_token: ExactRational,
+    pub output_credits_per_token: ExactRational,
+}
+
+pub(crate) fn published_mimo_token_plan_card(model: &str) -> Option<OfficialPriceCard> {
+    let rates = published_mimo_token_rates(model)?;
+    let capability = if model == "mimo-v2.5" || model.ends_with("flash") {
+        Complexity::Simple
+    } else {
+        Complexity::Standard
+    };
+    Some(OfficialPriceCard {
+        provider: "mimo".into(),
+        model: model.into(),
+        capability,
+        source_url: MIMO_TOKEN_PLAN_SOURCE.into(),
+        verified_at: DateTime::parse_from_rfc3339("2026-11-30T00:00:00Z")
+            .ok()?
+            .to_utc(),
+        cost_basis: CostBasis::Exact,
+        pricing: CardPricing::MimoTokenPlan {
+            cache_hit_credits_per_token: rates.cache_hit_credits_per_token,
+            cache_miss_credits_per_token: rates.cache_miss_credits_per_token,
+            cache_write_billing: CacheWriteBilling::Included,
+            output_credits_per_token: rates.output_credits_per_token,
+            off_peak_start_utc_hour: 16,
+            off_peak_end_utc_hour: 24,
+            off_peak_multiplier: ExactRational::new(4, 5)?,
+        },
+    })
+}
+
 pub fn valid_token_plan_key(bytes: &[u8]) -> bool {
     bytes.len() > 3
         && bytes.len() <= 64 * 1024

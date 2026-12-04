@@ -19,6 +19,16 @@ pub const NPROC_TIGHTER: u64 = 16;
 pub const TIGHT_THREADS: usize = 2;
 pub const TIGHTER_THREADS: usize = 1;
 
+#[cfg(all(unix, target_os = "freebsd"))]
+fn rlim_as_u64(current: libc::rlim_t) -> u64 {
+    u64::try_from(current).unwrap_or(u64::MAX)
+}
+
+#[cfg(all(unix, not(target_os = "freebsd")))]
+fn rlim_as_u64(current: libc::rlim_t) -> u64 {
+    current
+}
+
 /// Thread count for a status scan. Never above 8, never below 1.
 /// A soft nproc under 32 uses 2; under 16 uses 1. `None` is the ceiling.
 pub fn soft_nproc() -> Option<u64> {
@@ -29,7 +39,7 @@ pub fn soft_nproc() -> Option<u64> {
             rlim_max: 0,
         };
         if unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) } == 0 {
-            return Some(limit.rlim_cur);
+            return Some(rlim_as_u64(limit.rlim_cur));
         }
     }
     None
@@ -218,6 +228,19 @@ mod tests {
         assert_eq!(thread_cap(Some(0)), TIGHTER_THREADS);
         assert!(thread_cap(Some(1)) >= 1);
         assert!(thread_cap(Some(10_000)) <= MAX_STATUS_THREADS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nproc_limit_keeps_a_finite_value_and_maps_unlimited_to_the_ceiling() {
+        assert_eq!(rlim_as_u64(0), 0);
+        assert_eq!(rlim_as_u64(15), 15);
+        assert_eq!(thread_cap(Some(rlim_as_u64(15))), TIGHTER_THREADS);
+        #[cfg(target_os = "freebsd")]
+        {
+            assert_eq!(rlim_as_u64(-1), u64::MAX);
+            assert_eq!(thread_cap(Some(rlim_as_u64(-1))), MAX_STATUS_THREADS);
+        }
     }
 
     #[test]

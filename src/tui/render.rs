@@ -5392,11 +5392,18 @@ fn key_line(state: &AppState) -> String {
             "Ctrl+S save · Enter newline · Esc cancel".into()
         };
     }
-    if state.approval_queue.current().is_some()
-        && state.approval != crate::app::ApprovalMode::RunEverything
-        && !crate::tui::input::composer_keeps_keys_during_approval(state)
-    {
-        return "[y] run · [n] deny · [a] yolo · [e] edit".into();
+    if state.approval_queue.current().is_some() {
+        let rows = crate::app::approval_rows(state);
+        if let Some(action) = rows
+            .get(state.approval_queue.selected_index(&rows))
+            .copied()
+        {
+            return format!(
+                "Enter confirm “{}” · ↑↓ select · 1-{} pick · Esc deny",
+                action.label(),
+                rows.len()
+            );
+        }
     }
     if let Some(message) = state
         .status_message
@@ -7310,7 +7317,70 @@ fn approval_decision_line(state: &AppState, shortcuts: Vec<Span<'static>>) -> Li
     }
 }
 
-fn approval_card_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
+/// The parked-child approval card: same restricted row shape as the privilege
+/// card, raised so a single keypress can resolve a subagent waiting on
+/// approval. The main approval queue keeps priority when both are pending.
+fn child_approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<'static>> {
+    let Some(request) = state.child_approval_card.current() else {
+        return Vec::new();
+    };
+    let theme = palette(state);
+    let mut body = vec![
+        Line::from(Span::styled(
+            format!(
+                "  Approve subagent — {}",
+                crate::terminal_text::sanitize_terminal_text(&request.label)
+            ),
+            Style::default().fg(theme.approval_pending),
+        )),
+        Line::from(Span::styled(
+            fit_approval_row(
+                "    ",
+                &crate::terminal_text::sanitize_terminal_text(&request.message),
+                width,
+            ),
+            Style::default().fg(theme.text),
+        )),
+    ];
+    let rows = crate::app::child_approval_rows();
+    let selected = state.child_approval_card.selected_index();
+    for (index, action) in rows.iter().enumerate() {
+        let marker = if index == selected { "▸ " } else { "  " };
+        let row = format!(
+            "{marker}{}  {}  [{}]",
+            index + 1,
+            action.label(),
+            action.key()
+        );
+        let foreground = if index == selected {
+            if action.is_allow() {
+                theme.approval_accept
+            } else {
+                theme.approval_deny
+            }
+        } else {
+            theme.muted
+        };
+        body.push(Line::from(Span::styled(
+            fit_approval_row("    ", &row, width),
+            Style::default().fg(foreground),
+        )));
+    }
+    body.push(Line::from(Span::styled(
+        fit_approval_row(
+            "",
+            "    Enter confirm · ↑↓ select · 1-2 quick pick · Esc deny",
+            width,
+        ),
+        Style::default().fg(theme.muted),
+    )));
+    while body.len() > budget && body.len() > 1 {
+        body.remove(0);
+    }
+    body
+}
+
+fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<'static>> {
     let Some(pa) = state.approval_queue.current() else {
         return Vec::new();
     };
@@ -7418,38 +7488,78 @@ fn approval_card_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
     } else {
         let (reason, current_run_scope) = approval_reason_and_scope(pa);
         let theme = palette(state);
-        lines.push(Line::from(vec![
+        let mut body = vec![Line::from(vec![
             Span::styled("    Reason: ", Style::default().fg(theme.muted)),
-            Span::styled(reason.clone(), Style::default().fg(theme.approval_pending)),
-            Span::styled(" · [g] ", Style::default().fg(theme.muted)),
-            Span::styled(
-                current_run_scope,
-                Style::default().fg(theme.approval_accept),
-            ),
-        ]));
-        let theme = palette(state);
-        lines.extend(approval_argument_lines(pa, &theme, width));
-        // Primary pair first; secondary policy keys wrap to the next line.
-        if crate::tui::input::composer_keeps_keys_during_approval(state) {
-            lines.push(approval_typing_line(state));
+            Span::styled(reason, Style::default().fg(theme.approval_pending)),
+        ])];
+        let preview_budget = if state.approval_queue.preview_expanded() {
+            usize::MAX
         } else {
-            let mut keys = vec![
-                Span::styled("  [y] run  ", Style::default().fg(theme.approval_accept)),
-                Span::styled("[n] deny  ", Style::default().fg(theme.approval_deny)),
-            ];
-            if state.approval != crate::app::ApprovalMode::RunEverything {
-                keys.push(Span::styled("[a] yolo", Style::default().fg(theme.accent)));
-            }
-            lines.push(Line::from(keys));
-            lines.push(Line::from(vec![
-                Span::styled("  [e] edit  ", Style::default().fg(theme.approval_pending)),
-                Span::styled("[s] tool always  ", Style::default().fg(theme.accent)),
-                Span::styled("[g] this run  ", Style::default().fg(theme.approval_accept)),
-                Span::styled("[p] path always  ", Style::default().fg(theme.link)),
-                Span::styled("[x] always deny", Style::default().fg(theme.approval_deny)),
-            ]));
+            3
+        };
+        body.extend(approval_argument_lines(pa, &theme, width, preview_budget));
+        body.extend(approval_row_lines(state, width, current_run_scope));
+        while lines.len() + body.len() > budget && !body.is_empty() {
+            body.remove(0);
         }
+        lines.extend(body);
     }
+    lines
+}
+
+/// The selectable answer rows, plus a hint that only names keys that work.
+fn approval_row_lines(state: &AppState, width: u16, scope: &str) -> Vec<Line<'static>> {
+    let rows = crate::app::approval_rows(state);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let selected = state.approval_queue.selected_index(&rows);
+    let theme = palette(state);
+    let mut lines: Vec<Line<'static>> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, action)| {
+            let marker = if index == selected { "▸ " } else { "  " };
+            let label = if *action == crate::app::ApprovalAction::GrantExactRun {
+                format!("grant {scope}")
+            } else {
+                action.label().to_string()
+            };
+            let row = format!("{marker}{}  {label}  [{}]", index + 1, action.key());
+            let foreground = if index == selected {
+                if action.is_allow() {
+                    theme.approval_accept
+                } else {
+                    theme.approval_deny
+                }
+            } else {
+                theme.muted
+            };
+            Line::from(Span::styled(
+                fit_approval_row("    ", &row, width),
+                Style::default().fg(foreground),
+            ))
+        })
+        .collect();
+    let action = rows
+        .get(selected)
+        .copied()
+        .unwrap_or(crate::app::ApprovalAction::RunOnce);
+    let hint = if crate::tui::input::composer_keeps_keys_during_approval(state) {
+        format!(
+            "    Enter confirm “{}” · typing stays in the composer · Esc clears the draft",
+            action.label()
+        )
+    } else {
+        format!(
+            "    Enter confirm · ↑↓ select · 1-{} quick pick · Esc deny · v more",
+            rows.len()
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        fit_approval_row("", &hint, width),
+        Style::default().fg(theme.muted),
+    )));
     lines
 }
 
@@ -7934,7 +8044,11 @@ fn approval_argument_lines(
     pa: &crate::app::PendingApproval,
     theme: &ThemePalette,
     width: u16,
+    budget: usize,
 ) -> Vec<Line<'static>> {
+    if budget == 0 {
+        return Vec::new();
+    }
     let arguments = serde_json::from_str::<serde_json::Value>(&pa.tool_args).ok();
     if let Some(preview) = arguments
         .as_ref()
@@ -7949,7 +8063,7 @@ fn approval_argument_lines(
             "{path} — final edit contents:\n{preview}"
         ))
         .lines()
-        .take(2)
+        .take(budget.min(2))
         .map(|line| Line::from(fit_approval_row("    ", line, width)))
         .collect();
     }
@@ -7963,10 +8077,24 @@ fn approval_argument_lines(
                 &format!("    Command: {safe}"),
                 usize::from(width).saturating_sub(2).max(1),
             );
-            let mut rendered: Vec<Line<'static>> = wrapped
-                .into_iter()
-                .map(|row| Line::from(Span::styled(row, Style::default().fg(theme.muted))))
-                .collect();
+            let mut rendered: Vec<Line<'static>> = Vec::new();
+            let total = wrapped.len();
+            let show = budget.saturating_sub(usize::from(total > budget));
+            for row in wrapped.into_iter().take(show) {
+                rendered.push(Line::from(Span::styled(
+                    row,
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            if total > show {
+                rendered.push(Line::from(Span::styled(
+                    format!(
+                        "    … {} more rows (v to expand)",
+                        total.saturating_sub(show)
+                    ),
+                    Style::default().fg(theme.muted),
+                )));
+            }
             if let Some(cwd) = arguments
                 .as_ref()
                 .and_then(|arguments| arguments["cwd"].as_str())
@@ -7983,7 +8111,7 @@ fn approval_argument_lines(
 
     crate::terminal_text::sanitize_terminal_text(&pa.tool_args)
         .split('\n')
-        .take(2)
+        .take(budget.min(2))
         .map(|line| {
             Line::from(Span::styled(
                 fit_approval_row("    ", line, width),
@@ -13113,28 +13241,30 @@ fn interaction_card_lines(state: &AppState, _width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-fn pin_card_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
+fn pin_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<'static>> {
     if state.interaction.is_some() {
         interaction_card_lines(state, width)
     } else {
-        approval_card_lines(state, width)
+        let lines = approval_card_lines(state, width, budget);
+        if lines.is_empty() {
+            child_approval_card_lines(state, width, budget)
+        } else {
+            lines
+        }
     }
 }
 
 fn pin_card_height(state: &AppState, width: u16) -> u16 {
-    let count = pin_card_lines(state, width).len();
+    let roomy = state
+        .interaction
+        .as_ref()
+        .is_some_and(|interaction| interaction.progress.is_some())
+        || state.approval_queue.current().is_some();
+    let max: u16 = if roomy { 18 } else { 8 };
+    let count = pin_card_lines(state, width, usize::from(max.saturating_sub(2))).len();
     if count == 0 {
         0
     } else {
-        let max = if state
-            .interaction
-            .as_ref()
-            .is_some_and(|interaction| interaction.progress.is_some())
-        {
-            18
-        } else {
-            8
-        };
         (count as u16).saturating_add(2).clamp(3, max)
     }
 }
@@ -13157,7 +13287,11 @@ fn render_pin_card(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let lines = pin_card_lines(state, area.width);
+    let lines = pin_card_lines(
+        state,
+        area.width,
+        usize::from(area.height.saturating_sub(2)),
+    );
     if lines.is_empty() {
         return;
     }
@@ -15894,7 +16028,7 @@ mod orc290_render_tests {
     #[test]
     fn orc290_approval_shows_final_contents_without_internal_ticket() {
         let approval = crate::app::PendingApproval { tool_name: "write_file".into(), tool_id: "call".into(), tool_args: serde_json::json!({"path":"sample.rs","content":"raw","_ca_edit_token":"private-ticket","_ca_edit_preview":"FORMATTED\n"}).to_string(), network_requested: false, email_preview: None, email_draft_ref: None };
-        let lines = approval_argument_lines(&approval, &standalone_palette(), 80)
+        let lines = approval_argument_lines(&approval, &standalone_palette(), 80, usize::MAX)
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()

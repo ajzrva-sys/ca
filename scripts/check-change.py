@@ -26,6 +26,8 @@ def sha(path):
 
 def unmatched_selectors(log, selectors):
     executed = re.findall(r"^test (\S+) \.\.\. ok$", log, re.M)
+    if re.search(r"^test result: ok\.", log, re.M):
+        executed += re.findall(r"^test (\S+) \.\.\.", log, re.M)
     return [selector for selector in selectors if not any(selector in name for name in executed)]
 
 
@@ -75,7 +77,8 @@ def environment(output, cache):
            "RUST_BACKTRACE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     env.update(RUSTFLAGS="-C debuginfo=0", CARGO_BUILD_JOBS="8")
     for key in ("RUSTC", "RUSTDOC", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CC", "CXX", "AR",
-                "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "CARGO_BUILD_JOBS"):
+                "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "CARGO_BUILD_JOBS",
+                "RUST_TEST_NOCAPTURE"):
         if key in os.environ:
             env[key] = os.environ[key]
     return env

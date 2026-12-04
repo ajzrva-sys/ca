@@ -513,11 +513,21 @@ impl TranscriptScrollState {
         self.suppress_next_growth_adjustment.set(true);
     }
 
+    /// Exempt the next [`Self::observe_rendered_maximum`] growth adjustment.
+    ///
+    /// Needed whenever content grows at the transcript *top* (message-window
+    /// expansion while scrolling up) rather than at the tail: the offset is
+    /// bottom-relative, so rows appearing above the view must not shift it.
+    pub fn suppress_growth_adjustment(&self) {
+        self.suppress_next_growth_adjustment.set(true);
+    }
+
     /// Reconcile the requested bottom-relative offset with the exact wrapped
     /// row count produced by the paragraph renderer. Growth at the transcript
     /// tail increases the offset so the visible top row does not move; a
     /// history prepend is explicitly exempt because bottom-relative anchoring
-    /// already preserves the same old content.
+    /// already preserves the same old content. Window expansion is likewise
+    /// exempt via [`Self::suppress_growth_adjustment`].
     pub fn observe_rendered_maximum(&self, maximum: u16) -> u16 {
         let had_measurement = self.has_measurement.replace(true);
         let previous_maximum = self.measured_maximum.replace(maximum);

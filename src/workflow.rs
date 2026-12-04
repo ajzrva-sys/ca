@@ -68,6 +68,10 @@ pub struct WorkflowStep {
     /// Run this step only when a dependency output contains the word.
     #[serde(default)]
     pub when: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub requires_transcript_of: Option<String>,
 }
 
 impl std::fmt::Debug for WorkflowStep {
@@ -83,6 +87,12 @@ impl std::fmt::Debug for WorkflowStep {
             .field("retry", &self.retry)
             .field("output", &self.output)
             .field("evidence", &self.evidence)
+            .field("when", &self.when)
+            .field(
+                "command",
+                &self.command.as_ref().map(|_| "[WORKFLOW COMMAND REDACTED]"),
+            )
+            .field("requires_transcript_of", &self.requires_transcript_of)
             .finish()
     }
 }
@@ -375,6 +385,8 @@ pub enum WorkflowError {
     InvalidStepCount,
     #[error("workflow step prompts must be nonempty and at most 16 KiB")]
     InvalidPrompt,
+    #[error("workflow command must be nonempty, free of control characters, and at most 16 KiB")]
+    InvalidCommand,
     #[error("duplicate workflow step ID: {0}")]
     DuplicateStep(String),
     #[error("duplicate workflow output name: {0}")]
@@ -441,6 +453,19 @@ impl WorkflowDefinition {
             if step.prompt.is_empty() || step.prompt.len() > MAX_PROMPT_BYTES {
                 return Err(WorkflowError::InvalidPrompt);
             }
+            if let Some(command) = step.command.as_mut() {
+                *command = command.trim().to_string();
+                if command.is_empty()
+                    || command.len() > MAX_PROMPT_BYTES
+                    || command.chars().any(char::is_control)
+                {
+                    return Err(WorkflowError::InvalidCommand);
+                }
+            }
+            if let Some(source) = step.requires_transcript_of.as_mut() {
+                *source = source.trim().to_string();
+                validate_id(source)?;
+            }
             normalize_unique_ids(&mut step.depends_on)?;
             if let Some(output) = step.output.as_mut() {
                 *output = output.trim().to_string();
@@ -486,6 +511,23 @@ impl WorkflowDefinition {
                         step: step.id.clone(),
                         dependency: dependency.clone(),
                     });
+                }
+            }
+        }
+        for step in &self.steps {
+            if let Some(source) = &step.requires_transcript_of {
+                let Some(earlier) = self.steps.iter().find(|candidate| &candidate.id == source)
+                else {
+                    return Err(WorkflowError::UnknownDependency {
+                        step: step.id.clone(),
+                        dependency: source.clone(),
+                    });
+                };
+                if earlier.command.is_none()
+                    || source == &step.id
+                    || !step.depends_on.iter().any(|id| id == source)
+                {
+                    return Err(WorkflowError::InvalidEvidence);
                 }
             }
         }
@@ -688,6 +730,29 @@ fn hex_digest(bytes: &[u8]) -> String {
 
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn transcript_matches(steps: &[WorkflowStepState], step_id: &str) -> Result<(), &'static str> {
+    let Some(state) = steps.iter().find(|step| step.id == step_id) else {
+        return Err("transcript step is missing");
+    };
+    let Some(digest) = state.transcript_digest.as_deref() else {
+        return Err("transcript digest is missing");
+    };
+    let Some(path) = state.transcript_path.as_deref() else {
+        return Err("transcript path is missing");
+    };
+    if !is_sha256(digest) {
+        return Err("transcript digest is missing");
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Err("transcript file is missing"),
+    };
+    if hex_digest(&bytes) != digest {
+        return Err("transcript digest does not match");
+    }
+    Ok(())
 }
 
 pub fn evaluation_digest(command: &str, network: bool) -> String {
@@ -1004,6 +1069,8 @@ fn step(id: &str, depends_on: &[&str], prompt: impl Into<String>) -> WorkflowSte
         output: None,
         evidence: vec![WorkflowEvidenceGate::AssistantOutput],
         when: None,
+        command: None,
+        requires_transcript_of: None,
     }
 }
 
@@ -1608,6 +1675,10 @@ pub struct WorkflowStepState {
     /// Assistant text from the last successful attempt, used by `when`.
     #[serde(default)]
     pub last_text: String,
+    #[serde(default)]
+    pub transcript_digest: Option<String>,
+    #[serde(default)]
+    pub transcript_path: Option<String>,
 }
 
 impl std::fmt::Debug for WorkflowStepState {
@@ -1627,6 +1698,7 @@ impl std::fmt::Debug for WorkflowStepState {
                 &self.output.as_ref().map(|_| "[WORKFLOW OUTPUT REDACTED]"),
             )
             .field("error", &self.error)
+            .field("transcript_digest", &self.transcript_digest)
             .finish()
     }
 }
@@ -1725,6 +1797,8 @@ impl WorkflowRun {
                     output: None,
                     error: None,
                     last_text: String::new(),
+                    transcript_digest: None,
+                    transcript_path: None,
                 })
                 .collect(),
             started_at: now,
@@ -2012,6 +2086,15 @@ impl WorkflowRun {
         let step = definition
             .step(&step_id)
             .ok_or(WorkflowError::StateMismatch)?;
+        if step.command.is_some() {
+            return self.fail_attempt(
+                definition,
+                WorkflowRetryCause::EvidenceFailed,
+                "assistant text does not satisfy a command step",
+                now,
+                false,
+            );
+        }
         let state = self
             .step_state(&step_id)
             .ok_or(WorkflowError::StateMismatch)?;
@@ -2034,6 +2117,20 @@ impl WorkflowRun {
                 }
             }
         });
+        let evidence_ok = if evidence_ok {
+            match &step.requires_transcript_of {
+                None => true,
+                Some(source) => match transcript_matches(&self.steps, source) {
+                    Ok(()) => true,
+                    Err(message) => {
+                        evidence_error = Some(message);
+                        false
+                    }
+                },
+            }
+        } else {
+            evidence_ok
+        };
         if !evidence_ok {
             return self.fail_attempt(
                 definition,
@@ -2059,6 +2156,122 @@ impl WorkflowRun {
         state.last_text = output.clone();
         state.output = step.output.as_ref().map(|_| output);
         state.error = None;
+        self.current_step = None;
+        self.updated_at = now;
+        self.journal.push(format!("completed {step_id}"));
+        if self.journal.len() > 128 {
+            let extra = self.journal.len() - 128;
+            self.journal.drain(0..extra);
+        }
+        if self
+            .steps
+            .iter()
+            .all(|step| step.status == WorkflowStepStatus::Succeeded)
+        {
+            self.status = WorkflowRunStatus::Complete;
+            return Ok(WorkflowStepCompletion::WorkflowComplete);
+        }
+        let completed = self
+            .steps
+            .iter()
+            .filter(|step| step.status == WorkflowStepStatus::Succeeded)
+            .count() as u64;
+        if completed >= self.agent_budget.max(1) {
+            self.status = WorkflowRunStatus::Paused;
+            self.pause_reason = Some(WorkflowPauseReason::User);
+        }
+        Ok(WorkflowStepCompletion::StepComplete)
+    }
+
+    pub fn run_ready_host_command(
+        &mut self,
+        definition: &WorkflowDefinition,
+        workspace: &Path,
+        now: DateTime<Utc>,
+    ) -> Result<WorkflowStepCompletion, WorkflowError> {
+        self.ensure_shape(definition)?;
+        if self.status != WorkflowRunStatus::Running || self.current_step.is_some() {
+            return Err(WorkflowError::StateMismatch);
+        }
+        let ready = self
+            .next_ready(definition)?
+            .ok_or(WorkflowError::NoReadyStep)?;
+        let Some(command) = ready.command.clone() else {
+            return Err(WorkflowError::StateMismatch);
+        };
+        let step_id = ready.id.clone();
+        let output_name = ready.output.clone();
+        let provider_attempts = self.provider_attempts;
+        {
+            let state = self
+                .step_state_mut(&step_id)
+                .ok_or(WorkflowError::StateMismatch)?;
+            state.status = WorkflowStepStatus::Running;
+            state.attempts = state.attempts.saturating_add(1);
+            state.error = None;
+            state.successful_tools.clear();
+            state.successful_mutating_tool = false;
+        }
+        self.current_step = Some(step_id.clone());
+        self.updated_at = now;
+        let ran = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(workspace)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output();
+        let Ok(ran) = ran else {
+            return self.fail_attempt(
+                definition,
+                WorkflowRetryCause::EvidenceFailed,
+                "command could not start",
+                now,
+                false,
+            );
+        };
+        if !ran.status.success() || ran.stdout.len() > MAX_OUTPUT_BYTES {
+            let message = if ran.stdout.len() > MAX_OUTPUT_BYTES {
+                "command transcript is too large"
+            } else {
+                "command exit was not 0"
+            };
+            return self.fail_attempt(
+                definition,
+                WorkflowRetryCause::EvidenceFailed,
+                message,
+                now,
+                false,
+            );
+        }
+        let directory = workspace.join(".ca").join("workflow-transcripts");
+        let path = directory.join(format!("{step_id}.txt"));
+        if std::fs::create_dir_all(&directory).is_err()
+            || path.symlink_metadata().is_ok()
+            || std::fs::write(&path, &ran.stdout).is_err()
+        {
+            return self.fail_attempt(
+                definition,
+                WorkflowRetryCause::EvidenceFailed,
+                "command transcript could not be stored",
+                now,
+                false,
+            );
+        }
+        if self.provider_attempts != provider_attempts {
+            return Err(WorkflowError::StateMismatch);
+        }
+        let digest = hex_digest(&ran.stdout);
+        let state = self.step_state_mut(&step_id).expect("shape checked");
+        state.status = WorkflowStepStatus::Succeeded;
+        state.transcript_digest = Some(digest.clone());
+        state.transcript_path = Some(path.to_string_lossy().into_owned());
+        state.last_text.clear();
+        state.error = None;
+        if output_name.is_some() {
+            state.output = Some(digest);
+        }
         self.current_step = None;
         self.updated_at = now;
         self.journal.push(format!("completed {step_id}"));
@@ -2654,6 +2867,8 @@ mod tests {
                     output: Some("inspection".into()),
                     evidence: default_evidence(),
                     when: None,
+                    command: None,
+                    requires_transcript_of: None,
                 },
                 WorkflowStep {
                     id: "verify".into(),
@@ -2669,6 +2884,8 @@ mod tests {
                     output: Some("verification".into()),
                     evidence: default_evidence(),
                     when: None,
+                    command: None,
+                    requires_transcript_of: None,
                 },
             ],
         }
@@ -2832,6 +3049,8 @@ mod tests {
                 output: None,
                 evidence: default_evidence(),
                 when: None,
+                command: None,
+                requires_transcript_of: None,
             })
             .collect();
         assert_eq!(
@@ -2977,6 +3196,8 @@ mod tests {
                 output: Some(format!("output-{index}")),
                 evidence: default_evidence(),
                 when: None,
+                command: None,
+                requires_transcript_of: None,
             })
             .collect();
         loaded.definition = loaded.definition.validate().unwrap();
@@ -3468,6 +3689,8 @@ mod tests {
                     output: Some("proof".into()),
                     evidence,
                     when: None,
+                    command: None,
+                    requires_transcript_of: None,
                 }],
             }
             .validate()
@@ -3600,5 +3823,197 @@ mod tests {
         let (run, completion) = finish_show(&loaded, "");
         assert_eq!(completion, WorkflowStepCompletion::WorkflowComplete);
         assert_eq!(run.steps[0].status, WorkflowStepStatus::Succeeded);
+    }
+
+    fn host_step(
+        id: &str,
+        depends_on: Vec<String>,
+        prompt: &str,
+        command: Option<&str>,
+        requires_transcript_of: Option<&str>,
+    ) -> WorkflowStep {
+        WorkflowStep {
+            id: id.into(),
+            depends_on,
+            prompt: prompt.into(),
+            model: None,
+            tools: None,
+            grants: Vec::new(),
+            retry: WorkflowRetryPolicy::default(),
+            output: None,
+            evidence: default_evidence(),
+            when: None,
+            command: command.map(str::to_string),
+            requires_transcript_of: requires_transcript_of.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn command_step_stores_the_transcript_digest_and_a_later_check_fails_after_the_file_changes() {
+        let workspace = tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let loaded = LoadedWorkflow {
+            definition: WorkflowDefinition {
+                version: 1,
+                id: "command-digest".into(),
+                title: "Command digest".into(),
+                steps: vec![
+                    host_step(
+                        "write",
+                        Vec::new(),
+                        "Write the marker",
+                        Some("printf 'hello\\n' > produced.txt && printf 'hello\\n'"),
+                        None,
+                    ),
+                    host_step(
+                        "check",
+                        vec!["write".into()],
+                        "Check the stored transcript",
+                        None,
+                        Some("write"),
+                    ),
+                ],
+            }
+            .validate()
+            .unwrap(),
+            relative_path: "command.workflow".into(),
+            digest: "command".into(),
+            pause_before_run: false,
+            agent_budget: 1024,
+        };
+        assert!(!BUILTIN_WORKFLOW_IDS.contains(&loaded.definition.id.as_str()));
+        let mut run = WorkflowRun::start(&loaded, "mimo".into(), "mimo".into(), Utc::now());
+        let completion = run
+            .run_ready_host_command(&loaded.definition, &root, Utc::now())
+            .unwrap();
+        assert_eq!(completion, WorkflowStepCompletion::StepComplete);
+        assert_eq!(run.provider_attempts, 0);
+        assert_eq!(run.steps[0].status, WorkflowStepStatus::Succeeded);
+        let digest = run.steps[0]
+            .transcript_digest
+            .clone()
+            .expect("stored digest");
+        let transcript = run.steps[0].transcript_path.clone().expect("transcript");
+        let bytes = std::fs::read(&transcript).unwrap();
+        assert_eq!(hex_digest(&bytes), digest);
+        assert_eq!(
+            std::fs::read(root.join("produced.txt")).unwrap(),
+            b"hello\n"
+        );
+        println!("command step wrote produced.txt");
+        println!("provider attempts 0");
+        println!("stored digest {digest}");
+        assert!(!format!("{:?}", loaded.definition.steps[0]).contains("printf"));
+
+        let command_only = LoadedWorkflow {
+            definition: WorkflowDefinition {
+                version: 1,
+                id: "command-only".into(),
+                title: "Command only".into(),
+                steps: vec![host_step(
+                    "write",
+                    Vec::new(),
+                    "Write the marker",
+                    Some("printf 'hello\\n'"),
+                    None,
+                )],
+            }
+            .validate()
+            .unwrap(),
+            relative_path: "command-only.workflow".into(),
+            digest: "command-only".into(),
+            pause_before_run: false,
+            agent_budget: 1024,
+        };
+        let mut text_run =
+            WorkflowRun::start(&command_only, "mimo".into(), "mimo".into(), Utc::now());
+        let now = Utc::now();
+        text_run
+            .begin_step(
+                &command_only.definition,
+                "write",
+                "mimo".into(),
+                "mimo".into(),
+                now,
+            )
+            .unwrap();
+        let rejected = text_run
+            .complete_step(&command_only.definition, "the file is written", now)
+            .unwrap();
+        assert_eq!(rejected, WorkflowStepCompletion::WorkflowFailed);
+        assert_eq!(
+            text_run.steps[0].error.as_deref(),
+            Some("assistant text does not satisfy a command step")
+        );
+        println!("assistant text does not satisfy the command step");
+
+        let prompt_loaded = single_step(default_evidence());
+        let (prompt_run, prompt_completion) = finish_show(&prompt_loaded, "inspected");
+        assert_eq!(prompt_completion, WorkflowStepCompletion::WorkflowComplete);
+        assert_eq!(prompt_run.steps[0].status, WorkflowStepStatus::Succeeded);
+        println!("prompt-only definition completed on nonempty assistant text");
+
+        std::fs::write(&transcript, b"changed\n").unwrap();
+        println!("mutated the command transcript file");
+        let now = Utc::now();
+        run.begin_step(
+            &loaded.definition,
+            "check",
+            "mimo".into(),
+            "mimo".into(),
+            now,
+        )
+        .unwrap();
+        let checked = run
+            .complete_step(&loaded.definition, "checked the file", now)
+            .unwrap();
+        assert_eq!(checked, WorkflowStepCompletion::WorkflowFailed);
+        assert_eq!(
+            run.steps[1].error.as_deref(),
+            Some("transcript digest does not match")
+        );
+        println!("digest check failed: transcript digest does not match");
+
+        let context = crate::workspace::WorkspaceContext::from_primary(root.clone(), root.clone());
+        for id in BUILTIN_WORKFLOW_IDS {
+            assert!(builtin_template(id).is_ok(), "{id}");
+            let name = format!("{id}-reserved.toml");
+            std::fs::write(
+                root.join(&name),
+                format!(
+                    "version = 1\nid = \"{id}\"\n[[steps]]\nid = \"one\"\nprompt = \"Override\"\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                load_workflow(&context, &name).unwrap_err(),
+                WorkflowError::ReservedBuiltinIdentity(id.into())
+            );
+        }
+        println!("reserved workflow ids deep-research fact-check research-experiment");
+
+        let body = b"predeclared transcript\n";
+        let declared = proof_digest(body);
+        assert_ne!(declared, digest);
+        let proof_transcript = root.join("predeclared.txt");
+        let proof_path = root.join("predeclared.json");
+        std::fs::write(&proof_transcript, body).unwrap();
+        let proof = VerificationProof {
+            id: "predeclared".into(),
+            kind: ProofKind::Command,
+            driver: ProofDriver::InProcess,
+            columns: None,
+            rows: None,
+            asserted: Vec::new(),
+            command_digest: None,
+            output_digest: declared.clone(),
+            exit_code: 0,
+            artifact_path: proof_transcript.to_string_lossy().into_owned(),
+            cleanup_may_delete: Vec::new(),
+        };
+        std::fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        assert!(artifact_proof_ok(&proof_path, &declared).is_ok());
+        assert!(artifact_proof_ok(&proof_path, &digest).is_err());
+        println!("artifact gate still compares the pre-declared digest");
     }
 }

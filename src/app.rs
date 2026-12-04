@@ -1253,6 +1253,12 @@ pub struct ApprovalQueue {
     command_editor: Option<crate::approval_amend::CommandEditor>,
     card_id: Option<uuid::Uuid>,
     always_prefix: Option<String>,
+    selection: usize,
+    selection_explicit: Option<usize>,
+    preview_expanded: bool,
+    /// The allow row the user picked last. Survives batches so the next card
+    /// can preselect it; persistent rows are never preselected.
+    last_action: Option<ApprovalAction>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1260,6 +1266,192 @@ pub enum CardAnswer {
     Allow,
     Always,
     Deny,
+}
+
+/// One selectable row on the approval card. The digit and the letter are both
+/// quick picks; Enter confirms whichever row the cursor is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAction {
+    RunOnce,
+    GrantExactRun,
+    ToolAlways,
+    PathAlways,
+    EditCommand,
+    Yolo,
+    AlwaysDeny,
+    Deny,
+}
+
+impl ApprovalAction {
+    pub fn key(self) -> char {
+        match self {
+            Self::RunOnce => 'y',
+            Self::GrantExactRun => 'g',
+            Self::ToolAlways => 's',
+            Self::PathAlways => 'p',
+            Self::EditCommand => 'e',
+            Self::Yolo => 'a',
+            Self::AlwaysDeny => 'x',
+            Self::Deny => 'n',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RunOnce => "run once",
+            Self::GrantExactRun => "grant exact & run",
+            Self::ToolAlways => "this tool always",
+            Self::PathAlways => "this path always",
+            Self::EditCommand => "edit the command",
+            Self::Yolo => "yolo, stop asking",
+            Self::AlwaysDeny => "always deny",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn is_allow(self) -> bool {
+        !matches!(self, Self::AlwaysDeny | Self::Deny)
+    }
+
+    pub fn from_key(key: char) -> Option<Self> {
+        [
+            Self::RunOnce,
+            Self::GrantExactRun,
+            Self::ToolAlways,
+            Self::PathAlways,
+            Self::EditCommand,
+            Self::Yolo,
+            Self::AlwaysDeny,
+            Self::Deny,
+        ]
+        .into_iter()
+        .find(|action| action.key() == key)
+    }
+}
+
+/// Rows on the current approval card, in the order they are drawn. Privilege
+/// and outbound-email cards accept only a one-use answer.
+pub fn approval_rows(state: &AppState) -> Vec<ApprovalAction> {
+    if state.approval_queue.current().is_none() || state.approval_queue.command_editor().is_some() {
+        return Vec::new();
+    }
+    let restricted = state.manual_resolutions.current_privilege().is_some()
+        || state
+            .approval_queue
+            .current()
+            .is_some_and(|approval| approval.email_preview.is_some());
+    if restricted {
+        return vec![ApprovalAction::RunOnce, ApprovalAction::Deny];
+    }
+    let mut rows = vec![
+        ApprovalAction::RunOnce,
+        ApprovalAction::GrantExactRun,
+        ApprovalAction::ToolAlways,
+        ApprovalAction::PathAlways,
+        ApprovalAction::EditCommand,
+    ];
+    if state.approval != ApprovalMode::RunEverything {
+        rows.push(ApprovalAction::Yolo);
+    }
+    rows.push(ApprovalAction::AlwaysDeny);
+    rows.push(ApprovalAction::Deny);
+    rows
+}
+
+/// A child-agent tool call parked on `AgentStatus::WaitingApproval`.
+#[derive(Debug, Clone)]
+pub struct ChildApprovalRequest {
+    pub agent_id: crate::agent::subagent::AgentId,
+    pub label: String,
+    pub message: String,
+}
+
+/// Ordered queue of parked child approvals awaiting a user answer, drawn as
+/// the restricted two-row card. The main `ApprovalQueue` card keeps priority
+/// whenever both are pending.
+#[derive(Debug, Clone, Default)]
+pub struct ChildApprovalCard {
+    pending: VecDeque<ChildApprovalRequest>,
+    selection_explicit: Option<usize>,
+}
+
+/// The only rows a child card offers; `AgentCommand::Approval(bool)` cannot
+/// carry a grant.
+pub fn child_approval_rows() -> [ApprovalAction; 2] {
+    [ApprovalAction::RunOnce, ApprovalAction::Deny]
+}
+
+impl ChildApprovalCard {
+    pub fn current(&self) -> Option<&ChildApprovalRequest> {
+        self.pending.front()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Mirror the activity snapshot: enqueue agents now waiting for approval,
+    /// drop resolved or vanished ones, keep snapshot order and one entry each.
+    pub fn sync(&mut self, snapshots: &[crate::agent::subagent::AgentActivitySnapshot]) {
+        self.pending.retain(|request| {
+            snapshots.iter().any(|snapshot| {
+                snapshot.id == request.agent_id
+                    && snapshot.status == crate::agent::subagent::AgentStatus::WaitingApproval
+            })
+        });
+        for snapshot in snapshots {
+            if snapshot.status != crate::agent::subagent::AgentStatus::WaitingApproval
+                || self
+                    .pending
+                    .iter()
+                    .any(|request| request.agent_id == snapshot.id)
+            {
+                continue;
+            }
+            self.pending.push_back(ChildApprovalRequest {
+                agent_id: snapshot.id,
+                label: snapshot
+                    .role
+                    .clone()
+                    .filter(|role| !role.trim().is_empty())
+                    .unwrap_or_else(|| "subagent".to_string()),
+                message: snapshot
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|event| event.message.contains("approval"))
+                    .map(|event| event.message.clone())
+                    .unwrap_or_else(|| "approval required".to_string()),
+            });
+        }
+    }
+
+    /// The row the cursor is on. An untouched cursor stays on `run once`.
+    pub fn selected_index(&self) -> usize {
+        self.selection_explicit
+            .unwrap_or(0)
+            .min(child_approval_rows().len().saturating_sub(1))
+    }
+
+    pub fn move_selection(&mut self, forward: bool) {
+        let rows = child_approval_rows().len();
+        if rows == 0 {
+            return;
+        }
+        let next = if forward {
+            (self.selected_index() + 1) % rows
+        } else {
+            (self.selected_index() + rows - 1) % rows
+        };
+        self.selection_explicit = Some(next);
+    }
+
+    /// Pop the front request once the user answered it.
+    pub fn take_current(&mut self) -> Option<ChildApprovalRequest> {
+        let request = self.pending.pop_front()?;
+        self.selection_explicit = None;
+        Some(request)
+    }
 }
 
 impl ApprovalQueue {
@@ -1273,7 +1465,78 @@ impl ApprovalQueue {
             command_editor: None,
             card_id: None,
             always_prefix: None,
+            selection: 0,
+            selection_explicit: None,
+            preview_expanded: false,
+            last_action: None,
         }
+    }
+
+    pub fn last_action(&self) -> Option<ApprovalAction> {
+        self.last_action
+    }
+
+    pub fn remember_action(&mut self, action: ApprovalAction) {
+        if action.is_allow() {
+            self.last_action = Some(action);
+        }
+    }
+
+    /// The row the cursor is on, seeded from the last allow action when the
+    /// user has not moved the cursor yet. Persistent rows are never seeded.
+    pub fn selected_index(&self, rows: &[ApprovalAction]) -> usize {
+        if let Some(index) = self.selection_explicit {
+            return index.min(rows.len().saturating_sub(1));
+        }
+        self.last_action
+            .filter(|action| {
+                matches!(
+                    action,
+                    ApprovalAction::RunOnce
+                        | ApprovalAction::GrantExactRun
+                        | ApprovalAction::EditCommand
+                )
+            })
+            .and_then(|action| rows.iter().position(|row| *row == action))
+            .unwrap_or(0)
+    }
+
+    pub fn selection(&self) -> usize {
+        self.selection
+    }
+
+    /// A cursor the user has not moved is `None`, so each new card can seed
+    /// itself from the last action without any call-site bookkeeping.
+    pub fn selection_explicit(&self) -> Option<usize> {
+        self.selection_explicit
+    }
+
+    pub fn set_selection(&mut self, index: usize) {
+        self.selection = index;
+        self.selection_explicit = Some(index);
+    }
+
+    pub fn preview_expanded(&self) -> bool {
+        self.preview_expanded
+    }
+
+    pub fn toggle_preview_expanded(&mut self) {
+        self.preview_expanded = !self.preview_expanded;
+    }
+
+    /// Move the cursor inside the row list, wrapping at both ends.
+    pub fn move_selection(&mut self, rows: usize, forward: bool) {
+        if rows == 0 {
+            self.selection = 0;
+            self.selection_explicit = Some(0);
+            return;
+        }
+        self.selection = if forward {
+            (self.selection + 1) % rows
+        } else {
+            (self.selection + rows - 1) % rows
+        };
+        self.selection_explicit = Some(self.selection);
     }
 
     pub fn current_card_id(&self) -> Option<uuid::Uuid> {
@@ -1326,6 +1589,9 @@ impl ApprovalQueue {
         self.in_flight = false;
         self.total = approvals.len();
         self.resolved = 0;
+        self.selection = 0;
+        self.selection_explicit = None;
+        self.preview_expanded = false;
         self.remaining = approvals.into();
         self.advance();
     }
@@ -1421,6 +1687,9 @@ impl ApprovalQueue {
         self.command_editor = None;
         self.current = self.remaining.pop_front();
         self.card_id = self.current.as_ref().map(|_| uuid::Uuid::new_v4());
+        self.selection = 0;
+        self.selection_explicit = None;
+        self.preview_expanded = false;
         self.current.is_some()
     }
 
@@ -2657,6 +2926,7 @@ pub struct AppState {
     pub new_session_starting: bool,
     pub input_height: u16,
     pub approval_queue: ApprovalQueue,
+    pub child_approval_card: ChildApprovalCard,
     pub expanded_blocks: Vec<TranscriptBlockKey>,
     /// First visible layout row for each sent user-prompt card (message index).
     pub user_prompt_scroll: std::collections::HashMap<usize, usize>,
@@ -3412,6 +3682,7 @@ impl AppState {
             new_session_starting: false,
             input_height: 3,
             approval_queue: ApprovalQueue::new(),
+            child_approval_card: ChildApprovalCard::default(),
             expanded_blocks: Vec::new(),
             user_prompt_scroll: std::collections::HashMap::new(),
             session_picker_open: false,
@@ -3772,5 +4043,122 @@ mod tui127_tests {
         assert_eq!(state.reasoning_duration, None);
         assert_eq!(state.generation_started_at, None);
         assert_eq!(state.visible_reasoning_duration(), None);
+    }
+}
+
+#[cfg(test)]
+mod child_approval_card_tests {
+    use super::*;
+
+    fn agent(
+        id: crate::agent::subagent::AgentId,
+        status: crate::agent::subagent::AgentStatus,
+        role: &str,
+    ) -> crate::agent::subagent::AgentActivitySnapshot {
+        let waiting = status == crate::agent::subagent::AgentStatus::WaitingApproval;
+        crate::agent::subagent::AgentActivitySnapshot {
+            id,
+            parent_turn: uuid::Uuid::nil(),
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::AutomaticReview,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status,
+            task: "Independently review the final code/configuration candidate".into(),
+            role: Some(role.into()),
+            model: Some("review-model".into()),
+            provider: Some("fixture".into()),
+            phase: if waiting {
+                crate::agent::subagent::AgentExecutionPhase::WaitingApproval
+            } else {
+                crate::agent::subagent::AgentExecutionPhase::Finished
+            },
+            current_action: waiting.then(|| "run_command".into()),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            result_summary: None,
+            recent_output: String::new(),
+            events: if waiting {
+                vec![crate::agent::subagent::AgentEvent {
+                    sequence: 1,
+                    at: chrono::Utc::now(),
+                    message: "permission policy requires approval for run_command".into(),
+                }]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[test]
+    fn sync_enqueues_a_waiting_child_with_label_and_message() {
+        let id = crate::agent::subagent::AgentId::new();
+        let mut card = ChildApprovalCard::default();
+        card.sync(&[agent(
+            id,
+            crate::agent::subagent::AgentStatus::WaitingApproval,
+            "Reviewer",
+        )]);
+        let request = card.current().expect("waiting child queued");
+        assert_eq!(request.agent_id, id);
+        assert_eq!(request.label, "Reviewer");
+        assert!(request.message.contains("run_command"));
+    }
+
+    #[test]
+    fn sync_dedupes_and_drops_resolved_children() {
+        let id = crate::agent::subagent::AgentId::new();
+        let mut card = ChildApprovalCard::default();
+        let waiting = agent(
+            id,
+            crate::agent::subagent::AgentStatus::WaitingApproval,
+            "Reviewer",
+        );
+        card.sync(&[waiting.clone(), waiting]);
+        assert!(card.current().is_some());
+        card.sync(&[agent(
+            id,
+            crate::agent::subagent::AgentStatus::Running,
+            "Reviewer",
+        )]);
+        assert!(card.is_empty());
+    }
+
+    #[test]
+    fn take_current_pops_in_snapshot_order() {
+        let first = crate::agent::subagent::AgentId::new();
+        let second = crate::agent::subagent::AgentId::new();
+        let mut card = ChildApprovalCard::default();
+        card.sync(&[
+            agent(
+                first,
+                crate::agent::subagent::AgentStatus::WaitingApproval,
+                "One",
+            ),
+            agent(
+                second,
+                crate::agent::subagent::AgentStatus::WaitingApproval,
+                "Two",
+            ),
+        ]);
+        assert_eq!(card.take_current().expect("first").agent_id, first);
+        assert_eq!(card.take_current().expect("second").agent_id, second);
+        assert!(card.take_current().is_none());
+    }
+
+    #[test]
+    fn selection_starts_on_run_once_and_wraps() {
+        let mut card = ChildApprovalCard::default();
+        card.sync(&[agent(
+            crate::agent::subagent::AgentId::new(),
+            crate::agent::subagent::AgentStatus::WaitingApproval,
+            "Reviewer",
+        )]);
+        assert_eq!(card.selected_index(), 0);
+        card.move_selection(true);
+        assert_eq!(card.selected_index(), 1);
+        card.move_selection(true);
+        assert_eq!(card.selected_index(), 0);
+        card.move_selection(false);
+        assert_eq!(card.selected_index(), 1);
     }
 }

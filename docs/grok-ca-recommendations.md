@@ -70,6 +70,36 @@ Leave these alone.
 - A file write lock around the mutation (`src/path_lock.rs`).
 - Hosted `x_search` on the xAI request.
 
+## Grok-informed subsystem alignments in ca 0.1.213
+
+Reproduced from observed grok-build behavior in
+`/Volumes/projects/ca-local/oracles/grok-build` and `~/.grok/docs/user-guide/`.
+No grok source is copied. See
+[docs/exec-plans/completed/grok-align-four-subsystems.md](exec-plans/completed/grok-align-four-subsystems.md).
+
+- **Compaction manages size on the input side, never on the output verdict.**
+  Grok's compaction validator checks non-empty text and balanced tags only, and
+  `truncate_payload_for_compaction` clips a summarizer payload to about
+  `max_tokens * 4` bytes with a prefix clip. CA now does the same: the
+  checkpoint prompt projection is byte-budgeted, tool results keep their head,
+  long text keeps both ends, a carried-forward summary is clipped at a section
+  boundary, and an over-long summary is shortened once and then clipped to the
+  eight required sections instead of failing.
+- **Review-type agents run shell commands but cannot edit files.** Grok's
+  explore and plan capability modes say exactly this. CA's `explore` and `plan`
+  presets and the independent reviewer now carry `run_command` and
+  `execute_code`, never `write_file`/`edit_file`. Destructive and Ask-classified
+  commands stay refused, and the tool policy fails closed when it strips
+  execution.
+- **A per-spawn limit beats one global turn ceiling.** CA keeps the configured
+  default of 30 turns for ordinary subagents and overrides it per spawn, the
+  way grok sizes budgets per run rather than per process. The reviewer's
+  build-and-test verification gets 256.
+- **Explicit handle ownership instead of an unbounded handle registry.** Grok
+  uses RAII process handles and bounded background tasks. CA now drops a job's
+  capture descriptors at completion and evicts retired job records past a
+  bound, so a long session cannot leak two descriptors per job.
+
 ## Do not port
 
 - Grok source copied into `src/`.

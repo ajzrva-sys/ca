@@ -21,21 +21,21 @@ expression: "wide_narrow(render_to_text(&approval, 100, 34),\nrender_to_text(&ap
 
 
 
-
-
 ┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                                  │
 │  Approve tool [1/1] — run_privileged                                                             │
 │    Program: "/usr/bin/id"                                                                        │
 │    argv[0]: "space value"                                                                        │
 │    argv[1]: "$(literal);&|"                                                                      │
 │    cwd: "/Users/example/project"                                                                 │
+│    Filesystem authority: system-wide · Network: OS-denied                                        │
+│    Invocation digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa           │
+│  [y] authorize once  [n/Esc] deny                                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 -- narrow --
 
  › Apply the approved system change
@@ -52,18 +52,18 @@ ca · model auto · 1 messages
 
 
 
-
-
 ┌ Approval ────────────────────────────────────────────────┐
-│                                                          │
 │  Approve tool [1/1] — run_privileged                     │
 │    Program: "/usr/bin/id"                                │
 │    argv[0]: "space value"                                │
 │    argv[1]: "$(literal);&|"                              │
 │    cwd: "/Users/example/project"                         │
+│    Filesystem authority: system-wide · Network: OS-denied│
+│    Invocation digest:                                    │
+│aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa│
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny

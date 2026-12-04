@@ -13,6 +13,9 @@ const DEFAULT_MAX_DEPTH: u8 = 2;
 const DEFAULT_MAX_CHILDREN_PER_TURN: usize = 8;
 pub const MAX_AUTOMATIC_REVIEWS_PER_TURN: usize = 3;
 const DEFAULT_MAX_TURNS: usize = 30;
+/// Stable marker for the turn-exhaustion failure so callers can recognize it
+/// without matching a formatted number.
+pub const TURN_EXHAUSTED_PREFIX: &str = "subagent exceeded maximum";
 const DEFAULT_RUNTIME_SECS: u64 = 30 * 60;
 const DEFAULT_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_STEER_CHARS: usize = 16_000;
@@ -148,6 +151,8 @@ pub struct AgentSpawnRequest {
     pub admitted: Option<std::sync::Arc<crate::execution_grant::AdmittedExecutionGrant>>,
     /// Plan mode keeps the child on read-only tools. Approved implementation leaves this off.
     pub reads_only: bool,
+    /// Per-spawn turn ceiling. None keeps the configured run limit.
+    pub max_turns: Option<usize>,
 }
 
 fn retain_plan_reads(
@@ -296,7 +301,7 @@ mod plan_child_tool_tests {
             .map(|name| (*name).to_ascii_lowercase())
             .collect();
         let mut tools = crate::tool_selection::resolve_internal_tools(
-            &registry,
+            registry,
             crate::agent::registry::ToolProfile::Subagent,
             &crate::tool_selection::ToolSelectionPolicy::default(),
             &crate::tool_selection::ToolSelectionConstraints {
@@ -306,7 +311,7 @@ mod plan_child_tool_tests {
         )
         .expect("child tool selection")
         .into_definitions();
-        retain_plan_reads(&registry, reads_only, &mut tools);
+        retain_plan_reads(registry, reads_only, &mut tools);
         tools.into_iter().map(|tool| tool.function.name).collect()
     }
 
@@ -692,7 +697,7 @@ pub struct AgentSnapshot {
     pub recent_output: String,
     pub successful_tools: Vec<String>,
     pub current_action: Option<String>,
-    pub events: Vec<AgentEvent>,
+    pub events: std::collections::VecDeque<AgentEvent>,
     pub graph_budget_usage: Option<crate::agent_graph::AgentGraphBudgetUsageV1>,
 }
 
@@ -1692,7 +1697,7 @@ impl AgentRunner for ProviderAgentRunner {
         }
         cleanup_owned_jobs(owner).await;
         Err(format!(
-            "subagent exceeded maximum {} turns",
+            "{TURN_EXHAUSTED_PREFIX} {} turns",
             context.limits.max_turns
         ))
         }).await
@@ -2286,6 +2291,7 @@ async fn execute_nested_spawn_with_provenance(
 
         admitted: None,
         reads_only: context.request.reads_only,
+        max_turns: None,
     };
     let origin = if context.graph_budget.is_some() {
         AgentRunOrigin::TaskGraph
@@ -3323,6 +3329,7 @@ pub async fn execute_manager_tool_with_provenance(
 
                 admitted: None,
                 reads_only: false,
+                max_turns: None,
             };
             if arguments
                 .get("child_mode")
@@ -3624,10 +3631,7 @@ pub async fn execute_manager_tool_with_provenance(
             };
             requested.retain(|tool| {
                 if definition.permission_mode == "plan"
-                    && matches!(
-                        tool.as_str(),
-                        "write_file" | "edit_file" | "run_command" | "delete_file"
-                    )
+                    && matches!(tool.as_str(), "write_file" | "edit_file" | "delete_file")
                 {
                     return false;
                 }
@@ -3723,6 +3727,7 @@ pub async fn execute_manager_tool_with_provenance(
 
                 admitted: None,
                 reads_only: false,
+                max_turns: None,
             };
             match manager.spawn(request).await {
                 Ok(id) => {
@@ -3898,6 +3903,7 @@ fn build_spawn_request(
 
             admitted: None,
             reads_only: false,
+            max_turns: None,
         },
         selection,
     ))
@@ -4134,6 +4140,8 @@ struct AgentRecord {
     job_owner: crate::jobs::JobOwner,
     graph_budget: Option<crate::agent_graph::AgentAutonomyBudget>,
     workspace_cwd: std::path::PathBuf,
+    activity_revision: u64,
+    published_revision: u64,
 }
 
 struct AgentManagerInner {
@@ -4942,12 +4950,15 @@ impl AgentManager {
 
     pub async fn set_role(&self, id: AgentId, role: &str) -> Result<(), AgentManagerError> {
         let mut inner = self.inner.lock().await;
-        let record = inner
-            .records
-            .get_mut(&id)
-            .ok_or(AgentManagerError::Unknown(id))?;
-        record.snapshot.role = Some(safe_activity_text(role, 64));
-        publish_activity(&inner, &self.activity_tx);
+        {
+            let record = inner
+                .records
+                .get_mut(&id)
+                .ok_or(AgentManagerError::Unknown(id))?;
+            record.snapshot.role = Some(safe_activity_text(role, 64));
+            touch_activity(record);
+        }
+        publish_activity(&mut inner, &self.activity_tx);
         Ok(())
     }
 
@@ -5143,7 +5154,7 @@ impl AgentManager {
                     record.snapshot.result_summary = Some(summary.clone());
                     record.full_output = summary;
                 }
-                publish_activity(&inner, &self.activity_tx);
+                publish_activity(&mut inner, &self.activity_tx);
             }
             return Ok(id);
         }
@@ -5270,7 +5281,7 @@ impl AgentManager {
                     graph_budget.clone(),
                     outcome_parent.as_ref(),
                 );
-                publish_activity(&inner, &self.activity_tx);
+                publish_activity(&mut inner, &self.activity_tx);
                 Ok(())
             }
         };
@@ -5462,7 +5473,7 @@ impl AgentManager {
                     ));
                 }
                 inner.batches.insert(batch_id, ids.clone());
-                publish_activity(&inner, &self.activity_tx);
+                publish_activity(&mut inner, &self.activity_tx);
                 Ok(())
             }
         };
@@ -5860,10 +5871,14 @@ impl AgentManager {
         self.set_status(id, AgentStatus::Running, "started").await;
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let manager_cancelled = cancelled.clone();
+        let mut limits = self.limits.clone();
+        if let Some(max_turns) = request.max_turns {
+            limits.max_turns = max_turns.max(1);
+        }
         let context = AgentRunContext {
             id,
             request,
-            limits: self.limits.clone(),
+            limits,
             commands,
             pending_steers: VecDeque::new(),
             cancelled,
@@ -5985,7 +6000,7 @@ impl AgentManager {
                     record,
                     "subagent stop hook reported failure; terminal outcome retained".into(),
                 );
-                publish_activity(&inner, &self.activity_tx);
+                publish_activity(&mut inner, &self.activity_tx);
             }
         }
     }
@@ -6187,9 +6202,10 @@ impl AgentManager {
         record.snapshot.structured_repair_attempted |= record
             .snapshot
             .events
-            .last()
+            .back()
             .is_some_and(|event| event.message.contains("structured output repair turn"));
-        publish_activity(&inner, &self.activity_tx);
+        touch_activity(record);
+        publish_activity(&mut inner, &self.activity_tx);
     }
 
     async fn set_status(&self, id: AgentId, status: AgentStatus, event: &str) {
@@ -6200,7 +6216,7 @@ impl AgentManager {
                 record.snapshot.phase = AgentExecutionPhase::Finished;
             }
             push_event(record, event.into());
-            publish_activity(&inner, &self.activity_tx);
+            publish_activity(&mut inner, &self.activity_tx);
         }
     }
 
@@ -6373,7 +6389,7 @@ impl AgentManager {
             );
         }
         push_event(record, "finished".into());
-        publish_activity(&inner, &self.activity_tx);
+        publish_activity(&mut inner, &self.activity_tx);
         drop(inner);
 
         let jobs = crate::jobs::JobManager::process()
@@ -6426,19 +6442,23 @@ impl AgentManager {
                     .map(|job| format!("{}:{}", job.job_id, job.status))
                     .collect::<Vec<_>>()
                     .join(",");
-                let summary = record
-                    .snapshot
-                    .result_summary
-                    .get_or_insert_with(String::new);
-                if !summary.is_empty() {
-                    summary.push('\n');
-                }
-                summary.push_str(&format!("attributed_background_jobs={jobs}"));
-                trim_tail(summary, self.limits.retained_output_bytes);
-                record.snapshot.result_sha256 = Some(format!(
-                    "{:x}",
-                    <sha2::Sha256 as sha2::Digest>::digest(summary.as_bytes())
-                ));
+                let digest = {
+                    let summary = record
+                        .snapshot
+                        .result_summary
+                        .get_or_insert_with(String::new);
+                    if !summary.is_empty() {
+                        summary.push('\n');
+                    }
+                    summary.push_str(&format!("attributed_background_jobs={jobs}"));
+                    trim_tail(summary, self.limits.retained_output_bytes);
+                    format!(
+                        "{:x}",
+                        <sha2::Sha256 as sha2::Digest>::digest(summary.as_bytes())
+                    )
+                };
+                record.snapshot.result_sha256 = Some(digest);
+                touch_activity(record);
             }
             match spill {
                 Ok(spill) => record.snapshot.spill = spill,
@@ -6456,7 +6476,9 @@ impl AgentManager {
                 receipt.dirty = Some(status.dirty);
                 receipt.changed_entries = Some(status.changed_entries);
             }
-            publish_activity(&inner, &self.activity_tx);
+        }
+        if inner.records.contains_key(&id) {
+            publish_activity(&mut inner, &self.activity_tx);
         }
     }
 
@@ -6659,7 +6681,7 @@ impl AgentManager {
             })?;
         record.pending_steers.push((steer_id, message));
         push_event(record, format!("steering {steer_id} queued"));
-        publish_activity(&inner, &self.activity_tx);
+        publish_activity(&mut inner, &self.activity_tx);
         Ok(steer_id)
     }
 
@@ -6873,7 +6895,7 @@ fn insert_agent_record(
                 recent_output: String::new(),
                 successful_tools: Vec::new(),
                 current_action: None,
-                events: Vec::new(),
+                events: std::collections::VecDeque::new(),
                 graph_budget_usage: graph_budget.as_ref().map(|budget| budget.snapshot()),
             },
             parent_turn: request.parent_turn,
@@ -6889,6 +6911,8 @@ fn insert_agent_record(
             job_owner,
             graph_budget,
             workspace_cwd: request.workspace.cwd().to_path_buf(),
+            activity_revision: 0,
+            published_revision: 0,
         },
     );
 }
@@ -6899,57 +6923,91 @@ fn push_event(record: &mut AgentRecord, message: String) {
     let sequence = record
         .snapshot
         .events
-        .last()
+        .back()
         .map_or(1, |event| event.sequence + 1);
-    record.snapshot.events.push(AgentEvent {
+    record.snapshot.events.push_back(AgentEvent {
         sequence,
         at: Utc::now(),
         message,
     });
-    if record.snapshot.events.len() > 128 {
-        record.snapshot.events.remove(0);
+    while record.snapshot.events.len() > 128 {
+        record.snapshot.events.pop_front();
     }
     record.snapshot.updated_at = Utc::now();
+    touch_activity(record);
 }
 
-fn publish_activity(inner: &AgentManagerInner, sender: &watch::Sender<Vec<AgentActivitySnapshot>>) {
-    let mut snapshots = inner
-        .records
-        .values()
-        .map(|record| AgentActivitySnapshot {
-            id: record.snapshot.id,
-            parent_turn: record.parent_turn,
-            parent: record.snapshot.parent,
-            origin: record.snapshot.origin,
-            purpose: record.snapshot.purpose,
-            status: record.snapshot.status.clone(),
-            task: safe_activity_text(&record.snapshot.task, 1024),
-            role: record.snapshot.role.clone(),
-            model: record.snapshot.model.clone(),
-            provider: record.snapshot.provider.clone(),
-            phase: record.snapshot.phase,
-            current_action: record.snapshot.current_action.clone(),
-            created_at: record.snapshot.created_at,
-            updated_at: record.snapshot.updated_at,
-            result_summary: record
-                .snapshot
-                .result_summary
-                .as_deref()
-                .map(|summary| safe_activity_text(summary, 4096)),
-            recent_output: safe_activity_text(&record.snapshot.recent_output, 16 * 1024),
-            events: record
-                .snapshot
-                .events
-                .iter()
-                .rev()
-                .take(32)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect(),
-        })
-        .collect::<Vec<_>>();
+fn touch_activity(record: &mut AgentRecord) {
+    record.activity_revision = record.activity_revision.wrapping_add(1);
+}
+
+#[cfg(test)]
+thread_local! {
+    static ACTIVITY_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn project_activity_row(record: &AgentRecord) -> AgentActivitySnapshot {
+    #[cfg(test)]
+    ACTIVITY_PROJECTIONS.with(|count| count.set(count.get().saturating_add(1)));
+    AgentActivitySnapshot {
+        id: record.snapshot.id,
+        parent_turn: record.parent_turn,
+        parent: record.snapshot.parent,
+        origin: record.snapshot.origin,
+        purpose: record.snapshot.purpose,
+        status: record.snapshot.status.clone(),
+        task: safe_activity_text(&record.snapshot.task, 1024),
+        role: record.snapshot.role.clone(),
+        model: record.snapshot.model.clone(),
+        provider: record.snapshot.provider.clone(),
+        phase: record.snapshot.phase,
+        current_action: record.snapshot.current_action.clone(),
+        created_at: record.snapshot.created_at,
+        updated_at: record.snapshot.updated_at,
+        result_summary: record
+            .snapshot
+            .result_summary
+            .as_deref()
+            .map(|summary| safe_activity_text(summary, 4096)),
+        recent_output: safe_activity_text(&record.snapshot.recent_output, 16 * 1024),
+        events: record
+            .snapshot
+            .events
+            .iter()
+            .rev()
+            .take(32)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect(),
+    }
+}
+
+fn publish_activity(
+    inner: &mut AgentManagerInner,
+    sender: &watch::Sender<Vec<AgentActivitySnapshot>>,
+) {
+    let mut reusable = HashMap::new();
+    {
+        let previous = sender.borrow();
+        for record in inner.records.values() {
+            if record.activity_revision == record.published_revision {
+                if let Some(row) = previous.iter().find(|row| row.id == record.snapshot.id) {
+                    reusable.insert(record.snapshot.id, row.clone());
+                }
+            }
+        }
+    }
+    let mut snapshots = Vec::with_capacity(inner.records.len());
+    for record in inner.records.values_mut() {
+        if let Some(row) = reusable.remove(&record.snapshot.id) {
+            snapshots.push(row);
+            continue;
+        }
+        snapshots.push(project_activity_row(record));
+        record.published_revision = record.activity_revision;
+    }
     snapshots.sort_by_key(|snapshot| snapshot.created_at);
     // Never hide a live writer from host finalization/constraint retention.
     // The display/history bound removes old terminal rows only.
@@ -6964,7 +7022,10 @@ fn publish_activity(inner: &AgentManagerInner, sender: &watch::Sender<Vec<AgentA
             }
         });
     }
-    sender.send_replace(snapshots);
+    let unchanged = *sender.borrow() == snapshots;
+    if !unchanged {
+        sender.send_replace(snapshots);
+    }
 }
 
 fn safe_activity_text(value: &str, byte_limit: usize) -> String {
@@ -7150,14 +7211,15 @@ pub fn builtin_subagents() -> Vec<SubagentDef> {
             tools: vec![
                 "read_file".into(), "search_files".into(), "glob".into(),
                 "list_dir".into(), "web_search".into(), "web_fetch".into(),
-                "read_todos".into(),
+                "read_todos".into(), "run_command".into(),
             ],
             model: None,
             system_prompt: "You are Explore, a fast codebase exploration agent. You have read-only access. \
-                            Search files, read code, find patterns. Be thorough but concise. Return a \
+                            Search files, read code, find patterns. You may run shell commands to inspect \
+                            the codebase, but you cannot edit files. Be thorough but concise. Return a \
                             summary of your findings. Do NOT make any file changes.".into(),
             permission_mode: "plan".into(),
-            disallowed_tools: vec!["write_file".into(), "edit_file".into(), "run_command".into()],
+            disallowed_tools: vec!["write_file".into(), "edit_file".into()],
             bash_timeout_secs: None,
             completion_tool: None,
         },
@@ -7166,14 +7228,15 @@ pub fn builtin_subagents() -> Vec<SubagentDef> {
             description: "Research agent for planning — gathers context before implementation.".into(),
             tools: vec![
                 "read_file".into(), "search_files".into(), "glob".into(),
-                "list_dir".into(), "read_todos".into(),
+                "list_dir".into(), "read_todos".into(), "run_command".into(),
             ],
             model: None,
             system_prompt: "You are Plan, a research agent. Gather context about the codebase to help \
-                            plan implementation. Read relevant files, understand patterns, return a \
-                            structured summary. Do NOT make any file changes.".into(),
+                            plan implementation. Read relevant files, understand patterns, run shell \
+                            commands to inspect the tree, and return a structured summary. You cannot \
+                            edit files. Do NOT make any file changes.".into(),
             permission_mode: "plan".into(),
-            disallowed_tools: vec!["write_file".into(), "edit_file".into(), "run_command".into()],
+            disallowed_tools: vec!["write_file".into(), "edit_file".into()],
             bash_timeout_secs: None,
             completion_tool: None,
         },
@@ -7455,6 +7518,60 @@ pub async fn run_subagent(
         }
     }
     "Subagent exceeded max turns".into()
+}
+
+#[cfg(test)]
+#[test]
+fn activity_publish_reuses_an_unchanged_row() {
+    let mut inner = AgentManagerInner {
+        records: HashMap::new(),
+        batches: HashMap::new(),
+        mutations: Vec::new(),
+        incomplete_mutation_turns: HashSet::new(),
+    };
+    let turn = Uuid::new_v4();
+    let kept_id = AgentId::new();
+    let changed_id = AgentId::new();
+    for (id, task) in [(kept_id, "kept"), (changed_id, "changed")] {
+        let (command_tx, _command_rx) = mpsc::channel(1);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        insert_agent_record(
+            &mut inner,
+            id,
+            AgentRunOrigin::Conversation,
+            &manager_tests::request(task, turn),
+            None,
+            crate::jobs::JobOwner::new(None),
+            command_tx,
+            cancel_tx,
+            Arc::new(Notify::new()),
+            None,
+            None,
+        );
+        inner.records.get_mut(&id).unwrap().snapshot.recent_output = format!("output-{task}");
+    }
+    let (sender, _receiver) = watch::channel(Vec::new());
+    ACTIVITY_PROJECTIONS.with(|count| count.set(0));
+    publish_activity(&mut inner, &sender);
+    assert_eq!(ACTIVITY_PROJECTIONS.with(|count| count.get()), 2);
+    let first = sender.borrow().clone();
+    {
+        let record = inner.records.get_mut(&changed_id).unwrap();
+        record.snapshot.task = "edited".into();
+        touch_activity(record);
+    }
+    ACTIVITY_PROJECTIONS.with(|count| count.set(0));
+    publish_activity(&mut inner, &sender);
+    assert_eq!(ACTIVITY_PROJECTIONS.with(|count| count.get()), 1);
+    let second = sender.borrow().clone();
+    let kept_before = first.iter().find(|row| row.id == kept_id).unwrap();
+    let kept_after = second.iter().find(|row| row.id == kept_id).unwrap();
+    assert_eq!(kept_before, kept_after);
+    assert_eq!(kept_after.recent_output, "output-kept");
+    assert_eq!(
+        second.iter().find(|row| row.id == changed_id).unwrap().task,
+        "edited"
+    );
 }
 
 #[cfg(test)]
@@ -8307,6 +8424,8 @@ mod manager_tests {
                 approved: true,
                 findings: Vec::new(),
                 summary: "Approved retained exact child candidate".into(),
+                verification_ran: false,
+                verification_ran_unverified: false,
             }),
             verification: None,
         };
@@ -8562,7 +8681,7 @@ mod manager_tests {
         }
     }
 
-    fn request(task: &str, turn: Uuid) -> AgentSpawnRequest {
+    pub(super) fn request(task: &str, turn: Uuid) -> AgentSpawnRequest {
         let workspace = crate::workspace::WorkspaceContext::discover("/tmp").unwrap();
         AgentSpawnRequest {
             parent: None,
@@ -8589,6 +8708,7 @@ mod manager_tests {
             isolation: AgentIsolation::Shared,
             admitted: None,
             reads_only: false,
+            max_turns: None,
         }
     }
 
@@ -13811,6 +13931,7 @@ mod manager_tests {
 
                 admitted: None,
                 reads_only: false,
+                max_turns: None,
             },
             limits,
             commands,
@@ -14020,12 +14141,75 @@ mod manager_tests {
     }
 
     #[test]
+    fn reviewer_child_runs_non_destructive_commands_and_refuses_destructive_ones() {
+        let policy = FrozenChildPolicy {
+            approval: crate::app::ApprovalMode::AutoReview,
+            approval_rules: Vec::new(),
+            permission_rules: vec![
+                crate::permission::PermissionRule {
+                    decision: crate::permission::PermissionDecision::Allow,
+                    matcher: crate::permission::PermissionMatcher::CommandPrefix {
+                        prefix: vec!["sh".into()],
+                    },
+                },
+                crate::permission::PermissionRule {
+                    decision: crate::permission::PermissionDecision::Ask,
+                    matcher: crate::permission::PermissionMatcher::CommandPrefix {
+                        prefix: vec!["rm".into()],
+                    },
+                },
+            ],
+            session_grants: Vec::new(),
+        };
+        let invocation = |command: &str| crate::workspace::PreparedToolInvocation {
+            name: "run_command".into(),
+            arguments: serde_json::json!({"command": command}),
+            origin: crate::agent::registry::ToolOrigin::BuiltIn,
+            network_requested: false,
+            path_note: None,
+        };
+        assert_eq!(
+            prepared_policy_decision(&policy, "run_command", &invocation("sh -n src/main.rs")),
+            crate::approval::BrokerDecision::AllowedByRule
+        );
+        assert_ne!(
+            prepared_policy_decision(&policy, "run_command", &invocation("rm -rf target")),
+            crate::approval::BrokerDecision::AllowedByRule,
+            "an Ask-classified command must stay refused in a child"
+        );
+        let strict = FrozenChildPolicy {
+            approval: crate::app::ApprovalMode::Allowlist,
+            ..policy.clone()
+        };
+        assert_ne!(
+            prepared_policy_decision(&strict, "run_command", &invocation("cargo test")),
+            crate::approval::BrokerDecision::AllowedByRule,
+            "an unmatched command must not run when the parent needs a prompt"
+        );
+    }
+
+    #[test]
     fn builtin_read_only_agents_do_not_silently_receive_process_capable_lints() {
         for agent in builtin_subagents()
             .into_iter()
             .filter(|agent| matches!(agent.name.as_str(), "explore" | "plan"))
         {
             assert!(!agent.tools.iter().any(|tool| tool == "read_lints"));
+            assert!(agent.tools.iter().any(|tool| tool == "run_command"));
+            assert!(!agent.tools.iter().any(|tool| tool == "write_file"));
+            assert!(!agent.tools.iter().any(|tool| tool == "edit_file"));
+            assert!(!agent
+                .disallowed_tools
+                .iter()
+                .any(|tool| tool == "run_command"));
+            assert!(agent
+                .disallowed_tools
+                .iter()
+                .any(|tool| tool == "write_file"));
+            assert!(agent
+                .disallowed_tools
+                .iter()
+                .any(|tool| tool == "edit_file"));
         }
     }
 
@@ -14057,6 +14241,7 @@ mod manager_tests {
             isolation: AgentIsolation::Shared,
             admitted: None,
             reads_only: false,
+            max_turns: None,
         };
         apply_child_mode(&mut request, ChildMode::Ask, "", "only in the transcript").unwrap();
         assert!(plan_child_write_refusal(request.reads_only, "write_file").is_some());
@@ -14143,6 +14328,7 @@ mod manager_tests {
             isolation: AgentIsolation::Shared,
             admitted: None,
             reads_only: false,
+            max_turns: None,
         };
         let launch = spawn_parallel_child(&manager, repo, &["a.txt".into()], request.clone())
             .await
@@ -14305,6 +14491,7 @@ mod manager_tests {
             isolation: AgentIsolation::Worktree,
             admitted: None,
             reads_only: true,
+            max_turns: None,
         };
         crate::review::apply_spawn_request(base, findings).unwrap()
     }

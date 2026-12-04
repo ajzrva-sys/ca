@@ -1400,6 +1400,40 @@ fn first_party_picker_hides_models_without_a_contract() {
     );
 }
 
+#[test]
+fn first_party_picker_keeps_mimo_ultraspeed_when_discovered() {
+    let providers = std::collections::HashMap::from([(
+        "mimo".to_string(),
+        crate::config::ProviderConfig {
+            google: None,
+            tool_schema_policy: Default::default(),
+            base_url: "https://token-plan-sgp.xiaomimimo.com/v1".into(),
+            api_key: String::new(),
+            protocol: crate::agent::ProviderProtocol::ChatCompletions,
+            prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
+            models: vec!["mimo-v2.6-pro".into()],
+            timeout: crate::config::ProviderTimeoutConfig::default(),
+        },
+    )]);
+    let discovered = std::collections::HashMap::from([(
+        "mimo".to_string(),
+        vec![
+            "mimo-v2.6-pro".into(),
+            "mimo-v2.6-pro-ultraspeed".into(),
+            "mimo-v2.6-flash".into(),
+        ],
+    )]);
+
+    let models = crate::tui::input::build_model_list_with_catalog(&providers, &discovered, None);
+    let shown = models
+        .iter()
+        .map(|model| model.id.as_str())
+        .collect::<Vec<_>>();
+    assert!(shown.contains(&"mimo-v2.6-pro-ultraspeed"), "{shown:?}");
+    assert!(shown.contains(&"mimo-v2.6-pro"), "{shown:?}");
+    assert!(!shown.contains(&"mimo-v2.6-flash"), "{shown:?}");
+}
+
 fn provider_entry(id: &str, configured_models: &[&str]) -> crate::config::ProviderManagementEntry {
     crate::config::ProviderManagementEntry {
         id: id.into(),
@@ -2697,6 +2731,95 @@ fn approval_card_keeps_a_path_draft_typeable() {
     assert_eq!(idle.input, "c");
     assert!(idle.approval_queue.is_active());
     assert!(!idle.approval_queue.is_in_flight());
+}
+
+#[test]
+fn approval_enter_reaches_the_card_even_while_a_draft_is_held() {
+    let approval = crate::app::PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"python3 - <<'PY'\nprint(1)\nPY"}"#.into(),
+        tool_id: "call-enter".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    };
+    let mut state = state_with_input("g", 1);
+    state.approval_queue.begin_batch(vec![approval.clone()]);
+    assert!(approval_card_owns_key(
+        &state,
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    ));
+    assert!(!approval_card_owns_key(
+        &state,
+        KeyCode::Char('y'),
+        KeyModifiers::NONE
+    ));
+    assert!(!approval_card_owns_key(
+        &state,
+        KeyCode::Esc,
+        KeyModifiers::NONE
+    ));
+    let mut idle = state_with_input("", 0);
+    idle.approval_queue.begin_batch(vec![approval]);
+    for key in [
+        KeyCode::Char('y'),
+        KeyCode::Char('n'),
+        KeyCode::Char('g'),
+        KeyCode::Char('1'),
+        KeyCode::Char('8'),
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Esc,
+        KeyCode::Char('v'),
+    ] {
+        assert!(
+            approval_card_owns_key(&idle, key, KeyModifiers::NONE),
+            "{key:?} must reach the card"
+        );
+    }
+    assert!(!approval_card_owns_key(
+        &idle,
+        KeyCode::Char('c'),
+        KeyModifiers::NONE,
+    ));
+}
+
+#[test]
+fn approval_cursor_seeds_from_the_last_allow_and_never_preselects_a_persistent_row() {
+    let mut state = state_with_input("", 0);
+    let approval = crate::app::PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"true"}"#.into(),
+        tool_id: "call-seed".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    };
+    state.approval_queue.begin_batch(vec![approval.clone()]);
+    let rows = crate::app::approval_rows(&state);
+    assert_eq!(rows[0], crate::app::ApprovalAction::RunOnce);
+    assert_eq!(state.approval_queue.selected_index(&rows), 0);
+    state.approval_queue.move_selection(rows.len(), true);
+    assert_eq!(state.approval_queue.selected_index(&rows), 1);
+    state
+        .approval_queue
+        .remember_action(crate::app::ApprovalAction::GrantExactRun);
+    state.approval_queue.begin_batch(vec![approval.clone()]);
+    let rows = crate::app::approval_rows(&state);
+    assert_eq!(
+        state.approval_queue.selected_index(&rows),
+        rows.iter()
+            .position(|row| *row == crate::app::ApprovalAction::GrantExactRun)
+            .unwrap()
+    );
+    state
+        .approval_queue
+        .remember_action(crate::app::ApprovalAction::ToolAlways);
+    state.approval_queue.begin_batch(vec![approval]);
+    let rows = crate::app::approval_rows(&state);
+    assert_eq!(state.approval_queue.selected_index(&rows), 0);
 }
 
 #[test]
@@ -5397,4 +5520,93 @@ fn first_escape_parks_a_choice_question() {
     assert!(state.interaction.is_some());
     assert!(state.interaction_parked);
     assert_eq!(state.composer_focus, crate::app::ComposerFocus::Scrollback);
+}
+
+fn state_with_waiting_child() -> (AppState, crate::agent::subagent::AgentId) {
+    let mut state = AppState::new(ShellHistory::in_memory());
+    let id = crate::agent::subagent::AgentId::new();
+    state.child_approval_card.sync(&[live_agent(
+        id,
+        uuid::Uuid::new_v4(),
+        crate::agent::subagent::AgentStatus::WaitingApproval,
+    )]);
+    (state, id)
+}
+
+#[test]
+fn child_approval_card_resolves_with_single_keys() {
+    let (mut state, id) = state_with_waiting_child();
+    press(&mut state, KeyCode::Char('y'));
+    assert_eq!(state.agents_request, Some(format!("approve {id}")));
+    assert!(state.child_approval_card.is_empty());
+
+    let (mut state, id) = state_with_waiting_child();
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.agents_request, Some(format!("deny {id}")));
+
+    let (mut state, id) = state_with_waiting_child();
+    press(&mut state, KeyCode::Esc);
+    assert_eq!(state.agents_request, Some(format!("deny {id}")));
+}
+
+#[test]
+fn child_approval_card_enter_confirms_the_cursor_row() {
+    let (mut state, id) = state_with_waiting_child();
+    press(&mut state, KeyCode::Down);
+    assert_eq!(state.agents_request, None);
+    assert!(state.child_approval_card.current().is_some());
+    press(&mut state, KeyCode::Enter);
+    assert_eq!(state.agents_request, Some(format!("deny {id}")));
+}
+
+#[test]
+fn child_approval_card_enter_accepts_a_one_letter_draft() {
+    let (mut state, id) = state_with_waiting_child();
+    state.input = "y".into();
+    state.input_cursor = 1;
+    press(&mut state, KeyCode::Enter);
+    assert_eq!(state.agents_request, Some(format!("approve {id}")));
+    assert_eq!(state.input, "");
+}
+
+#[test]
+fn child_approval_card_letters_wait_for_an_idle_composer() {
+    let (mut state, id) = state_with_waiting_child();
+    state.input = "draft".into();
+    state.input_cursor = 5;
+    assert!(!crate::tui::input::child_approval_card_owns_key(
+        &state,
+        KeyCode::Char('y'),
+        KeyModifiers::NONE
+    ));
+    press(&mut state, KeyCode::Char('y'));
+    assert_eq!(state.agents_request, None);
+    assert_eq!(state.input, "drafty");
+    assert!(state.child_approval_card.current().is_some());
+    let _ = id;
+}
+
+#[test]
+fn child_approval_card_yields_to_the_main_approval_queue() {
+    let (mut state, _id) = state_with_waiting_child();
+    state
+        .approval_queue
+        .begin_batch(vec![crate::app::PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: r#"{"command":"true"}"#.into(),
+            tool_id: "main-card".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }]);
+    assert!(!crate::tui::input::child_approval_card_owns_key(
+        &state,
+        KeyCode::Char('y'),
+        KeyModifiers::NONE
+    ));
+    assert!(approval_card_owns_key(
+        &state,
+        KeyCode::Char('y'),
+        KeyModifiers::NONE
+    ));
 }

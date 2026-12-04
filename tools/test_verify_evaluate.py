@@ -216,6 +216,11 @@ class EvaluatorTests(unittest.TestCase):
         self.assertIn(message, "\n".join(result["diagnostics"]))
         return result
 
+    def test_project_snapshot_counts_as_the_chat_request(self):
+        body = {"messages": [{"role": "user", "content":
+                              "Project snapshot:\nCargo.toml\nVERIFY_CHAT_REQUEST"}]}
+        self.assertEqual(evaluator.runtime_user(body), "VERIFY_CHAT_REQUEST")
+
     def test_complete_independent_evidence_passes_and_names_ignores(self):
         self.run.change_log("test-default", rust_log(ignored=["opt_in"], nested=True))
         result = self.run.assessment()

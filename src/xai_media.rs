@@ -278,7 +278,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
+                let Ok((socket, _)) = listener.accept().await else {
                     break;
                 };
                 let count = body_for.fetch_add(1, Ordering::SeqCst);

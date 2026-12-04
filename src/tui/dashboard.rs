@@ -102,7 +102,7 @@ pub struct UsageModalState {
     pub context_body: String,
     pub limit_body: String,
     pub session_body: String,
-    pub context_percent: Option<u8>,
+    pub context_percent: Option<u16>,
     pub limit_percent: Option<u8>,
     pub limit_title: String,
     pub limit_reset: Option<String>,
@@ -117,10 +117,10 @@ impl UsageModalState {
         }
     }
 
-    fn percent(&self) -> Option<u8> {
+    fn percent(&self) -> Option<u16> {
         match self.tab {
             UsageTab::Context => self.context_percent,
-            UsageTab::Limit => Some(self.limit_percent.unwrap_or(0)),
+            UsageTab::Limit => self.limit_percent.map(u16::from),
             UsageTab::Session => None,
         }
     }
@@ -1025,26 +1025,33 @@ pub fn render_usage_modal(frame: &mut ratatui::Frame, area: Rect, state: &AppSta
     );
 
     let mut body_lines = Vec::new();
-    if let Some(percent) = modal.percent() {
-        let title = match modal.tab {
-            UsageTab::Context => "Context window".to_string(),
-            UsageTab::Limit => {
-                if modal.limit_title.is_empty() {
-                    "Usage limit".to_string()
-                } else {
-                    modal.limit_title.clone()
-                }
-            }
-            UsageTab::Session => String::new(),
-        };
-        if !title.is_empty() {
-            body_lines.push(Line::from(Span::styled(
-                title,
-                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-            )));
-        }
-        let bar_width = chunks[2].width.saturating_sub(8).min(24) as usize;
-        let filled = (usize::from(percent) * bar_width / 100).min(bar_width);
+    let percent = modal.percent();
+    let limit_tab = modal.tab == UsageTab::Limit;
+    let title = if limit_tab {
+        Some(if modal.limit_title.is_empty() {
+            "Usage limit".to_string()
+        } else {
+            modal.limit_title.clone()
+        })
+    } else if percent.is_some() && modal.tab == UsageTab::Context {
+        Some("Context window".to_string())
+    } else {
+        None
+    };
+    if let Some(title) = title {
+        body_lines.push(Line::from(Span::styled(
+            title,
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        )));
+    }
+    if let Some(percent) = percent {
+        let label = format!("{percent}%");
+        let label_width = UnicodeWidthStr::width(label.as_str()) as u16;
+        let bar_width = chunks[2]
+            .width
+            .saturating_sub(label_width.saturating_add(2)) as usize;
+        let shown = percent.min(100);
+        let filled = (usize::from(shown) * bar_width / 100).min(bar_width);
         let mut bar_spans = Vec::new();
         if filled > 0 {
             bar_spans.push(Span::styled(
@@ -1054,26 +1061,23 @@ pub fn render_usage_modal(frame: &mut ratatui::Frame, area: Rect, state: &AppSta
         }
         if bar_width > filled {
             bar_spans.push(Span::styled(
-                "░".repeat(bar_width - filled),
+                "─".repeat(bar_width - filled),
                 Style::default().fg(theme.muted),
             ));
         }
         bar_spans.push(Span::raw("  "));
-        bar_spans.push(Span::styled(
-            format!("{percent}%"),
-            Style::default().fg(theme.text),
-        ));
+        bar_spans.push(Span::styled(label, Style::default().fg(theme.text)));
         body_lines.push(Line::from(bar_spans));
-        if let Some(reset) = modal
-            .limit_reset
-            .as_ref()
-            .filter(|_| modal.tab == UsageTab::Limit)
-        {
+    }
+    if limit_tab {
+        if let Some(reset) = modal.limit_reset.as_ref() {
             body_lines.push(Line::from(Span::styled(
                 reset.clone(),
                 Style::default().fg(theme.muted),
             )));
         }
+    }
+    if limit_tab || percent.is_some() {
         body_lines.push(Line::from(""));
     }
     let scroll = modal.scroll as usize;
@@ -1569,7 +1573,7 @@ mod tests {
     }
 
     #[test]
-    fn limit_tab_always_exposes_a_percent_for_the_bar() {
+    fn limit_tab_hides_the_bar_when_the_ratio_is_unknown() {
         let modal = UsageModalState {
             tab: UsageTab::Limit,
             scroll: 0,
@@ -1581,6 +1585,22 @@ mod tests {
             limit_title: String::new(),
             limit_reset: None,
         };
-        assert_eq!(modal.percent(), Some(0));
+        assert_eq!(modal.percent(), None);
+    }
+
+    #[test]
+    fn context_bar_keeps_a_percent_above_the_old_byte_ceiling() {
+        let modal = UsageModalState {
+            tab: UsageTab::Context,
+            scroll: 0,
+            context_body: String::new(),
+            limit_body: String::new(),
+            session_body: String::new(),
+            context_percent: Some(229),
+            limit_percent: None,
+            limit_title: String::new(),
+            limit_reset: None,
+        };
+        assert_eq!(modal.percent(), Some(229));
     }
 }

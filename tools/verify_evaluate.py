@@ -145,9 +145,24 @@ def host_review_data(body):
     return values[0] if values else None
 
 
+def typed_task(content):
+    """Fixture token for a user message, including a local project snapshot."""
+    if not isinstance(content, str):
+        return content
+    tokens = ("VERIFY_CHAT_REQUEST", "VERIFY_TOOL_REQUEST", REVIEW_INPUT)
+    if content in tokens:
+        return content
+    for header in ("Project snapshot:\n", "Changed outside the turn:\n"):
+        if content.startswith(header):
+            for token in tokens:
+                if content.endswith(token):
+                    return token
+    return content
+
+
 def runtime_user(body):
     evidence = host_review_data(body)
-    users = [message.get("content") for message in body.get("messages", [])
+    users = [typed_task(message.get("content")) for message in body.get("messages", [])
              if message.get("role") == "user"
              and not (isinstance(message.get("content"), str) and message["content"].startswith(HOST_PREFIX))]
     require(not evidence or users == ["VERIFY_CHAT_REQUEST", "VERIFY_TOOL_REQUEST"],

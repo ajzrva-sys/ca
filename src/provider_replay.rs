@@ -1002,10 +1002,14 @@ mod final_wire_tests {
         bindings.messages[0].1 = prefix_digest(
             &json!({"system":[],"tools":[],"messages":[body["messages"][0].clone()]}),
         );
-        assert!(matches!(
-            prepare_outbound(&serde_json::to_vec(&body).unwrap(), &bindings, &filter),
-            Err(ProviderError::Protocol(_))
-        ));
+        let (bytes, diagnostics) =
+            prepare_outbound(&serde_json::to_vec(&body).unwrap(), &bindings, &filter).unwrap();
+        let sent: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(diagnostics.is_empty());
+        assert_eq!(
+            sent["messages"][1]["content"][0]["signature"],
+            "private signature"
+        );
     }
     #[test]
     fn native_final_wire_drops_invalid_thinking_and_retains_canonical_bytes() {

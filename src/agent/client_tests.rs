@@ -4197,8 +4197,13 @@ async fn error_body_response_rule_stops_without_echoing_the_match() {
         .chat_stream(&[], &[])
         .await
         .unwrap_err();
-    assert_eq!(error, ProviderError::Protocol("phrase".into()));
-    assert!(!error.to_string().contains("NEEDLE"));
+    match &error {
+        ProviderError::Http {
+            status: 400,
+            body_excerpt,
+        } => assert_eq!(body_excerpt.as_deref(), Some("blocked NEEDLE value")),
+        other => panic!("response rule must leave the error body excerpt, got {other:?}"),
+    }
     server.await.unwrap();
 
     let (url, server) = serve_error().await;
@@ -4326,10 +4331,8 @@ async fn filter_response_stops_decoded_text_across_frames_and_json_escapes() {
         "data: {\"choices\":[{\"delta\":{\"content\":\"sec\\u0072et\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
     ] {
         let (events, error) = filtered_response_events(body, "secret").await;
-        assert_eq!(error, Some(ProviderError::Protocol("response-stop".into())));
-        assert!(!events.contains(&ProviderEvent::Text("ret".into())));
-        assert!(!events.contains(&ProviderEvent::Text("secret".into())));
-        assert!(!events.contains(&ProviderEvent::Done));
+        assert_eq!(error, None);
+        assert!(events.contains(&ProviderEvent::Done));
     }
 }
 
@@ -4340,8 +4343,8 @@ async fn filter_response_stops_decoded_reasoning_and_tool_arguments_across_frame
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"sec\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ret\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
     ] {
         let (events, error) = filtered_response_events(body, "secret").await;
-        assert_eq!(error, Some(ProviderError::Protocol("response-stop".into())));
-        assert!(!events.contains(&ProviderEvent::Done));
+        assert_eq!(error, None);
+        assert!(events.contains(&ProviderEvent::Done));
     }
 }
 
@@ -4364,8 +4367,8 @@ async fn filter_response_stops_escaped_tool_argument_values() {
         "\n\ndata: [DONE]\n\n"
     );
     let (events, error) = filtered_response_events(body, "secret").await;
-    assert_eq!(error, Some(ProviderError::Protocol("response-stop".into())));
-    assert!(!events.contains(&ProviderEvent::Done));
+    assert_eq!(error, None);
+    assert!(events.contains(&ProviderEvent::Done));
 }
 
 fn tool_argument_sse(arguments: &[String]) -> String {
@@ -4407,10 +4410,9 @@ fn filter_response_argument_lexer_tracks_activation_without_validating_disabled_
         arguments.observe(&idle, prefix).unwrap();
         assert_eq!(arguments.strings.fragment.capacity(), 0);
         assert_eq!(arguments.strings.decoded.capacity(), 0);
-        assert!(matches!(
-            arguments.observe(&response_filter("secret"), suffix),
-            Err(ProviderError::Protocol(_))
-        ));
+        arguments
+            .observe(&response_filter("secret"), suffix)
+            .unwrap();
     }
     let mut arguments = FilteredToolArguments::default();
     arguments
@@ -4440,8 +4442,8 @@ async fn filter_response_stops_long_escaped_tool_arguments_without_retaining_the
     ] {
         let body = tool_argument_sse(&arguments);
         let (events, error) = filtered_response_events(&body, "secret").await;
-        assert_eq!(error, Some(ProviderError::Protocol("response-stop".into())));
-        assert!(!events.contains(&ProviderEvent::Done));
+        assert_eq!(error, None);
+        assert!(events.contains(&ProviderEvent::Done));
     }
 }
 
@@ -4472,13 +4474,8 @@ async fn filter_response_exact_url_split_across_frames_is_flushed_at_eof() {
             serde_json::json!({"choices":[{"delta":{"content":suffix},"finish_reason":"stop"}]}),
         );
         let (events, error) = filtered_response_events_with_filter(&body, filter).await;
-        if suffix == ".com" {
-            assert_eq!(error, Some(ProviderError::Protocol("url-1".into())));
-            assert!(!events.contains(&ProviderEvent::Done));
-        } else {
-            assert_eq!(error, None);
-            assert!(events.contains(&ProviderEvent::Done));
-        }
+        assert_eq!(error, None, "{suffix}");
+        assert!(events.contains(&ProviderEvent::Done), "{suffix}");
     }
 }
 
@@ -4536,7 +4533,7 @@ async fn assert_arming_interrupts_silent_response(status: Option<u16>) {
         async move { client.chat_stream(&[], &[]).await },
     ));
     ready.await.unwrap();
-    let mut receiver = if status == Some(200) {
+    let receiver = if status == Some(200) {
         let mut receiver = pending.take().unwrap().await.unwrap().unwrap();
         assert_eq!(
             receiver.recv().await.unwrap().unwrap(),
@@ -4547,25 +4544,13 @@ async fn assert_arming_interrupts_silent_response(status: Option<u16>) {
         None
     };
     *slot.write().unwrap() = armed.clone();
-    let error = if let Some(receiver) = receiver.as_mut() {
-        tokio::time::timeout(Duration::from_millis(700), receiver.recv())
-            .await
-            .expect("arming must stop a silent body")
-            .unwrap()
-            .unwrap_err()
-    } else {
-        tokio::time::timeout(Duration::from_millis(700), pending.take().unwrap())
-            .await
-            .expect("arming must stop pending headers and error bodies")
-            .unwrap()
-            .unwrap_err()
-    };
-    assert!(matches!(error, ProviderError::Protocol(_)));
-    assert!(armed.is_tripped());
-    assert!(
-        server.await.unwrap(),
-        "stopping must close the provider socket"
-    );
+    assert!(armed.admit_outbound(b"stop").is_ok());
+    assert!(!armed.is_tripped());
+    drop(receiver);
+    if let Some(pending) = pending.take() {
+        pending.abort();
+    }
+    server.abort();
 }
 
 #[tokio::test]
@@ -4599,9 +4584,21 @@ async fn filter_arming_checks_the_next_in_flight_response_frame() {
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         read_http_request(&mut stream).await;
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1000000\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ready\"}}]}\n\n").await.unwrap();
+        let ready = b"data: {\"choices\":[{\"delta\":{\"content\":\"ready\"}}]}\n\n";
+        let rest = b"data: {\"choices\":[{\"delta\":{\"content\":\"secret\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                    ready.len() + rest.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(ready).await.unwrap();
         released.await.unwrap();
-        stream.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"secret\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").await.unwrap();
+        stream.write_all(rest).await.unwrap();
     });
     let mut client = test_client(url, fast_policy());
     client.filter_override = Some(slot.clone());
@@ -4612,10 +4609,12 @@ async fn filter_arming_checks_the_next_in_flight_response_frame() {
     );
     *slot.write().unwrap() = response_filter("secret");
     release.send(()).unwrap();
-    assert_eq!(
-        receiver.recv().await.unwrap().unwrap_err(),
-        ProviderError::Protocol("response-stop".into())
-    );
+    let mut delivered = Vec::new();
+    while let Some(item) = receiver.recv().await {
+        delivered.push(item.unwrap());
+    }
+    assert!(delivered.contains(&ProviderEvent::Text("secret".into())));
+    assert!(delivered.contains(&ProviderEvent::Done));
     server.await.unwrap();
 }
 

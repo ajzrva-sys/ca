@@ -60,3 +60,10 @@ where
 {
     tokio::spawn(OWNED.scope(context, operation))
 }
+
+pub fn run_owned<F>(context: OwnedToolContext, operation: F) -> F::Output
+where
+    F: Future,
+{
+    futures::executor::block_on(OWNED.scope(context, operation))
+}

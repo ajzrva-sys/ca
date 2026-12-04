@@ -1,7 +1,7 @@
 # LoopForge recommendations for CA
 
 This file is a comparison for a later agent. It is not `NEXT_STEPS.md`. The
-named continuation is verify-drive M4 and M5. Do not start this file unless
+verify-drive is complete at M3. Do not start this file unless
 the task names it. AGT-271 is finished except a separately authorized live
 cheaper-quality claim. Implement one numbered slice at a time, and stop when
 that slice's done line is true.
@@ -104,9 +104,8 @@ requires an `agent` line. `Artifact` evidence wants the digest inside the
 definition before the run, so a step cannot record a transcript it just
 produced.
 
-Do not start this slice until verify-drive M4 and M5 are recorded done. Both
-edit `src/workflow.rs`, and verify-drive is the named continuation. The new
-step kind stores its own digest on step state. It must not change
+verify-drive is complete at M3, with no edit gate and no visible stop. The
+new step kind stores its own digest on step state. It must not change
 `WorkflowEvidenceGate::Artifact` or the proof JSON.
 
 Add one step kind on `WorkflowStep`:
@@ -121,6 +120,8 @@ Done when a fixture definition runs a command that writes a file, records the
 digest, and a following check step fails after the test mutates the file. A
 prompt-only definition still completes on nonempty assistant text. The test
 asserts zero provider attempts for the command step.
+
+Landed. `command_step_stores_the_transcript_digest_and_a_later_check_fails_after_the_file_changes` passes. The host runs the fixed command, stores the transcript SHA-256, and leaves provider attempts at zero. Assistant text does not satisfy that step. Mutating the transcript file makes the next step fail. A prompt-only definition still completes on nonempty assistant text. `deep-research`, `fact-check`, and `research-experiment` stay reserved. An artifact gate still compares the digest already in the proof.
 
 The copy-once blueprint belongs in a test fixture, with a new id. Leave
 `deep-research`, `fact-check`, and `research-experiment` reserved. Shape it

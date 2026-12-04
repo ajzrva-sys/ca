@@ -257,11 +257,15 @@ mod tests {
                 message: "rejected the pushed tree".into(),
             }],
             summary: "rejected".into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
         };
         let accepted = crate::automatic_review::ReviewReport {
             approved: true,
             findings: Vec::new(),
             summary: "exact accepted candidate".into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
         };
         assert!(evidence.review(turn, "old", &rejected));
         assert!(evidence.review(turn, "current", &accepted));
@@ -291,6 +295,8 @@ mod tests {
                 message: "rejected the pushed tree".into(),
             }],
             summary: "rejected".into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
         };
         assert!(evidence.review(turn, "old", &rejected));
         evidence.carry_forward();
@@ -300,6 +306,8 @@ mod tests {
             approved: true,
             findings: Vec::new(),
             summary: "session logs".into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
         };
         assert!(evidence.review(next, "session", &accepted));
         let both = evidence.wire(next, Some("session"));

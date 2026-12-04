@@ -12,48 +12,48 @@ The verification needs a command.
 
 
 
-
-
-
-
-
-
 │ Tool needs approval [1/1] (y/n/a/g/s/x/p)
 ┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                                  │
 │  Approve command [1/1] — run_command                                                             │
-│    Reason: local process execution · [g] this exact command for this run                         │
+│    Reason: local process execution                                                               │
 │    Command: cargo test workflow                                                                  │
-│  [y] run  [n] deny                                                                               │
-│  [e] edit  [s] tool always  [g] this run  [p] path always  [x] always deny  [a] yolo             │
+│    ▸ 1  run once  [y]                                                                            │
+│      2  grant this exact command for this run  [g]                                               │
+│      3  this tool always  [s]                                                                    │
+│      4  this path always  [p]                                                                    │
+│      5  edit the command  [e]                                                                    │
+│      6  yolo, stop asking  [a]                                                                   │
+│      7  always deny  [x]                                                                         │
+│      8  deny  [n]                                                                                │
+│    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny · v more                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages · workflow running · inspect
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-8 pick · Esc deny
 -- narrow --
 The verification needs a command.
 
   ⠋ run_command {"command":"cargo test workflow"}
 
-
-
-
-
-
-
 │ Tool needs approval [1/1] (y/n/a/g/s/x/p)
 ┌ Approval ────────────────────────────────────────────────┐
-│                                                          │
 │  Approve command [1/1] — run_command                     │
-│    Reason: local process execution · [g] this exact      │
-│command for this run                                      │
+│    Reason: local process execution                       │
 │    Command: cargo test workflow                          │
-│  [y] run  [n] deny                                       │
+│    ▸ 1  run once  [y]                                    │
+│      2  grant this exact command for this run  [g]       │
+│      3  this tool always  [s]                            │
+│      4  this path always  [p]                            │
+│      5  edit the command  [e]                            │
+│      6  yolo, stop asking  [a]                           │
+│      7  always deny  [x]                                 │
+│      8  deny  [n]                                        │
+│    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny…│
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages · workflow running · inspect
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-8 pick · Esc deny

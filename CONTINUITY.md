@@ -1,5 +1,365 @@
 # Continuity
 
+ca 0.1.225 builds and polls a completed tool batch on a 32MB thread, so `tests::await_job_tool_batch_reports_waiting_for_managed_job` returns on the default test stack and `tests::resolved_unavailable_tool_call_never_enters_execution` can await that batch. Runtime workers use the same 32MB stack. `admit_outbound` and `admit_outbound_chunk` still return `Ok(())`. The runtime smoke treats a user message that starts with `Project snapshot:` and ends with `VERIFY_CHAT_REQUEST` as that request. The filter banner is still drawn. Snapshot sign-off for the ten files already in the working tree and in this receipt: `approval_prompt.snap`, `approval_multi_tool_1_of_3.snap`, `approval_multi_tool_2_of_3.snap`, `privilege_approval.snap`, `privilege_handoff_phases.snap`, and `workflow_waiting_approval.snap` show the numbered approval rows and the `Enter confirm` footer. `outbound_email_approval.snap` adds the subject, body size, sha256, and attachment count on that card. `agent_dashboard_usage_limit.snap` draws the 47% usage bar across the row. `context_dashboard.snap` lists the legend as Conversation, Built-in tools, Instructions, Skills, then MCP, Checkpoint, and Attachments. `provider_account_usage_populated.snap` prints the token plan as `8,000,000 credits`. Installed CA is **0.1.225** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `b5b41343caeafa39a5fb8812e41790618217feb947efd00ffe4c1be37658b619`. Two `ca --version` reads report `ca 0.1.225`. Focused check `scratch/check-change/runs/20261204T171057Z-97740/report.json` passed. It is not a full gate. Recovery of 0.1.224: `/Users/aji/.local/bin/.ca-release-stage.hXOyAq/ca.recovery-ORC258-20261204T171746Z-3250e8b82da9267bdd019c610c151dfc99d006c19569439448e4876813a24027`. A new process is required. The FreeBSD binary remains 0.1.221.
+
+Full gate receipt `scratch/verify/20261204T171817Z-98084/report.json` did not exit 0. Pyramid, preflight, workflow-tests, format, lint, release-build, and candidate-sign passed. `test-default` and `test-all-features` each finished the `ca` binary. Neither log contains `stack overflow`. Each `ca` binary result is 4150 passed, 304 failed, 44 ignored. The same 304 names failed on both matrices. The other remaining failures on that receipt are:
+
+- `tests/cli.rs`: `headless_mcp_is_lazy_namespaced_executes_and_cleans_up`, `headless_native_candidate_verification_keeps_jsonl_clean_and_completes`, `loopback_yolo_tool_round_emits_typed_events_and_completes`.
+- `tests/cross_provider_subagents_cli.rs`: `deepseek_parent_dispatches_steers_awaits_lists_and_cancels_openai_responses_children`.
+- `tests/proactive_delegation_cli.rs`: `host_explorer_disabled_and_one_canonical_component_do_not_spawn`, `host_explorer_inherits_persistent_parent_read_path_denial`, `host_explorer_runs_without_model_spawn_and_integrates_before_final_review`.
+- `submitted_prompt`: passed. The fixture user message is `Project snapshot:\nVERIFY_CHAT_REQUEST`.
+- `tool_roundtrip`: passed.
+- `binary_unchanged`: passed.
+- `independent_review`: failed. The reviewer returned a value envelope that also has `verification_ran: false`. The smoke still expects the older three-field report.
+- `resize`: not run because `independent_review` failed.
+- `terminal_restoration`: passed.
+- `unknown verification stages`: the evaluator status is `infrastructure_failed`. Its stage list does not include pyramid or candidate-sign.
+
+These 304 `ca` binary tests printed `FAILED` on both matrices. They are the remaining privacy, rewrite, banner, and approval-presentation checks. The outbound phrase-stop tests, including `native_final_wire_still_scans_immutable_opaque_bytes_for_stop_rules`, `probe_reaches_the_provider_when_the_process_filter_would_stop_the_reply`, `command_report_offers_filter_on_until_the_process_is_armed`, and `arm_loaded_leaves_a_tripped_session_stopped`, are not in this list. `blank_phrase_and_phrase_id_collision_fail_without_echoing_the_phrase` and `approval_card_says_a_draft_stays_typeable` passed.
+
+- `agent::client::tests::chatgpt_plan_request_skips_provider_filter`
+- `agent::client::tests::private_chat_reasoning_list_dir_continuation_is_byte_exact`
+- `agent::client::tests::private_chat_reasoning_receipt_keeps_visible_data_and_stops_guarded`
+- `agent::client::tests::restored_argument_sources_cross_all_four_actual_provider_transports`
+- `agent::client::tests::retrieved_content_crosses_all_four_actual_provider_transports`
+- `agent::client::tests::retrieved_legacy_unknown_is_withheld_before_http_but_authored_markers_remain_readable`
+- `agent::provider::tests::responses_replay_accepts_restored_history_and_preserves_issued_items`
+- `agent::provider::tests::responses_replay_overlapping_aliases_stay_exact_after_final_filtering`
+- `agent::provider::tests::responses_replay_restores_argument_values_once_and_keeps_keys_exact`
+- `agent::registry::tests::demand_search_tools_are_readonly_and_skill_queries_are_bounded`
+- `agent::registry::tests::exploration_presentation_is_an_exact_builtin_allowlist`
+- `agent::registry::tests::profiles_mutations_capabilities_and_resources_are_centralized`
+- `agent::stream::tests::filter_restoration_is_independent_of_stream_chunk_boundaries`
+- `agent::stream::tests::filter_restores_tool_arguments_as_json_values_once`
+- `agent::stream::tests::restored_tool_arguments_preserve_retrieved_value_provenance`
+- `agent::subagent::manager_tests::child_execution_enforces_prepared_path_command_network_and_job_owner_scopes`
+- `agent::subagent::manager_tests::child_responses_restores_local_arguments_and_filters_retrieved_continuation`
+- `agent::subagent::manager_tests::host_instruction_provenance_preserves_planner_controls_and_filters_dynamic_twins`
+- `agent::subagent::manager_tests::manager_task_routes_keep_only_restored_argument_origins`
+- `agent::subagent::manager_tests::narrow_worker_await_wire_exposes_only_host_issued_completion_and_progress`
+- `agent::subagent::manager_tests::narrow_worker_host_native_edit_retains_filename_privacy_and_mutation_receipt`
+- `agent::subagent::manager_tests::narrow_worker_managed_private_source_establishes_host_view_without_model_read`
+- `agent::subagent::manager_tests::privacy_native_agent_controls_restore_exact_ids_and_keep_private_task_output_hidden`
+- `agent::subagent::manager_tests::provider_structured_task_map_restores_private_paths_before_validation`
+- `agent::subagent::manager_tests::steering_received_during_approval_reaches_the_next_provider_boundary`
+- `agent::tools::image_provider_filter_tests::image_provider_filter_sends_the_rewritten_prompt_and_placeholder`
+- `agent::tools::image_provider_filter_tests::privacy_image_reclassifies_formerly_allowed_receipts_before_http`
+- `agent::tools::job_tool_tests::filename_alias_admission_blocks_opaque_tools_and_preserves_plain_reads`
+- `agent::tools::job_tool_tests::projected_literal_glob_resolves_only_its_target_without_alias_growth`
+- `agent::tools::job_tool_tests::read_file_names_a_nearby_skill_directory_once`
+- `agent::tools::job_tool_tests::write_file_waits_behind_a_queued_writer_and_a_later_read_does_not_skip_it`
+- `automatic_tasks::tests::automatic_map_restores_typed_paths_without_rewriting_prose_or_granting_unknown_paths`
+- `branch_handoff::tests::handoff_keeps_authored_text_and_tool_arguments_separate_from_sources`
+- `context::tests::checkpoint_source_quotes_are_bounded_without_reclassifying_evidence`
+- `context::tests::checkpoint_source_quotes_preserve_identifier_associations_after_reopen`
+- `context::tests::legacy_checkpoint_reattachment_uses_original_messages_and_keeps_unmatched_holds`
+- `email::gateway::tests::inbound_gateway_data_is_retrieved_and_host_reply_direction_stays_readable`
+- `filter_review::tests::chatgpt_shim_send_does_not_open_the_filter_preview`
+- `filter_review::tests::task_filter_admission_acceptance_is_one_use_and_bound_to_input`
+- `filter_review::tests::task_filter_admission_cancel_without_context_restores_draft`
+- `filter_review::tests::task_filter_admission_failed_analysis_can_retry_or_cancel`
+- `filter_review::tests::task_filter_admission_holds_even_without_suggestions_and_without_a_provider`
+- `filter_review::tests::task_filter_admission_queued_resume_uses_exact_reviewed_attachment`
+- `filter_review::tests::task_filter_admission_same_length_attachment_change_refreshes_before_send`
+- `filter_review::tests::task_filter_admission_send_retains_writer_through_planner_handoff`
+- `filter_review::tests::task_filter_admission_send_save_faults_retry_identical_preview_and_dispatch_once`
+- `flt300_submission_tests::mixed_file_and_unavailable_mcp_submission_retains_all_source_origins`
+- `goal::tests::goal_request_substitutes_work_evidence_and_preserves_condition`
+- `google_provider::tests::google_native_image_replay_uses_placeholders_without_mutating_stored_state`
+- `harness_generation::tests::hrs253_generation_prompt_excludes_heldout_code_and_rejects_invented_citations`
+- `harness_hints::tests::hrs253_hint_requires_enabled_policy_and_third_completed_call`
+- `harness_source_generation::tests::hrs253_source_proposal_rejects_protected_ambiguous_or_unfrozen_edits`
+- `headless::tests::check_repairs_receive_a_fresh_review_before_completion_and_export`
+- `headless::tests::filename_headless_output_restores_split_aliases_after_assembly`
+- `headless::tests::headless_responses_restores_local_arguments_and_filters_retrieved_continuation`
+- `headless::tests::headless_review_runs_once_then_requires_parent_integration_before_final_output`
+- `headless::tests::host_evidence_spans_preserve_the_authored_directions`
+- `headless::tests::preliminary_native_verification_honors_parent_denial_before_engine_dispatch`
+- `headless::tests::structured_final_review_keeps_one_tool_result_and_delays_export`
+- `headless::tests::structured_missing_report_retries_format_once_without_changing_tools`
+- `image_content::tests::retrieved_projection_keeps_authored_text_and_the_original_content`
+- `image_content::tests::retrieved_projection_replaces_images_when_substitution_is_active`
+- `inference::tests::filename_privacy_keeps_host_report_on_actual_inference_wire_and_masks_evidence`
+- `jobs::tests::privacy_command_workspace_retains_admitted_invocation_and_terminal_evidence`
+- `jobs::tests::privacy_model_shell_is_read_only_despite_off_mode_and_broad_grants`
+- `jobs::tests::provider_filter_job_capture_defers_url_prefix_and_flushes_eof`
+- `learning::tests::adaptive_learning_searches_then_finishes_in_two_bounded_turns`
+- `mcp::tests::active_catalog_defers_startup_until_bounded_search_activates_exact_tools`
+- `mcp::tests::catalog_change_invalidates_only_affected_active_schemas`
+- `oracle_integration_tests::plan_stage_waits_for_saved_session_owner_before_private_aliases`
+- `oracle_integration_tests::running_plan_keeps_saved_session_owner_after_the_turn_retires`
+- `privacy::arguments::tests::privacy_argument_control_spelling_in_unknown_data_is_not_exempt`
+- `privacy::arguments::tests::privacy_argument_data_map_keys_and_typed_custom_values_block`
+- `privacy::arguments::tests::privacy_argument_declared_builtin_keys_and_read_controls_remain_public`
+- `privacy::arguments::tests::privacy_argument_string_secrets_mask_without_changing_keys_or_types`
+- `privacy::builtin_tests::builtin_command_generations_reuse_artifacts_and_isolate_original_source`
+- `privacy::builtin_tests::builtin_contract_admission_preserves_all_profiles_and_custom_ceiling`
+- `privacy::builtin_tests::builtin_generated_public_name_keeps_prior_provider_history_stable`
+- `privacy::builtin_tests::builtin_granted_source_links_preserve_exact_spelling_and_rebase_on_copy`
+- `privacy::builtin_tests::builtin_guarded_native_commands_keep_sources_and_support_background_artifacts`
+- `privacy::builtin_tests::builtin_local_payloads_restore_paths_without_rewriting_schema_controls`
+- `privacy::builtin_tests::builtin_native_ids_and_public_controls_survive_filename_collisions`
+- `privacy::builtin_tests::builtin_nested_creation_and_external_grants_are_live_not_snapshot_authority`
+- `privacy::builtin_tests::builtin_nested_revoked_paths_cannot_restore_saved_authority`
+- `privacy::builtin_tests::builtin_preserved_code_filename_spelling_is_not_mistaken_for_a_path`
+- `privacy::builtin_tests::builtin_projected_batch_predicates_select_exact_hidden_files`
+- `privacy::builtin_tests::builtin_repair_checks_restore_typed_argv_and_exact_command_grants`
+- `privacy::builtin_tests::builtin_shell_references_cannot_become_evaluated_code_or_stdin`
+- `privacy::builtin_tests::builtin_url_fields_use_uri_paths_and_image_payloads_stay_private`
+- `privacy::client_tests::privacy_final_wire_all_four_protocols_preserves_structure_and_stable_aliases`
+- `privacy::client_tests::privacy_known_private_native_schema_fields_block_before_any_socket`
+- `privacy::client_tests::privacy_matching_opaque_policy_receipts_stay_host_only_and_legacy_serde_stays_compatible`
+- `privacy::client_tests::privacy_native_actual_sent_prefix_allows_first_read_and_blocks_new_private_prior_text`
+- `privacy::client_tests::privacy_opaque_replay_without_matching_host_policy_blocks_before_socket`
+- `privacy::client_tests::privacy_responses_actual_sent_prefix_allows_first_read_and_blocks_new_private_prior_text`
+- `privacy::imported_native_history_tests::imported_native_history_cannot_bypass_active_project_privacy_canary`
+- `privacy::name_tests::privacy_final_name_controls_are_bound_to_real_protocol_envelopes`
+- `privacy::name_tests::privacy_private_custom_tool_and_call_names_block_all_protocols_before_socket`
+- `privacy::native_control::tests::privacy_native_control_only_exact_host_template_exempts_private_status_words`
+- `privacy::native_control::tests::privacy_native_control_receipts_and_id_aliases_survive_registry_reload`
+- `privacy::native_control::tests::privacy_native_control_rejects_unknown_or_invalid_metadata_and_never_borrows_file_allow`
+- `privacy::native_control::tests::privacy_native_control_retains_typed_ids_and_status_without_disclosing_body`
+- `privacy::native_control::tests::privacy_native_digest_fields_do_not_reclassify_existing_public_signed_prefix`
+- `privacy::native_control::tests::privacy_native_digest_storage_stays_local_across_policy_reload_and_private_promotion`
+- `privacy::native_control::tests::privacy_native_repair_receipt_exposes_only_host_evidence_and_usable_target_reference`
+- `privacy::origin_tests::privacy_attachment_spans_keep_issued_origin_through_host_wrapping`
+- `privacy::origin_tests::privacy_distinct_default_hide_setup_keeps_first_occurrence_order_and_exact_multiline_restore`
+- `privacy::origin_tests::privacy_edit_view_binds_full_policy_and_rejects_late_same_revision_publication`
+- `privacy::origin_tests::privacy_ephemeral_context_fork_retains_receipts_and_aliases_without_disk_or_edit_state`
+- `privacy::origin_tests::privacy_equal_native_results_keep_distinct_origins_through_session_resume`
+- `privacy::origin_tests::privacy_exact_large_mask_proofs_require_all_bytes_and_current_private_generation`
+- `privacy::origin_tests::privacy_mapped_edit_accepts_known_local_calculation_reference_once`
+- `privacy::origin_tests::privacy_mapped_write_preserves_original_literal_alias_prefix_once`
+- `privacy::origin_tests::privacy_matching_text_without_origin_cannot_claim_an_allowed_source`
+- `privacy::origin_tests::privacy_unbound_tool_data_cannot_inherit_a_project_wide_allow_rule`
+- `privacy::performance_tests::privacy_global_masks_keep_structural_punctuation_but_hide_meaningful_values`
+- `privacy::performance_tests::privacy_mask_cache_tracks_new_private_values_policy_and_eviction`
+- `privacy::performance_tests::privacy_unknown_aliases_are_never_cached_as_public_even_without_patterns`
+- `privacy::policy_store::tests::privacy_context_external_newer_hide_rejects_stale_allow_draft`
+- `privacy::policy_store::tests::privacy_context_refresh_detects_external_enable_and_same_revision_drift`
+- `privacy::policy_store::tests::privacy_disabling_policy_does_not_bypass_pending_edit_source_ticket`
+- `privacy::policy_store::tests::privacy_new_hide_classifies_saved_receipts_even_without_source_history`
+- `privacy::policy_store::tests::privacy_same_revision_drift_is_blocked_after_another_context_refreshes_first`
+- `privacy::read_projection::tests::privacy_native_footer_stays_public_after_later_private_scalar_discovery`
+- `privacy::read_projection::tests::privacy_native_minified_reads_remain_capped_with_exact_receipts_and_footer`
+- `privacy::selected_tests::selected_filter_activates_without_writing_policy_and_keeps_ordinary_content`
+- `privacy::selected_tests::selected_filter_automatic_html_native_edit_without_rules`
+- `privacy::selected_tests::selected_filter_hides_saved_selections_before_any_native_read`
+- `privacy::selected_tests::selected_filter_masks_decoded_literals_without_changing_raw_string_meaning`
+- `privacy::selected_tests::selected_filter_masks_only_chosen_identity_in_source_and_diagnostics_after_reload`
+- `privacy::selected_tests::selected_filter_masks_selected_paths_without_granting_unseen_edit_views`
+- `privacy::selected_tests::selected_filter_native_edit_restores_aliases_from_final_read_view`
+- `privacy::selected_tests::selected_filter_process_only_policy_can_resume_without_a_policy_file`
+- `privacy::site_tests::filename_census_only_changes_invalidate_cached_plaintext_and_private_revision`
+- `privacy::site_tests::repair_contract_has_typed_controls_despite_filename_collisions`
+- `privacy::site_tests::same_route_issued_tool_arguments_share_request_only_privacy_projection`
+- `privacy::site_tests::whole_site_authored_relocation_paths_keep_executable_filename_references`
+- `privacy::site_tests::whole_site_copied_link_and_new_asset_link_keep_the_same_target`
+- `privacy::site_tests::whole_site_creation_does_not_disclose_preexisting_private_basename`
+- `privacy::site_tests::whole_site_creation_keeps_already_disclosed_leaf_history_stable`
+- `privacy::site_tests::whole_site_failed_directory_result_remains_replayable_diagnostic`
+- `privacy::site_tests::whole_site_historical_link_stays_stable_after_rename_removes_target`
+- `privacy::site_tests::whole_site_jsx_tsx_text_and_form_values_are_private`
+- `privacy::site_tests::whole_site_link_alias_opens_target_and_restores_each_original_spelling`
+- `privacy::site_tests::whole_site_native_write_preview_is_stable_when_corrected_html_is_read`
+- `privacy::site_tests::whole_site_new_directory_batch_moves_keep_private_filenames_and_history`
+- `privacy::site_tests::whole_site_new_file_keeps_directory_private_and_rejects_traversal`
+- `privacy::site_tests::whole_site_new_root_directory_keeps_disclosed_leaf_history_stable`
+- `privacy::site_tests::whole_site_new_same_directory_module_link_is_explicitly_relative`
+- `privacy::site_tests::whole_site_standalone_css_and_javascript_mask_data_preserve_logic`
+- `privacy::site_tests::whole_site_svg_asset_data_hidden_and_type_preserved`
+- `privacy::structured_output_tests::failed_listing_invalid_reference_does_not_block_filtered_continuation`
+- `privacy::structured_output_tests::failed_listing_result_stays_a_filtered_diagnostic`
+- `privacy::structured_output_tests::filename_duplicate_listing_clarifies_authenticated_target_and_retained_basis`
+- `privacy::structured_output_tests::host_report_contract_preserves_only_bound_protocol_and_checks_dynamic_schema`
+- `privacy::structured_output_tests::native_automatic_map_schema_preserves_protocol_and_private_report_boundaries`
+- `privacy::structured_output_tests::native_cargo_schema_and_infer_offsets_keep_exact_control_positions`
+- `privacy::structured_output_tests::native_repair_schema_keeps_exact_host_controls_and_private_payload_boundaries`
+- `privacy::structured_output_tests::task_filter_native_read_url_authorities_retain_only_issued_spans`
+- `privacy::task_filter_tests::task_filter_graph_save_waits_for_private_receipt_publication`
+- `privacy::task_filter_tests::task_filter_interleaved_old_commit_keeps_new_policy_and_all_history`
+- `privacy::task_filter_tests::task_filter_keeps_explicit_page_coder_and_literal_aliases`
+- `privacy::task_filter_tests::task_filter_keeps_explicit_project_default_across_refresh`
+- `privacy::task_filter_tests::task_filter_new_source_reads_use_the_accepted_preset`
+- `privacy::task_filter_tests::task_filter_partial_filename_coverage_stays_local_and_changes_classification`
+- `privacy::task_filter_tests::task_filter_preview_and_wire_share_aliases_without_double_encoding`
+- `privacy::task_filter_tests::task_filter_preview_is_detached_and_new_task_replaces_suggestions`
+- `privacy::task_filter_tests::task_filter_restores_after_private_registry_reload`
+- `privacy::task_filter_tests::task_filter_word_alias_survives_overlapping_identifier_rewrite`
+- `privacy::task_tests::private_file_task_drops_eager_attachment_payload_before_first_request`
+- `privacy::task_tests::private_task_binds_before_first_request_and_masks_data_keys_and_encodings`
+- `privacy::task_tests::private_task_broker_keeps_context_across_blocking_resolution`
+- `privacy::task_tests::private_task_context_survives_reload_and_fork_and_missing_journal_blocks`
+- `privacy::task_tests::private_task_forged_control_dto_cannot_exempt_a_filename_at_root_or_worker_boundary`
+- `privacy::task_tests::private_task_nested_read_only_grant_blocks_frozen_member`
+- `privacy::task_tests::private_task_relative_escaped_and_at_file_references_are_frozen`
+- `privacy::task_tests::private_task_replay_projects_before_prefix_validation_and_preserves_opaque_items`
+- `privacy::task_tests::private_task_typed_resolution_requires_real_workspace_grants_and_one_batch`
+- `privacy::task_tests::private_worker_broker_reuses_context_and_rejects_forged_capability`
+- `privacy::task_tests::private_worker_real_process_restores_the_shared_binding`
+- `privacy::tests::privacy_cache_hit_rebinds_the_exact_reverted_source_view`
+- `privacy::tests::privacy_draft_preview_does_not_declassify_or_change_live_bindings`
+- `privacy::tests::privacy_multiline_echo_round_trips_two_continuations_without_padding_growth`
+- `privacy::tests::privacy_prepared_edit_cannot_adopt_a_newer_read_view`
+- `privacy::tests::privacy_resume_masks_known_values_without_replaying_source_history`
+- `privacy::tests::privacy_saved_allow_rule_declassifies_values_without_retained_tool_history`
+- `privacy::tool_contract::tests::all_builtin_privacy_contracts_are_explicit_and_callable`
+- `provider_filter::tests::adjustments_change_what_a_request_stop_can_see`
+- `provider_filter::tests::adjustments_rewrite_file_and_page_text_before_the_provider_sees_it`
+- `provider_filter::tests::arm_loaded_enables_this_process_and_keeps_the_first_rules`
+- `provider_filter::tests::arm_loaded_with_nothing_configured_stays_quiet`
+- `provider_filter::tests::banner_is_on_only_while_the_filter_is_active`
+- `provider_filter::tests::compact_filter_presentation_uses_authoritative_state`
+- `provider_filter::tests::explicit_adjustment_rewrites_redactme_tokens_to_redacted`
+- `provider_filter::tests::filename_alias_config_is_opt_in_and_separate_from_explicit_pair_quota`
+- `provider_filter::tests::filename_alias_preview_discovers_and_masks_without_saving_state`
+- `provider_filter::tests::format_check_page_sends_rewritten_html_and_truncates_long_bodies`
+- `provider_filter::tests::hide_all_urls_preserves_builtin_tool_schema_identifiers`
+- `provider_filter::tests::hide_all_urls_preserves_schema_validation_and_hides_annotations`
+- `provider_filter::tests::hide_all_urls_rewrites_page_urls_and_restores_them`
+- `provider_filter::tests::hide_all_urls_unicode_authorities_round_trip`
+- `provider_filter::tests::hide_url_is_exact_unless_prefix_is_on`
+- `provider_filter::tests::legacy_file_still_rewrites_trips_and_keeps_url_prefixes`
+- `provider_filter::tests::obfuscation_patterns_rewrite_a_word_and_never_trip`
+- `provider_filter::tests::obfuscation_switch_rewrites_a_local_page_and_file_without_touching_disk`
+- `provider_filter::tests::obfuscation_switch_rewrites_redactme_tokens_in_html_text_and_js`
+- `provider_filter::tests::page_stand_in_accepts_characters_words_or_phrases`
+- `provider_filter::tests::page_stand_in_preserves_structural_attributes`
+- `provider_filter::tests::page_stand_in_rewrites_fetched_page_and_restores_the_words`
+- `provider_filter::tests::pages_list_round_trips_and_characters_still_load`
+- `provider_filter::tests::placeholder_images_replace_outbound_pictures_only`
+- `provider_filter::tests::prepare_page_text_rewrites_hide_words_and_page_stand_ins_on_raw_html`
+- `provider_filter::tests::provider_reply_puts_redactme_back_in_the_view`
+- `provider_filter::tests::restored_retrieved_spans_compose_hide_replacements_and_unicode_positions`
+- `provider_filter::tests::retrieved_result_objects_do_not_exempt_reserved_names`
+- `provider_filter::tests::retrieved_results_cover_all_tools_without_changing_authored_or_protocol_text`
+- `provider_filter::tests::retrieved_substitution_always_replaces_images_with_valid_blocks`
+- `provider_filter::tests::retrieved_substitution_reports_effective_images_even_when_option_is_false`
+- `provider_filter::tests::retrieved_summary_hide_aliases_are_applied_once`
+- `provider_filter::tests::review_custom_metadata_hides_text_and_preserves_provider_selectors`
+- `provider_filter::tests::review_escaped_request_content_is_rewritten_and_scanned_decoded`
+- `provider_filter::tests::review_ipv6_rewrite_has_one_pair_of_brackets`
+- `provider_filter::tests::review_native_image_payloads_stay_opaque_during_text_rewrites`
+- `provider_filter::tests::review_raw_json_files_and_json_inside_tool_content_are_content`
+- `provider_filter::tests::review_request_rewriting_preserves_protocol_and_json_strings`
+- `provider_filter::tests::review_unicode_masks_use_the_same_matching_as_stops`
+- `provider_filter::tests::review_unicode_urls_and_distinct_empty_path_segments`
+- `provider_filter::tests::selected_filter_suppresses_legacy_encoding_and_preserves_valid_identifier_aliases`
+- `provider_filter::tests::session_identifiers_preserve_native_protocol_schema_and_opaque_content`
+- `provider_filter::tests::session_identifiers_preserve_token_boundaries_case_and_aliases`
+- `provider_filter::tests::session_suggestions_apply_immediately_and_preserve_url_references`
+- `provider_filter::tests::session_suggestions_preserve_transforms_stops_and_startup_pin`
+- `provider_filter::tests::structural_startup_setting_matches_filter_flag_without_legacy_page_encoding`
+- `provider_filter::tests::the_same_word_in_stop_and_hide_fails_unless_both_lists_are_legacy`
+- `provider_history::tests::native_history_store_scopes_imports_and_adapter_keeps_every_item_without_replay_exemption`
+- `provider_replay::final_wire_tests::native_final_wire_preserves_issued_arrays_and_binds_filtered_prefix`
+- `provider_replay::tests::native_tool_replay_restores_escaped_values_without_rewriting_keys`
+- `provider_trace::tests::full_body_manifest_is_emitted_for_the_actual_filtered_attempt_not_display_projection`
+- `repository_automation::tests::required_repository_commands_and_host_checks_cannot_read_private_run_state`
+- `retrieved_content::tests::argument_projection_preserves_json_escapes_and_rejects_invalid_origins`
+- `review::tests::review_prompt_substitutes_diff_and_preserves_review_instructions`
+- `sandbox::tests::privacy_native_sandbox_reads_protected_source_and_denies_opaque_write`
+- `session::tests::filename_alias_registry_commit_failures_reconcile_without_changing_completed_tools`
+- `session::tests::task_filter_commit_failure_retries_identical_local_state_without_replaying_work`
+- `tests::automatic_map_admission_preserves_connected_input_queue_and_review_boundary`
+- `tests::automatic_map_failed_queue_admission_retains_draft_and_returns_false`
+- `tests::automatic_map_hook_completion_still_requires_review_and_queue_waits`
+- `tests::eligible_pre_output_failure_pins_the_tool_loop_and_prompt_cache_key`
+- `tests::filter_command_turns_the_preview_off_and_on_without_arming`
+- `tests::filter_mid_stream_arming_starts_raw_accumulation_from_existing_text`
+- `tests::filter_streamed_argument_origins_survive_finalization_save_and_deferred_lookup`
+- `tests::filter_streamed_tool_arguments_match_approval_and_execution`
+- `tests::filter_temporary_non_rewriting_period_keeps_existing_raw_accumulators_current`
+- `tests::http_fallback_allows_429_but_not_auth_route_or_protocol_failures`
+- `tests::interactive_network_command_respects_one_explicit_ask_and_deny`
+- `tests::main_and_continuation_prepare_typed_requests_before_provider_io`
+- `tests::modes_and_exact_current_run_grants_reclassify_compound_shell_without_widening`
+- `tests::native_codex_catalog_model_beyond_gpt56_can_be_selected_without_profile_changes`
+- `tests::native_codex_empty_success_stays_empty_after_failure_in_both_views`
+- `tests::native_codex_refresh_is_authoritative_and_retains_last_success_in_both_views`
+- `tests::privacy_binding_discards_old_session_workers_and_registers_attachment_sources`
+- `tests::privacy_continue_retains_canonical_text_and_completed_tool_receipts`
+- `tests::privacy_enabled_replacement_inherits_aliases_with_independent_branch_ownership`
+- `tests::privacy_filter_command_opens_editor_and_keeps_legacy_report_available`
+- `tests::privacy_owned_tui_batch_prepares_and_writes_real_private_source_without_task_local_scope`
+- `tests::privacy_owned_tui_read_retains_receipt_without_task_local_scope`
+- `tests::privacy_owner_refresh_retains_unsent_attachment_receipts_and_context`
+- `tests::privacy_stream_display_restores_once_and_retains_exact_tool_references`
+- `tests::retry_branch_keeps_imported_native_history_and_reapplies_current_filters`
+- `tests::task_filter_graph_tick_commits_terminal_state_before_publishing_completion`
+- `tests::task_filter_hook_submission_waits_for_send_without_replaying_hook`
+- `tests::task_filter_queued_submission_waits_for_send_and_hands_off_once`
+- `tests::undo_and_redo_commands_use_generation_safe_process_history_only`
+- `tests::workflow_step_request_is_transient_exact_route_and_tool_restricted`
+- `tui::commands::tests::filter_command_accepts_on_and_stays_available_while_busy`
+- `tui::input_tests::busy_enter_queues_a_follow_up_instead_of_interrupting`
+- `tui::input_tests::busy_enter_queues_an_unmatched_path_completion`
+- `tui::input_tests::busy_enter_queues_leading_path_prose`
+- `tui::input_tests::interrupt_controls_work_in_vim_normal_mode`
+- `tui::input_tests::pasted_images_stay_in_the_composer_when_enter_would_queue`
+- `tui::render_tests::bug292_await_preview_preserves_composer_controls_in_short_terminals`
+- `tui::render_tests::builtin_workflow_tree_snapshots`
+- `tui::render_tests::busy_interrupt_controls_survive_status_messages`
+- `tui::render_tests::chatgpt_shim_hides_the_filter_status_row`
+- `tui::render_tests::compact_filter_status_keeps_the_summary_in_the_provider_pane`
+- `tui::render_tests::compact_filter_status_reclaims_the_second_banner_row`
+- `tui::render_tests::compact_filter_status_states_widths_and_short_heights`
+- `tui::render_tests::compact_filter_status_stays_visible_above_overlays`
+- `tui::render_tests::compact_filter_status_updates_in_place_and_preserves_full_detail`
+- `tui::render_tests::compact_filter_status_uses_theme_severity_without_a_banner_fill`
+- `tui::render_tests::dynamic_keymap_help_labels_follow_the_effective_bindings`
+- `tui::render_tests::filter_preview_gate_paints_a_status_row_only_while_on`
+- `tui::render_tests::loop_guard_dialog_snapshots`
+- `tui::render_tests::model_picker_native_codex_live_cached_and_configured_snapshots`
+- `tui::render_tests::plan_card_stays_hidden_for_running_and_restored_work`
+- `tui::render_tests::provider_copy_pane_can_scroll_to_the_end_of_word_wrapped_text`
+- `tui::render_tests::provider_copy_pane_refreshes_to_the_latest_request_while_working`
+- `tui::render_tests::provider_copy_pane_shows_when_no_request_has_been_prepared`
+- `tui::render_tests::provider_copy_pane_uses_the_classified_banner_and_scrolls`
+- `tui::render_tests::provider_template_catalog_mixed_filter_and_no_match_snapshots`
+- `tui::render_tests::queue_preview_snapshots`
+- `tui::render_tests::soft_pause_boundary_snapshots`
+- `tui::render_tests::streaming_snapshots`
+- `verify_drive::tests::every_feature_script_drives`
+
+Installed CA is **0.1.222** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `a5bc559ed03638c67709beea6621599b8403f30d36ae8ae401b1f9bf455f1163`. `codesign` verification is valid. `ca --version` reports `ca 0.1.222`. Focused check `scratch/check-change/runs/20261203T091913Z-97758/report.json` passed (pyramid, `activity_publish_reuses_an_unchanged_row`, format, strict Clippy, and release; it is not a full gate). Recovery of 0.1.221: `/Users/aji/.local/bin/.ca-release-stage.4hTdus/ca.recovery-ORC258-20261203T092620Z-8749aba55f1903a4b7a64123493faa0d77a420dcc877aecd1b8226dde9827f81`. A new process is required. Activity publish copies an unchanged row from the last list on the watch channel and projects only a record whose revision changed. Sort order and the 64-row terminal cap stay. `send_replace` still runs only when the list differs. The FreeBSD binary at `/home/aji/bin/ca` is still 0.1.221.
+
+ca **0.1.221** is installed on the FreeBSD host `bsd` at `/home/aji/bin/ca`. The binary is a FreeBSD ELF. SHA-256 `8edeb423ab29e72a0430de5e28eb162fb9213e30b1b29ac81bd05821ec408731` matches the release artifact at `/home/aji/ca/target/release/ca`. `ca --version` reports `ca 0.1.221` and `ca --help` exits 0. There was no previous `ca` on that PATH, so there is no recovery copy. Source for that build is `/home/aji/ca`. Rust 1.97.1 for `x86_64-unknown-freebsd` is installed with rustup under `/home/aji/.cargo`; that directory is not on the default PATH, and `/usr/local/bin/rustc` remains 1.96.1. The earlier Linux rustup toolchains were left in place. `git_status::tests::nproc_limit_keeps_a_finite_value_and_maps_unlimited_to_the_ceiling` passed on FreeBSD, including the unlimited `RLIMIT_NPROC` value. `~/.config/ca` is empty. No provider config was copied. The FreeBSD jail sandbox service was not installed. `./scripts/verify.sh` was not run on FreeBSD.
+
+Installed CA is **0.1.221** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `8749aba55f1903a4b7a64123493faa0d77a420dcc877aecd1b8226dde9827f81`. `codesign` verification is valid. `ca --version` reports `ca 0.1.221`. Focused check `scratch/check-change/runs/20261203T080957Z-75721/report.json` passed (pyramid, the nproc selectors, format, strict Clippy, and release; it is not a full gate). Recovery of 0.1.220: `/Users/aji/.local/bin/.ca-release-stage.iug1Ez/ca.recovery-ORC258-20261203T082101Z-ab6d10fe899a4450a7d2716c5b6720674345d5e9d438fa3340617193c6ed5f47`. A new process is required. FreeBSD `rlim_t` is signed, so a soft `RLIMIT_NPROC` read now converts a finite limit and maps the unlimited value to the worker ceiling. The full `./scripts/verify.sh` gate was not run.
+
+Installed CA is **0.1.220** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `ab6d10fe899a4450a7d2716c5b6720674345d5e9d438fa3340617193c6ed5f47`. `codesign` verification is valid. `ca --version` reports `ca 0.1.220` and the readback hash matches `scratch/check-change/runs/20261130T150722Z-32208/report.json`. Focused check passed (pyramid + 11 focused selectors + fmt + strict Clippy + release; it is not a full gate). Recovery of 0.1.219: `/Users/aji/.local/bin/.ca-release-stage.GBAJD2/ca.recovery-ORC258-20261130T151216Z-327db44b4c7bf3b6609f2ff3de7b39853cd99ce2cd2fefd8cc2055c2b6c45598`. A new process is required. The MiMo usage panel no longer draws a solid 0% bar when the plan ratio is unknown: the title and caption stay, and the bar appears only for a real percent. The annual Pro pool prints as `456 billion credits · USD 528`. Details stay on the active provider, so a DeepSeek balance does not sit on the MiMo tab. A context percent above 100, such as 229% of the 1,048,576-token MiMo window, is stored as `u16` and the bar fills the row, capped at 100% of the width, instead of a 24-cell strip. The context legend starts with `C Conversation`. Local credit estimates keep a catalog card past the 30-day delegation window. `mimo-v2.6-pro` and `mimo-v2.6-pro-ultraspeed` use published token-plan rates only when the catalog has no card and billing is a token plan; those rates are not in the seeded catalog, so delegation is unchanged. Cache counts that are missing are an `up to` miss-rate bound, not an exact spend. The full `./scripts/verify.sh` gate was not run.
+
+Installed CA is **0.1.219** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `327db44b4c7bf3b6609f2ff3de7b39853cd99ce2cd2fefd8cc2055c2b6c45598`. `codesign` verification is valid. `ca --version` reports `ca 0.1.219` and the readback hash matches `scratch/check-change/runs/20261128T024545Z-94048/report.json`. Focused check `scratch/check-change/runs/20261128T024545Z-94048/report.json` passed (pyramid + 8 focused selectors + fmt + strict Clippy + release; it is not a full gate). Recovery of 0.1.218: `/Users/aji/.local/bin/.ca-release-stage.KWV6Am/ca.recovery-ORC258-20261128T025145Z-8c43a56a552370e2d1c99a70346970c0ee1a2694f27fdc908f24762f7db8c9b7`. A new process is required. Completes the activity-publish hot-path slice started in 0.1.218: `publish_activity` skips `send_replace` when the rebuilt snapshot list is unchanged, so a repeat publish cannot wake the watch, force the poll-side Vec clone, or reach `apply_agent_activity_snapshot` at all. The rebuild of every row per event (11 call sites) remains the queued follow-up needing a per-record dirty signal. See 0.1.218 and 0.1.217 below for the rest of this wave: transcript scroll-up, the reasoning-replay buffer, the aggregate replay budget, and the `verification_ran` cross-check work.
+
+Installed CA is **0.1.218** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `8c43a56a552370e2d1c99a70346970c0ee1a2694f27fdc908f24762f7db8c9b7`. `codesign` verification is valid. `ca --version` reports `ca 0.1.218` and the readback hash matches `scratch/check-change/runs/20261128T023616Z-93340/report.json`. Focused check `scratch/check-change/runs/20261128T023616Z-93340/report.json` passed (pyramid + 8 focused selectors + fmt + strict Clippy + release; it is not a full gate). Recovery of 0.1.217: `/Users/aji/.local/bin/.ca-release-stage.ueypZB/ca.recovery-ORC258-20261128T024212Z-d9f2309be35748709555008cd7ee6810167b863cb671e1a7d7cf63e7a158fd9d`. A new process is required. This is the activity-publish hot-path work (audit task 3, partial): `apply_agent_activity_snapshot` no longer calls `transcript_cache.invalidate()` on every publish — it invalidates only when a summary or the live activity list actually changed (`src/main.rs`), so a repeated unchanged publish cannot force a transcript rebuild. Behavioral test `agent_activity_publish_invalidates_the_transcript_only_on_change` covers both directions. The subagent event ring in `AgentSnapshot.events` is now a `VecDeque` with `pop_front` eviction past 128 (`src/agent/subagent.rs`), removing the O(n) `Vec::remove(0)` per event; the published `AgentActivitySnapshot.events` stays a `Vec` capped at 32. **Still not done** in task 3: `publish_activity` still rebuilds every `AgentActivitySnapshot` row on each call (11 call sites, `safe_activity_text` up to 16 KiB `recent_output` per record plus a 32-event clone per record) before `send_replace`; skipping unchanged rows needs a per-record dirty signal and is queued behind that design. Audit task 4 (red-baseline triage) remains gated on explicit user sign-off for snapshot edits.
+
+Installed CA is **0.1.217** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `d9f2309be35748709555008cd7ee6810167b863cb671e1a7d7cf63e7a158fd9d`. `codesign` verification is valid. `ca --version` reports `ca 0.1.217` and the readback hash matches `scratch/check-change/runs/20261128T020519Z-88456/report.json`. Focused check `scratch/check-change/runs/20261128T020519Z-88456/report.json` passed (pyramid + 5 focused selectors + fmt + strict Clippy + release; it is not a full gate). Recovery of the previous 0.1.216 build: `/Users/aji/.local/bin/.ca-release-stage.TZedzr/ca.recovery-ORC258-20261128T021126Z-2362c93b67b1e2ae2feb3adca0640434f28ca83df06317783d5144f05faf5b22`. A new process is required. This release carries three user-visible fixes and the unfinished `verification_ran` cross-check work.
+
+**Scroll-up navigation (the "fix ca scollup" bug) is fixed.** Two defects in the transcript scroll path: (1) `TranscriptScrollState::observe_rendered_maximum` treated message-window expansion as tail growth and inflated `bottom_offset` by the whole `virtual_maximum` jump, so one PageUp moved the view several pages (`src/tui/transcript.rs` + `src/tui/transcript_cache.rs`); the fix exempts window expansion from the growth adjustment via `suppress_growth_adjustment` when the layout's `omitted_earlier` shrinks, and skips `observe_rendered_maximum` entirely while a rebuild is pending so a dropped layout can no longer clamp the offset to 0. (2) The dirty tree had deleted `transcript_window_draws_the_tail_and_can_reach_an_old_marker`'s `observe_rendered_maximum(20_000)` + `request_offset(20_000)` scroll-to-oldest lines, making its "reach an old marker" assertion impossible; those lines are restored. Regression tests: `transcript_page_up_moves_exactly_one_page` (each press survives the next render, visible message markers stay contiguous) and `pending_layout_rebuild_preserves_scroll_offset`.
+
+**"invalid provider stream" on long thinking turns is fixed.** `ChatCompletionsDecoder::append_reasoning_content` raised `ProviderError::EventTooLarge` once the aggregated `reasoning_content` replay buffer crossed `MAX_CHAT_REASONING_BYTES = 256 KiB`, and that error maps to `Category::Protocol` ("invalid provider stream"). Session `5775bf66` died exactly at that boundary (`think=260382` bytes after "Thought for 109.9s"). The buffer only feeds the replayable `ChatReasoning` response item, never the live stream, so the cap hit discarded an otherwise-valid turn. It now truncates on a char boundary and keeps streaming; the replayable item is bounded, the turn is not.
+
+**"incomplete provider response" on long sessions is fixed at the root cause.** The same `ChatReasoning` item is replayed as `reasoning_content` on every later request for **every** assistant message that had tool calls, with no aggregate bound. Session `01c8da4a` accumulated 102 such items (3,455,198 bytes ≈ 864k tokens) plus 197k tokens of content/tools — a request of ≈1.06M tokens against the Mimo contract's 1,048,576-token window, so the provider cut the response (`IncompleteFinish`) mid-thinking ("Thought for 13.9s", 107 messages). `chat_completions_request` now budgets the whole replay at `MAX_CHAT_REASONING_BYTES` and keeps the newest messages' reasoning first, dropping older blobs that do not fit. The per-message `EventTooLarge` on replay input is gone; the aggregate pass subsumes it. Tests: `replayable_chat_reasoning_is_aggregate_byte_bounded`, `replayable_chat_reasoning_keeps_streaming_past_the_replay_cap`, `chat_reasoning_replay_is_aggregate_budgeted_newest_first`.
+
+Also in this install: the `verification_ran` dirty-tree cross-check work (audit task 2; green receipt `scratch/check-change/runs/20261127T213751Z-58021/report.json`) ships as part of 0.1.217. Audit task 3 (activity-publish hot path) started in 0.1.218: the unconditional `transcript_cache.invalidate()` is fixed and the event ring is a `VecDeque`; `publish_activity`'s full per-event rebuild remains queued. Audit task 4 (red-baseline triage) stays gated on explicit user sign-off for snapshot edits.
+
+Pre-existing failures on this tree, established at HEAD `fb17b7b` and not regressions from this work: `agent::provider::tests::responses_replay_*` (3), `agent::stream::tests::filter_restoration_is_independent_of_stream_chunk_boundaries` / `filter_restores_tool_arguments_as_json_values_once` / `restored_tool_arguments_preserve_retrieved_value_provenance`, `tui::input_tests` `busy_enter_queues_*` (3) + `interrupt_controls_work_in_vim_normal_mode` + `pasted_images_stay_in_the_composer_when_enter_would_queue`, `tui::render_tests::provider_copy_pane_*` (4). The three `context::tests` failures from the known list are unchanged. The full `./scripts/verify.sh` gate was not run; the known-gap paragraph below is unchanged.
+
+Installed CA is **0.1.216** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `d44e080523a4bca17c36305d632bfef8471fe5f72354f3f547c69f4a038b9b92`. `codesign` verification is valid. Two readbacks both report `ca 0.1.216` and that same hash. Focused check `scratch/check-change/runs/20261127T205825Z-56784/report.json` passed (54 tests; it is not a full gate). Recovery of 0.1.215: `/Users/aji/.local/bin/.ca-release-stage.T07qWX/ca.recovery-ORC258-20261127T210446Z-2fb9ef54fd205a4cefc6c764f93c74ac7630e673ec23d683a6c9b7dea010f352`. A new process is required. `mimo-v2.6-pro-ultraspeed` is now a first-party Mimo contract model and shows in the picker. The closed first-party route filter in `build_model_list_with_catalog` drops any id `provider_contract::resolve` does not accept, so a model the live `/models` catalog returns is invisible until the contract names it — that gate is why the model never appeared even though `token-plan-sgp.xiaomimimo.com/v1/models` lists it. The fix follows the established three-part pattern: a `FirstPartyModel::Mimo26ProUltraspeed` variant and resolve arm in `src/provider_contract.rs`, plus the id in the `documented_chat_models` Mimo list in `src/model_catalog.rs`. The variant mirrors `Mimo26Pro` exactly (same reasoning wire, profile, no image support); the live endpoint publishes no capability metadata to distinguish them. `mimo-v2.6-flash` and the tts/asr ids remain without a contract and stay hidden on the first-party route. `~/.config/ca/config.toml` now lists `mimo-v2.6-pro-ultraspeed` in `providers.mimo.models` so `ca --list-models` shows it too (that command reads configured models only, no live catalog); picker selection would have persisted it on first use anyway. The full `./scripts/verify.sh` gate was not run for this check; the pre-existing known-gap paragraph below is unchanged.
+
+Installed CA is **0.1.215** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `2fb9ef54fd205a4cefc6c764f93c74ac7630e673ec23d683a6c9b7dea010f352`. `codesign` verification is valid. Two readbacks both report `ca 0.1.215` and that same hash. Focused check `scratch/check-change/runs/20261127T201017Z-54309/report.json` passed; it is not a full gate. Recovery of 0.1.214: `/Users/aji/.local/bin/.ca-release-stage.UjPVrH/ca.recovery-ORC258-20261127T201703Z-7328149611ea6986215f35920cdfa708684e54a4d870a8b979d8f31fb07fca4e`. A new process is required. A subagent parked on `Waiting for approval` now raises the Grok-style approval card in the normal card slot — numbered rows `run once [y]` / `deny [n]`, `Enter` confirms the row the cursor is on, `1`/`2` quick-pick, `↑`/`↓` move the cursor, `Esc` denies while the composer is idle, and a one-letter composer draft names its own action on `Enter`. Before this, an automatic reviewer waiting on `run_command` approval sat indefinitely behind a passive dock line (`Reviewer · 2m41s · run_command`) and the Ctrl+X J → y gesture while the conversation looked finished; the waiting state is now resolvable with a single keypress, per the 2026-11-25 approval-prompt directive. The permission gate is unchanged and nothing is auto-approved: the same Ask-classified and unmatched invocations still ask. The main approval queue keeps priority whenever both cards are pending, and resolution reuses the existing `approve <id>` / `deny <id>` path, so the agent view and the card cannot diverge. The plan is [docs/exec-plans/completed/AGT-273-subagent-approval-card.md](docs/exec-plans/completed/AGT-273-subagent-approval-card.md). Twenty-five focused tests passed (eleven new card tests plus the existing approval-card, approval-queue, and agent-activity regressions). Manual smoke of the card against a live session is **blocked** — not run. The known-gap paragraph below (full `./scripts/verify.sh` red on pre-existing findings) is unchanged.
+
+Installed CA is **0.1.214** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `7328149611ea6986215f35920cdfa708684e54a4d870a8b979d8f31fb07fca4e`. `codesign` verification is valid. Two readbacks both report `ca 0.1.214` and that same hash. Focused check `scratch/check-change/runs/20261125T030118Z-22879/report.json` passed; it is not a full gate. Recovery of 0.1.213: `/Users/aji/.local/bin/.ca-release-stage.C43Iig/ca.recovery-ORC258-20261125T030617Z-7552418389a26ea03e014477d397e23ece642d110c241969443c00d76eea1c67`. A new process is required. The approval card is rebuilt around the model Grok, Hermes, and MiMoCode all use: the answers are numbered selectable rows, `Enter` confirms the row the cursor is on, `1`-`n` quick-pick, `↑`/`↓` move the cursor, and `v` expands a bounded command preview. `Enter` used to be a silent no-op while an approval was pending, so the card could not be answered from the keyboard at all; it is now reserved for the card and works even while a composer draft is held. A one-letter composer draft names its own action on `Enter`, so a `g` typed into the box is not lost. The reason line no longer advertises a shortcut the composer can swallow, the command preview is capped at three rows instead of flooding the card, and the status bar names `Enter confirm … · ↑↓ select · Esc deny` instead of `Esc stop`. Run-everything now means run-everything except deny rules and destructive work: interpreter code (python/node/ruby/perl heredocs and `-c`), network use, and ordinary commands run without asking, while `sudo`/`doas`, `dd`/`mkfs`, `rm` outside the workspace, git history rewrites, `find` mutating actions, and shell-injection env assignments keep prompting. That bypass applies to run-everything only; every other approval mode keeps its prompt floor, and an explicit Ask rule stays a ceiling.
+
+Known gaps, unchanged from 0.1.213: the full `./scripts/verify.sh` gate stays red on pre-existing findings. Its `--all-targets --all-features` Clippy stage fails on four findings this work does not touch (`src/xai_media.rs:281` `unused-mut`, `src/agent/subagent.rs:304`/`:314` `needless-borrow` in `plan_child_tool_tests`, `src/instruction_proximity.rs:191` `cloned-ref-to-slice-refs`). The test matrix has pre-existing `provider_filter` / `filter_*` / `image_provider_filter_*` failures from the ca 0.1.181 filter removal. Beyond those, the tree carries further pre-existing drift, each confirmed identical on the pristine `fb17b7b` tree: `tests::filter_streamed_tool_arguments_match_approval_and_execution`, `agent::subagent::manager_tests::steering_received_during_approval_reaches_the_next_provider_boundary`, `tests::modes_and_exact_current_run_grants_reclassify_compound_shell_without_widening`, three `context::tests` quote/reattachment cases, `tui::render_tests::dynamic_keymap_help_labels_follow_the_effective_bindings` and the `queue_preview` / `streaming` / `soft_pause_before_tools` / `plan_hidden_during_execution` / `loop_guard` snapshots (all a `queue` → `steer` label rename that never updated its snapshots), `builtin_workflow_tree_snapshots` (definition digest), `model_picker_native_codex_recent` (live model list), and `provider_template_catalog` (integration counts). The approval snapshots were reviewed and updated deliberately; no other snapshot was touched. Manual smoke of the new card was **blocked** — not run against a live session.
+
+Installed CA is **0.1.213** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `7552418389a26ea03e014477d397e23ece642d110c241969443c00d76eea1c67`. `codesign` verification is valid. Two readbacks both report `ca 0.1.213` and that same hash. Focused check `scratch/check-change/runs/20261124T234238Z-77994/report.json` passed; it is not a full gate. Recovery of 0.1.212: `/Users/aji/.local/bin/.ca-release-stage.99v0iN/ca.recovery-ORC258-20261125T005200Z-a1d473f06679c3ccf5dcd6f31232d78e4b188f7125a29ae7853d2af4ff3ad22e`. A new process is required. Four subsystems are aligned with grok-build behavior without copying its source and without removing any feature. Compaction never fails on length: `validate_generated_checkpoint` keeps its structural checks and drops `ByteLimit`/`TokenLimit`, the one repair becomes a targeted shorten pass on a length-only excess, and `truncate_checkpoint_to_limits` clips section bodies largest-first while keeping all eight headings and `(none)` placeholders. A provider `OutputTokenLimit` after its one retry falls back to the previous summary or an eight-section skeleton. The independent reviewer now carries `run_command` and `execute_code` with a `"*"` command scope, may run the verification commands the task names, and must report `verification_ran`; Ask-classified destructive commands stay refused and `authorize_tool` fails closed when the tool policy strips execution. `explore` and `plan` presets gain `run_command` and cannot edit files. `AgentSpawnRequest.max_turns` overrides the run limit per spawn; the reviewer gets 256 while the configured default stays 30. A reviewer that exhausts its turns is respawned once inside the spawn section without spending a candidate attempt, and a second exhaustion holds completion with `reviewer ran out of turns — raise agent.subagent_max_turns or /continue to retry`. Finished jobs drop their capture handles at completion and the job registry evicts retired records past 64, so open descriptors return to baseline after a long run. The plan is [docs/exec-plans/completed/grok-align-four-subsystems.md](docs/exec-plans/completed/grok-align-four-subsystems.md). The full `./scripts/verify.sh` gate was started at `scratch/verify/20261124T234910Z-78484` and is **not green**; see the next paragraph for what is known and what pre-dates this change.
+
+Installed CA is **0.1.213** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `7552418389a26ea03e014477d397e23ece642d110c241969443c00d76eea1c67`. `codesign` verification is valid. Two readbacks both report `ca 0.1.213` and that same hash. Focused check `scratch/check-change/runs/20261124T234238Z-77994/report.json` passed; it is not a full gate. Recovery of 0.1.212: `/Users/aji/.local/bin/.ca-release-stage.99v0iN/ca.recovery-ORC258-20261125T005200Z-a1d473f06679c3ccf5dcd6f31232d78e4b188f7125a29ae7853d2af4ff3ad22e`. A new process is required. Four subsystems are aligned with grok-build behavior without copying its source and without removing any feature. Compaction never fails on length: `validate_generated_checkpoint` keeps its structural checks and drops `ByteLimit`/`TokenLimit`, the one repair becomes a targeted shorten pass on a length-only excess, and `truncate_checkpoint_to_limits` clips section bodies largest-first while keeping all eight headings and `(none)` placeholders. A provider `OutputTokenLimit` after its one retry falls back to the previous summary or an eight-section skeleton. The independent reviewer now carries `run_command` and `execute_code` with a `"*"` command scope, may run the verification commands the task names, and must report `verification_ran`; Ask-classified destructive commands stay refused and `authorize_tool` fails closed when the tool policy strips execution. `explore` and `plan` presets gain `run_command` and cannot edit files. `AgentSpawnRequest.max_turns` overrides the run limit per spawn; the reviewer gets 256 while the configured default stays 30. A reviewer that exhausts its turns is respawned once inside the spawn section without spending a candidate attempt, and a second exhaustion holds completion with `reviewer ran out of turns — raise agent.subagent_max_turns or /continue to retry`. Finished jobs drop their capture handles at completion and the job registry evicts retired records past 64, so open descriptors return to baseline after a long run. The plan is [docs/exec-plans/completed/grok-align-four-subsystems.md](docs/exec-plans/completed/grok-align-four-subsystems.md). The full `./scripts/verify.sh` gate was started at `scratch/verify/20261124T234910Z-78484` and is **not green**; see the next paragraph for what is known and what pre-dates this change.
+
+Known gaps, separate from 0.1.213's behavior: the full `./scripts/verify.sh` gate has been red before this change and stays red. Its `--all-targets --all-features` Clippy stage fails on four findings that this change does not touch — `src/xai_media.rs:281` `unused-mut`, `src/agent/subagent.rs:304` and `:314` `needless-borrow` inside `plan_child_tool_tests`, and `src/instruction_proximity.rs:191` `cloned-ref-to-slice-refs` — and its default test matrix has pre-existing `provider_filter` / `filter_*` / `image_provider_filter_*` failures, since that feature was removed in ca 0.1.181 and its tests were left failing. None of those four Clippy findings are on lines this change wrote; the focused strict-Clippy stage for `--bin ca` passes. Three `context::tests` failures also pre-date 0.1.213 and fail identically on the pristine tree: `checkpoint_source_quotes_preserve_identifier_associations_after_reopen`, `checkpoint_source_quotes_are_bounded_without_reclassifying_evidence`, and `legacy_checkpoint_reattachment_uses_original_messages_and_keeps_unmatched_holds`. Manual smoke checks (a long session keeps `run_command` working after many jobs; `/compact` on a huge session commits a summary; an auto-review that asks for `sh -n` or tests produces a report with `ran: true`) are **blocked** — they were not run.
+
 Installed CA is **0.1.212** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `a1d473f06679c3ccf5dcd6f31232d78e4b188f7125a29ae7853d2af4ff3ad22e`. `codesign` verification is valid. Two readbacks both report `ca 0.1.212` and that same hash. Focused check `scratch/check-change/runs/20261123T210623Z-10781/report.json` passed; it is not a full gate. Recovery of 0.1.211: `/Users/aji/.local/bin/.ca-release-stage.5HpJ4X/ca.recovery-ORC258-20261123T211201Z-f7bc620a3bf950ff0956402fd1e98b4b52c21dff48ee69f8354f675e6716257f`. A new process is required. A local wrap-up unlatches the loop guard without clearing its no-progress streak, so the next no-progress batch stops tools. A completed turn refreshes the outside-change baseline, so files written during the turn are not listed on the next local message. The model list labels fit with the serve default context of 4096 tokens. LoopForge slice 2 and verify-drive M4 and M5 stay unstarted. The full `./scripts/verify.sh` gate has not been run for this check.
 
 Installed CA is **0.1.211** at `/Users/aji/.local/bin/ca`. Installer candidate and on-disk readback SHA-256 `f7bc620a3bf950ff0956402fd1e98b4b52c21dff48ee69f8354f675e6716257f`. `codesign` verification is valid. Two readbacks both report `ca 0.1.211` and that same hash. Focused check `scratch/check-change/runs/20261123T203601Z-9060/report.json` passed; it is not a full gate. Recovery of 0.1.210: `/Users/aji/.local/bin/.ca-release-stage.W2NgdO/ca.recovery-ORC258-20261123T204204Z-c8cca72b9f24cda653a9894d269fcb420cb29a24322a04f9d449243e2d367a8b`. A new process is required. A local user message carries the project snapshot. A reused turn keeps one wrap-up or open-todo line. Every file mutation on a local route waits for `todo_write` when the task names three steps. The optional check runs after that write and its tail comes back on the tool result. Managed local requests shorten every builtin description. LoopForge slice 2 and verify-drive M4 and M5 stay unstarted. The full `./scripts/verify.sh` gate has not been run for this check.

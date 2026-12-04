@@ -187,8 +187,10 @@ mod tests {
         fs::write(secret.join("lib.rs"), "fn hidden() {}\n").unwrap();
         fs::write(root.path().join(".gitignore"), "secret/\n").unwrap();
 
-        let mut proximity =
-            InstructionProximity::new(&[root_path.clone()], &[root.path().join("AGENTS.md")]);
+        let mut proximity = InstructionProximity::new(
+            std::slice::from_ref(&root_path),
+            &[root.path().join("AGENTS.md")],
+        );
         assert!(proximity
             .after_touch(&root.path().join("AGENTS.md"))
             .is_none());

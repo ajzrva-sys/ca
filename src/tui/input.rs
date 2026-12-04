@@ -579,6 +579,12 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
             if state.agent_activity_focus.is_some() {
                 return handle_agent_activity_focus(state, *code, *mods);
             }
+            if child_approval_card_owns_key(state, *code, *mods) {
+                if let Some(request) = handle_child_approval_card_key(state, *code) {
+                    queue_inline_agent_action(state, request);
+                }
+                return true;
+            }
             if let Some(pending) = state.pending_key_chord.take() {
                 // Modifier-only events (Control going down or up) are not the
                 // second stroke. Keep waiting so the chord can still complete.
@@ -1494,8 +1500,20 @@ fn scrollback_focus_allowed(state: &crate::app::AppState) -> bool {
 fn approval_shortcut(code: KeyCode) -> bool {
     matches!(
         code,
-        KeyCode::Char('y' | 'n' | 'g' | 'a' | 's' | 'x' | 'e' | 'p') | KeyCode::Esc
+        KeyCode::Char('y' | 'n' | 'g' | 'a' | 's' | 'x' | 'e' | 'p' | 'v')
+            | KeyCode::Char('1'..='8')
+            | KeyCode::Enter
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Esc
     )
+}
+
+/// Enter always answers the card. It was a silent no-op while an approval was
+/// pending, so reserving it cannot strand the composer. Esc still clears a
+/// composer draft first and denies only when the composer is empty.
+fn approval_always_owns(code: KeyCode) -> bool {
+    matches!(code, KeyCode::Enter)
 }
 
 /// A composer draft, including an open path prompt, keeps ordinary keys.
@@ -1517,11 +1535,110 @@ pub(crate) fn approval_card_owns_key(
         || !state.approval_queue.is_active()
         || state.approval_queue.is_in_flight()
         || state.approval_queue.command_editor().is_some()
-        || composer_keeps_keys_during_approval(state)
     {
         return false;
     }
-    modifiers == KeyModifiers::NONE && approval_shortcut(code)
+    if modifiers != KeyModifiers::NONE {
+        return false;
+    }
+    if approval_always_owns(code) {
+        return true;
+    }
+    !composer_keeps_keys_during_approval(state) && approval_shortcut(code)
+}
+
+/// The parked-child card mirrors the main card's key ownership: `Enter` always
+/// answers, letters and `Esc` only while the composer is idle. The main
+/// approval queue keeps priority whenever it holds a card.
+pub(crate) fn child_approval_card_owns_key(
+    state: &crate::app::AppState,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> bool {
+    if state.interaction.is_some()
+        || state.approval_queue.is_active()
+        || state.child_approval_card.current().is_none()
+    {
+        return false;
+    }
+    if modifiers != KeyModifiers::NONE {
+        return false;
+    }
+    if approval_always_owns(code) {
+        return true;
+    }
+    !composer_keeps_keys_during_approval(state)
+        && matches!(
+            code,
+            KeyCode::Char('y' | 'n' | '1' | '2') | KeyCode::Up | KeyCode::Down | KeyCode::Esc
+        )
+}
+
+/// Answer the parked-child card. `Some(action)` is the `approve <id>` /
+/// `deny <id>` request to stage; `None` means the key moved the cursor and
+/// only needs a redraw.
+pub(crate) fn handle_child_approval_card_key(
+    state: &mut crate::app::AppState,
+    code: KeyCode,
+) -> Option<String> {
+    match code {
+        KeyCode::Up => {
+            state.child_approval_card.move_selection(false);
+            None
+        }
+        KeyCode::Down => {
+            state.child_approval_card.move_selection(true);
+            None
+        }
+        KeyCode::Esc => {
+            let request = state.child_approval_card.take_current()?;
+            Some(format!("deny {}", request.agent_id))
+        }
+        KeyCode::Enter => {
+            let rows = crate::app::child_approval_rows();
+            let mut draft = state.input.trim().chars();
+            let typed = match (draft.next(), draft.next()) {
+                (Some(one), None) => {
+                    if one == 'y' || one == '1' {
+                        Some(0)
+                    } else if one == 'n' || one == '2' {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let selected = typed.unwrap_or_else(|| state.child_approval_card.selected_index());
+            let action = rows.get(selected)?;
+            if typed.is_some() {
+                state.input.clear();
+                state.input_cursor = 0;
+            }
+            let request = state.child_approval_card.take_current()?;
+            Some(format!(
+                "{} {}",
+                if action.is_allow() { "approve" } else { "deny" },
+                request.agent_id
+            ))
+        }
+        KeyCode::Char(key) => {
+            let rows = crate::app::child_approval_rows();
+            let index = match key {
+                'y' | '1' => 0,
+                'n' | '2' => 1,
+                _ => return None,
+            };
+            let action = rows.get(index)?;
+            let request = state.child_approval_card.take_current()?;
+            Some(format!(
+                "{} {}",
+                if action.is_allow() { "approve" } else { "deny" },
+                request.agent_id
+            ))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn steer_focused_interaction(
@@ -14745,6 +14862,8 @@ mod workflow_input_tests {
                     output: None,
                     evidence: vec![crate::workflow::WorkflowEvidenceGate::AssistantOutput],
                     when: None,
+                    command: None,
+                    requires_transcript_of: None,
                 }],
             }
             .validate()

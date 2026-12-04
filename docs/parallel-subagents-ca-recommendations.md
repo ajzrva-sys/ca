@@ -3,7 +3,7 @@
 This file is a comparison for a later agent. It is not `NEXT_STEPS.md`. The
 named continuation is verify-drive M4 and M5. Do not start this file unless
 the task names it. AGT-271 is finished except a separately authorized live
-cheaper-quality claim. The behavior below is not in the tree. Implement one
+cheaper-quality claim. The three slices below have passing tests. Implement one
 numbered slice at a time, and stop when that slice's done line is true.
 
 Checked published `main` at `4c1643b3bea621284e3bbf180bcde81a1a0dec81`.

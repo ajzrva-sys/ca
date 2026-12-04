@@ -1408,7 +1408,8 @@ fn approval_card_says_a_draft_stays_typeable() {
     state.composer_ui.path_completion.open = false;
     let text = render_to_text(&state, 100, 32);
     assert!(text.contains("~/projectsv"), "{text}");
-    assert!(text.contains("Typing stays in the composer"), "{text}");
+    assert!(text.contains("typing stays in the composer"), "{text}");
+    assert!(text.contains("Enter confirm"), "{text}");
 }
 
 #[test]
@@ -1424,8 +1425,10 @@ fn approval_card_keeps_yolo_visible_for_a_long_command() {
         email_draft_ref: None,
     }]);
     let text = render_to_text(&state, 100, 32);
-    assert!(text.contains("[y] run"), "{text}");
-    assert!(text.contains("[a] yolo"), "{text}");
+    assert!(text.contains("run once"), "{text}");
+    assert!(text.contains("yolo"), "{text}");
+    assert!(text.contains("[a]"), "{text}");
+    assert!(text.contains("rows (v to expand)"), "{text}");
     assert!(!text.contains("UNIQUE_TAIL"), "{text}");
 }
 
@@ -1471,8 +1474,8 @@ fn approval_card_stays_above_the_composer_while_scrolled() {
     let lines: Vec<_> = text.lines().collect();
     let card = lines
         .iter()
-        .position(|line| line.contains("[y] run"))
-        .unwrap_or_else(|| panic!("approval keys missing:\n{text}"));
+        .position(|line| line.contains("run once"))
+        .unwrap_or_else(|| panic!("approval rows missing:\n{text}"));
     let prompt = lines
         .iter()
         .position(|line| line.contains("Ask anything"))
@@ -3751,6 +3754,7 @@ fn provider_account_usage_snapshots() {
                 observed_credits: None,
                 observed_requests: 0,
                 observed_at_least: false,
+                observed_at_most: false,
             },
         ],
     };
@@ -5729,11 +5733,11 @@ fn outside_rm_card_names_the_path_wraps_the_command_and_hides_yolo_when_already_
         "{yolo}"
     );
     assert!(yolo.contains("outside-rm-tail-marker"));
-    assert!(!yolo.contains("[a] yolo"));
-    assert!(!yolo.contains("[y] run · [n] deny"));
+    assert!(!yolo.contains("yolo, stop asking"), "{yolo}");
     state.approval = crate::app::ApprovalMode::Allowlist;
     let allowlist = render_to_text(&state, 80, 24);
-    assert!(allowlist.contains("[a] yolo"));
+    assert!(allowlist.contains("yolo, stop asking"), "{allowlist}");
+    assert!(allowlist.contains("[a]"), "{allowlist}");
 }
 
 #[test]
@@ -6078,22 +6082,21 @@ fn approval_key_row_groups_primary_and_secondary_actions() {
         email_draft_ref: None,
     }]);
     let text = render_to_text(&state, 100, 30);
-    assert!(text.contains("[y]"), "{text}");
-    assert!(text.contains("[n]"), "{text}");
-    // Primary pair is present; secondary keys remain reachable on a later line.
-    let y = text.find("[y]").expect("y");
-    let n = text.find("[n]").expect("n");
-    let e = text.find("[e]").expect("e");
+    assert!(text.contains("▸ 1  run once  [y]"), "{text}");
     assert!(
-        y < n && n < e,
-        "primary y/n should precede secondary e\n{text}"
+        text.contains("2  grant this exact command for this run  [g]"),
+        "{text}"
     );
-    // Same visual row for y and n
-    let line_y = text[..y].lines().count();
-    let line_n = text[..n].lines().count();
-    let line_e = text[..e].lines().count();
-    assert_eq!(line_y, line_n, "y and n share a line\n{text}");
-    assert_ne!(line_y, line_e, "edit is on a secondary line\n{text}");
+    assert!(text.contains("8  deny  [n]"), "{text}");
+    assert_eq!(text.matches("▸").count(), 1, "one cursor:\n{text}");
+    assert!(
+        text.contains("Enter confirm") && text.contains("↑↓ select"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("[g] this exact command for this run"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -10685,6 +10688,8 @@ fn workflow_loaded() -> crate::workflow::LoadedWorkflow {
                     output: Some("inspection".into()),
                     evidence: vec![crate::workflow::WorkflowEvidenceGate::AssistantOutput],
                     when: None,
+                    command: None,
+                    requires_transcript_of: None,
                 },
                 crate::workflow::WorkflowStep {
                     id: "verify".into(),
@@ -10697,6 +10702,8 @@ fn workflow_loaded() -> crate::workflow::LoadedWorkflow {
                     output: None,
                     evidence: vec![crate::workflow::WorkflowEvidenceGate::AssistantOutput],
                     when: None,
+                    command: None,
+                    requires_transcript_of: None,
                 },
             ],
         }
@@ -13453,6 +13460,24 @@ fn agent_dashboard_snapshots() {
             render_to_text(&usage, 60, 24)
         )
     );
+
+    usage.usage_modal = Some(crate::tui::dashboard::UsageModalState {
+        tab: crate::tui::dashboard::UsageTab::Limit,
+        scroll: 0,
+        context_body: String::new(),
+        limit_body: "MiMo  456 billion credits · USD 528\nThis process  153 requests · 4774373 in · 534558 out".into(),
+        session_body: String::new(),
+        context_percent: Some(229),
+        limit_percent: None,
+        limit_title: "Token plan (mimo)".into(),
+        limit_reset: Some("Live quota unavailable".into()),
+    });
+    let unknown = render_to_text(&usage, 100, 30);
+    assert!(unknown.contains("Token plan (mimo)"), "{unknown}");
+    assert!(unknown.contains("Live quota unavailable"), "{unknown}");
+    assert!(unknown.contains("456 billion credits"), "{unknown}");
+    assert!(!unknown.contains('█'), "{unknown}");
+    assert!(!unknown.contains("0%"), "{unknown}");
 }
 
 fn bug292_await_call(job: &crate::jobs::JobInfo, id: &str) -> ToolCall {
@@ -13897,4 +13922,173 @@ fn status_notice_sits_above_the_composer() {
     let start = lines[message].find("filter").expect(&text);
     assert!(start < 6, "{text}");
     assert!(!lines[lines.len() / 2].contains("filter loaded"), "{text}");
+}
+
+#[test]
+fn child_approval_card_rises_for_a_parked_subagent() {
+    let mut state = test_state();
+    let id = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+    );
+    let snapshot = crate::agent::subagent::AgentActivitySnapshot {
+        id,
+        parent_turn: uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
+        parent: None,
+        origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+        purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+        status: crate::agent::subagent::AgentStatus::WaitingApproval,
+        task: "Audit session structure".into(),
+        role: Some("Reviewer".into()),
+        model: Some("review-model".into()),
+        provider: Some("fixture".into()),
+        phase: crate::agent::subagent::AgentExecutionPhase::WaitingApproval,
+        current_action: Some("run_command".into()),
+        created_at: fixed_time(),
+        updated_at: fixed_time(),
+        result_summary: None,
+        recent_output: String::new(),
+        events: vec![crate::agent::subagent::AgentEvent {
+            sequence: 1,
+            at: fixed_time(),
+            message: "permission policy requires approval for run_command".into(),
+        }],
+    };
+    state
+        .child_approval_card
+        .sync(std::slice::from_ref(&snapshot));
+
+    let rendered = render_to_text(&state, 100, 30);
+    assert!(rendered.contains("Approve subagent — Reviewer"));
+    assert!(rendered.contains("permission policy requires approval for run_command"));
+    assert!(rendered.contains("run once  [y]"));
+    assert!(rendered.contains("deny  [n]"));
+}
+
+#[test]
+fn child_approval_card_yields_to_the_main_approval_card() {
+    let mut state = test_state();
+    let id = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+    );
+    let snapshot = crate::agent::subagent::AgentActivitySnapshot {
+        id,
+        parent_turn: uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
+        parent: None,
+        origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+        purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+        status: crate::agent::subagent::AgentStatus::WaitingApproval,
+        task: "Audit session structure".into(),
+        role: Some("Reviewer".into()),
+        model: Some("review-model".into()),
+        provider: Some("fixture".into()),
+        phase: crate::agent::subagent::AgentExecutionPhase::WaitingApproval,
+        current_action: Some("run_command".into()),
+        created_at: fixed_time(),
+        updated_at: fixed_time(),
+        result_summary: None,
+        recent_output: String::new(),
+        events: vec![crate::agent::subagent::AgentEvent {
+            sequence: 1,
+            at: fixed_time(),
+            message: "permission policy requires approval for run_command".into(),
+        }],
+    };
+    state
+        .child_approval_card
+        .sync(std::slice::from_ref(&snapshot));
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"true"}"#.into(),
+        tool_id: "main-card".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+
+    let rendered = render_to_text(&state, 100, 30);
+    assert!(!rendered.contains("Approve subagent"));
+    assert!(rendered.contains("Approve command"));
+}
+
+#[test]
+fn transcript_page_up_moves_exactly_one_page() {
+    use crate::app::Message;
+    let mut state = test_state();
+    let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+    for index in 0..40usize {
+        let ts = now + chrono::Duration::seconds(index as i64 * 7);
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::User,
+            content: format!("user marker {index}"),
+            tool_calls: None,
+            thinking: None,
+            timestamp: ts,
+            response_items: Vec::new(),
+        });
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![crate::app::ToolCall {
+                observation: None,
+                output_source: None,
+                arguments_retrieved_spans: Vec::new(),
+                id: format!("call-{index}"),
+                name: "run_command".into(),
+                arguments: "{\"command\":\"grep -n foo src/\"}".into(),
+                status: crate::app::ToolStatus::Done,
+                output: Some("y".repeat(800)),
+                started_at: None,
+            }]),
+            thinking: Some("x".repeat(2_000)),
+            timestamp: ts,
+            response_items: Vec::new(),
+        });
+        state
+            .transcript_annotations
+            .push(crate::app::TranscriptMessageAnnotation {
+                message_timestamp: ts,
+                turn_id: uuid::Uuid::from_u128(0x3000 + index as u128),
+                reasoning_duration_ms: Some(13_100),
+                provider: Some("mimo".into()),
+                model: Some("mimo-v2.6-pro-ultraspeed".into()),
+                total_turn_duration_ms: None,
+                terminal_outcome: None,
+            });
+    }
+    let width = 120u16;
+    let height = 40u16;
+    let page_rows = height.saturating_sub(6).saturating_sub(2).max(1);
+    let _ = render_to_text(&state, width, height);
+    assert!(state.transcript_scroll.following());
+    for press in 0..6usize {
+        state.transcript_scroll.page_up(page_rows);
+        let requested = state.transcript_scroll.bottom_offset();
+        let text = render_to_text(&state, width, height);
+        assert_eq!(
+            state.transcript_scroll.bottom_offset(),
+            requested,
+            "press {press}: page_up({page_rows}) to {requested} must survive the next render              (window expansion must not inflate the bottom offset)"
+        );
+        let mut indices: Vec<usize> = text
+            .lines()
+            .filter_map(|line| {
+                let at = line.find("user marker ")?;
+                line[at + "user marker ".len()..]
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        indices.dedup();
+        for pair in indices.windows(2) {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "press {press}: visible user markers must be contiguous, got {indices:?}"
+            );
+        }
+    }
 }

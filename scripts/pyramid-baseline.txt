@@ -242,8 +242,8 @@ comment src/tui/privacy.rs 3
 comment src/tui/privacy/guide.rs 2
 comment src/tui/privacy/source_selection.rs 1
 comment src/tui/provider_pane.rs 3
-comment src/tui/render.rs 30
-comment src/tui/render_tests.rs 23
+comment src/tui/render.rs 29
+comment src/tui/render_tests.rs 21
 comment src/tui/test_support.rs 3
 comment src/tui/transcript_cache.rs 4
 comment src/turn_recovery.rs 1

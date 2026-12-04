@@ -85,6 +85,9 @@ pub struct PathScope {
     pub kind: ScopeKind,
 }
 
+/// Command scope sentinel: admits any command the surrounding policy allows.
+pub const COMMAND_SCOPE_WILDCARD: &str = "*";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedExecutionGrant {
     pub version: u32,
@@ -188,7 +191,7 @@ impl AdmittedExecutionGrant {
     }
 
     pub fn authorize_command(&self, command: &str) -> Result<(), GrantError> {
-        if self.commands.contains(command) {
+        if self.commands.contains(command) || self.commands.contains(COMMAND_SCOPE_WILDCARD) {
             Ok(())
         } else {
             Err(GrantError::CommandWidening)
@@ -710,6 +713,37 @@ mod tests {
         assert!(grant.authorize_network().is_err());
         assert!(grant.ensure_current(7).is_ok());
         assert_eq!(grant.ensure_current(8), Err(GrantError::StaleGeneration));
+    }
+
+    #[test]
+    fn wildcard_command_scope_admits_any_command_but_exact_stays_strict() {
+        let temp = tempfile::tempdir().unwrap();
+        let allowed = temp.path().join("allowed.txt");
+        std::fs::write(&allowed, "ok").unwrap();
+        let wildcard = AdmittedExecutionGrant::from_legacy(
+            LegacyGrantView {
+                tools: &["run_command".into()],
+                path_scopes: &[],
+                command_scopes: &[COMMAND_SCOPE_WILDCARD.into()],
+            },
+            Uuid::nil(),
+            1,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(wildcard.authorize_command("sh -n src/main.rs").is_ok());
+        assert!(wildcard.authorize_command("cargo test").is_ok());
+        assert!(wildcard.authorize_command(COMMAND_SCOPE_WILDCARD).is_ok());
+        let exact = grant_for(temp.path(), &allowed);
+        assert!(exact.authorize_command("printf scoped").is_ok());
+        assert_eq!(
+            exact.authorize_command("cargo test"),
+            Err(GrantError::CommandWidening)
+        );
+        assert_eq!(
+            exact.authorize_command(COMMAND_SCOPE_WILDCARD),
+            Err(GrantError::CommandWidening)
+        );
     }
 
     #[test]

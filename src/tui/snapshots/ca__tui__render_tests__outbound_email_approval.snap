@@ -20,22 +20,22 @@ expression: "wide_narrow(render_to_text(&state, 100, 34), render_to_text(&state,
 
 
 
-
-
-
 ┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                                                                  │
 │  Approve tool [1/1] — email_send                                                                 │
 │    Account: work                                                                                 │
 │    To: alice@example.com, bob@example.com                                                        │
 │    Cc: copy@example.com                                                                          │
 │    Bcc: audit@example.com                                                                        │
+│    Subject: Quarterly follow-up                                                                  │
+│    Body: 248 bytes · sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa     │
+│    Draft sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb · 1            │
+│attachment(s)                                                                                     │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny
 -- narrow --
 
  › Send the frozen draft
@@ -49,19 +49,19 @@ ca · model auto · 1 messages
 
 
 
-
-
-
 ┌ Approval ────────────────────────────────────────────────┐
-│                                                          │
 │  Approve tool [1/1] — email_send                         │
 │    Account: work                                         │
 │    To: alice@example.com, bob@example.com                │
 │    Cc: copy@example.com                                  │
 │    Bcc: audit@example.com                                │
+│    Subject: Quarterly follow-up                          │
+│    Body: 248 bytes · sha256                              │
+│aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa│
+│aaaaaa                                                    │
 └──────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯
 ca · model auto · 1 messages
-[y] run · [n] deny · [e] edit
+Enter confirm “run once” · ↑↓ select · 1-2 pick · Esc deny

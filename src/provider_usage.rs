@@ -72,6 +72,7 @@ pub(crate) enum ProviderAccountEntry {
         observed_credits: Option<ExactRational>,
         observed_requests: usize,
         observed_at_least: bool,
+        observed_at_most: bool,
     },
     Unavailable {
         provider: String,
@@ -242,18 +243,21 @@ pub(crate) fn render(report: &ProviderAccountReport) -> String {
                 observed_credits,
                 observed_requests,
                 observed_at_least,
+                observed_at_most,
             } => {
                 lines.push(format!("  {} · MiMo", safe_label(provider)));
                 match (allocation_credits, allocation_usd) {
                     (Some(credits), Some(usd)) => lines.push(format!(
-                        "    MiMo configured Token Plan: {credits} credits · USD {usd}"
+                        "    MiMo configured Token Plan: {} credits · USD {usd}",
+                        format_credit_amount(*credits)
                     )),
                     _ => lines.push("    Configured Token Plan: unavailable".into()),
                 }
                 match observed_credits {
                     Some(credits) => lines.push(format!(
-                        "    Locally observed consumption estimate: {}{credits} credits · {observed_requests} request(s)",
-                        if *observed_at_least { "at least " } else { "" }
+                        "    Locally observed consumption estimate: {}{} credits · {observed_requests} request(s)",
+                        credit_bound_prefix(*observed_at_least, *observed_at_most),
+                        format_observed_credits(credits)
                     )),
                     None => lines.push(
                         "    Locally observed consumption estimate: unavailable".into(),
@@ -281,7 +285,7 @@ pub(crate) fn render(report: &ProviderAccountReport) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UsageLimitGraph {
     pub title: String,
-    pub percent: u8,
+    pub percent: Option<u8>,
     pub caption: Option<String>,
     pub details: String,
 }
@@ -294,7 +298,7 @@ pub(crate) fn usage_limit_graph(
     if loading && report.is_none() {
         return UsageLimitGraph {
             title: "Usage limit".into(),
-            percent: 0,
+            percent: None,
             caption: Some("Loading configured provider accounts…".into()),
             details: String::new(),
         };
@@ -302,7 +306,7 @@ pub(crate) fn usage_limit_graph(
     let Some(report) = report else {
         return UsageLimitGraph {
             title: "Usage limit".into(),
-            percent: 0,
+            percent: None,
             caption: Some("No configured providers".into()),
             details: String::new(),
         };
@@ -310,17 +314,17 @@ pub(crate) fn usage_limit_graph(
     if report.entries.is_empty() {
         return UsageLimitGraph {
             title: "Usage limit".into(),
-            percent: 0,
+            percent: None,
             caption: Some("No configured providers".into()),
             details: String::new(),
         };
     }
-    let details = compact_limit_details(&report.entries);
+    let details = compact_limit_details(&report.entries, current_provider);
     match pick_limit_entry(&report.entries, current_provider) {
         Some(entry) => graph_from_entry(entry, details),
         None => UsageLimitGraph {
             title: "Usage limit".into(),
-            percent: 0,
+            percent: None,
             caption: Some("No provider quota available".into()),
             details,
         },
@@ -378,16 +382,21 @@ fn graph_from_entry(entry: &ProviderAccountEntry, details: String) -> UsageLimit
             allocation_credits,
             observed_credits,
             observed_at_least,
+            observed_at_most,
             ..
         } => {
             let percent = match (observed_credits, allocation_credits) {
-                (Some(observed), Some(allocation)) => allocation_percent(*observed, *allocation),
-                _ => 0,
+                (Some(observed), Some(allocation)) => {
+                    Some(allocation_percent(*observed, *allocation))
+                }
+                _ => None,
             };
             let caption = match (observed_credits, allocation_credits) {
                 (Some(observed), Some(allocation)) => Some(format!(
-                    "{}{observed} of {allocation} credits used",
-                    if *observed_at_least { "at least " } else { "" }
+                    "{}{} of {} credits used",
+                    credit_bound_prefix(*observed_at_least, *observed_at_most),
+                    format_observed_credits(observed),
+                    format_credit_amount(*allocation)
                 )),
                 (None, Some(_)) => Some("Live quota unavailable".into()),
                 _ => Some("Configured Token Plan unavailable".into()),
@@ -407,7 +416,7 @@ fn graph_from_entry(entry: &ProviderAccountEntry, details: String) -> UsageLimit
                 .map(|balance| format!("{} {} remaining", balance.currency, balance.total));
             UsageLimitGraph {
                 title: format!("Account balance ({})", safe_label(provider)),
-                percent: 0,
+                percent: None,
                 caption: caption.or_else(|| Some("Balance unavailable".into())),
                 details,
             }
@@ -424,7 +433,7 @@ fn graph_from_entry(entry: &ProviderAccountEntry, details: String) -> UsageLimit
                 .map(|amount| format!(" · {} {}", amount.currency, amount.value));
             UsageLimitGraph {
                 title: format!("Month-to-date ({})", safe_label(provider)),
-                percent: 0,
+                percent: None,
                 caption: Some(format!(
                     "{month} · {requests} requests{}",
                     cost.unwrap_or_default()
@@ -434,16 +443,66 @@ fn graph_from_entry(entry: &ProviderAccountEntry, details: String) -> UsageLimit
         }
         ProviderAccountEntry::Unavailable { .. } => UsageLimitGraph {
             title: "Usage limit".into(),
-            percent: 0,
+            percent: None,
             caption: Some("No provider quota available".into()),
             details,
         },
     }
 }
 
-fn compact_limit_details(entries: &[ProviderAccountEntry]) -> String {
+fn credit_bound_prefix(at_least: bool, at_most: bool) -> &'static str {
+    match (at_least, at_most) {
+        (true, true) => "about ",
+        (true, false) => "at least ",
+        (false, true) => "up to ",
+        (false, false) => "",
+    }
+}
+
+fn format_observed_credits(credits: &ExactRational) -> String {
+    if credits.denominator() == 1 {
+        format_credit_amount(credits.numerator())
+    } else {
+        credits.to_string()
+    }
+}
+
+fn format_credit_amount(credits: u128) -> String {
+    const BILLION: u128 = 1_000_000_000;
+    if credits >= BILLION && credits.is_multiple_of(100_000_000) {
+        let whole = credits / BILLION;
+        let tenth = (credits % BILLION) / 100_000_000;
+        if tenth == 0 {
+            format!("{whole} billion")
+        } else {
+            format!("{whole}.{tenth} billion")
+        }
+    } else {
+        group_digits(credits)
+    }
+}
+
+fn group_digits(credits: u128) -> String {
+    let digits = credits.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().rev().enumerate() {
+        if index > 0 && index.is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped.chars().rev().collect()
+}
+
+fn compact_limit_details(
+    entries: &[ProviderAccountEntry],
+    current_provider: Option<&str>,
+) -> String {
     let mut lines = Vec::new();
-    for entry in entries {
+    for entry in entries
+        .iter()
+        .filter(|entry| current_provider.is_none_or(|current| entry_provider(entry) == current))
+    {
         match entry {
             ProviderAccountEntry::Mimo {
                 allocation_credits,
@@ -452,9 +511,9 @@ fn compact_limit_details(entries: &[ProviderAccountEntry]) -> String {
             } => {
                 let plan = match (allocation_credits, allocation_usd) {
                     (Some(credits), Some(usd)) => {
-                        format!("{credits} credits · USD {usd}")
+                        format!("{} credits · USD {usd}", format_credit_amount(*credits))
                     }
-                    (Some(credits), None) => format!("{credits} credits"),
+                    (Some(credits), None) => format!("{} credits", format_credit_amount(*credits)),
                     _ => "plan unavailable".into(),
                 };
                 lines.push(format!("MiMo  {plan}"));
@@ -744,21 +803,16 @@ async fn query_one(
                 .provider_billing
                 .get(&provider)
                 .and_then(crate::pricing::ProviderBillingConfig::mimo_allocation);
-            let totals = crate::usage::summarize_usage(
-                snapshot,
-                &config.pricing,
-                official,
-                &config.provider_billing,
-                now,
-            );
+            let (observed_credits, observed_requests, observed_at_least, observed_at_most) =
+                observe_mimo_credits(snapshot, &provider, config, official, now);
             ProviderAccountEntry::Mimo {
                 provider,
                 allocation_credits: allocation.map(|(_, credits)| credits),
                 allocation_usd: allocation.map(|(usd, _)| usd),
-                observed_credits: (totals.allocation_requests > 0)
-                    .then_some(totals.allocation_credits),
-                observed_requests: totals.allocation_requests,
-                observed_at_least: snapshot.evicted_records > 0,
+                observed_credits,
+                observed_requests,
+                observed_at_least,
+                observed_at_most,
             }
         }
         QuerySpec::Unavailable {
@@ -771,6 +825,101 @@ async fn query_one(
             reason: reason.into(),
         },
     }
+}
+
+fn observe_mimo_credits(
+    snapshot: &UsageSnapshot,
+    provider: &str,
+    config: &CaConfig,
+    official: Option<&OfficialPriceCatalog>,
+    now: DateTime<Utc>,
+) -> (Option<ExactRational>, usize, bool, bool) {
+    let mut credits = ExactRational::new(0, 1).expect("zero rational");
+    let mut requests = 0_usize;
+    let mut at_most = false;
+    let mut any = false;
+    for record in snapshot
+        .records
+        .iter()
+        .filter(|record| record.provider == provider)
+    {
+        let Some(usage) = record.usage.as_ref() else {
+            continue;
+        };
+        if let Some(crate::pricing::ActualCost::SubscriptionAllocation {
+            credits: amount, ..
+        }) = crate::usage::reported_cost(
+            record,
+            &config.pricing,
+            official,
+            &config.provider_billing,
+            Some(&config.providers),
+            now,
+        ) {
+            if let Some(total) = credits.checked_add(amount) {
+                credits = total;
+                requests = requests.saturating_add(1);
+                any = true;
+            }
+            continue;
+        }
+        let Some(bound) = upper_bound_mimo_credits(usage, &record.model, official) else {
+            continue;
+        };
+        if let Some(total) = credits.checked_add(bound) {
+            credits = total;
+            requests = requests.saturating_add(1);
+            at_most = true;
+            any = true;
+        }
+    }
+    (
+        any.then_some(credits),
+        requests,
+        snapshot.evicted_records > 0,
+        at_most,
+    )
+}
+
+fn upper_bound_mimo_credits(
+    usage: &crate::agent::stream::UsageInfo,
+    model: &str,
+    official: Option<&OfficialPriceCatalog>,
+) -> Option<ExactRational> {
+    if !crate::usage::usage_details_valid(usage) || !usage.cache_usage().has_unknown_detail() {
+        return None;
+    }
+    let rates = mimo_rates(model, official)?;
+    rates
+        .cache_miss_credits_per_token
+        .checked_mul_integer(u64::from(usage.prompt_tokens))?
+        .checked_add(
+            rates
+                .output_credits_per_token
+                .checked_mul_integer(u64::from(usage.completion_tokens))?,
+        )
+}
+
+fn mimo_rates(
+    model: &str,
+    official: Option<&OfficialPriceCatalog>,
+) -> Option<crate::pricing::MimoTokenRates> {
+    if let Some(crate::pricing::CardPricing::MimoTokenPlan {
+        cache_hit_credits_per_token,
+        cache_miss_credits_per_token,
+        output_credits_per_token,
+        ..
+    }) = official
+        .and_then(|catalog| catalog.find_for_billing_mode("mimo", model, "mimo_token_plan"))
+        .map(|card| &card.pricing)
+    {
+        return Some(crate::pricing::MimoTokenRates {
+            cache_hit_credits_per_token: *cache_hit_credits_per_token,
+            cache_miss_credits_per_token: *cache_miss_credits_per_token,
+            output_credits_per_token: *output_credits_per_token,
+        });
+    }
+    crate::pricing::published_mimo_token_rates(model)
 }
 
 struct OpenAiValues {
@@ -1586,6 +1735,7 @@ mod tests {
                     observed_credits: Some(ExactRational::new(3010, 1).unwrap()),
                     observed_requests: 2,
                     observed_at_least: false,
+                    observed_at_most: false,
                 },
             ],
         };
@@ -1595,8 +1745,10 @@ mod tests {
         assert!(text.contains("Organization cost: USD 1.25"));
         assert!(text.contains("DeepSeek live balance"));
         assert!(text.contains("CNY 110 total · 10 granted · 100 topped up"));
-        assert!(text.contains("MiMo configured Token Plan: 8000000 credits · USD 50"));
-        assert!(text.contains("Locally observed consumption estimate: 3010 credits · 2 request(s)"));
+        assert!(text.contains("MiMo configured Token Plan: 8,000,000 credits · USD 50"));
+        assert!(
+            text.contains("Locally observed consumption estimate: 3,010 credits · 2 request(s)")
+        );
         assert!(text.contains("Live quota: unavailable"));
     }
 
@@ -1637,6 +1789,7 @@ mod tests {
                 observed_credits: Some(ExactRational::new(4_000_000, 1).unwrap()),
                 observed_requests: 2,
                 observed_at_least: false,
+                observed_at_most: false,
             },
             ProviderAccountEntry::Unavailable {
                 provider: "openai-codex".into(),
@@ -1654,12 +1807,12 @@ mod tests {
         };
         let graph = usage_limit_graph(Some(&report), None, false);
         assert_eq!(graph.title, "Token plan (mimo)");
-        assert_eq!(graph.percent, 50);
+        assert_eq!(graph.percent, Some(50));
         assert_eq!(
             graph.caption.as_deref(),
-            Some("4000000 of 8000000 credits used")
+            Some("4,000,000 of 8,000,000 credits used")
         );
-        assert!(graph.details.contains("MiMo  8000000 credits · USD 50"));
+        assert!(graph.details.contains("MiMo  8,000,000 credits · USD 50"));
         assert!(graph.details.contains("DeepSeek  CNY 1294.37 remaining"));
         assert!(!graph.details.contains("openai-codex"));
         assert!(!graph.details.contains("unsupported"));
@@ -1673,7 +1826,7 @@ mod tests {
         };
         let graph = usage_limit_graph(Some(&report), Some("deepseek"), false);
         assert_eq!(graph.title, "Account balance (deepseek)");
-        assert_eq!(graph.percent, 0);
+        assert_eq!(graph.percent, None);
         assert_eq!(graph.caption.as_deref(), Some("CNY 1294.37 remaining"));
     }
 
@@ -1685,14 +1838,14 @@ mod tests {
         };
         let graph = usage_limit_graph(Some(&report), Some("openai-codex"), false);
         assert_eq!(graph.title, "Token plan (mimo)");
-        assert_eq!(graph.percent, 50);
+        assert_eq!(graph.percent, Some(50));
     }
 
     #[test]
     fn usage_limit_graph_loading_without_cache_shows_empty_bar() {
         let graph = usage_limit_graph(None, None, true);
         assert_eq!(graph.title, "Usage limit");
-        assert_eq!(graph.percent, 0);
+        assert_eq!(graph.percent, None);
         assert_eq!(
             graph.caption.as_deref(),
             Some("Loading configured provider accounts…")
@@ -1708,7 +1861,7 @@ mod tests {
         };
         let graph = usage_limit_graph(Some(&report), None, false);
         assert_eq!(graph.title, "Usage limit");
-        assert_eq!(graph.percent, 0);
+        assert_eq!(graph.percent, None);
         assert_eq!(graph.caption.as_deref(), Some("No configured providers"));
     }
 
@@ -1723,12 +1876,109 @@ mod tests {
                 observed_credits: None,
                 observed_requests: 0,
                 observed_at_least: false,
+                observed_at_most: false,
             }],
         };
         let graph = usage_limit_graph(Some(&report), Some("mimo"), false);
         assert_eq!(graph.title, "Token plan (mimo)");
-        assert_eq!(graph.percent, 0);
+        assert_eq!(graph.percent, None);
         assert_eq!(graph.caption.as_deref(), Some("Live quota unavailable"));
-        assert!(graph.details.contains("456000000000 credits · USD 528"));
+        assert!(graph.details.contains("456 billion credits · USD 528"));
+        assert!(!graph.details.contains("456000000000"));
+    }
+
+    #[test]
+    fn usage_limit_graph_for_mimo_omits_other_providers() {
+        let report = ProviderAccountReport {
+            queried_at: Utc::now(),
+            entries: sample_entries(),
+        };
+        let graph = usage_limit_graph(Some(&report), Some("mimo"), false);
+        assert!(graph.details.contains("MiMo"));
+        assert!(!graph.details.contains("DeepSeek"));
+    }
+
+    #[test]
+    fn published_plan_pools_use_billion_labels() {
+        assert_eq!(format_credit_amount(4_100_000_000), "4.1 billion");
+        assert_eq!(format_credit_amount(49_200_000_000), "49.2 billion");
+        assert_eq!(format_credit_amount(456_000_000_000), "456 billion");
+        assert_eq!(format_credit_amount(3_010), "3,010");
+    }
+
+    #[test]
+    fn ultraspeed_without_cache_detail_shows_an_upper_bound_on_the_plan() {
+        let started_at = chrono::DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let mut config = CaConfig::default();
+        config.providers.insert(
+            "mimo".into(),
+            provider(MimoRegion::Singapore.token_plan_url(), "tp-synthetic-test"),
+        );
+        config.provider_billing.insert(
+            "mimo".into(),
+            ProviderBillingConfig::mimo_token_plan(
+                MimoRegion::Singapore,
+                MimoPlanTier::Pro,
+                MimoPlanTerm::Annual,
+                DecimalUsd::from_str("528").unwrap(),
+                true,
+            )
+            .unwrap(),
+        );
+        let snapshot = UsageSnapshot {
+            records: vec![crate::usage::UsageRecord {
+                id: 1,
+                kind: crate::usage::UsageKind::MainTurn,
+                provider: "mimo".into(),
+                model: "mimo-v2.6-pro-ultraspeed".into(),
+                duration: Duration::from_secs(1),
+                generation_duration: None,
+                started_at,
+                finished_at: Some(started_at),
+                usage: Some(crate::agent::stream::UsageInfo {
+                    prompt_tokens: 1_000,
+                    completion_tokens: 10,
+                    total_tokens: 1_010,
+                    cached_prompt_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    response_metadata: None,
+                    cache_usage_override: None,
+                }),
+                outcome: crate::usage::UsageOutcome::Completed,
+            }],
+            evicted_records: 0,
+        };
+        let (credits, requests, at_least, at_most) = observe_mimo_credits(
+            &snapshot,
+            "mimo",
+            &config,
+            Some(&crate::pricing::OfficialPriceCatalog::seeded()),
+            started_at,
+        );
+        assert_eq!(requests, 1);
+        assert!(!at_least);
+        assert!(at_most);
+        assert_eq!(credits.unwrap().to_string(), "3060000");
+        let report = ProviderAccountReport {
+            queried_at: started_at,
+            entries: vec![ProviderAccountEntry::Mimo {
+                provider: "mimo".into(),
+                allocation_credits: Some(456_000_000_000),
+                allocation_usd: Some(DecimalUsd::from_str("528").unwrap()),
+                observed_credits: credits,
+                observed_requests: requests,
+                observed_at_least: at_least,
+                observed_at_most: at_most,
+            }],
+        };
+        let graph = usage_limit_graph(Some(&report), Some("mimo"), false);
+        assert_eq!(graph.percent, Some(0));
+        assert_eq!(
+            graph.caption.as_deref(),
+            Some("up to 3,060,000 of 456 billion credits used")
+        );
     }
 }

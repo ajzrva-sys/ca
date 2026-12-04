@@ -182,6 +182,7 @@ pub(crate) fn documented_chat_models(name: &str, provider: &ProviderConfig) -> V
                 "mimo-v2.5".into(),
                 "mimo-v2.5-pro".into(),
                 "mimo-v2.6-pro".into(),
+                "mimo-v2.6-pro-ultraspeed".into(),
             ]
         }
         Some(crate::provider_contract::FirstPartyProvider::DeepSeek) => {
@@ -903,7 +904,12 @@ mod tests {
 
         assert_eq!(
             refresh.documented["mimo"],
-            ["mimo-v2.5", "mimo-v2.5-pro", "mimo-v2.6-pro"]
+            [
+                "mimo-v2.5",
+                "mimo-v2.5-pro",
+                "mimo-v2.6-pro",
+                "mimo-v2.6-pro-ultraspeed"
+            ]
         );
         assert!(refresh.catalogs.is_empty());
         assert_eq!(refresh.failures[0].0, "mimo");

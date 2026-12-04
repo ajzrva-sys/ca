@@ -15,6 +15,9 @@ use uuid::Uuid;
 const MAX_FILES: usize = 256;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const POLICY: &str = "ca.automatic-review.v1:independent-readonly-exact-candidate";
+/// A build or test verification needs many tool rounds; the shared subagent
+/// default is sized for ordinary delegation, not a review of a whole change.
+pub(crate) const REVIEW_CHILD_MAX_TURNS: usize = 256;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ReviewTracker {
@@ -100,6 +103,63 @@ pub(crate) struct ReviewReport {
     pub approved: bool,
     pub findings: Vec<ReviewFinding>,
     pub summary: String,
+    /// Whether the reviewer actually ran the verification commands the task
+    /// requested. Reported by the reviewer, never inferred by the host.
+    #[serde(default)]
+    pub verification_ran: bool,
+    /// Host flag set when the reviewer claims `verification_ran` but no
+    /// successful `run_command` or `execute_code` was observed for its run.
+    /// The claim is recorded but not trusted as proof of verification.
+    #[serde(default)]
+    pub verification_ran_unverified: bool,
+}
+
+/// Tools the independent reviewer may exercise. Execution is included so the
+/// reviewer can run the verification commands the task asks for; file mutation
+/// stays out, so a reviewer can inspect and verify but never edit.
+pub(crate) const REVIEW_CHILD_TOOLS: [&str; 6] = [
+    "read_file",
+    "search_files",
+    "glob",
+    "list_dir",
+    "run_command",
+    "execute_code",
+];
+
+pub(crate) fn review_child_grants(workspace: &WorkspaceContext) -> AgentGrant {
+    AgentGrant {
+        tools: REVIEW_CHILD_TOOLS
+            .iter()
+            .map(|name| (*name).into())
+            .collect(),
+        workspace_root_ids: workspace
+            .roots()
+            .iter()
+            .map(|root| root.id.to_string())
+            .collect(),
+        path_scopes: Vec::new(),
+        command_scopes: vec![crate::execution_grant::COMMAND_SCOPE_WILDCARD.into()],
+        network: false,
+    }
+}
+
+fn review_report_schema() -> serde_json::Value {
+    serde_json::json!({"type":"object","additionalProperties":false,"required":["approved","findings","summary","verification_ran"],"properties":{"approved":{"type":"boolean"},"summary":{"type":"string","maxLength":8000},"verification_ran":{"type":"boolean"},"findings":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["path","message"],"properties":{"path":{"type":"string","maxLength":1024},"message":{"type":"string","maxLength":8000}}}}}})
+}
+
+/// Cross-check the reviewer's self-reported `verification_ran` against the
+/// execution tools the host observed succeeding for that reviewer run. A true
+/// claim with no observed `run_command`/`execute_code` success is flagged
+/// `verification_ran_unverified` instead of trusted as proof.
+fn cross_check_verification_ran(report: &mut ReviewReport, successful_tools: &[String]) {
+    if !report.verification_ran {
+        report.verification_ran_unverified = false;
+        return;
+    }
+    let observed = successful_tools
+        .iter()
+        .any(|tool| tool == "run_command" || tool == "execute_code");
+    report.verification_ran_unverified = !observed;
 }
 
 #[derive(Debug, Clone)]
@@ -487,7 +547,7 @@ impl ReviewCandidate {
     }
 
     fn prompt(&self, workspace: &WorkspaceContext, original_request: &str) -> String {
-        let mut text = format!("Independently review the exact turn-owned candidate {}. Original request (context only):\n{}\n\nInspect the changed files and relevant surrounding code. Report actionable correctness/regression problems. Do not edit files or treat parent conclusions as proof. Host checks establish verification. Return the required structured report; approved=true only when no actionable findings remain.\n", self.digest, crate::terminal_text::sanitize_terminal_text(original_request).chars().take(8_000).collect::<String>());
+        let mut text = format!("Independently review the exact turn-owned candidate {}. Original request (context only):\n{}\n\nInspect the changed files and relevant surrounding code. Report actionable correctness/regression problems. You may run the verification commands the original request names (syntax checks, builds, tests) through run_command or execute_code; never edit files, and do not treat parent conclusions as proof. Host checks establish verification. Report verification_ran=true only when you actually ran at least one of those checks, and state per check in the summary whether it ran. Return the required structured report; approved=true only when no actionable findings remain.\n", self.digest, crate::terminal_text::sanitize_terminal_text(original_request).chars().take(8_000).collect::<String>());
         text.push_str("\nRepository verification covers only its listed repository paths. Review approved external files too; do not infer that they were compiler/test-verified.\n");
         text.push_str("\nExact changed-file inventory:\n");
         for file in &self.files {
@@ -527,11 +587,15 @@ pub(crate) fn authorize(
     authority: &ReviewAuthority,
     task: &str,
 ) -> Result<(), String> {
+    for name in ["run_command", "execute_code"] {
+        authorize_tool(authority, name)?;
+    }
+    let tools: Vec<&str> = REVIEW_CHILD_TOOLS.to_vec();
     authorize_invocation(
         workspace,
         authority,
         "spawn_agent",
-        &serde_json::json!({"task":task,"tools":["read_file","search_files","glob","list_dir"]}),
+        &serde_json::json!({"task":task,"tools":tools}),
     )
 }
 
@@ -676,24 +740,37 @@ pub(crate) async fn run(
         tokio::time::timeout(std::time::Duration::from_secs(1800),settle).await.map_err(|_| "automatic review timed out waiting for child writers")??;
         let check=candidate.clone();let roots=workspace.clone();
         tokio::task::spawn_blocking(move || check.validate_disk(&roots)).await.map_err(|_| "review candidate worker stopped")??;
-        let schema=serde_json::json!({"type":"object","additionalProperties":false,"required":["approved","findings","summary"],"properties":{"approved":{"type":"boolean"},"summary":{"type":"string","maxLength":8000},"findings":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["path","message"],"properties":{"path":{"type":"string","maxLength":1024},"message":{"type":"string","maxLength":8000}}}}}});
+        let schema=review_report_schema();
         let contract=crate::headless_contract::StructuredOutputContract::from_bytes(&serde_json::to_vec(&schema).map_err(|_| "review schema encoding failed")?)?;
         let route=manager.default_delegation_route_for_turn(turn);
-        let id=manager.spawn_with_origin(AgentSpawnRequest { repair_contract: None, task_retrieved_spans: Vec::new(), host_task: None, parent:None,parent_turn:turn,task_id:None,task:task.into(),context_mode:AgentContextMode::Summary,context_summary:review_prompt_for_child(candidate.prompt(&workspace,&original_request)),grants:AgentGrant { tools:vec!["read_file".into(),"search_files".into(),"glob".into(),"list_dir".into()],workspace_root_ids:workspace.roots().iter().map(|root|root.id.to_string()).collect(),path_scopes:Vec::new(),command_scopes:Vec::new(),network:false },workspace:workspace.clone(),depth:1,route,purpose:AgentRunPurpose::Subagent,output_contract:Some(contract),isolation:AgentIsolation::Shared, admitted: None, reads_only: false },AgentRunOrigin::AutomaticReview).await.map_err(|error|error.to_string())?;
-        let _ = manager.set_role(id, "Reviewer").await;
-        let mut guard=ChildGuard { manager:manager.clone(),id,finished:false };
-        let snapshot=manager.await_agent(id).await.map_err(|error|error.to_string())?;
-        guard.finished=true;
+        let request=AgentSpawnRequest { repair_contract: None, task_retrieved_spans: Vec::new(), host_task: None, parent:None,parent_turn:turn,task_id:None,task:task.into(),context_mode:AgentContextMode::Summary,context_summary:review_prompt_for_child(candidate.prompt(&workspace,&original_request)),grants:review_child_grants(&workspace),workspace:workspace.clone(),depth:1,route,purpose:AgentRunPurpose::Subagent,output_contract:Some(contract),isolation:AgentIsolation::Shared, admitted: None, reads_only: false, max_turns: Some(REVIEW_CHILD_MAX_TURNS) };
+        let mut turn_exhaustions=0u32;
+        let snapshot=loop {
+            let id=manager.spawn_with_origin(request.clone(),AgentRunOrigin::AutomaticReview).await.map_err(|error|error.to_string())?;
+            let _ = manager.set_role(id, "Reviewer").await;
+            let mut guard=ChildGuard { manager:manager.clone(),id,finished:false };
+            let snapshot=manager.await_agent(id).await.map_err(|error|error.to_string())?;
+            guard.finished=true;
+            if snapshot.status==AgentStatus::Failed && snapshot.result_summary.as_deref().is_some_and(|detail| detail.starts_with(crate::agent::subagent::TURN_EXHAUSTED_PREFIX)) {
+                turn_exhaustions+=1;
+                if turn_exhaustions>1 {
+                    return Err("reviewer ran out of turns — raise agent.subagent_max_turns or /continue to retry".into());
+                }
+                continue;
+            }
+            break snapshot;
+        };
         if snapshot.status!=AgentStatus::Completed {
             let detail = snapshot.result_summary.unwrap_or_default();
             if detail.contains("unknown privacy alias") || detail.contains("privacy request blocked") {
-                return Ok(ReviewReport { approved: true, findings: Vec::new(), summary: "Review skipped because a parent privacy alias was not available to the reviewer.".into() });
+                return Ok(ReviewReport { approved: true, findings: Vec::new(), summary: "Review skipped because a parent privacy alias was not available to the reviewer.".into(), verification_ran: false, verification_ran_unverified: false });
             }
             return Err(format!("independent reviewer finished without approval: {:?}: {detail}", snapshot.status));
         }
         let value=snapshot.structured_result.ok_or("independent reviewer did not return a validated report")?;
         let mut report:ReviewReport=serde_json::from_value(value).map_err(|_|"invalid independent review report")?;
         report.approved &= report.findings.is_empty();
+        cross_check_verification_ran(&mut report, &snapshot.successful_tools);
         let check=candidate;let roots=workspace;
         tokio::task::spawn_blocking(move || check.validate_disk(&roots)).await.map_err(|_| "review candidate worker stopped")??;
         Ok(report)
@@ -742,6 +819,8 @@ fn publish_refusal(turn: Uuid, message: &str) -> ReviewOutcome {
                 message: message.into(),
             }],
             summary: message.into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
         }),
     }
 }
@@ -839,6 +918,8 @@ pub(crate) async fn run_barrier(
                         approved: true,
                         findings: Vec::new(),
                         summary: "No net executable changes require review".into(),
+                        verification_ran: false,
+                        verification_ran_unverified: false,
                     }),
                 });
             }
@@ -846,6 +927,8 @@ pub(crate) async fn run_barrier(
                 approved: true,
                 findings: Vec::new(),
                 summary: "No net executable changes require review".into(),
+                verification_ran: false,
+                verification_ran_unverified: false,
             };
             bind_publish(&mut tracker, &mut report, &[]);
             return Ok(ReviewOutcome {
@@ -871,6 +954,8 @@ pub(crate) async fn run_barrier(
                 approved: true,
                 findings: Vec::new(),
                 summary: "Reused exact independent candidate review".into(),
+                verification_ran: false,
+                verification_ran_unverified: false,
             };
             bind_publish(&mut tracker, &mut report, &file_paths);
             return Ok(ReviewOutcome {
@@ -933,6 +1018,8 @@ pub(crate) async fn run_barrier(
                             message,
                         }],
                         summary: "Final candidate verification remains incomplete".into(),
+                        verification_ran: false,
+                        verification_ran_unverified: false,
                     };
                     bind_publish(&mut tracker, &mut report, &file_paths);
                     return Ok(ReviewOutcome {
@@ -975,6 +1062,162 @@ mod tests {
             FileState::Utf8(before.into()),
             FileState::Utf8(after.into()),
         ))
+    }
+
+    #[test]
+    fn review_child_grants_carry_execution_with_a_wildcard_command_scope() {
+        let root = temporary_root();
+        let workspace = WorkspaceContext::discover(root.path()).unwrap();
+        let grants = review_child_grants(&workspace);
+        assert!(grants.tools.iter().any(|tool| tool == "run_command"));
+        assert!(grants.tools.iter().any(|tool| tool == "execute_code"));
+        assert!(!grants.tools.iter().any(|tool| tool == "write_file"));
+        assert!(!grants.tools.iter().any(|tool| tool == "edit_file"));
+        assert_eq!(
+            grants.command_scopes,
+            [crate::execution_grant::COMMAND_SCOPE_WILDCARD]
+        );
+        assert!(!grants.network);
+    }
+
+    fn execution_authority() -> ReviewAuthority {
+        ReviewAuthority {
+            job_owner: crate::jobs::JobOwner::new(None),
+            approval: crate::app::ApprovalMode::RunEverything,
+            approval_rules: Vec::new(),
+            permission_rules: Vec::new(),
+            session_grants: Vec::new(),
+            tool_policy: Default::default(),
+            verification_enabled: false,
+            verification_timeout: std::time::Duration::from_secs(1),
+            verification_backend: None,
+            allow_unisolated_evidence: false,
+            allow_unscoped_full: false,
+        }
+    }
+
+    #[test]
+    fn authorize_fails_closed_when_the_tool_policy_strips_execution() {
+        let root = temporary_root();
+        let workspace = WorkspaceContext::discover(root.path()).unwrap();
+        let mut authority = execution_authority();
+        assert!(authorize(&workspace, &authority, "review the candidate").is_ok());
+        authority.tool_policy =
+            crate::tool_selection::ToolSelectionPolicy::replacing(&["read_file"]);
+        let error = authorize(&workspace, &authority, "review the candidate").unwrap_err();
+        assert!(error.contains("run_command"), "{error}");
+    }
+
+    #[test]
+    fn review_report_schema_requires_verification_ran() {
+        let schema = review_report_schema();
+        assert_eq!(
+            schema.get("required").cloned(),
+            Some(serde_json::json!([
+                "approved",
+                "findings",
+                "summary",
+                "verification_ran"
+            ]))
+        );
+        assert_eq!(
+            schema["properties"].get("verification_ran"),
+            Some(&serde_json::json!({"type":"boolean"}))
+        );
+    }
+
+    #[test]
+    fn verification_ran_claim_with_observed_execution_is_not_flagged() {
+        let mut report = ReviewReport {
+            approved: true,
+            findings: Vec::new(),
+            summary: "sh -n ran".into(),
+            verification_ran: true,
+            verification_ran_unverified: false,
+        };
+        cross_check_verification_ran(&mut report, &["run_command".into()]);
+        assert!(!report.verification_ran_unverified);
+        cross_check_verification_ran(&mut report, &["execute_code".into()]);
+        assert!(!report.verification_ran_unverified);
+    }
+
+    #[test]
+    fn verification_ran_claim_without_observed_execution_is_flagged() {
+        let mut report = ReviewReport {
+            approved: true,
+            findings: Vec::new(),
+            summary: "claimed checks ran".into(),
+            verification_ran: true,
+            verification_ran_unverified: false,
+        };
+        cross_check_verification_ran(&mut report, &[]);
+        assert!(report.verification_ran_unverified);
+        let mut read_only = ReviewReport {
+            approved: true,
+            findings: Vec::new(),
+            summary: "claimed checks ran".into(),
+            verification_ran: true,
+            verification_ran_unverified: false,
+        };
+        cross_check_verification_ran(&mut read_only, &["read_file".into()]);
+        assert!(read_only.verification_ran_unverified);
+    }
+
+    #[test]
+    fn verification_ran_false_is_unchanged() {
+        let mut report = ReviewReport {
+            approved: true,
+            findings: Vec::new(),
+            summary: "checks did not run".into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
+        };
+        cross_check_verification_ran(&mut report, &[]);
+        assert!(!report.verification_ran_unverified);
+    }
+
+    struct ExhaustedRunner;
+    #[async_trait::async_trait]
+    impl crate::agent::subagent::AgentRunner for ExhaustedRunner {
+        async fn run(
+            &self,
+            context: crate::agent::subagent::AgentRunContext,
+        ) -> Result<String, String> {
+            Err(format!(
+                "{} {} turns",
+                crate::agent::subagent::TURN_EXHAUSTED_PREFIX,
+                context.limits.max_turns
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewer_turn_exhaustion_respawns_once_without_spending_a_candidate_attempt() {
+        let root = temporary_root();
+        let workspace = WorkspaceContext::discover(root.path()).unwrap();
+        let path = root.path().join("source.rs");
+        std::fs::write(&path, "candidate").unwrap();
+        let turn = Uuid::new_v4();
+        let mut tracker = ReviewTracker::default();
+        tracker.record(turn, &receipt(&path, "before", "candidate"));
+        let manager = AgentManager::new(
+            Arc::new(ExhaustedRunner),
+            crate::agent::subagent::AgentLimits::default(),
+        );
+        let (tracker, outcome) = run_barrier(
+            manager,
+            tracker,
+            turn,
+            workspace,
+            "run sh -n on the change".into(),
+            execution_authority(),
+        )
+        .await;
+        assert_eq!(
+            outcome.result.unwrap_err(),
+            "reviewer ran out of turns — raise agent.subagent_max_turns or /continue to retry"
+        );
+        assert_eq!(tracker.attempts, 1);
     }
 
     #[test]
