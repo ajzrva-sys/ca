@@ -221,6 +221,18 @@ class EvaluatorTests(unittest.TestCase):
                               "Project snapshot:\nCargo.toml\nVERIFY_CHAT_REQUEST"}]}
         self.assertEqual(evaluator.runtime_user(body), "VERIFY_CHAT_REQUEST")
 
+    def test_pyramid_stage_is_known_and_an_unknown_id_is_not(self):
+        result = self.run.assessment()
+        self.assertEqual([stage["id"] for stage in self.run.report["stages"]], list(evaluator.STAGES))
+        self.assertEqual(evaluator.STAGES[0], "pyramid")
+        self.assertNotIn("candidate-sign", evaluator.STAGES)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertNotIn("unknown verification stages", "\n".join(result["diagnostics"]))
+        unknown = copy.deepcopy(self.run.report["stages"][0])
+        unknown["id"] = "not-a-stage"
+        self.run.report["stages"].insert(1, unknown)
+        self.diagnostic("infrastructure_failed", "unknown verification stages")
+
     def test_complete_independent_evidence_passes_and_names_ignores(self):
         self.run.change_log("test-default", rust_log(ignored=["opt_in"], nested=True))
         result = self.run.assessment()
@@ -277,7 +289,7 @@ class EvaluatorTests(unittest.TestCase):
         self.run.report.update(status="infrastructure_failed", complete=False)
         self.run.report["stages"] = self.run.report["stages"][:1]
         self.run.report["stages"][0].update(status="infrastructure_failed", returncode=127)
-        self.diagnostic("infrastructure_failed", "preflight exited 127")
+        self.diagnostic("infrastructure_failed", "pyramid exited 127")
 
     def test_release_compile_failure_does_not_become_infrastructure_when_runtime_cannot_run(self):
         self.run.report.update(status="failed", complete=False)
@@ -295,8 +307,8 @@ class EvaluatorTests(unittest.TestCase):
 
     def test_manifest_source_failure_keeps_failed_classification(self):
         self.run.report.update(status="failed", complete=False)
-        self.run.report["stages"] = self.run.report["stages"][:1]
-        self.run.report["stages"][0].update(status="failed", returncode=101)
+        self.run.report["stages"] = self.run.report["stages"][:2]
+        self.run.report["stages"][1].update(status="failed", returncode=101)
         self.run.change_log("preflight", "error: failed to parse manifest\n")
         self.diagnostic("failed", "preflight exited 101")
 
@@ -394,6 +406,22 @@ class EvaluatorTests(unittest.TestCase):
         self.run.change_requests(lambda entries: entries[3]["body"]["tools"].append(
             {"function": {"name": "run_command"}}))
         self.diagnostic("infrastructure_failed", "unsafe or missing tool grants")
+
+    def test_verification_ran_false_matches_the_three_field_host_report(self):
+        def change(entries):
+            for index in (3, 4):
+                tool = next(tool for tool in entries[index]["body"]["tools"]
+                            if tool["function"]["name"] == "report_structured_output")
+                value = tool["function"]["parameters"]["properties"]["value"]
+                value["required"] = ["approved", "findings", "summary", "verification_ran"]
+                value["properties"]["verification_ran"] = {"type": "boolean"}
+            call = entries[4]["response_tool_calls"][0]
+            reported = json.loads(call["function"]["arguments"])
+            reported["value"]["verification_ran"] = False
+            call["function"]["arguments"] = json.dumps(reported)
+        self.run.change_requests(change)
+        result = self.run.assessment()
+        self.assertEqual(result["status"], "passed", result)
 
     def test_reviewer_schema_cannot_drop_the_value_envelope(self):
         def change(entries):

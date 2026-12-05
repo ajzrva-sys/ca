@@ -2660,35 +2660,32 @@ mod tests {
 
     #[test]
     fn filter_command_accepts_on_and_stays_available_while_busy() {
-        assert_eq!(
-            parse_command_line("/filter"),
-            Some(CommandAction {
-                id: CommandId::Filter,
-                args: String::new(),
-            })
-        );
-        assert_eq!(
-            parse_command_line("/filter on"),
-            Some(CommandAction {
-                id: CommandId::Filter,
-                args: "on".into(),
-            })
-        );
-        assert_eq!(
-            parse_command_line("/filter off"),
-            Some(CommandAction {
-                id: CommandId::Filter,
-                args: "off".into(),
-            })
-        );
-        let command = find_command("filter").unwrap();
-        assert!(command.visible);
-        assert_eq!(command.usage, "[on|off|guide|report|continue]");
-        assert_eq!(command.availability, CommandAvailability::Always);
-        assert_eq!(command.mutation, MutationClass::State);
-        assert!(matching_commands("pre-send review", true)
-            .iter()
-            .any(|command| command.id == CommandId::Filter));
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]

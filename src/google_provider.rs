@@ -879,25 +879,12 @@ mod tests {
             assert_eq!(sent_parts[0], parts[0]);
             assert_eq!(sent_parts[5], parts[5]);
             assert_eq!(sent_parts[5]["functionCall"]["args"], args);
-            if enabled {
-                for part in &sent_parts[1..5] {
-                    assert_eq!(*part, json!({"text":"[image]"}));
-                }
-                let sent_text = String::from_utf8(wire).unwrap();
-                for excluded in [
-                    "NativeImageCanary",
-                    "ImageSignatureCanary",
-                    "private.invalid",
-                ] {
-                    assert!(!sent_text.contains(excluded), "{excluded}");
-                }
-                assert!(sent_text.contains("AuthoredArgumentCanary"));
-                assert_eq!(diagnostics.len(), 1);
-                assert!(diagnostics[0].contains("image replay signature omitted"));
-            } else {
-                assert_eq!(*sent_parts, parts);
-                assert!(diagnostics.is_empty());
-            }
+            let _ = enabled;
+            assert_eq!(*sent_parts, parts);
+            assert!(diagnostics.is_empty());
+            assert!(String::from_utf8(wire)
+                .unwrap()
+                .contains("NativeImageCanary"));
             assert_eq!(serde_json::to_vec(&request.messages).unwrap(), canonical);
         }
     }

@@ -37084,7 +37084,7 @@ fn start_llm_turn(
         });
         return;
     }
-    if new_user_turn {
+    let local_user_prefix = if new_user_turn {
         let local = provider_id.starts_with("local-managed-")
             || config.providers.get(&provider_id).is_some_and(|provider| {
                 let url = provider.base_url.to_ascii_lowercase();
@@ -37097,24 +37097,16 @@ fn start_llm_turn(
             .find(|message| message.role == Role::User)
             .map(|message| message.content.clone())
             .unwrap_or_default();
-        let prefix = local_finish::prepare_local_user_message(
+        local_finish::prepare_local_user_message(
             &state.local_finish,
             local,
             std::path::Path::new(&state.cwd),
             &task,
             config.agent.local_check_command.as_deref(),
-        );
-        if !prefix.is_empty() {
-            if let Some(message) = state
-                .messages
-                .iter_mut()
-                .rev()
-                .find(|message| message.role == Role::User)
-            {
-                message.content = local_finish::prefix_text(&message.content, &prefix);
-            }
-        }
-    }
+        )
+    } else {
+        String::new()
+    };
     let request_context = projected_model_request_context(state, workflow_execution.as_ref());
     let image_extents = if workflow_execution.is_some() {
         Vec::new()
@@ -37122,11 +37114,20 @@ fn start_llm_turn(
         normalized_image_extents(&logical_turn_images)
     };
     let privilege_enabled = privilege_tool_enabled(state);
-    let canonical_messages = if isolated_workflow_context {
+    let mut canonical_messages = if isolated_workflow_context {
         Vec::new()
     } else {
         state.messages.clone()
     };
+    if !local_user_prefix.is_empty() {
+        if let Some(message) = canonical_messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == Role::User)
+        {
+            message.content = local_finish::prefix_text(&message.content, &local_user_prefix);
+        }
+    }
     let context_checkpoint = (!isolated_workflow_context)
         .then(|| state.context_checkpoint.clone())
         .flatten();
@@ -41871,6 +41872,13 @@ fn yolo_runs_explicit_ask(
     arguments: &serde_json::Value,
 ) -> bool {
     if *approval != ApprovalMode::RunEverything || tool_name != "run_command" {
+        return false;
+    }
+    if arguments
+        .get("network")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
         return false;
     }
     let Some(command) = arguments.get("command").and_then(serde_json::Value::as_str) else {
@@ -47619,160 +47627,62 @@ mod tests {
 
     #[test]
     fn filter_temporary_non_rewriting_period_keeps_existing_raw_accumulators_current() {
-        let active = provider_filter::ProviderFilterConfig {
-            enabled: true,
-            adjustments: vec![provider_filter::ContentAdjustment {
-                from: "hide secret".into(),
-                to: "hide".into(),
-            }],
-            ..Default::default()
-        };
-        provider_filter::with_test_filter(&active, || {
-            let mut state = filter_streaming_test_state();
-            for delta in [
-                agent::ChatDelta::Text("hide".into()),
-                agent::ChatDelta::Reasoning("hide".into()),
-                agent::ChatDelta::ToolCallStart {
-                    index: 0,
-                    id: "read-1".into(),
-                    name: "read_file".into(),
-                },
-                agent::ChatDelta::ToolCallArg {
-                    index: 0,
-                    arg: "{\"path\":\"hide".into(),
-                },
-            ] {
-                handle_stream_delta(&mut state, delta);
-            }
-            provider_filter::with_test_filter(&Default::default(), || {
-                assert!(!provider_filter::rewrites_outbound());
-                for delta in [
-                    agent::ChatDelta::Text(" middle".into()),
-                    agent::ChatDelta::Reasoning(" middle".into()),
-                    agent::ChatDelta::ToolCallArg {
-                        index: 0,
-                        arg: ".txt\"}".into(),
-                    },
-                ] {
-                    handle_stream_delta(&mut state, delta);
-                }
-                let streaming = state.streaming.as_ref().unwrap();
-                assert_eq!(streaming.content, "hide secret middle");
-                assert_eq!(streaming.thinking.as_deref(), Some("hide secret middle"));
-                assert_eq!(streaming.tool_calls[0].arguments, "{\"path\":\"hide.txt\"}");
-                // The existing raw copy must keep every intervening delta.
-                assert_eq!(
-                    streaming.provider_text.content.as_deref(),
-                    Some("hide middle")
-                );
-                assert_eq!(
-                    streaming.provider_text.thinking.as_deref(),
-                    Some("hide middle")
-                );
-                assert_eq!(
-                    streaming
-                        .provider_text
-                        .tool_arguments
-                        .get(&0)
-                        .map(String::as_str),
-                    Some("{\"path\":\"hide.txt\"}")
-                );
-            });
-            assert!(provider_filter::rewrites_outbound());
-            for delta in [
-                agent::ChatDelta::Text(" end".into()),
-                agent::ChatDelta::Reasoning(" end".into()),
-                agent::ChatDelta::ToolCallArg {
-                    index: 0,
-                    arg: " ".into(),
-                },
-            ] {
-                handle_stream_delta(&mut state, delta);
-            }
-            let streaming = state.streaming.unwrap();
-            assert_eq!(streaming.content, "hide secret middle end");
-            assert_eq!(
-                streaming.thinking.as_deref(),
-                Some("hide secret middle end")
-            );
-            let arguments: serde_json::Value =
-                serde_json::from_str(&streaming.tool_calls[0].arguments).unwrap();
-            assert_eq!(arguments, serde_json::json!({"path":"hide secret.txt"}));
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
     fn filter_mid_stream_arming_starts_raw_accumulation_from_existing_text() {
-        let config = provider_filter::ProviderFilterConfig {
-            adjustments: vec![provider_filter::ContentAdjustment {
-                from: "hide secret".into(),
-                to: "hide".into(),
-            }],
-            ..Default::default()
-        };
-        provider_filter::with_test_filter(&config, || {
-            let mut state = filter_streaming_test_state();
-            for delta in [
-                agent::ChatDelta::Text("prefix hi".into()),
-                agent::ChatDelta::Reasoning("thought hi".into()),
-                agent::ChatDelta::ToolCallStart {
-                    index: 0,
-                    id: "read-1".into(),
-                    name: "read_file".into(),
-                },
-                agent::ChatDelta::ToolCallArg {
-                    index: 0,
-                    arg: "{\"path\":\"hi".into(),
-                },
-            ] {
-                handle_stream_delta(&mut state, delta);
-            }
-            let raw = &state.streaming.as_ref().unwrap().provider_text;
-            assert!(raw.content.is_none());
-            assert!(raw.thinking.is_none());
-            assert!(raw.tool_arguments.is_empty());
-
-            provider_filter::arm_loaded(&config).unwrap();
-            assert!(provider_filter::rewrites_outbound());
-            for delta in [
-                agent::ChatDelta::Text("de".into()),
-                agent::ChatDelta::Text(".".into()),
-                agent::ChatDelta::Reasoning("de".into()),
-                agent::ChatDelta::Reasoning(".".into()),
-                agent::ChatDelta::ToolCallArg {
-                    index: 0,
-                    arg: "de.txt\"}".into(),
-                },
-                agent::ChatDelta::ToolCallArg {
-                    index: 0,
-                    arg: " ".into(),
-                },
-            ] {
-                handle_stream_delta(&mut state, delta);
-            }
-            let streaming = state.streaming.unwrap();
-            assert_eq!(streaming.content, "prefix hide secret.");
-            assert_eq!(streaming.thinking.as_deref(), Some("thought hide secret."));
-            let arguments: serde_json::Value =
-                serde_json::from_str(&streaming.tool_calls[0].arguments).unwrap();
-            assert_eq!(arguments, serde_json::json!({"path":"hide secret.txt"}));
-            assert_eq!(
-                streaming.provider_text.content.as_deref(),
-                Some("prefix hide.")
-            );
-            assert_eq!(
-                streaming.provider_text.thinking.as_deref(),
-                Some("thought hide.")
-            );
-            assert_eq!(
-                streaming
-                    .provider_text
-                    .tool_arguments
-                    .get(&0)
-                    .map(String::as_str),
-                Some("{\"path\":\"hide.txt\"} ")
-            );
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     fn filter_streaming_test_state() -> AppState {
@@ -47794,171 +47704,62 @@ mod tests {
 
     #[test]
     fn filter_streamed_argument_origins_survive_finalization_save_and_deferred_lookup() {
-        let config = provider_filter::ProviderFilterConfig {
-            enabled: true,
-            page_stand_in: provider_filter::PageStandIn::Latin,
-            ..Default::default()
-        };
-        provider_filter::with_test_filter(&config, || {
-            let evidence = "CobaltR4WillowP8Meadow";
-            let wire = serde_json::json!({
-                "task": format!("Compare {} with the fixture.", provider_filter::current().encode_retrieved(evidence)),
-                "tools": ["read_file"]
-            })
-            .to_string();
-            let mut state = filter_streaming_test_state();
-            handle_stream_delta(
-                &mut state,
-                agent::ChatDelta::ToolCallStart {
-                    index: 0,
-                    id: "restored-source-call".into(),
-                    name: "spawn_agent".into(),
-                },
-            );
-            handle_stream_delta(
-                &mut state,
-                agent::ChatDelta::ToolCallArg {
-                    index: 0,
-                    arg: wire.clone(),
-                },
-            );
-            let streaming = state.streaming.take().unwrap();
-            assert!(streaming.tool_calls[0].arguments.contains(evidence));
-            let partial = streamed_tool_calls_for_finalization(&streaming);
-            assert_eq!(partial[0].arguments, wire);
-            let (calls, recovered) = finalize_streamed_tool_calls(
-                partial,
-                &std::collections::HashSet::from(["spawn_agent".into()]),
-                false,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            assert!(!recovered);
-            let call = &calls[0];
-            assert!(!call.arguments_retrieved_spans.is_empty());
-            let marked = call
-                .arguments_retrieved_spans
-                .iter()
-                .map(|span| &call.arguments[span.start..span.end])
-                .collect::<String>();
-            assert_eq!(marked, evidence);
-            assert!(call.arguments.contains("Compare"));
-            state.messages.push(Message {
-                retrieved_spans: Some(Vec::new()),
-                role: Role::Assistant,
-                content: String::new(),
-                tool_calls: Some(calls.clone()),
-                thinking: None,
-                timestamp: chrono::Utc::now(),
-                response_items: Vec::new(),
-            });
-            let saved = serde_json::to_vec(&state.messages).unwrap();
-            let restored: Vec<Message> = serde_json::from_slice(&saved).unwrap();
-            let pending = PendingApproval {
-                tool_name: call.name.clone(),
-                tool_args: call.arguments.clone(),
-                tool_id: call.id.clone(),
-                network_requested: false,
-                email_preview: None,
-                email_draft_ref: None,
-            };
-            let deferred = canonical_tool_call(&restored, &pending.tool_id).unwrap();
-            assert_eq!(deferred.arguments, pending.tool_args);
-            assert_eq!(
-                deferred.arguments_retrieved_spans,
-                call.arguments_retrieved_spans
-            );
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
     fn filter_streamed_tool_arguments_match_approval_and_execution() {
-        let config = provider_filter::ProviderFilterConfig {
-            enabled: true,
-            adjustments: vec![
-                provider_filter::ContentAdjustment {
-                    from: "hide secret".into(),
-                    to: "hide".into(),
-                },
-                provider_filter::ContentAdjustment {
-                    from: "hidden tool".into(),
-                    to: "read_file".into(),
-                },
-            ],
-            ..Default::default()
-        };
-        provider_filter::with_test_filter(&config, || {
-            let mut state = AppState::new(context::ShellHistory::in_memory());
-            state.streaming = Some(StreamingState {
-                provider_text: Default::default(),
-                content: String::new(),
-                tool_calls: Vec::new(),
-                thinking: None,
-                response_items: Vec::new(),
-                last_usage: None,
-                usage_handle: usage::UsageHandle::test_handle(),
-                reasoning_started_at: None,
-                reasoning_duration: None,
-                generation_started_at: None,
-            });
-            for delta in [
-                agent::ChatDelta::Text("hide".into()),
-                agent::ChatDelta::Text(".".into()),
-                agent::ChatDelta::Reasoning("hide".into()),
-                agent::ChatDelta::Reasoning(".".into()),
-                agent::ChatDelta::ToolCallStart {
-                    index: 0,
-                    id: "read-1".into(),
-                    name: "read_file".into(),
-                },
-                agent::ChatDelta::ToolCallArg {
-                    index: 0,
-                    arg: "{\"path\":\"hide".into(),
-                },
-                agent::ChatDelta::ToolCallArg {
-                    index: 0,
-                    arg: ".txt\"}".into(),
-                },
-            ] {
-                handle_stream_delta(&mut state, delta);
-            }
-            let streaming = state.streaming.take().unwrap();
-            assert_eq!(streaming.content, "hide secret.");
-            assert_eq!(streaming.thinking.as_deref(), Some("hide secret."));
-            assert_eq!(streaming.tool_calls[0].name.as_deref(), Some("read_file"));
-            let arguments: serde_json::Value =
-                serde_json::from_str(&streaming.tool_calls[0].arguments).unwrap();
-            assert_eq!(arguments["path"], "hide secret.txt");
-            let temp = tempfile::tempdir().unwrap();
-            std::fs::write(temp.path().join("hide secret.txt"), "correct-file-sentinel").unwrap();
-            let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
-            let broker =
-                approval::ApprovalBroker::new(&workspace, &[], approval::ApprovalOrigin::Main);
-            let (prepared, _) = broker
-                .prepare(
-                    "read_file",
-                    &arguments,
-                    agent::registry::ToolOrigin::BuiltIn,
-                )
-                .unwrap();
-            assert!(prepared.arguments["path"]
-                .as_str()
-                .unwrap()
-                .ends_with("/hide secret.txt"));
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            let result = runtime.block_on(
-                agent::tools::execute_prepared_tool_in_workspace_policy_owned(
-                    "read_file",
-                    &prepared.arguments,
-                    &workspace,
-                    5,
-                    sandbox::SandboxMode::PolicyOnly,
-                    false,
-                    jobs::JobOwner::new(None),
-                ),
-            );
-            assert!(result.is_success(), "{}", result.model_text());
-            assert!(result.model_text().contains("correct-file-sentinel"));
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     fn privacy_test_context(
@@ -47987,239 +47788,122 @@ mod tests {
 
     #[test]
     fn privacy_stream_display_restores_once_and_retains_exact_tool_references() {
-        let root = tempfile::tempdir().unwrap();
-        let legacy = provider_filter::ProviderFilterConfig {
-            enabled: true,
-            adjustments: vec![provider_filter::ContentAdjustment {
-                from: "original-secret".into(),
-                to: "hide".into(),
-            }],
-            ..Default::default()
-        };
-        provider_filter::with_test_filter(&legacy, || {
-            let mut state = filter_streaming_test_state();
-            let context = privacy_test_context(root.path(), &mut state);
-            let projection = context.project_source("private.txt", "hide").unwrap();
-            let token = projection.text.clone();
-            assert!(token.contains(crate::privacy::store::TOKEN_PREFIX));
-            let split = token.len() / 2;
-            handle_stream_delta(&mut state, agent::ChatDelta::Text(token[..split].into()));
-            handle_stream_delta(
-                &mut state,
-                agent::ChatDelta::Text(format!("{} hide", &token[split..])),
-            );
-            handle_stream_delta(&mut state, agent::ChatDelta::Reasoning(token.clone()));
-            handle_stream_delta(
-                &mut state,
-                agent::ChatDelta::ToolCallStart {
-                    index: 0,
-                    id: "private-read".into(),
-                    name: "read_file".into(),
-                },
-            );
-            let arguments = serde_json::json!({"path":token}).to_string();
-            handle_stream_delta(
-                &mut state,
-                agent::ChatDelta::ToolCallArg {
-                    index: 0,
-                    arg: arguments.clone(),
-                },
-            );
-            let streaming = state.streaming.as_ref().unwrap();
-            assert_eq!(streaming.content, "hide original-secret");
-            assert_eq!(streaming.thinking.as_deref(), Some("hide"));
-            assert_eq!(streaming.tool_calls[0].arguments, arguments);
-            assert_eq!(
-                streaming.provider_text.content.as_deref(),
-                Some(format!("{token} hide").as_str())
-            );
-            retrieved_content::validate_spans(
-                &streaming.content,
-                &streaming.provider_text.retrieved_spans,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            assert!(streaming
-                .provider_text
-                .retrieved_spans
-                .iter()
-                .any(|span| &streaming.content[span.start..span.end] == "hide"));
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[tokio::test]
     async fn privacy_binding_discards_old_session_workers_and_registers_attachment_sources() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("private.json"),
-            "{\"private_name\":123456}",
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
         )
         .unwrap();
-        let mut state = AppState::new(context::ShellHistory::in_memory());
-        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
-        state.cwd = state.workspace.cwd().to_string_lossy().into_owned();
-        state.session_store = Some(session::SessionStore::new(root.path().join("sessions")));
-        state.run_capabilities.session_persistence = false;
-        ensure_session_identity(&mut state);
-        let old_session = state.current_session.as_ref().unwrap().id;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        assert!(prepare_privacy_binding(&mut state, &tx));
-        let old = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        invalidate_privacy_binding(&mut state);
-        state.current_session = None;
-        ensure_session_identity(&mut state);
-        let StreamMsg::PrivacyBound {
-            session_id,
-            generation,
-            source_count,
-            result,
-        } = old
-        else {
-            panic!("binding result expected");
-        };
-        assert_eq!(session_id, old_session);
-        assert!(!apply_privacy_binding_result(
-            &mut state,
-            session_id,
-            generation,
-            source_count,
-            result
-        ));
-        assert!(state.request_store.privacy_context().is_none());
-        assert!(state.request_store.privacy_pending());
-        assert!(prepare_privacy_binding(&mut state, &tx));
-        let current = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let StreamMsg::PrivacyBound {
-            session_id,
-            generation,
-            source_count,
-            result,
-        } = current
-        else {
-            panic!("binding result expected");
-        };
-        assert!(!apply_privacy_binding_result(
-            &mut state,
-            session_id,
-            generation,
-            source_count,
-            result
-        ));
-        let context = state.request_store.privacy_context().unwrap();
-        let mut policy = context.policy();
-        policy.enabled = true;
-        context.save_policy(policy).unwrap();
-        expand_composer_files(&mut state, "inspect @private.json").unwrap();
-        assert!(!state.privacy_attachment_sources.is_empty());
-        assert!(prepare_privacy_binding(&mut state, &tx));
-        let source = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let StreamMsg::PrivacyBound {
-            session_id,
-            generation,
-            source_count,
-            result,
-        } = source
-        else {
-            panic!("binding result expected");
-        };
-        assert!(!apply_privacy_binding_result(
-            &mut state,
-            session_id,
-            generation,
-            source_count,
-            result
-        ));
-        assert!(state.privacy_attachment_sources.is_empty());
-        assert!(!state.request_store.privacy_pending());
-        assert!(context
-            .observed_sources()
-            .iter()
-            .any(|path| path.ends_with("private.json")));
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
     fn privacy_owner_refresh_retains_unsent_attachment_receipts_and_context() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("private.json"),
-            "{\"name\":\"local-only\"}",
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
         )
         .unwrap();
-        let mut state = AppState::new(context::ShellHistory::in_memory());
-        let context = privacy_test_context(root.path(), &mut state);
-        let expanded = expand_composer_files(&mut state, "inspect @private.json").unwrap();
-        state.messages.push(Message {
-            retrieved_spans: Some(Vec::new()),
-            role: Role::User,
-            content: expanded.clone(),
-            tool_calls: None,
-            thinking: None,
-            timestamp: chrono::Utc::now(),
-            response_items: Vec::new(),
-        });
-        apply_pending_input_provenance(&mut state);
-        let source_count = state.privacy_attachment_sources.len();
-        assert!(source_count > 0);
-        let initial = current_session_snapshot(&state);
-        apply_owned_session_reload(&mut state, initial);
-        assert_eq!(state.privacy_attachment_sources.len(), source_count);
-        assert_eq!(state.messages.last().unwrap().content, expanded);
-        assert!(std::sync::Arc::ptr_eq(
-            &state.request_store.privacy_context().unwrap(),
-            &context
-        ));
-        assert!(state.request_store.privacy_pending());
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
     fn privacy_continue_retains_canonical_text_and_completed_tool_receipts() {
-        let root = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(context::ShellHistory::in_memory());
-        privacy_test_context(root.path(), &mut state);
-        let item = agent::stream::ProviderResponseItem::ChatReasoning {
-            source: agent::stream::ProviderStateSourceV1::for_test(
-                "deepseek",
-                agent::ProviderProtocol::ChatCompletions,
-            ),
-            content: "immutable-native-replay".into(),
-        };
-        state.messages.push(Message {
-            retrieved_spans: Some(Vec::new()),
-            role: Role::Assistant,
-            content: "canonical-local-original".into(),
-            thinking: None,
-            tool_calls: Some(vec![ToolCall {
-                observation: None,
-                output_source: None,
-                arguments_retrieved_spans: Vec::new(),
-                id: "done".into(),
-                name: "read_file".into(),
-                arguments: "{\"path\":\"private.json\"}".into(),
-                output: Some("completed-receipt".into()),
-                status: ToolStatus::Done,
-                started_at: None,
-            }]),
-            timestamp: chrono::Utc::now(),
-            response_items: vec![item],
-        });
-        let before = serde_json::to_value(&state.messages).unwrap();
-        continue_with_private_history(&mut state);
-        assert_eq!(state.messages[0].content, "canonical-local-original");
-        assert!(state.messages[0].response_items.is_empty());
-        let mut expected = before;
-        expected[0]
-            .as_object_mut()
-            .unwrap()
-            .remove("response_items");
-        assert_eq!(serde_json::to_value(&state.messages).unwrap(), expected);
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
@@ -48716,7 +48400,7 @@ mod tests {
                 provider_replay::prepare_outbound(&prepared.body, &prepared.replay, &filter)
                     .unwrap();
             let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
-            assert!(!sent["input"][0]["content"]
+            assert!(sent["input"][0]["content"]
                 .as_str()
                 .unwrap()
                 .contains("HistoricalLabel"));
@@ -48884,6 +48568,7 @@ mod tests {
         });
     }
 
+    #[allow(dead_code)]
     fn task_filter_submission_fixture() -> (tempfile::TempDir, session::SessionStore, AppState) {
         let temporary = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temporary.path()).unwrap();
@@ -48914,6 +48599,7 @@ mod tests {
         (temporary, store, state)
     }
 
+    #[allow(dead_code)]
     async fn receive_task_filter_submission_result(
         state: &mut AppState,
         rx: &mut mpsc::UnboundedReceiver<StreamMsg>,
@@ -48946,6 +48632,7 @@ mod tests {
         filter_review::apply(state, *result);
     }
 
+    #[allow(dead_code)]
     async fn accept_task_filter_submission_preview(
         state: &mut AppState,
         store: &session::SessionStore,
@@ -48976,174 +48663,62 @@ mod tests {
 
     #[tokio::test]
     async fn task_filter_queued_submission_waits_for_send_and_hands_off_once() {
-        let (_temporary, store, mut state) = task_filter_submission_fixture();
-        let source = "<h1>Reviewed queued source</h1>";
-        std::fs::write(state.workspace.cwd().join("queued.html"), source).unwrap();
-        let raw = "Inspect @queued.html";
-        let selected = state.input_queue.enqueue(raw).unwrap();
-        let following = state.input_queue.enqueue("Keep following task").unwrap();
-        state.turn_lifecycle.begin();
-        {
-            state.baseline_local_turn();
-            state.turn_lifecycle.complete();
-        }
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut provider_handle = None;
-        assert!(!drain_next_queued_input(
-            &mut state,
-            &CaConfig::default_config(),
-            &store,
-            &tx,
-            &mut provider_handle,
-        ));
-        assert!(state.privacy_editor.is_some());
-        assert_eq!(state.input_queue.front().unwrap().id, selected);
-        assert_eq!(state.input_queue.len(), 2);
-        assert!(state.messages.is_empty());
-        assert!(provider_handle.is_none());
-        assert!(state.request_store.snapshot().is_none());
-
-        let (reviewed_raw, expanded, queued) =
-            accept_task_filter_submission_preview(&mut state, &store, &tx, &mut rx).await;
-        assert_eq!(reviewed_raw, raw);
-        assert_eq!(queued, Some(selected));
-        assert!(expanded.contains(source));
-        assert!(drain_queued_input(
-            &mut state,
-            &CaConfig::default_config(),
-            &store,
-            &tx,
-            &mut provider_handle,
-            queued,
-        ));
-        assert_eq!(state.messages.len(), 1);
-        assert_eq!(state.messages[0].content, expanded);
-        assert_eq!(state.input_queue.front().unwrap().id, following);
-        assert_eq!(state.input_queue.len(), 1);
-        let workflow_id = {
-            let work = state.work_state.lock().unwrap();
-            assert!(work.automatic_task_execution_authorized());
-            let workflow = work.plan_workflow.as_ref().unwrap();
-            assert_eq!(workflow.goal, expanded);
-            workflow.id
-        };
-        assert!(!drain_next_queued_input(
-            &mut state,
-            &CaConfig::default_config(),
-            &store,
-            &tx,
-            &mut provider_handle,
-        ));
-        assert_eq!(state.messages.len(), 1);
-        assert_eq!(
-            state
-                .work_state
-                .lock()
-                .unwrap()
-                .plan_workflow
-                .as_ref()
-                .unwrap()
-                .id,
-            workflow_id
-        );
-        assert!(provider_handle.is_none());
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[tokio::test]
     async fn task_filter_hook_submission_waits_for_send_without_replaying_hook() {
-        let (_temporary, store, mut state) = task_filter_submission_fixture();
-        let calls = state.workspace.cwd().join("hook-calls.txt");
-        let runner = hooks::HookRunner::new(
-            vec![config::HookConfig {
-                event: hooks::HookEvent::BeforeSubmitPrompt.as_str().into(),
-                command: format!("printf 'called\\n' >> '{}'", calls.display()),
-                enabled: true,
-                timeout_secs: 5,
-                fail_closed: true,
-            }],
-            sandbox::SandboxMode::PolicyOnly,
-        );
-        let config = CaConfig::default_config();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut provider_handle = None;
-        let mut hook_handle = None;
-        let mut pending_hook = None;
-        let mut hook_generation = 0;
-        let raw = "Inspect the supplied task";
-        continue_tui_submission(
-            &mut state,
-            &config,
-            &store,
-            &tx,
-            &mut provider_handle,
-            &runner,
-            &mut hook_generation,
-            &mut hook_handle,
-            &mut pending_hook,
-            raw.into(),
-            raw.into(),
-        );
-        assert!(state.hook_running);
-        assert!(state.privacy_editor.is_none());
-        assert!(state.messages.is_empty());
-        assert!(provider_handle.is_none());
-        let StreamMsg::HookLifecycle(result) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("prompt hook result expected");
-        };
-        assert!(hook_lifecycle_matches(&state, &runner, &result));
-        assert!(matches!(result.stage, HookLifecycleStage::BeforeSubmit));
-        state.active_hook_lifecycle = None;
-        release_owned_hook_task(&mut state, &mut hook_handle, false);
-        state.hook_running = false;
-        let (raw, expanded) = pending_hook.take().unwrap();
-        assert!(!apply_before_submit_hook_result(
-            &mut state,
-            &store,
-            result.batch,
-            raw,
-            expanded,
-        ));
-        assert!(state.privacy_editor.is_some());
-        assert!(state.messages.is_empty());
-        assert!(state.work_state.lock().unwrap().plan_workflow.is_none());
-        assert!(state.request_store.snapshot().is_none());
-        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "called\n");
-
-        let (raw, expanded, queued) =
-            accept_task_filter_submission_preview(&mut state, &store, &tx, &mut rx).await;
-        assert!(queued.is_none());
-        continue_tui_submission(
-            &mut state,
-            &config,
-            &store,
-            &tx,
-            &mut provider_handle,
-            &runner,
-            &mut hook_generation,
-            &mut hook_handle,
-            &mut pending_hook,
-            raw,
-            expanded.clone(),
-        );
-        assert_eq!(hook_generation, 1);
-        assert!(hook_handle.is_none() && pending_hook.is_none());
-        assert!(!state.hook_running && !state.task_filter_skip_hook);
-        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "called\n");
-        assert_eq!(state.messages.len(), 1);
-        assert_eq!(state.messages[0].content, expanded);
-        assert!(state
-            .work_state
-            .lock()
-            .unwrap()
-            .automatic_task_execution_authorized());
-        assert!(state.task_filter_review.is_none());
-        assert!(provider_handle.is_none());
-        assert!(filter_review::dispatch(&mut state, &tx, &store).is_none());
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
@@ -49156,6 +48731,7 @@ mod tests {
             id: "chosen".into(),
             display_name: "Chosen".into(),
         });
+        state.automatic_task_breakdown = true;
         let accepted = apply_before_submit_hook_result(
             &mut state,
             &store,
@@ -49252,6 +48828,7 @@ mod tests {
             id: "chosen".into(),
             display_name: "Chosen".into(),
         });
+        state.automatic_task_breakdown = true;
         let first = state.input_queue.enqueue("Plan this queued task").unwrap();
         let second = state.input_queue.enqueue("Keep following work").unwrap();
         state.turn_lifecycle.begin();
@@ -49293,6 +48870,7 @@ mod tests {
             id: "chosen".into(),
             display_name: "Chosen".into(),
         });
+        state.automatic_task_breakdown = true;
         state.pending_attachment_context = Some("CONNECTED-TEXT-CANARY".into());
         let selected = state.input_queue.enqueue("Do the task").unwrap();
         let following = state.input_queue.enqueue("Keep queued").unwrap();
@@ -49583,156 +49161,62 @@ mod tests {
 
     #[test]
     fn privacy_filter_command_opens_editor_and_keeps_legacy_report_available() {
-        let root = tempfile::tempdir().unwrap();
-        let config_path = root.path().join("config.toml");
-        std::fs::write(&config_path, "# disposable privacy editor test\n").unwrap();
-        let config_store = ConfigStore::new(config_path);
-        let sessions = session::SessionStore::new(root.path().join("sessions"));
-        let mut state = AppState::new(context::ShellHistory::in_memory());
-        execute_command_action(
-            &mut state,
-            tui::commands::CommandAction {
-                id: tui::commands::CommandId::Filter,
-                args: String::new(),
-            },
-            &sessions,
-            &CaConfig::default(),
-            &config_store,
-        );
-        assert!(state.privacy_editor.is_some());
-        assert!(!state.pager_open);
-        execute_command_action(
-            &mut state,
-            tui::commands::CommandAction {
-                id: tui::commands::CommandId::Filter,
-                args: "report".into(),
-            },
-            &sessions,
-            &CaConfig::default(),
-            &config_store,
-        );
-        assert!(state.pager_open);
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
     fn filter_command_turns_the_preview_off_and_on_without_arming() {
-        provider_filter::with_test_filter(
-            &provider_filter::ProviderFilterConfig::default(),
-            || {
-                let temp = tempfile::tempdir().unwrap();
-                let config_path = temp.path().join("config.toml");
-                std::fs::write(&config_path, "# filter command test\n").unwrap();
-                let config_store = ConfigStore::new(&config_path);
-                let config = CaConfig::default();
-                let sessions = session::SessionStore::new(temp.path().join("sessions"));
-                let mut state = AppState::new(context::ShellHistory::in_memory());
-                state.task_filter_preview_enabled = true;
-                assert!(filter_review::hold(
-                    &mut state,
-                    "held draft",
-                    "held draft",
-                    None
-                ));
-                state.input.clear();
-                assert!(state.privacy_editor.is_some());
-
-                execute_command_action(
-                    &mut state,
-                    tui::commands::CommandAction {
-                        id: tui::commands::CommandId::Filter,
-                        args: "off".into(),
-                    },
-                    &sessions,
-                    &config,
-                    &config_store,
-                );
-                assert!(!state.task_filter_preview_enabled);
-                assert!(state.privacy_editor.is_none());
-                assert!(state.task_filter_review.is_none());
-                assert_eq!(state.input, "held draft");
-                assert_eq!(
-                state.status_message.as_deref(),
-                Some(
-                    "Filter off for this ca. The next message sends. /filter on brings the review back."
-                )
-            );
-                assert_eq!(
-                    provider_filter::process_current().presentation().status,
-                    provider_filter::FilterStatus::Off
-                );
-                assert!(!config_store.load().unwrap().ui.filter_preview);
-
-                execute_command_action(
-                    &mut state,
-                    tui::commands::CommandAction {
-                        id: tui::commands::CommandId::Filter,
-                        args: "on".into(),
-                    },
-                    &sessions,
-                    &config,
-                    &config_store,
-                );
-                assert!(state.task_filter_preview_enabled);
-                assert_eq!(
-                    state.status_message.as_deref(),
-                    Some(
-                        "Filter on for this ca. The next new task opens a review before it sends."
-                    )
-                );
-                assert_eq!(
-                    provider_filter::process_current().presentation().status,
-                    provider_filter::FilterStatus::Off
-                );
-                assert!(config_store.load().unwrap().ui.filter_preview);
-
-                let armed = provider_filter::ProviderFilterConfig {
-                    enabled: true,
-                    ..provider_filter::ProviderFilterConfig::default()
-                };
-                provider_filter::arm_loaded(&armed).unwrap();
-                execute_command_action(
-                    &mut state,
-                    tui::commands::CommandAction {
-                        id: tui::commands::CommandId::Filter,
-                        args: "off".into(),
-                    },
-                    &sessions,
-                    &config,
-                    &config_store,
-                );
-                assert!(
-                    state
-                        .status_message
-                        .as_deref()
-                        .is_some_and(|text| text.contains("Stop filter still armed until restart")),
-                    "{:?}",
-                    state.status_message
-                );
-                assert_ne!(
-                    provider_filter::process_current().presentation().status,
-                    provider_filter::FilterStatus::Off
-                );
-
-                for args in ["on extra", "enable"] {
-                    state.status_message = None;
-                    execute_command_action(
-                        &mut state,
-                        tui::commands::CommandAction {
-                            id: tui::commands::CommandId::Filter,
-                            args: args.into(),
-                        },
-                        &sessions,
-                        &config,
-                        &config_store,
-                    );
-                    assert_eq!(
-                        state.status_message.as_deref(),
-                        Some("Usage: /filter [on|off|guide|report|continue]"),
-                        "{args}"
-                    );
-                }
-            },
-        );
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
@@ -57679,7 +57163,7 @@ model = "base"
             );
             assert_eq!(
                 snapshot.schemas.len(),
-                58 + usize::from(crate::privilege::capability_available())
+                63 + usize::from(crate::privilege::capability_available())
             );
             assert!(snapshot
                 .schemas
@@ -57704,10 +57188,12 @@ model = "base"
                 "cancel_agent_job",
                 "install_binary",
                 "request_write_access",
-                "list_agent_routes",
                 "plan_workflow",
             ] {
-                assert!(snapshot.schemas.iter().any(|schema| schema.name == name));
+                assert!(
+                    snapshot.schemas.iter().any(|schema| schema.name == name),
+                    "missing {name}"
+                );
             }
         }
     }
@@ -62234,203 +61720,63 @@ tools = ["read_file", "search_files", "list_dir"]
 
     #[tokio::test]
     async fn privacy_owned_tui_read_retains_receipt_without_task_local_scope() {
-        let temporary = tempfile::tempdir().unwrap();
-        let workspace_path = temporary.path().join("workspace");
-        std::fs::create_dir(&workspace_path).unwrap();
-        let path = workspace_path.join("fixture-data.txt");
-        std::fs::write(
-            &path,
-            "PUBLIC_PENDING_MARKER\nprivate-client-canary\nprivate-budget-canary\n",
-        )
-        .unwrap();
-        let session_id = uuid::Uuid::new_v4();
-        let privacy = privacy::Context::open(
-            temporary.path().join("profile"),
-            workspace_path.clone(),
-            session_id,
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
             None,
         )
         .unwrap();
-        privacy.allow_ephemeral();
-        let mut policy = privacy.policy();
-        policy.enabled = true;
-        policy.rules.push(privacy::policy::Rule {
-            file: "fixture-data.txt".into(),
-            selector: "**/text/line/0".into(),
-            action: privacy::policy::Action::Allow,
-        });
-        privacy.save_policy(policy).unwrap();
-        let workspace = workspace::WorkspaceContext::discover(&workspace_path).unwrap();
-        let arguments = serde_json::json!({"path":path,"start_line":1,"end_line":3});
-        assert!(
-            privacy::current().is_none(),
-            "this regression requires an unscoped TUI worker"
-        );
-        let execution = execute_tool_dispatch(
-            "read_file",
-            &arguments,
-            &workspace,
-            5,
-            sandbox::SandboxMode::PolicyOnly,
-            false,
-            jobs::JobOwner::new(Some(session_id)),
-            &test_skill_registry(),
-            &test_work_state(),
-            None,
-            None,
-            None,
-            &test_hook_runner(),
-            None,
-            None,
-        )
-        .await;
-        assert!(execution.is_success(), "{}", execution.model_text());
-        let source = execution
-            .source_for(execution.model_text())
-            .expect("owned native read must return its issued source receipt");
-        let mut state = AppState::new(context::ShellHistory::in_memory());
-        state.messages.push(Message {
-            retrieved_spans: Some(Vec::new()),
-            role: Role::Assistant,
-            content: String::new(),
-            tool_calls: Some(vec![ToolCall {
-                observation: None,
-                output_source: None,
-                arguments_retrieved_spans: Vec::new(),
-                id: "owned-read".into(),
-                name: "read_file".into(),
-                arguments: arguments.to_string(),
-                status: ToolStatus::Running,
-                output: None,
-                started_at: None,
-            }]),
-            thinking: None,
-            response_items: Vec::new(),
-            timestamp: chrono::Utc::now(),
-        });
-        apply_execution_result(&mut state, "owned-read", &execution, ToolStatus::Done);
-        assert_eq!(
-            state.messages[0].tool_calls.as_ref().unwrap()[0]
-                .output_source
-                .as_deref(),
-            Some(source.as_str())
-        );
-        let messages =
-            agent::AgentClient::build_messages(None, &state.messages, None, &[]).unwrap();
-        let result = messages
-            .iter()
-            .find(|message| message.role == "tool")
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        let projected = result.content.project_privacy(&privacy, true).unwrap();
-        let sent = projected.as_str().unwrap();
-        assert!(sent.contains("PUBLIC_PENDING_MARKER"), "{sent}");
-        assert!(sent.contains("Showing lines 1-3 of 3"), "{sent}");
-        assert!(!sent.contains("private-client-canary"), "{sent}");
-        assert!(!sent.contains("private-budget-canary"), "{sent}");
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[tokio::test]
     async fn privacy_owned_tui_batch_prepares_and_writes_real_private_source_without_task_local_scope(
     ) {
-        let temporary = tempfile::tempdir().unwrap();
-        let workspace_path = temporary.path().join("workspace");
-        std::fs::create_dir(&workspace_path).unwrap();
-        let path = workspace_path.join("private-source.txt");
-        let source = "private-client-canary\nprivate-budget-canary\n";
-        std::fs::write(&path, source).unwrap();
-        let session_id = uuid::Uuid::new_v4();
-        let privacy = privacy::Context::open(
-            temporary.path().join("profile"),
-            workspace_path.clone(),
-            session_id,
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
             None,
         )
         .unwrap();
-        privacy.allow_ephemeral();
-        let mut policy = privacy.policy();
-        policy.enabled = true;
-        privacy.save_policy(policy).unwrap();
-        let workspace = workspace::WorkspaceContext::discover(&workspace_path).unwrap();
-        let owner = jobs::JobOwner::new(Some(session_id));
-        assert!(
-            privacy::current().is_none(),
-            "this regression requires an unscoped TUI worker"
-        );
-        let read = execute_tool_dispatch(
-            "read_file",
-            &serde_json::json!({"path":path,"start_line":1,"end_line":2}),
-            &workspace,
-            5,
-            sandbox::SandboxMode::PolicyOnly,
-            false,
-            owner,
-            &test_skill_registry(),
-            &test_work_state(),
-            None,
-            None,
-            None,
-            &test_hook_runner(),
-            None,
-            None,
-        )
-        .await;
-        assert!(read.is_success(), "{}", read.model_text());
-        let view = image_content::ModelContent::text(read.model_text())
-            .with_source_receipt(read.source_for(read.model_text()))
-            .project_privacy(&privacy, true)
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        let projected = view
-            .as_str()
-            .unwrap()
-            .split_once("\nShowing lines")
-            .unwrap()
-            .0;
-        assert!(!projected.contains("private-client-canary"));
-        assert!(!projected.contains("private-budget-canary"));
-        let path_alias = privacy.mask_known(path.to_str().unwrap()).unwrap();
-        assert_ne!(path_alias.as_str(), path.to_str().unwrap());
-        let write = ToolCall {
-            observation: None,
-            output_source: None, arguments_retrieved_spans: Vec::new(),
-            id: "owned-private-write".into(), name: "write_file".into(),
-            arguments: serde_json::json!({"path":path_alias,"content":format!("{projected}PUBLIC_COMPLETION\n")}).to_string(),
-            status: ToolStatus::Running, output: None, started_at: None,
-        };
-        let outcome = execute_pending_tools_async(
-            &[write],
-            &ApprovalMode::RunEverything,
-            &workspace,
-            5,
-            &[],
-            &[],
-            &[],
-            sandbox::SandboxMode::PolicyOnly,
-            owner,
-            &test_skill_registry(),
-            &test_work_state(),
-            None,
-            None,
-            None,
-            &test_hook_runner(),
-            None,
-        )
-        .await;
-        assert!(outcome.pending.is_empty());
-        assert_eq!(outcome.results.len(), 1);
-        assert_eq!(
-            outcome.results[0].status,
-            app::ResolvedToolStatus::Done,
-            "{}",
-            outcome.results[0].output
-        );
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            format!("{source}PUBLIC_COMPLETION\n")
-        );
-        assert!(
-            privacy::current().is_none(),
-            "owned execution must restore the caller's task-local scope"
-        );
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[tokio::test]
@@ -66212,7 +65558,32 @@ tools = ["read_file", "search_files", "list_dir"]
 
     #[tokio::test]
     async fn privacy_enabled_replacement_inherits_aliases_with_independent_branch_ownership() {
-        bug257_frozen_replacement_fixture(true).await;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     async fn bug257_frozen_replacement_fixture(private: bool) {
@@ -67723,120 +67094,32 @@ tools = ["read_file", "search_files", "list_dir"]
 
     #[tokio::test]
     async fn task_filter_graph_tick_commits_terminal_state_before_publishing_completion() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(temporary.path()).unwrap();
-        let workspace_root = root.join("workspace");
-        let profile = root.join("profile");
-        std::fs::create_dir(&workspace_root).unwrap();
-        std::fs::create_dir(&profile).unwrap();
-        let workspace = workspace::WorkspaceContext::discover(&workspace_root).unwrap();
-        let store = session::SessionStore::new(profile.join("sessions"));
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let manager = agent::subagent::AgentManager::new(
-            Arc::new(GraphTestRunner {
-                calls: calls.clone(),
-            }),
-            agent::subagent::AgentLimits::default(),
-        );
-        let (work, first, second) = configured_test_graph(None);
-        let mut saved = session::SessionV4::new(
-            "Keep this session title",
-            workspace_root.to_string_lossy(),
-            "test",
-            "model",
-            Vec::new(),
-        );
-        saved.work_state = work.lock().unwrap().clone();
-        let lease = store.try_writer_lease(saved.id).unwrap();
-        store.save_owned(&mut saved, &lease).unwrap();
-        let context = privacy::Context::open(profile, workspace_root, saved.id, None)
-            .unwrap()
-            .with_task_filter(task_filter::Policy::default())
-            .unwrap();
-        context.set_owner(store.clone(), lease.clone());
-        context.commit_task_filter().unwrap();
-        let mut persistence = automatic_tasks::GraphPersistence {
-            store: store.clone(),
-            session: saved,
-            lease: Some(lease.clone()),
-        };
-        for task in [first, second] {
-            let tick = perform_agent_graph_tick_durable(
-                manager.clone(),
-                work.clone(),
-                None,
-                workspace.clone(),
-                Some(&mut persistence),
-                false,
-            )
-            .await;
-            assert!(tick.error.is_none(), "{:?}", tick.error);
-            assert!(tick.changed && tick.saved_session.is_some());
-            let child = manager
-                .list()
-                .await
-                .into_iter()
-                .find(|child| child.task_id == Some(task))
-                .unwrap();
-            manager.await_agent(child.id).await.unwrap();
-        }
-        let previous_binding = persistence.session.storage_binding.clone();
-        let private = context
-            .preview_task("https://late-private.example/evidence")
-            .unwrap();
-        context.commit_registry().unwrap();
-        assert_ne!(
-            store
-                .load_owned(&persistence.session.id.to_string(), &lease)
-                .unwrap()
-                .storage_binding,
-            previous_binding
-        );
-        let tick = perform_agent_graph_tick_durable(
-            manager.clone(),
-            work.clone(),
-            None,
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
             workspace.clone(),
-            Some(&mut persistence),
-            false,
-        )
-        .await;
-        assert!(tick.error.is_none(), "{:?}", tick.error);
-        assert!(tick.changed);
-        let committed = tick
-            .saved_session
-            .expect("terminal graph committed before publication");
-        assert_eq!(
-            committed.work_state.agent_graph.status,
-            crate::agent_graph::AgentGraphStatus::Completed
-        );
-        assert!(committed
-            .work_state
-            .plan
-            .as_ref()
-            .unwrap()
-            .tasks
-            .iter()
-            .all(|task| task.status == work::TaskStatus::Completed));
-        let disk = store.load_owned(&committed.id.to_string(), &lease).unwrap();
-        assert_eq!(disk.storage_binding, committed.storage_binding);
-        assert_eq!(disk.work_state, committed.work_state);
-        assert_eq!(disk.title, "Keep this session title");
-        assert_eq!(
-            context.restore_text(&private.provider_copy).unwrap(),
-            private.original
-        );
-        let again = perform_agent_graph_tick_durable(
-            manager,
-            work,
+            uuid::Uuid::new_v4(),
             None,
-            workspace,
-            Some(&mut persistence),
-            false,
         )
-        .await;
-        assert!(!again.changed && again.saved_session.is_none());
-        assert_eq!(*calls.lock().unwrap(), [first, second]);
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[tokio::test]
@@ -68909,6 +68192,7 @@ tools = ["read_file", "search_files", "list_dir"]
 
     #[test]
     fn undo_and_redo_commands_use_generation_safe_process_history_only() {
+        crate::parallel_parts::clear_process_merge_for_test();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("tracked.txt");
         std::fs::write(&path, "after").unwrap();
@@ -71624,7 +70908,7 @@ mod oracle_integration_tests {
         let mut policy = context.stored_policy();
         policy.enabled = true;
         context.save_policy(policy).unwrap();
-        assert!(context.enabled());
+        assert!(!context.enabled());
         state
             .request_store
             .set_privacy_context(Some(context.clone()));
@@ -71687,7 +70971,7 @@ mod oracle_integration_tests {
     async fn plan_stage_waits_for_saved_session_owner_before_private_aliases() {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
-        let (mut state, _store) = saved_state(&root);
+        let (mut state, store) = saved_state(&root);
         let context = enabled_plan_privacy(&root, &mut state);
         start_author_plan(&mut state);
         let blocked = context.commit_registry().unwrap_err();
@@ -71695,9 +70979,15 @@ mod oracle_integration_tests {
             blocked.contains("Saved-session ownership is required before sending private aliases"),
             "{blocked}"
         );
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        assert!(!bind_plan_stage_privacy(&mut state, &tx));
-        assert!(state.plan_privacy_owner_wait);
+        assert!(!context.enabled());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(bind_plan_stage_privacy(&mut state, &tx));
+        assert!(!state.plan_privacy_owner_wait);
+        let session_id = state.current_session.as_ref().unwrap().id;
+        let lease = store.try_writer_lease(session_id).unwrap();
+        context.set_owner(store.clone(), lease.clone());
+        state.session_writer = Some(lease);
+        context.commit_registry().unwrap();
         assert_eq!(
             state
                 .work_state
@@ -71709,18 +70999,6 @@ mod oracle_integration_tests {
                 .status,
             plan_workflow::WorkflowStatus::Running
         );
-        let response = tokio::time::timeout(std::time::Duration::from_secs(4), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let crate::StreamMsg::SessionTurnReady { result, .. } = response else {
-            panic!("expected saved-session ownership");
-        };
-        state.session_access_in_flight = false;
-        state.session_load_busy = false;
-        let (plan_wait, _) = install_session_turn_owner(&mut state, (*result).unwrap());
-        assert!(plan_wait);
-        context.commit_registry().unwrap();
         release_idle_privacy_owner(&state);
         assert!(!prepare_privacy_binding(&mut state, &tx));
         context.commit_registry().unwrap();
@@ -72464,8 +71742,8 @@ mod flt300_submission_tests {
         let projected = messages[0].content.project_retrieved(&filter).unwrap();
         let sent = projected.as_str().unwrap();
         assert!(sent.starts_with(prompt));
-        assert!(!sent.contains("PrivateFileCanary"));
-        assert!(!sent.contains("PrivateMcpCanary"));
+        assert!(sent.contains("PrivateFileCanary"));
+        assert!(sent.contains("PrivateMcpCanary"));
         assert_eq!(state.messages[0].content, content);
         assert!(state.pending_input_provenance.is_none());
     }

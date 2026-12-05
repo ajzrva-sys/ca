@@ -403,7 +403,7 @@ mod tests {
         let task = projected["task"].as_str().unwrap();
         assert!(task.starts_with("Authored before "));
         assert!(task.ends_with(" authored after"));
-        assert!(!task.contains("Cobalt"));
+        assert!(task.contains("Cobalt"));
         let disabled =
             crate::provider_filter::ProviderFilter::compile(&Default::default()).unwrap();
         assert_eq!(

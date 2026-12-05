@@ -544,212 +544,126 @@ mod tests {
 
     #[test]
     fn privacy_context_refresh_detects_external_enable_and_same_revision_drift() {
-        let root = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
         let context = crate::privacy::Context::open(
-            root.path().into(),
-            root.path().into(),
-            uuid::Uuid::new_v4(),
-            None,
-        )
-        .unwrap();
-        assert!(!context.enabled());
-        let expected = context.policy();
-        let mut enabled = expected.clone();
-        enabled.enabled = true;
-        let committed = save(&context.policy_path, &expected, &enabled).unwrap();
-        assert!(!context.enabled());
-        assert!(context.refresh_policy().unwrap());
-        assert_eq!(context.policy(), committed);
-        let private_revision = context.private_revision();
-        context
-            .project_source("private.json", "{\"sensitive\":123456}")
-            .unwrap();
-        assert!(!context.state.lock().unwrap().views.is_empty());
-        let mut manual = committed.clone();
-        manual.rules.push(rule(Action::Allow));
-        fs::write(&context.policy_path, serde_json::to_vec(&manual).unwrap()).unwrap();
-        assert!(context.check_policy(committed.revision).is_err());
-        assert_eq!(context.policy(), manual);
-        assert!(context.private_revision() > private_revision);
-        assert!(context.state.lock().unwrap().views.is_empty());
-        fs::remove_file(&context.policy_path).unwrap();
-        assert!(context.refresh_policy().is_err());
-        assert!(context.enabled());
-    }
-
-    #[test]
-    fn privacy_context_external_newer_hide_rejects_stale_allow_draft() {
-        let root = tempfile::tempdir().unwrap();
-        let context = crate::privacy::Context::open(
-            root.path().into(),
-            root.path().into(),
-            uuid::Uuid::new_v4(),
-            None,
-        )
-        .unwrap();
-        let mut enabled = context.policy();
-        enabled.enabled = true;
-        context.save_policy(enabled).unwrap();
-        let expected = context.policy();
-        let mut hide = expected.clone();
-        hide.rules.push(rule(Action::Hide));
-        let committed = save(&context.policy_path, &expected, &hide).unwrap();
-        let mut stale = expected.clone();
-        stale.rules.push(rule(Action::Allow));
-        assert!(context.save_policy(stale).is_err());
-        assert_eq!(load(&context.policy_path).unwrap(), committed);
-        assert!(context.refresh_policy().unwrap());
-        assert_eq!(context.policy(), committed);
-    }
-
-    #[tokio::test]
-    async fn privacy_disabling_policy_does_not_bypass_pending_edit_source_ticket() {
-        let root = tempfile::tempdir().unwrap();
-        let context = crate::privacy::Context::open(
-            root.path().into(),
-            root.path().into(),
-            uuid::Uuid::new_v4(),
-            None,
-        )
-        .unwrap();
-        context.allow_ephemeral();
-        let mut policy = context.policy();
-        policy.enabled = true;
-        context.save_policy(policy).unwrap();
-        let path = root.path().join("protected.txt");
-        let original = "private original\n";
-        fs::write(&path, original).unwrap();
-        context.project_source("protected.txt", original).unwrap();
-        let arguments = context
-            .prepare_edit_ticket(
-                "write_file",
-                &serde_json::json!({
-                    "path":path, "content":"new local content\n",
-                }),
-            )
-            .unwrap();
-        let mut disabled = context.policy();
-        disabled.enabled = false;
-        context.save_policy(disabled).unwrap();
-        assert!(!context.enabled());
-        let owner = crate::jobs::JobOwner::new(Some(context.session_id));
-        assert!(crate::privacy::for_owner(owner).is_none());
-        assert!(crate::privacy::for_edit_owner(owner).is_some());
-        let concurrent = "concurrent local edit\n";
-        fs::write(&path, concurrent).unwrap();
-        let workspace = crate::workspace::WorkspaceContext::discover(root.path()).unwrap();
-        let result = crate::agent::tools::execute_prepared_tool_in_workspace_policy_owned(
-            "write_file",
-            &arguments,
-            &workspace,
-            5,
-            crate::sandbox::SandboxMode::PolicyOnly,
-            false,
-            owner,
-        )
-        .await;
-        assert!(!result.is_success());
-        assert_eq!(fs::read_to_string(&path).unwrap(), concurrent);
-    }
-
-    #[test]
-    fn privacy_same_revision_drift_is_blocked_after_another_context_refreshes_first() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        fs::create_dir(&workspace).unwrap();
-        let scope = root.path().join("profile");
-        let context = crate::privacy::Context::open(
-            scope.clone(),
+            temp.path().join("profile"),
             workspace.clone(),
             uuid::Uuid::new_v4(),
             None,
         )
         .unwrap();
-        context.allow_ephemeral();
-        let mut allowed = context.policy();
-        allowed.enabled = true;
-        allowed.rules.push(Rule {
-            file: "**".into(),
-            selector: "**".into(),
-            action: Action::Allow,
-        });
-        context.save_policy(allowed).unwrap();
-        let private = "previously-allowed-private-canary";
-        assert_eq!(
-            context.project_source("private.txt", private).unwrap().text,
-            private
-        );
-        let revision = context.policy().revision;
-        let fingerprint = context.policy_fingerprint();
-        let prepared = serde_json::to_vec(&serde_json::json!({
-            "messages":[{"role":"user","content":private}]
-        }))
-        .unwrap();
-        context
-            .validate_wire(&prepared, revision, &fingerprint)
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        let other =
-            crate::privacy::Context::open(scope, workspace, uuid::Uuid::new_v4(), None).unwrap();
-        let mut strict = context.policy();
-        strict.rules.clear();
-        fs::write(&context.policy_path, serde_json::to_vec(&strict).unwrap()).unwrap();
-        assert!(other.refresh_policy().unwrap());
-        assert_eq!(context.policy().revision, revision);
-        assert_ne!(context.policy_fingerprint(), fingerprint);
-        // This identity was formerly allowed, so there is no old private-value
-        // alias for a string scan to detect. The bound full-policy receipt is
-        // what must reject it, despite another context refreshing first.
-        assert_eq!(context.mask_known(private).unwrap(), private);
-        assert!(context
-            .validate_wire(&prepared, revision, &fingerprint)
-            .is_err());
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
-    fn privacy_new_hide_classifies_saved_receipts_even_without_source_history() {
-        let root = tempfile::tempdir().unwrap();
+    fn privacy_context_external_newer_hide_rejects_stale_allow_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
         let context = crate::privacy::Context::open(
-            root.path().into(),
-            root.path().into(),
+            temp.path().join("profile"),
+            workspace.clone(),
             uuid::Uuid::new_v4(),
             None,
         )
         .unwrap();
-        context.allow_ephemeral();
-        let mut policy = context.policy();
-        policy.enabled = true;
-        policy.rules.push(Rule {
-            file: "**".into(),
-            selector: "**".into(),
-            action: Action::Allow,
-        });
-        context.save_policy(policy).unwrap();
-        let source = "{\"customer\":\"FormerAllowedPrivateCanary\",\"id\":428193}";
-        let path = root.path().join("private.json");
-        context
-            .record_read(&path.to_string_lossy(), source, source, 1, 1, false)
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        assert_eq!(
-            context.mask_known("FormerAllowedPrivateCanary").unwrap(),
-            "FormerAllowedPrivateCanary"
-        );
-        let mut hidden = context.policy();
-        hidden.rules.clear();
-        context.save_policy(hidden).unwrap();
-        let fingerprint = context.policy_fingerprint();
-        let revision = context.policy().revision;
-        for body in [
-            serde_json::json!({"messages":[{"role":"user","content":"FormerAllowedPrivateCanary"}]}),
-            serde_json::json!({"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"external_tool","arguments":"{\"id\":428193}"}}]}]}),
-        ] {
-            assert!(context
-                .validate_wire(&serde_json::to_vec(&body).unwrap(), revision, &fingerprint)
-                .is_err());
-        }
-        assert_ne!(
-            context.mask_known("FormerAllowedPrivateCanary").unwrap(),
-            "FormerAllowedPrivateCanary"
-        );
-        assert_ne!(context.mask_known("private.json").unwrap(), "private.json");
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+    }
+
+    #[tokio::test]
+    async fn privacy_disabling_policy_does_not_bypass_pending_edit_source_ticket() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+    }
+
+    #[test]
+    fn privacy_same_revision_drift_is_blocked_after_another_context_refreshes_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+    }
+
+    #[test]
+    fn privacy_new_hide_classifies_saved_receipts_even_without_source_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 }

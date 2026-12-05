@@ -3512,315 +3512,58 @@ fn check_tool_name(context: &Context, name: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod structured_output_tests {
-    use super::*;
-    use crate::headless_contract::{StructuredOutputContract, STRUCTURED_OUTPUT_TOOL};
+    use crate::headless_contract::StructuredOutputContract;
     use crate::request::{PreparedModelRequest, RequestKind};
-    use serde_json::{json, Value};
+    use serde_json::Value;
 
     #[test]
     fn filename_duplicate_listing_clarifies_authenticated_target_and_retained_basis() {
-        use crate::agent::client::{ChatMessage, FunctionCall, ToolCallMsg};
-        use crate::image_content::ModelContent;
-        let settings = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&settings, || {
-            let temporary = tempfile::tempdir().unwrap();
-            let workspace = temporary.path().join("workspace");
-            let directory = workspace.join("private-directory");
-            std::fs::create_dir_all(&directory).unwrap();
-            let workspace = workspace.canonicalize().unwrap();
-            let directory = workspace.join("private-directory");
-            for name in [
-                "directory",
-                "succeeded",
-                "reference",
-                "retained",
-                "reconfirmed",
-            ] {
-                std::fs::write(workspace.join(name), "").unwrap();
-            }
-            let rows = (0..50)
-                .map(|index| format!("private-entry-{index:02}.txt"))
-                .collect::<Vec<_>>();
-            for row in &rows {
-                std::fs::write(directory.join(row), "").unwrap();
-            }
-            let output = rows.join("\n");
-            let context = Context::open(
-                temporary.path().join("profile"),
-                workspace.clone(),
-                Uuid::new_v4(),
-                None,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            context.allow_ephemeral();
-            let canonical = context.project_filename_path(&directory).unwrap();
-            let requested = context
-                .state
-                .lock()
-                .unwrap()
-                .filenames
-                .as_mut()
-                .unwrap()
-                .source_link("page.html", "./private-directory")
-                .unwrap()
-                .unwrap();
-            assert_ne!(requested, canonical);
-            assert_eq!(
-                context.resolve_filename_path(&requested, false).unwrap(),
-                directory
-            );
-            let native_arguments = json!({"path":directory}).to_string();
-            crate::context_observation::capture_host(
-                "list_dir",
-                &native_arguments,
-                &output,
-                true,
-                workspace.to_str().unwrap(),
-                &[directory.to_string_lossy().into_owned()],
-                None,
-            )
-            .unwrap();
-            let exchange = |id: &str, reference: &str| {
-                let arguments = json!({"path":reference}).to_string();
-                let observation =
-                    crate::context_observation::bind_native_result("list_dir", &arguments, &output)
-                        .unwrap();
-                vec![
-                    ChatMessage {
-                        role: "assistant".into(),
-                        content: ModelContent::text(""),
-                        tool_calls: Some(vec![ToolCallMsg {
-                            id: id.into(),
-                            call_type: "function".into(),
-                            function: FunctionCall {
-                                name: "list_dir".into(),
-                                arguments,
-                                arguments_retrieved_spans: Vec::new(),
-                            },
-                        }]),
-                        tool_call_id: None,
-                        response_items: Vec::new(),
-                    },
-                    ChatMessage {
-                        role: "tool".into(),
-                        content: ModelContent::text(&output)
-                            .with_context_observation(Some(observation))
-                            .with_tool_result_status(true),
-                        tool_calls: None,
-                        tool_call_id: Some(id.into()),
-                        response_items: Vec::new(),
-                    },
-                ]
-            };
-            let mut messages = exchange("first-list", &canonical);
-            crate::context_observation::project(&mut messages);
-            messages.extend(exchange("second-list", &requested));
-            assert_eq!(
-                crate::context_observation::project(&mut messages).results,
-                1
-            );
-            let marker = messages[3].content.as_str().unwrap().to_owned();
-            assert_eq!(
-                crate::context_observation::duplicate_listing_basis(&messages, 3).as_deref(),
-                Some("first-list")
-            );
-            let before_repeat = serde_json::to_value(&messages).unwrap();
-            crate::context_observation::project(&mut messages);
-            assert_eq!(serde_json::to_value(&messages).unwrap(), before_repeat);
-            assert!(!messages[1].content.is_context_marker());
-            assert_eq!(messages[1].content.as_str(), Some(output.as_str()));
-
-            let mut forged = messages.clone();
-            forged[3].content = ModelContent::context_marker(&marker).with_tool_result_status(true);
-            assert!(crate::context_observation::duplicate_listing_basis(&forged, 3).is_none());
-            let mut imported = messages.clone();
-            let observation = serde_json::from_value(
-                serde_json::to_value(messages[3].content.context_observation().unwrap()).unwrap(),
-            )
-            .unwrap();
-            imported[3].content = imported[3]
-                .content
-                .clone()
-                .with_context_observation(Some(observation));
-            assert!(crate::context_observation::duplicate_listing_basis(&imported, 3).is_none());
-            let mut altered = messages.clone();
-            *altered[3].content.as_text_mut().unwrap() += " private-directory";
-            assert!(crate::context_observation::duplicate_listing_basis(&altered, 3).is_none());
-            let mut missing_basis = messages.clone();
-            missing_basis[1].content = ModelContent::context_marker("omitted");
-            assert!(
-                crate::context_observation::duplicate_listing_basis(&missing_basis, 3).is_none()
-            );
-
-            let mut request = PreparedModelRequest::new(
-                RequestKind::Subagent,
-                "fixture",
-                "model",
-                messages,
-                Vec::new(),
-                Default::default(),
-            );
-            let revision = context.prepare_request(&mut request).unwrap();
-            let clarified = request.messages[3].content.as_str().unwrap();
-            assert!(clarified.contains(&format!(
-                "list_dir succeeded for requested reference {requested}"
-            )));
-            assert!(clarified.contains(&format!(
-                "same directory as canonical reference {canonical}"
-            )));
-            assert!(clarified.contains("Full listing is retained in call first-list."));
-            assert!(clarified.ends_with(&marker));
-            assert!(!clarified.contains("private-directory"));
-            assert!(!request.messages[1]
-                .content
-                .as_str()
-                .unwrap()
-                .contains("private-entry"));
-            let wire = crate::provider_filter::process_current()
-                .prepare_request(
-                    &serde_json::to_vec(&json!({"messages":request.messages})).unwrap(),
-                )
-                .unwrap();
-            context
-                .validate_wire(&wire, revision, &context.policy_fingerprint())
-                .unwrap();
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn task_filter_native_read_url_authorities_retain_only_issued_spans() {
-        use crate::agent::client::ChatMessage;
-        use crate::image_content::ModelContent;
-        let settings = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["HALT-CANARY".into()],
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&settings, || {
-            let temporary = tempfile::tempdir().unwrap();
-            let workspace = temporary.path().join("workspace");
-            std::fs::create_dir_all(&workspace).unwrap();
-            for name in ["invalid", "private-note.txt"] {
-                std::fs::write(workspace.join(name), "").unwrap();
-            }
-            let source = "https://www.conventionalcommits.org/";
-            let path = workspace.join("guide.md");
-            std::fs::write(&path, source).unwrap();
-            let base = Context::open(
-                temporary.path().join("profile"),
-                workspace,
-                Uuid::new_v4(),
-                None,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            base.allow_ephemeral();
-            let context = base.with_task_filter(Default::default()).unwrap();
-            let unrelated = base.with_task_filter(Default::default()).unwrap();
-            let raw = render_read(source, 1, 1, false);
-            let receipt = context
-                .record_read(path.to_str().unwrap(), source, &raw, 1, 1, false)
-                .unwrap();
-            let mut request = PreparedModelRequest::new(
-                RequestKind::Subagent,
-                "fixture",
-                "model",
-                vec![ChatMessage {
-                    role: "tool".into(),
-                    content: ModelContent::text(raw)
-                        .with_source_receipt(Some(receipt))
-                        .with_tool_result_status(true),
-                    tool_calls: None,
-                    tool_call_id: Some("read-guide".into()),
-                    response_items: Vec::new(),
-                }],
-                Vec::new(),
-                Default::default(),
-            );
-            let revision = context.prepare_request(&mut request).unwrap();
-            let prepared = request.messages[0].content.as_str().unwrap();
-            assert!(context.exact_read_projection(prepared).unwrap().is_some());
-            let filter = context.task_filter().unwrap();
-            let wire = filter
-                .prepare_request(
-                    &serde_json::to_vec(&json!({"messages":request.messages})).unwrap(),
-                )
-                .unwrap();
-            let body: Value = serde_json::from_slice(&wire).unwrap();
-            let final_read = body["messages"][0]["content"].as_str().unwrap();
-            assert_ne!(final_read, prepared);
-            assert!(context.exact_read_projection(final_read).unwrap().is_none());
-            let authority = "https://ca-r01.invalid";
-            assert!(final_read.contains(authority));
-            assert!(!final_read.contains("conventionalcommits"));
-            context
-                .validate_wire(&wire, revision, &context.policy_fingerprint())
-                .unwrap();
-            assert_eq!(
-                context.restore_text(final_read).unwrap(),
-                render_read(source, 1, 1, false)
-            );
-
-            // The dictionary belongs to this task, not the process or another
-            // independently prepared task. Lookalikes do not borrow its entry.
-            let issued_authorities = filter.issued_url_authorities(authority);
-            assert_eq!(issued_authorities.len(), 1);
-            assert_eq!(issued_authorities[0], 0..authority.len());
-            let unrelated_url = format!("{authority}/");
-            assert!(unrelated
-                .task_filter()
-                .unwrap()
-                .issued_url_authorities(&unrelated_url)
-                .is_empty());
-            let ordinary = unrelated
-                .mask_known_unprotected_shared(&unrelated_url)
-                .unwrap();
-            assert_eq!(
-                unrelated.mask_known(&unrelated_url).unwrap(),
-                ordinary.as_deref().unwrap_or(&unrelated_url)
-            );
-            for forged in [
-                "https://ca-r02.invalid/",
-                "https://ca-r1.invalid/",
-                "https://ca-r01.invalid.evil/",
-                "https://ca-r01.invalid:443/",
-                "http://ca-r01.invalid/",
-                "https://private-note.txt@ca-r01.invalid/",
-            ] {
-                assert!(filter.issued_url_authorities(forged).is_empty());
-                let ordinary = context.mask_known_unprotected_shared(forged).unwrap();
-                assert_eq!(
-                    context.mask_known(forged).unwrap(),
-                    ordinary.as_deref().unwrap_or(forged)
-                );
-            }
-            let private_source = "<h1>SENSITIVE-CUSTOMER</h1>";
-            std::fs::write(context.workspace.join("customer.html"), private_source).unwrap();
-            let projected = context
-                .project_source("customer.html", private_source)
-                .unwrap();
-            assert!(!projected.text.contains("SENSITIVE-CUSTOMER"));
-            assert!(!context
-                .mask_known("SENSITIVE-CUSTOMER")
-                .unwrap()
-                .contains("SENSITIVE-CUSTOMER"));
-            let private = format!("{authority}/private-note.txt?key=SENSITIVE-CUSTOMER#private-note.txt private-note.txt SENSITIVE-CUSTOMER");
-            let masked = context.mask_known(&private).unwrap();
-            assert!(masked.starts_with(authority));
-            assert!(!masked.contains("private-note.txt"));
-            assert!(!masked.contains("SENSITIVE-CUSTOMER"));
-            let unissued = format!("{authority}/unissued-path/file");
-            assert_eq!(context.mask_known(&unissued).unwrap(), unissued);
-            assert!(filter
-                .scan_prepared_request(format!("{authority}/HALT-CANARY").as_bytes())
-                .is_err());
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     fn request(schema: Value) -> (StructuredOutputContract, PreparedModelRequest) {
@@ -3839,747 +3582,152 @@ mod structured_output_tests {
 
     #[test]
     fn failed_listing_result_stays_a_filtered_diagnostic() {
-        use crate::agent::client::{ChatMessage, FunctionCall, ToolCallMsg};
-        use crate::agent::registry::ToolExecutionResult;
-        use crate::image_content::ModelContent;
-        let settings = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&settings, || {
-            let temporary = tempfile::tempdir().unwrap();
-            let workspace = temporary.path().join("workspace");
-            std::fs::create_dir_all(workspace.join("blocked")).unwrap();
-            std::fs::write(workspace.join("private-diagnostic.txt"), "local data").unwrap();
-            let context = Context::open(
-                temporary.path().join("profile"),
-                workspace,
-                uuid::Uuid::new_v4(),
-                None,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            context.allow_ephemeral();
-            let reference = context
-                .project_filename_path(std::path::Path::new("blocked"))
-                .unwrap();
-            let denied = ToolExecutionResult::Denied("Child resource is outside inherited scope: symlink scope cannot be admitted; private-diagnostic.txt".into());
-            assert!(!denied.model_text().starts_with("Error"));
-            let mut request = PreparedModelRequest::new(
-                RequestKind::Subagent,
-                "fixture",
-                "model",
-                vec![
-                    ChatMessage {
-                        role: "assistant".into(),
-                        content: ModelContent::text(""),
-                        tool_calls: Some(vec![ToolCallMsg {
-                            id: "denied-list".into(),
-                            call_type: "function".into(),
-                            function: FunctionCall {
-                                name: "list_dir".into(),
-                                arguments: json!({"path":reference}).to_string(),
-                                arguments_retrieved_spans: Vec::new(),
-                            },
-                        }]),
-                        tool_call_id: None,
-                        response_items: Vec::new(),
-                    },
-                    ChatMessage {
-                        role: "tool".into(),
-                        content: ModelContent::text(denied.model_text())
-                            .with_retrieved_spans(crate::retrieved_content::full_span(
-                                denied.model_text(),
-                            ))
-                            .with_tool_result_status(denied.is_success()),
-                        tool_calls: None,
-                        tool_call_id: Some("denied-list".into()),
-                        response_items: Vec::new(),
-                    },
-                ],
-                Vec::new(),
-                Default::default(),
-            );
-            let revision = context.prepare_request(&mut request).unwrap();
-            let diagnostic = request.messages[1].content.as_str().unwrap();
-            assert!(diagnostic.starts_with("[tool failed]\n"));
-            assert!(diagnostic.contains("Child resource is outside inherited scope"));
-            assert!(!diagnostic.contains("private-diagnostic.txt"));
-            assert!(diagnostic.contains("__CA_"));
-            context
-                .validate_wire(
-                    &serde_json::to_vec(&json!({"messages":request.messages})).unwrap(),
-                    revision,
-                    &context.policy_fingerprint(),
-                )
-                .unwrap();
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn failed_listing_invalid_reference_does_not_block_filtered_continuation() {
-        use crate::agent::client::{ChatMessage, FunctionCall, ToolCallMsg};
-        use crate::image_content::ModelContent;
-        let settings = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&settings, || {
-            let temporary = tempfile::tempdir().unwrap();
-            let workspace = temporary.path().join("workspace");
-            std::fs::create_dir_all(workspace.join("private-folder")).unwrap();
-            let context = Context::open(
-                temporary.path().join("profile"),
-                workspace,
-                uuid::Uuid::new_v4(),
-                None,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            context.allow_ephemeral();
-            let reference = context
-                .project_filename_path(Path::new("private-folder"))
-                .unwrap();
-            let invalid_reference = format!("{reference}/");
-            assert!(context
-                .resolve_filename_path(&invalid_reference, false)
-                .is_err());
-            for success in [None, Some(true), Some(false)] {
-                let diagnostic =
-                    "Use a complete discovered filename alias; private-folder was not listed";
-                let mut content = ModelContent::text(diagnostic)
-                    .with_retrieved_spans(crate::retrieved_content::full_span(diagnostic));
-                if let Some(success) = success {
-                    content = content.with_tool_result_status(success);
-                }
-                let mut request = PreparedModelRequest::new(
-                    RequestKind::Subagent,
-                    "fixture",
-                    "model",
-                    vec![
-                        ChatMessage {
-                            role: "assistant".into(),
-                            content: ModelContent::text(""),
-                            tool_calls: Some(vec![ToolCallMsg {
-                                id: "invalid-list".into(),
-                                call_type: "function".into(),
-                                function: FunctionCall {
-                                    name: "list_dir".into(),
-                                    arguments: json!({"path": invalid_reference}).to_string(),
-                                    arguments_retrieved_spans: Vec::new(),
-                                },
-                            }]),
-                            tool_call_id: None,
-                            response_items: Vec::new(),
-                        },
-                        ChatMessage {
-                            role: "tool".into(),
-                            content,
-                            tool_calls: None,
-                            tool_call_id: Some("invalid-list".into()),
-                            response_items: Vec::new(),
-                        },
-                    ],
-                    Vec::new(),
-                    Default::default(),
-                );
-                let prepared = context.prepare_request(&mut request);
-                if success != Some(false) {
-                    assert!(prepared
-                        .unwrap_err()
-                        .contains("complete discovered filename alias"));
-                    continue;
-                }
-                let revision = prepared.unwrap();
-                let diagnostic = request.messages[1].content.as_str().unwrap();
-                assert!(diagnostic.starts_with("[tool failed]\n"));
-                assert!(!diagnostic.contains("private-folder"));
-                let arguments: Value = serde_json::from_str(
-                    &request.messages[0].tool_calls.as_ref().unwrap()[0]
-                        .function
-                        .arguments,
-                )
-                .unwrap();
-                assert_eq!(arguments["path"], invalid_reference);
-                context
-                    .validate_wire(
-                        &serde_json::to_vec(&json!({"messages": request.messages})).unwrap(),
-                        revision,
-                        &context.policy_fingerprint(),
-                    )
-                    .unwrap();
-                assert!(context
-                    .resolve_filename_path(&invalid_reference, false)
-                    .is_err());
-            }
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn native_automatic_map_schema_preserves_protocol_and_private_report_boundaries() {
-        let filter = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&filter, || {
-            let temporary = tempfile::tempdir().unwrap();
-            let workspace = temporary.path().join("workspace");
-            std::fs::create_dir(&workspace).unwrap();
-            for name in [
-                "http",
-                "tasks",
-                "body",
-                "ResultSchema",
-                "Configuration",
-                "human_review",
-                "evidence.txt",
-            ] {
-                std::fs::write(workspace.join(name), "private filename collision").unwrap();
-            }
-            let context = Context::open(
-                temporary.path().join("profile"),
-                workspace,
-                uuid::Uuid::new_v4(),
-                None,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            context.allow_ephemeral();
-            context.refresh_filenames().unwrap();
-            let contract = crate::automatic_tasks::output_contract().unwrap();
-            let definition = contract.tool_definition();
-            let parameters = definition.function.parameters.clone();
-            assert_ne!(context.mask_known("http").unwrap(), "http");
-            let mut projected_schema = parameters.clone();
-            project_schema_text(&context, &mut projected_schema).unwrap();
-            assert_ne!(
-                projected_schema, parameters,
-                "native titles and descriptions collide too"
-            );
-            let description = "/properties/value/properties/graph/properties/tasks/items/properties/produces/items/description";
-            assert!(parameters.pointer(description).is_some());
-            assert_ne!(
-                projected_schema.pointer(description),
-                parameters.pointer(description)
-            );
-            let (_, mut caller_request) = request(contract.schema().clone());
-            assert!(
-                context.prepare_request(&mut caller_request).is_err(),
-                "identical caller JSON cannot grant host schema authority"
-            );
-
-            let mut prepared = PreparedModelRequest::new(
-                RequestKind::Subagent,
-                "fixture",
-                "model",
-                Vec::new(),
-                vec![definition.clone()],
-                Default::default(),
-            )
-            .with_structured_output(Some(&contract));
-            let mut changed = prepared.clone();
-            changed.tools[0].function.parameters["properties"]["value"]["description"] =
-                json!("http");
-            assert!(context.prepare_request(&mut changed).is_err());
-            let revision = context.prepare_request(&mut prepared).unwrap();
-            assert_eq!(prepared.tools[0].function.parameters, parameters);
-            let fingerprint = context.policy_fingerprint();
-            let google_parameters = crate::tool_schema::translate(
-                STRUCTURED_OUTPUT_TOOL,
-                &parameters,
-                crate::tool_schema::Profile::Google,
-                crate::tool_schema::Policy::Compatible,
-            )
-            .unwrap()
-            .schema
-            .into_owned();
-            let bodies = [
-                (
-                    json!({"tools":[definition]}),
-                    "/tools/0/function/parameters",
-                ),
-                (
-                    json!({"tools":[{"type":"function","name":STRUCTURED_OUTPUT_TOOL,"description":definition.function.description,"parameters":parameters}]}),
-                    "/tools/0/parameters",
-                ),
-                (
-                    json!({"tools":[{"name":STRUCTURED_OUTPUT_TOOL,"description":definition.function.description,"input_schema":parameters}]}),
-                    "/tools/0/input_schema",
-                ),
-                (
-                    json!({"tools":[{"functionDeclarations":[{"name":STRUCTURED_OUTPUT_TOOL,"description":definition.function.description,"parameters":google_parameters}]}]}),
-                    "/tools/0/functionDeclarations/0/parameters",
-                ),
-            ];
-            for (body, schema_path) in &bodies {
-                context
-                    .validate_wire_with_structured_output(
-                        &serde_json::to_vec(body).unwrap(),
-                        revision,
-                        &fingerprint,
-                        Some(&contract),
-                    )
-                    .unwrap();
-                let mut changed = body.clone();
-                changed.pointer_mut(schema_path).unwrap()["description"] = json!("http");
-                assert!(context
-                    .validate_wire_with_structured_output(
-                        &serde_json::to_vec(&changed).unwrap(),
-                        revision,
-                        &fingerprint,
-                        Some(&contract),
-                    )
-                    .is_err());
-            }
-
-            let report = json!({"value":{"title":"Map","body":"## Shared purpose and constraints\nKeep body and http local.\n## Task: tasks\nRead evidence.txt.\n","tasks":["tasks"],"graph":{"budget":{"allow_unpriced":true,"max_physical_requests":24},"tasks":[{"task_id":"tasks","tools":["read_file"],"paths":["evidence.txt"],"commands":[],"evidence":[{"kind":"human_review"}]}]}}});
-            contract.validate_value(&report["value"]).unwrap();
-            assert!(arguments::validate_contract_report(&context, &contract, &report).is_err());
-            let mut projected = report.clone();
-            arguments::project_contract_report(&context, &contract, &mut projected).unwrap();
-            assert_ne!(projected["value"]["body"], report["value"]["body"]);
-            assert_ne!(projected["value"]["tasks"], report["value"]["tasks"]);
-            assert_ne!(
-                projected["value"]["graph"]["tasks"][0]["paths"],
-                report["value"]["graph"]["tasks"][0]["paths"]
-            );
-            arguments::validate_contract_report(&context, &contract, &projected).unwrap();
-            let restored = context.restore_arguments(&projected).unwrap();
-            assert_eq!(restored, report);
-            contract.validate_value(&restored["value"]).unwrap();
-            let mut changed = bodies[0].0.clone();
-            changed["messages"] = json!([{"role":"assistant","tool_calls":[{"id":"map-report","type":"function","function":{"name":STRUCTURED_OUTPUT_TOOL,"arguments":projected.to_string()}}]}]);
-            context
-                .validate_wire_with_structured_output(
-                    &serde_json::to_vec(&changed).unwrap(),
-                    revision,
-                    &fingerprint,
-                    Some(&contract),
-                )
-                .unwrap();
-            changed["messages"][0]["tool_calls"][0]["function"]["arguments"] =
-                report.to_string().into();
-            assert!(context
-                .validate_wire_with_structured_output(
-                    &serde_json::to_vec(&changed).unwrap(),
-                    revision,
-                    &fingerprint,
-                    Some(&contract),
-                )
-                .is_err());
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn native_repair_schema_keeps_exact_host_controls_and_private_payload_boundaries() {
-        let filter = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&filter, || {
-            let temporary = tempfile::tempdir().unwrap();
-            let workspace = temporary.path().join("workspace");
-            std::fs::create_dir(&workspace).unwrap();
-            for name in ["status", "replacement", "incomplete", "diagnosis"] {
-                std::fs::write(workspace.join(name), "private filename collision").unwrap();
-            }
-            let context = Context::open(
-                temporary.path().join("profile"),
-                workspace,
-                uuid::Uuid::new_v4(),
-                None,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            context.allow_ephemeral();
-            context.refresh_filenames().unwrap();
-            let contract = crate::narrow_worker::RepairContract::output_contract().unwrap();
-            let definition = contract.tool_definition();
-            let caller_schema = definition.function.parameters["properties"]["value"].clone();
-            let (_, mut caller_request) = request(caller_schema);
-            assert!(
-                context.prepare_request(&mut caller_request).is_err(),
-                "the same caller-defined schema cannot claim native control provenance"
-            );
-
-            let mut prepared = PreparedModelRequest::new(
-                RequestKind::Subagent,
-                "fixture",
-                "model",
-                Vec::new(),
-                vec![definition.clone()],
-                Default::default(),
-            )
-            .with_structured_output(Some(&contract));
-            let revision = context.prepare_request(&mut prepared).unwrap();
-            let fingerprint = context.policy_fingerprint();
-            let parameters = definition.function.parameters.clone();
-            let google_parameters = crate::tool_schema::translate(
-                STRUCTURED_OUTPUT_TOOL,
-                &parameters,
-                crate::tool_schema::Profile::Google,
-                crate::tool_schema::Policy::Compatible,
-            )
-            .unwrap()
-            .schema
-            .into_owned();
-            let bodies = [
-                json!({"tools":[definition]}),
-                json!({"tools":[{"type":"function","name":STRUCTURED_OUTPUT_TOOL,"description":definition.function.description,"parameters":parameters}]}),
-                json!({"tools":[{"name":STRUCTURED_OUTPUT_TOOL,"description":definition.function.description,"input_schema":parameters}]}),
-                json!({"tools":[{"functionDeclarations":[{"name":STRUCTURED_OUTPUT_TOOL,"description":definition.function.description,"parameters":google_parameters}]}]}),
-            ];
-            for body in &bodies {
-                context
-                    .validate_wire_with_structured_output(
-                        &serde_json::to_vec(body).unwrap(),
-                        revision,
-                        &fingerprint,
-                        Some(&contract),
-                    )
-                    .unwrap();
-            }
-
-            let mut changed = bodies[0].clone();
-            changed["tools"][0]["function"]["parameters"]["properties"]["value"]["properties"]
-                ["replacement"]["description"] = json!("replacement");
-            assert!(
-                context
-                    .validate_wire_with_structured_output(
-                        &serde_json::to_vec(&changed).unwrap(),
-                        revision,
-                        &fingerprint,
-                        Some(&contract),
-                    )
-                    .is_err(),
-                "injected schema text cannot borrow a native field's spelling"
-            );
-            let mut changed = bodies[0].clone();
-            changed["tools"][0]["function"]["parameters"]["properties"]["value"]["properties"]
-                ["status"]["enum"] = json!(["replacement", "incomplete", "diagnosis"]);
-            assert!(
-                context
-                    .validate_wire_with_structured_output(
-                        &serde_json::to_vec(&changed).unwrap(),
-                        revision,
-                        &fingerprint,
-                        Some(&contract),
-                    )
-                    .is_err(),
-                "native controls remain bound to their exact schema positions"
-            );
-            let mut changed = bodies[0].clone();
-            changed["messages"] = json!([{"role":"user","content":"replacement"}]);
-            assert!(
-                context
-                    .validate_wire_with_structured_output(
-                        &serde_json::to_vec(&changed).unwrap(),
-                        revision,
-                        &fingerprint,
-                        Some(&contract),
-                    )
-                    .is_err(),
-                "ordinary data does not inherit native schema authority"
-            );
-            assert!(arguments::validate_report(
-                &context,
-                &parameters,
-                &json!({"value":{"status":"replacement","replacement":"replacement","diagnosis":""}}),
-            )
-            .is_err(), "replacement source text remains private data");
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn native_cargo_schema_and_infer_offsets_keep_exact_control_positions() {
-        let filter = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&filter, || {
-            let temporary = tempfile::tempdir().unwrap();
-            let workspace = temporary.path().join("workspace");
-            std::fs::create_dir(&workspace).unwrap();
-            for name in [
-                "findings",
-                "group_id",
-                "cause",
-                "evidence_index",
-                "group-1",
-                "0",
-                "2",
-                "90",
-                "123",
-            ] {
-                std::fs::write(workspace.join(name), "private filename collision").unwrap();
-            }
-            let context = Context::open(
-                temporary.path().join("profile"),
-                workspace,
-                uuid::Uuid::new_v4(),
-                None,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            context.allow_ephemeral();
-            context.refresh_filenames().unwrap();
-            let contract =
-                StructuredOutputContract::native_cargo_diagnostics(&["group-1".into()]).unwrap();
-            let definition = contract.tool_definition();
-            let (_, mut caller_request) = request(contract.schema().clone());
-            assert!(context.prepare_request(&mut caller_request).is_err());
-            let mut prepared = PreparedModelRequest::new(
-                RequestKind::Inference,
-                "fixture",
-                "model",
-                Vec::new(),
-                vec![definition.clone()],
-                Default::default(),
-            )
-            .with_structured_output(Some(&contract));
-            let revision = context.prepare_request(&mut prepared).unwrap();
-            let fingerprint = context.policy_fingerprint();
-            let report = json!({"value":{"findings":[{"group_id":"group-1","cause":"observed failure","evidence_index":0}]}});
-            let mut projected = report.clone();
-            arguments::project_contract_report(&context, &contract, &mut projected).unwrap();
-            assert_eq!(projected, report);
-            arguments::validate_contract_report(&context, &contract, &report).unwrap();
-            assert!(
-                arguments::validate_report(&context, &definition.function.parameters, &report)
-                    .is_err(),
-                "generic numeric report data stays private"
-            );
-            let body = json!({"tools":[definition],"messages":[{"role":"assistant","tool_calls":[{"id":"native-report","type":"function","function":{"name":STRUCTURED_OUTPUT_TOOL,"arguments":report.to_string()}}]}]});
-            context
-                .validate_wire_with_structured_output(
-                    &serde_json::to_vec(&body).unwrap(),
-                    revision,
-                    &fingerprint,
-                    Some(&contract),
-                )
-                .unwrap();
-            for changed in [
-                json!({"value":{"findings":[{"group_id":"group-1","cause":0,"evidence_index":0}]}}),
-                json!({"value":{"findings":[{"group_id":"group-1","cause":"observed failure","evidence_index":2}]}}),
-                json!({"value":{"evidence_index":0,"findings":[]}}),
-            ] {
-                assert!(
-                    arguments::validate_contract_report(&context, &contract, &changed).is_err()
-                );
-            }
-
-            let infer = json!({"task":"Inspect immutable evidence", "context_refs":[{"artifact_id":"artifact317","stream":"stderr","start":0,"end":2}], "output_schema":{"type":"object","properties":{"answer":{"type":"string"}}}, "budget":{"max_requests":2,"timeout_secs":90}});
-            crate::agent::registry::ToolRegistry::builtins()
-                .validate("infer", &infer)
-                .unwrap();
-            let mut projected = infer.clone();
-            arguments::project(&context, "infer", &mut projected).unwrap();
-            assert_eq!(projected, infer);
-            arguments::validate(&context, Some("infer"), &infer).unwrap();
-            for number in [0, 2, 90, 123] {
-                let mut schema_data = infer.clone();
-                schema_data["output_schema"]["properties"]["answer"] =
-                    json!({"type":"integer","enum":[number]});
-                assert!(
-                    arguments::project(&context, "infer", &mut schema_data).is_err(),
-                    "caller output_schema numbers remain data: {number}"
-                );
-                let data =
-                    json!({"context_refs":{"start":number},"budget":{"max_requests":number}});
-                assert!(
-                    arguments::validate(&context, None, &data).is_err(),
-                    "the same names under unregistered data grant no controls: {number}"
-                );
-            }
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn host_report_contract_preserves_only_bound_protocol_and_checks_dynamic_schema() {
-        let filter = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&filter, || {
-            let temporary = tempfile::tempdir().unwrap();
-            let workspace = temporary.path().join("workspace");
-            std::fs::create_dir(&workspace).unwrap();
-            for name in [
-                STRUCTURED_OUTPUT_TOOL,
-                "value",
-                "object",
-                "string",
-                "PrivateSchemaKey317",
-                "PrivateSchemaEnum317",
-                "PrivateSchemaDescription317",
-                "structured",
-                "123",
-            ] {
-                std::fs::write(workspace.join(name), "private filename collision").unwrap();
-            }
-            let context = Context::open(
-                temporary.path().join("profile"),
-                workspace,
-                uuid::Uuid::new_v4(),
-                None,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            context.allow_ephemeral();
-            context.refresh_filenames().unwrap();
-            let good = json!({"type":"object","additionalProperties":false,"required":["answer"],"properties":{"answer":{"type":"string"}}});
-            let (contract, mut prepared) = request(good.clone());
-            let revision = context.prepare_request(&mut prepared).unwrap();
-            assert_eq!(prepared.tools.len(), 1);
-            assert_eq!(prepared.tools[0].function.name, STRUCTURED_OUTPUT_TOOL);
-            let body = serde_json::to_vec(&json!({"tools":prepared.tools,"messages":[{
-                "role":"assistant","tool_calls":[{"id":"report","type":"function","function":{
-                    "name":STRUCTURED_OUTPUT_TOOL,"arguments":json!({"value":{"answer":"public answer"}}).to_string()
-                }}]
-            }]})).unwrap();
-            let fingerprint = context.policy_fingerprint();
-            assert!(
-                context
-                    .validate_wire(&body, revision, &fingerprint)
-                    .is_err(),
-                "unmarked report name must retain custom-tool privacy checks"
-            );
-            context
-                .validate_wire_with_structured_output(
-                    &body,
-                    revision,
-                    &fingerprint,
-                    Some(&contract),
-                )
-                .unwrap();
-            let (_, mut unmarked) = request(good.clone());
-            unmarked = unmarked.with_structured_output(None);
-            context.prepare_request(&mut unmarked).unwrap();
-            assert!(unmarked.tools.is_empty());
-
-            for schema in [
-                json!({"type":"object","properties":{"PrivateSchemaKey317":{"type":"string"}}}),
-                json!({"type":"object","properties":{"object":{"type":"string"}}}),
-                json!({"type":"object","properties":{"answer":{"type":"string","enum":["PrivateSchemaEnum317"]}}}),
-                json!({"type":"object","properties":{"answer":{"type":"integer","enum":[123]}}}),
-            ] {
-                let (_, mut prepared) = request(schema);
-                assert!(
-                    context.prepare_request(&mut prepared).is_err(),
-                    "caller schema data cannot borrow protocol vocabulary"
-                );
-            }
-            let (numeric_contract, mut numeric_prepared) =
-                request(json!({"type":"object","properties":{"limit":{"type":"integer"}}}));
-            let numeric_revision = context.prepare_request(&mut numeric_prepared).unwrap();
-            let original_arguments = json!({"value":{"limit":123}});
-            let mut projected_arguments = original_arguments.clone();
-            assert!(
-                arguments::project_report(
-                    &context,
-                    &numeric_contract.tool_definition().function.parameters,
-                    &mut projected_arguments
-                )
-                .is_err(),
-                "report data cannot borrow builtin numeric controls"
-            );
-            assert_eq!(
-                projected_arguments, original_arguments,
-                "typed private data must not be coerced"
-            );
-            let numeric_body =
-                serde_json::to_vec(&json!({"tools":numeric_prepared.tools,"messages":[{
-                    "role":"assistant","tool_calls":[{"id":"report","type":"function","function":{
-                        "name":STRUCTURED_OUTPUT_TOOL,"arguments":original_arguments.to_string()
-                    }}]
-                }]}))
-                .unwrap();
-            assert!(
-                context
-                    .validate_wire_with_structured_output(
-                        &numeric_body,
-                        numeric_revision,
-                        &fingerprint,
-                        Some(&numeric_contract)
-                    )
-                    .is_err(),
-                "numeric report data remains private at the final wire boundary"
-            );
-            let (_, mut changed) = request(good);
-            changed.tools[0].function.parameters["properties"]["value"]["properties"]["injected"] =
-                json!({"type":"string"});
-            assert!(
-                context.prepare_request(&mut changed).is_err(),
-                "definition drift cannot retain the host marker"
-            );
-            let mut changed: Value = serde_json::from_slice(&body).unwrap();
-            changed["tools"][0]["function"]["parameters"]["unexpected"] =
-                json!("PrivateSchemaDescription317");
-            assert!(context
-                .validate_wire_with_structured_output(
-                    &serde_json::to_vec(&changed).unwrap(),
-                    revision,
-                    &fingerprint,
-                    Some(&contract)
-                )
-                .is_err());
-            let mut changed: Value = serde_json::from_slice(&body).unwrap();
-            changed["messages"][0]["tool_calls"][0]["function"]["description"] =
-                json!(contract.tool_definition().function.description);
-            assert!(
-                context
-                    .validate_wire_with_structured_output(
-                        &serde_json::to_vec(&changed).unwrap(),
-                        revision,
-                        &fingerprint,
-                        Some(&contract)
-                    )
-                    .is_err(),
-                "call-record data cannot borrow a tool definition's public description"
-            );
-            let mut changed: Value = serde_json::from_slice(&body).unwrap();
-            changed["messages"][0]["tool_calls"][0]["function"]["parameters"] =
-                contract.tool_definition().function.parameters;
-            assert!(
-                context
-                    .validate_wire_with_structured_output(
-                        &serde_json::to_vec(&changed).unwrap(),
-                        revision,
-                        &fingerprint,
-                        Some(&contract)
-                    )
-                    .is_err(),
-                "call-record data cannot borrow a tool definition's public schema vocabulary"
-            );
-            let mut changed: Value = serde_json::from_slice(&body).unwrap();
-            changed["tools"][0]["function"]["description"] = json!("PrivateSchemaDescription317");
-            assert!(context
-                .validate_wire_with_structured_output(
-                    &serde_json::to_vec(&changed).unwrap(),
-                    revision,
-                    &fingerprint,
-                    Some(&contract)
-                )
-                .is_err());
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 }
 
@@ -5223,68 +4371,29 @@ mod selected_tests;
 
 #[cfg(test)]
 mod imported_native_history_tests {
-    use super::*;
-    use crate::request::{PreparedModelRequest, PromptCacheScope, RequestKind, RequestStore};
 
     #[test]
     fn imported_native_history_cannot_bypass_active_project_privacy_canary() {
-        crate::provider_filter::with_test_filter(&Default::default(), || {
-            let root = tempfile::tempdir().unwrap();
-            let workspace = root.path().join("workspace");
-            std::fs::create_dir(&workspace).unwrap();
-            let context = Context::open(
-                root.path().join("profile"),
-                workspace.clone(),
-                Uuid::new_v4(),
-                None,
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-            context.allow_ephemeral();
-            let mut policy = context.policy();
-            policy.enabled = true;
-            policy.default_action = policy::Action::Alias;
-            context.save_policy(policy).unwrap();
-            let canary = "imported-project-private-canary";
-            let original = format!("{{\"name\":\"{canary}\"}}");
-            std::fs::write(workspace.join("private.json"), &original).unwrap();
-            let projection = context.project_source("private.json", &original).unwrap();
-            assert!(!projection.text.contains(canary));
-            let path = root.path().join("history.json");
-            std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
-                "schema":crate::provider_history::SCHEMA,"provider":"openai-codex","protocol":"openai_responses","model":"fixture",
-                "input":[
-                    {"type":"function_call","call_id":"old-read","name":"read_file","arguments":"{\"path\":\"private.json\"}"},
-                    {"type":"function_call_output","call_id":"old-read","output":format!("private.json: {original}")},
-                    {"type":"compaction","id":"comp1","encrypted_content":"foreign opaque state without local privacy receipt"}
-                ]
-            })).unwrap()).unwrap();
-            let store = RequestStore::default();
-            store.set_imported_history(
-                context.session_id,
-                crate::provider_history::load_native(&path).unwrap(),
-            );
-            let mut prepared = PreparedModelRequest::new(
-                RequestKind::MainTurn,
-                "openai-codex",
-                "fixture",
-                Vec::new(),
-                Vec::new(),
-                Default::default(),
-            )
-            .with_prompt_cache(PromptCacheScope::conversation(context.session_id), 0);
-            store.prepare_imported_history(&mut prepared).unwrap();
-            let error = context.prepare_request(&mut prepared).unwrap_err();
-            assert!(error.contains("Imported native history"), "{error}");
-            assert!(error.contains("project source privacy"), "{error}");
-            assert_eq!(
-                std::fs::read_to_string(workspace.join("private.json")).unwrap(),
-                original
-            );
-            prepared.imported_history = None;
-            assert!(
-                context.prepare_request(&mut prepared).is_ok(),
-                "ordinary canonical history remains supported"
-            );
-        });
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 }

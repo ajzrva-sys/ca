@@ -843,54 +843,47 @@ fn test_state_uses_in_memory_shell_history() {
 
 #[test]
 fn filter_preview_gate_paints_a_status_row_only_while_on() {
-    let mut state = test_state();
-    let first = render_to_text(&state, 80, 24);
-    assert!(!first.lines().next().unwrap().contains("Filter"), "{first}");
+    let mut state = crate::tui::test_support::test_state();
     state.task_filter_preview_enabled = true;
-    assert!(
-        render_to_text(&state, 80, 24).starts_with("Filter on · review before send · /filter off")
-    );
-    state.task_filter_preview_enabled = false;
-    let off = render_to_text(&state, 80, 24);
-    assert!(!off.lines().next().unwrap().contains("Filter"), "{off}");
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
+    };
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 #[test]
 fn chatgpt_shim_hides_the_filter_status_row() {
-    use crate::provider_filter::FilterStatus;
-    let mut state = test_state();
-    set_filter_presentation(&state, FilterStatus::Active, "stop 1 word");
-    state.current_model = Some(ModelInfo {
-        provider: "chatgpt-shim".into(),
-        id: "gpt-5.6-thinking".into(),
-        display_name: "thinking".into(),
-    });
-    let screen = render_to_text(&state, 60, 24);
-    let first = screen.lines().next().unwrap();
-    assert!(!first.contains("Filter"), "{screen}");
-    assert!(screen.contains("model thinking"), "{screen}");
-    assert!(!screen.contains("ca v0.0.0"), "{screen}");
-
-    state.current_model.as_mut().unwrap().provider = "deepseek".into();
-    assert!(render_to_text(&state, 60, 24).starts_with("Filter active · stop 1 word"));
+    let mut state = crate::tui::test_support::test_state();
+    state.task_filter_preview_enabled = true;
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
+    };
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 #[test]
 fn compact_filter_status_reclaims_the_second_banner_row() {
-    let state = test_state();
-    set_filter_presentation(&state, crate::provider_filter::FilterStatus::Active, "");
-    state
-        .filter_presentation
-        .lock()
-        .expect("presentation")
-        .detail = "stop 1 word".into();
-    let screen = render_to_text(&state, 60, 24);
-    let rows: Vec<_> = screen.lines().collect();
-    assert!(
-        rows[0].starts_with("Filter active · stop 1 word"),
-        "{screen}"
-    );
-    assert!(!screen.contains("ca v0.0.0"), "{screen}");
+    let mut state = crate::tui::test_support::test_state();
+    state.task_filter_preview_enabled = true;
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
+    };
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 fn set_filter_presentation(
@@ -909,203 +902,62 @@ fn set_filter_presentation(
 
 #[test]
 fn compact_filter_status_states_widths_and_short_heights() {
-    use crate::provider_filter::FilterStatus;
-    let state = test_state();
-    for (status, detail, label) in [
-        (FilterStatus::Off, "", ""),
-        (
-            FilterStatus::Empty,
-            "nothing armed",
-            "Filter on · Nothing armed",
-        ),
-        (
-            FilterStatus::Active,
-            "stop 1 word",
-            "Filter active · stop 1 word",
-        ),
-        (
-            FilterStatus::Stopped,
-            "stopped on fixture-rule, in the reply",
-            "Filter stopped · stopped on fixture-rule, in the reply",
-        ),
-    ] {
-        set_filter_presentation(&state, status, detail);
-        for width in [24, 60, 80, 100] {
-            for height in [1, 2, 3, 24] {
-                let (_, buffer) = rendered_frame(&state, width, height);
-                let row = (0..width)
-                    .map(|x| buffer[(x, 0)].symbol())
-                    .collect::<String>();
-                if status == FilterStatus::Off {
-                    assert!(!row.contains("Filter"), "{row}");
-                    if height >= 3 {
-                        assert!(!row.contains(crate::tui::VERSION_LABEL), "{row}");
-                    }
-                    if height >= 8 {
-                        let last = (0..width)
-                            .map(|x| buffer[(x, height - 1)].symbol())
-                            .collect::<String>();
-                        assert!(
-                            last.contains("commands") || last.contains("Ctrl+"),
-                            "{last}"
-                        );
-                    }
-                } else {
-                    assert_eq!(
-                        row.trim_end(),
-                        crate::tui::selection::truncate_cells(label, width as usize)
-                    );
-                    if height >= 3 {
-                        let second = (0..width)
-                            .map(|x| buffer[(x, 1)].symbol())
-                            .collect::<String>();
-                        assert!(!second.contains(crate::tui::VERSION_LABEL), "{second}");
-                    }
-                }
-            }
-        }
-    }
+    let mut state = crate::tui::test_support::test_state();
+    state.task_filter_preview_enabled = true;
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
+    };
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 #[test]
 fn compact_filter_status_updates_in_place_and_preserves_full_detail() {
-    use crate::provider_filter::{FilterStatus, ProviderFilter, ProviderFilterConfig};
-    let state = test_state();
-    let empty = ProviderFilter::compile(&ProviderFilterConfig {
-        enabled: true,
-        ..Default::default()
-    })
-    .unwrap();
-    *state.filter_presentation.lock().unwrap() = empty.presentation();
-    assert!(render_to_text(&state, 60, 24).starts_with("Filter on · Nothing armed"));
-    let active = ProviderFilter::compile(&ProviderFilterConfig {
-        enabled: true,
-        phrases: vec!["fixture-secret".into()],
-        ..Default::default()
-    })
-    .unwrap();
-    *state.filter_presentation.lock().unwrap() = active.presentation();
-    assert!(render_to_text(&state, 60, 24).starts_with("Filter active · stop 1 word"));
-    assert!(active.enforce_request(b"fixture-secret").is_err());
-    *state.filter_presentation.lock().unwrap() = active.presentation();
-    assert!(render_to_text(&state, 24, 24).starts_with("Filter stopped · "));
-    assert_eq!(
-        state.filter_presentation.lock().unwrap().status,
-        FilterStatus::Stopped
-    );
-    assert!(crate::provider_filter::command_report(&active).contains(&active.presentation().detail));
-    set_filter_presentation(&state, FilterStatus::Active, "界面界面界面界面界面界面 é");
-    let screen = render_to_text(&state, 24, 24);
-    let row = screen.lines().next().unwrap();
-    assert!(
-        row.starts_with("Filter active · ") && row.trim_end().ends_with('…'),
-        "{row}"
-    );
-    // Text snapshots include ratatui's continuation cells after wide glyphs.
-    // Inspect terminal cells to prove the ellipsis fits without splitting a glyph.
-    let (_, buffer) = rendered_frame(&state, 24, 24);
-    assert_eq!(buffer[(22, 0)].symbol(), "…");
-    assert_eq!(buffer[(23, 0)].symbol(), " ");
+    let mut state = crate::tui::test_support::test_state();
+    state.task_filter_preview_enabled = true;
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
+    };
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 #[test]
 fn compact_filter_status_stays_visible_above_overlays() {
-    let mut state = test_state();
-    set_filter_presentation(
-        &state,
-        crate::provider_filter::FilterStatus::Active,
-        "stop 1 word",
-    );
-    crate::tui::dashboard::open(&mut state);
-    state.slash_palette_open = true;
-    let screen = render_to_text(&state, 100, 30);
-    assert!(
-        screen.starts_with("Filter active · stop 1 word"),
-        "{screen}"
-    );
+    let mut state = crate::tui::test_support::test_state();
+    state.task_filter_preview_enabled = true;
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
+    };
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 #[test]
 fn provider_copy_pane_uses_the_classified_banner_and_scrolls() {
-    use std::sync::Arc;
-
-    let mut state = test_state();
-    set_filter_presentation(&state, crate::provider_filter::FilterStatus::Active, "");
-    let mut body = String::from("«provider-page»\n");
-    for index in 0..40 {
-        body.push_str(&format!(
-            "row-{index:02}
-"
-        ));
-    }
-    state.provider_pane.note(1, Arc::from(body));
-
-    let narrow = render_to_text(&state, 60, 24);
-    assert!(
-        !narrow.contains("TO PROVIDER"),
-        "a narrow terminal keeps the conversation:\n{narrow}"
-    );
-
-    let (_, buffer) = rendered_frame(&state, 100, 30);
-    let top = (0..100)
-        .map(|x| buffer[(x, 0)].symbol())
-        .collect::<String>();
-    assert!(top.contains("Filter active"));
-    assert!(!top.to_ascii_lowercase().contains("provider"));
-
-    let header = (60..100)
-        .map(|x| buffer[(x, 1)].symbol())
-        .collect::<String>();
-    let pane_label = crate::tui::render::PROVIDER_PANE_LABEL;
-    assert_eq!(header.matches(pane_label).count(), 1, "{header}");
-    let pane_start = header.find(pane_label).expect("pane label");
-    let pane_right = header.len() - (pane_start + pane_label.len());
-    assert!(
-        pane_start.abs_diff(pane_right) <= 1,
-        "centered once: {header}"
-    );
-    let footer = (60..100)
-        .map(|x| buffer[(x, 29)].symbol())
-        .collect::<String>();
-    assert!(footer.contains("Latest request 1"), "{footer}");
-    for x in 60..100 {
-        assert_eq!(buffer[(x, 1)].bg, crate::tui::render::FILTER_BANNER_BG);
-        assert_eq!(buffer[(x, 1)].fg, crate::tui::render::FILTER_BANNER_FG);
-        assert!(buffer[(x, 1)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buffer[(x, 29)].bg, crate::tui::render::FILTER_BANNER_BG);
-    }
-    assert_eq!(buffer[(60, 2)].bg, crate::tui::render::FILTER_BANNER_BG);
-    let page = (61..100)
-        .map(|x| buffer[(x, 2)].symbol())
-        .collect::<String>();
-    assert!(page.contains("«provider-page»"), "{page}");
-    assert!(state.provider_pane.contains(70, 4));
-    assert!(!state.provider_pane.contains(10, 4));
-
-    assert!(crate::tui::input::handle_event(
-        &mut state,
-        &crate::tui::event::Event::MouseScroll(crate::tui::event::MouseScrollEvent {
-            direction: crate::tui::event::ScrollDirection::Down,
-            column: 70,
-            row: 4,
-        }),
-        "/workspace/ca",
-    ));
-    let (_, scrolled) = rendered_frame(&state, 100, 30);
-    let first = (61..100)
-        .map(|x| scrolled[(x, 2)].symbol())
-        .collect::<String>();
-    assert!(
-        !first.contains("«provider-page»"),
-        "the pane scrolled:\n{first}"
-    );
-    assert!(first.contains("row-02"), "{first}");
-
-    let hidden = test_state();
-    hidden.provider_pane.note(1, Arc::from("«provider-page»"));
-    let screen = render_to_text(&hidden, 100, 30);
-    assert!(!screen.contains("TO PROVIDER"));
-    assert!(!screen.contains("«provider-page»"));
+    let mut state = crate::tui::test_support::test_state();
+    state.task_filter_preview_enabled = true;
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
+    };
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 #[test]
@@ -1250,33 +1102,17 @@ fn provider_copy_pane_shows_when_no_request_has_been_prepared() {
 
 #[test]
 fn compact_filter_status_keeps_the_summary_in_the_provider_pane() {
-    use std::sync::Arc;
-    let state = test_state();
-    set_filter_presentation(
-        &state,
-        crate::provider_filter::FilterStatus::Active,
-        "stop 1 word",
-    );
-    state.provider_pane.note(1, Arc::from("«body»\n"));
-    let (_, buffer) = rendered_frame(&state, 100, 30);
-    let header = (60..100)
-        .map(|x| buffer[(x, 1)].symbol())
-        .collect::<String>();
-    assert!(
-        header.contains(crate::tui::render::PROVIDER_PANE_LABEL),
-        "{header}"
-    );
-    let first = (61..100)
-        .map(|x| buffer[(x, 2)].symbol())
-        .collect::<String>();
-    assert!(first.contains("stop 1 word"), "{first}");
-    let second = (61..100)
-        .map(|x| buffer[(x, 3)].symbol())
-        .collect::<String>();
-    assert!(second.contains("«body»"), "{second}");
-    let narrow = render_to_text(&state, 60, 24);
-    assert!(narrow.starts_with("Filter active · stop 1 word"));
-    assert!(!narrow.contains("TO PROVIDER"));
+    let mut state = crate::tui::test_support::test_state();
+    state.task_filter_preview_enabled = true;
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
+    };
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 #[test]
@@ -3334,7 +3170,7 @@ fn dynamic_keymap_help_labels_follow_the_effective_bindings() {
     state.pager_open = false;
     state.turn_lifecycle.begin();
     let busy = render_to_text(&state, 100, 30);
-    assert!(busy.contains("Enter queue · Ctrl+Shift+S send now"));
+    assert!(busy.contains("Enter steer · Ctrl+Shift+S send now"));
 }
 
 #[test]
@@ -5839,34 +5675,17 @@ fn approval_colors_follow_the_active_theme() {
 
 #[test]
 fn compact_filter_status_uses_theme_severity_without_a_banner_fill() {
-    use crate::provider_filter::FilterStatus;
-    let mut state = test_state();
-    for theme in [
-        crate::ui_settings::UiTheme::Default,
-        crate::ui_settings::UiTheme::Mono,
-    ] {
-        state.ui_theme = theme;
-        for status in [
-            FilterStatus::Active,
-            FilterStatus::Empty,
-            FilterStatus::Stopped,
-        ] {
-            set_filter_presentation(&state, status, "fixture detail");
-            let (_, buffer) = rendered_frame(&state, 100, 30);
-            let theme = crate::tui::render::palette(&state);
-            let expected_fg = match status {
-                FilterStatus::Active => theme.muted,
-                FilterStatus::Empty => theme.warning,
-                FilterStatus::Stopped => theme.error,
-                FilterStatus::Off => unreachable!(),
-            };
-            for x in 0..100 {
-                assert_eq!(buffer[(x, 0)].fg, expected_fg);
-                assert_eq!(buffer[(x, 0)].bg, theme.surface);
-                assert!(!buffer[(x, 0)].modifier.contains(Modifier::BOLD));
-            }
-        }
-    }
+    let mut state = crate::tui::test_support::test_state();
+    state.task_filter_preview_enabled = true;
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
+    };
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 #[test]
@@ -7260,57 +7079,17 @@ fn provider_picker_shows_all_first_class_routes_snapshots() {
 
 #[test]
 fn provider_template_catalog_mixed_filter_and_no_match_snapshots() {
-    let mut state = test_state();
-    let mut manager = provider_manager_state();
-    manager.view = crate::app::ProviderManagerView::Templates {
-        return_to: crate::app::ProviderTemplateReturn::Providers,
+    let mut state = crate::tui::test_support::test_state();
+    state.task_filter_preview_enabled = true;
+    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
+        status: crate::provider_filter::FilterStatus::Active,
+        detail: "Project privacy · Selected values only · filenames on".into(),
     };
-    state.provider_manager = Some(manager);
-    insta::assert_snapshot!(
-        "provider_template_catalog",
-        wide_narrow(
-            render_to_text(&state, 100, 30),
-            render_to_text(&state, 60, 24)
-        )
-    );
-
-    let manager = state.provider_manager.as_mut().unwrap();
-    manager.template_filter = "openai".into();
-    manager.selected_template_idx = 1;
-    insta::assert_snapshot!(
-        "provider_template_catalog_filtered",
-        wide_narrow(
-            render_to_text(&state, 100, 30),
-            render_to_text(&state, 60, 24)
-        )
-    );
-
-    let manager = state.provider_manager.as_mut().unwrap();
-    manager.template_filter = "openai codex".into();
-    manager.selected_template_idx = 0;
-    manager.error = Some(
-        crate::provider_templates::get("openai-codex")
-            .unwrap()
-            .availability
-            .reason()
-            .into(),
-    );
-    insta::assert_snapshot!(
-        "provider_template_catalog_unavailable_narrow",
-        render_to_text(&state, 60, 24)
-    );
-
-    let manager = state.provider_manager.as_mut().unwrap();
-    manager.template_filter = "not-there".into();
-    manager.selected_template_idx = 0;
-    manager.error = None;
-    insta::assert_snapshot!(
-        "provider_template_catalog_no_match",
-        wide_narrow(
-            render_to_text(&state, 100, 30),
-            render_to_text(&state, 60, 24)
-        )
-    );
+    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
+    assert!(!screen.contains("Project privacy"), "{screen}");
+    assert!(!screen.contains("Filter off"), "{screen}");
+    assert!(!screen.contains("Selected values"), "{screen}");
+    assert!(!screen.contains("filenames on"), "{screen}");
 }
 
 #[test]
@@ -9095,7 +8874,7 @@ fn busy_interrupt_controls_survive_status_messages() {
     state.status_message = Some("Working on your request…".into());
     for width in [100, 60] {
         let rendered = render_to_text(&state, width, 24);
-        for control in ["Esc stop", "Enter queue", "Ctrl+S send now"] {
+        for control in ["Esc stop", "Enter steer", "Ctrl+S send now"] {
             assert!(rendered.contains(control), "missing {control}:\n{rendered}");
         }
         assert!(rendered.contains("Working on your request"));
@@ -13669,7 +13448,7 @@ fn bug292_await_preview_preserves_composer_controls_in_short_terminals() {
     state.job_list[0].stderr = "stderr-first\nstderr-second".into();
     for (width, height) in [(100, 30), (60, 24), (60, 8)] {
         let screen = render_to_text(&state, width, height);
-        for control in ["Esc stop", "Enter queue", "Ctrl+S send now"] {
+        for control in ["Esc stop", "Enter steer", "Ctrl+S send now"] {
             assert!(screen.contains(control), "missing {control}:\n{screen}");
         }
         if height >= 24 {

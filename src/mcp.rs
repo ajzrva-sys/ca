@@ -1288,6 +1288,12 @@ impl McpManager {
         matches.dedup();
         let omitted_matches = matches.len().saturating_sub(limit);
         matches.truncate(limit);
+        {
+            let mut inner = self.inner.lock().await;
+            for (name, _) in &matches {
+                inner.activated_tools.insert(name.clone());
+            }
+        }
 
         let mut lines = if matches.is_empty() {
             vec![format!("No MCP tools matched {query:?}.")]

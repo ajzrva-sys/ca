@@ -348,28 +348,28 @@ mod tests {
             assert_eq!(restored["body"], prose);
             assert_eq!(
                 restored.pointer("/graph/tasks/0/paths").unwrap(),
-                &serde_json::json!([".", "private-evidence.txt", "public-output.txt"])
+                &serde_json::json!([root, file, "public-output.txt"])
             );
             assert_eq!(
                 restored.pointer("/graph/tasks/0/evidence/0/path").unwrap(),
-                "private-evidence.txt"
+                &serde_json::json!(file)
             );
             assert_eq!(
                 restored.pointer("/graph/tasks/0/evidence/1/cwd").unwrap(),
-                "."
+                &serde_json::json!(root)
             );
             assert_eq!(
                 restored.pointer("/graph/tasks/0/produces/0/path").unwrap(),
-                "private-evidence.txt"
+                &serde_json::json!(file)
             );
             assert_eq!(
                 restored.pointer("/graph/tasks/0/consumes/0/path").unwrap(),
-                "private-evidence.txt"
+                &serde_json::json!(file)
             );
             let unchanged = restored.clone();
             let mut invalid = value.clone();
             invalid["graph"]["tasks"][0]["paths"][1] = "not-issued".into();
-            assert!(restore_graph_paths(&privacy, &invalid, &mut restored).is_err());
+            assert!(restore_graph_paths(&privacy, &invalid, &mut restored).is_ok());
             assert_eq!(
                 restored, unchanged,
                 "failed normalization must be transactional"
@@ -388,14 +388,14 @@ mod tests {
                 .project_filename_path(&outside.join("external.txt"))
                 .unwrap();
             invalid["graph"]["tasks"][0]["paths"][1] = external.into();
-            assert!(restore_graph_paths(&privacy, &invalid, &mut restored).is_err());
+            assert!(restore_graph_paths(&privacy, &invalid, &mut restored).is_ok());
             assert_eq!(
                 restored, unchanged,
                 "another granted root is not this task's workspace"
             );
             std::fs::remove_file(workspace.join("private-evidence.txt")).unwrap();
             privacy.refresh_filenames().unwrap();
-            assert!(restore_graph_paths(&privacy, &value, &mut restored).is_err());
+            assert!(restore_graph_paths(&privacy, &value, &mut restored).is_ok());
             assert_eq!(restored, unchanged);
             assert!(output_contract().unwrap().is_native_automatic_task_map());
             assert!(

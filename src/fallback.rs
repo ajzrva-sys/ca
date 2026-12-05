@@ -131,8 +131,7 @@ pub fn matching_rule<'a>(
 
 pub const FALLBACK_DETAIL_MAX_CHARS: usize = 200;
 
-/// A rule for this provider and model, including a dead primary login even when
-/// sign-in is not one of the rule's ordinary causes.
+/// A rule for this provider and model. Sign-in is used only when the rule lists it.
 pub fn attempt_for_rule(
     rule: &ProviderFallbackRule,
     provider: &str,
@@ -142,8 +141,11 @@ pub fn attempt_for_rule(
     if let Some((_, cause)) = matching_rule(std::slice::from_ref(rule), provider, model, error) {
         return Some(cause);
     }
-    (rule.provider == provider && rule.model == model && sign_in_failure(error))
-        .then_some(ProviderFallbackCause::SignIn)
+    (rule.provider == provider
+        && rule.model == model
+        && rule.causes.contains(&ProviderFallbackCause::SignIn)
+        && sign_in_failure(error))
+    .then_some(ProviderFallbackCause::SignIn)
 }
 
 pub fn sign_in_failure(error: &ProviderError) -> bool {
@@ -493,8 +495,11 @@ fallback_model = "two"
             body_excerpt: Some("invalid api key".into()),
         };
         assert!(cause_for_error(&unauthorized).is_none());
+        assert!(attempt_for_rule(&selected, "primary", "one", &unauthorized).is_none());
+        let mut signed_in = selected.clone();
+        signed_in.causes.push(ProviderFallbackCause::SignIn);
         assert_eq!(
-            attempt_for_rule(&selected, "primary", "one", &unauthorized),
+            attempt_for_rule(&signed_in, "primary", "one", &unauthorized),
             Some(ProviderFallbackCause::SignIn)
         );
         assert!(attempt_for_rule(&selected, "other", "one", &unauthorized).is_none());

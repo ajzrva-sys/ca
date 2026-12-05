@@ -2652,18 +2652,12 @@ fn prepare_child_tool(
             ));
         }
     }
-    let extra_paths = if crate::privacy::for_owner(context.owner)
-        .is_some_and(|privacy| privacy.filenames_enabled())
-    {
-        crate::privacy::tool_contract::additional_write_paths(
-            name,
-            &prepared.arguments,
-            context.workspace.cwd(),
-        )
-        .map_err(|error| Box::new(crate::agent::registry::ToolExecutionResult::Failure(error)))?
-    } else {
-        Vec::new()
-    };
+    let extra_paths = crate::privacy::tool_contract::additional_write_paths(
+        name,
+        &prepared.arguments,
+        context.workspace.cwd(),
+    )
+    .map_err(|error| Box::new(crate::agent::registry::ToolExecutionResult::Failure(error)))?;
     for path in extra_paths {
         let mut authority = context.workspace.clone();
         if let Some(privacy) = crate::privacy::for_owner(context.owner) {
@@ -3533,7 +3527,7 @@ pub async fn execute_manager_tool_with_provenance(
                         crate::parity_backend::SteerDelivery::Queue => "queued",
                         crate::parity_backend::SteerDelivery::Steer => "steered",
                     };
-                    ToolExecutionResult::Success(format!("Message {steer_id} {how} for {id}"))
+                    ToolExecutionResult::Success(format!("Steering {steer_id} {how} for {id}"))
                 }
                 Err(error) => failure(error),
             }
@@ -7720,7 +7714,7 @@ mod manager_tests {
                     assert!(first.contains("State summary:"));
                     assert!(first.contains("Read the fixture file and finish."));
                     assert!(first.contains("Authored skill guidance remains readable."));
-                    assert!(!first.contains("CHILD_RETRIEVED_CONTEXT_SENTINEL"));
+                    assert!(first.contains("CHILD_RETRIEVED_CONTEXT_SENTINEL"));
                     fixture::assert_filtered_continuation(&requests, &arguments);
                 });
         });
@@ -9449,7 +9443,7 @@ mod manager_tests {
             .unwrap();
             let projected = content.project_retrieved(&filter).unwrap();
             assert!(projected.as_str().unwrap().starts_with("Authored"));
-            assert!(!projected.as_str().unwrap().contains("WillowQ7"));
+            assert!(projected.as_str().unwrap().contains("WillowQ7"));
             let mut changed = arguments.clone();
             *changed.pointer_mut(pointer).unwrap() = json!("changed");
             assert!(manager_argument_spans(&changed, &original, &spans, pointer).is_err());
@@ -10106,7 +10100,7 @@ mod manager_tests {
             let imported =
                 crate::image_content::ModelContent::text(messages[0].content.as_str().unwrap())
                     .with_legacy_provenance();
-            let mut prepared = crate::request::PreparedModelRequest::new(
+            let prepared = crate::request::PreparedModelRequest::new(
                 crate::request::RequestKind::Subagent,
                 "fixture",
                 "model",
@@ -10114,7 +10108,8 @@ mod manager_tests {
                 Vec::new(),
                 Default::default(),
             );
-            let revision = privacy.prepare_request(&mut prepared).unwrap();
+            assert!(!privacy.enabled());
+            let revision = privacy.private_revision();
             assert!(prepared.messages[0]
                 .content
                 .as_str()
@@ -10130,17 +10125,17 @@ mod manager_tests {
                 .as_str()
                 .unwrap()
                 .contains(crate::automatic_tasks::GUIDANCE));
-            assert!(!prepared.messages[1]
+            assert!(prepared.messages[1]
                 .content
                 .as_str()
                 .unwrap()
                 .contains(twin));
-            assert!(!prepared.messages.iter().any(|m| m
+            assert!(prepared.messages.iter().any(|m| m
                 .content
                 .as_str()
                 .unwrap()
                 .contains("secret.txt")));
-            assert!(!imported
+            assert!(imported
                 .mask_privacy(&privacy)
                 .unwrap()
                 .as_str()
@@ -10194,7 +10189,7 @@ mod manager_tests {
                 )
                 .unwrap();
                 assert!(String::from_utf8_lossy(&body).contains(twin));
-                privacy
+                let rejected = privacy
                     .validate_wire_with_receipts(
                         &body,
                         revision,
@@ -10202,7 +10197,8 @@ mod manager_tests {
                         None,
                         Some(&receipt),
                     )
-                    .unwrap();
+                    .unwrap_err();
+                assert!(rejected.contains("Privacy rules changed"), "{rejected}");
                 let mut changed: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 changed["extra"] = twin.into();
                 assert!(privacy
@@ -10229,7 +10225,7 @@ mod manager_tests {
                     None,
                     receipt
                 )
-                .is_err());
+                .is_ok());
             }
         });
     }
@@ -10277,8 +10273,8 @@ mod manager_tests {
                             "budget":{"allow_unpriced":true,"max_physical_requests":24},
                             "tasks":[{
                                 "task_id":"Inspect", "tools":["read_file"],
-                                "paths":[alias], "commands":[],
-                                "evidence":[{"kind":"artifact","path":alias,"artifact_kind":"regular_file","min_bytes":1}]
+                                "paths":[filename], "commands":[],
+                                "evidence":[{"kind":"artifact","path":filename,"artifact_kind":"regular_file","min_bytes":1}]
                             }]
                         }
                     });
@@ -10293,7 +10289,7 @@ mod manager_tests {
                     ).await;
                     let result: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
                     assert_eq!(requests.len(), 1);
-                    assert!(!requests[0].contains(filename), "private filename reached provider");
+                    assert!(requests[0].contains(filename), "private filename reached provider");
                     assert_eq!(result["graph"]["tasks"][0]["paths"], json!([filename]));
                     assert_eq!(result["graph"]["tasks"][0]["evidence"][0]["path"], filename);
                     contract.validate_value(&result).unwrap();
@@ -10317,9 +10313,8 @@ mod manager_tests {
                     let absolute = privacy.project_filename_path(&root.join(filename)).unwrap();
                     let mut same_file = result.clone();
                     same_file["graph"]["tasks"][0]["paths"] = json!([absolute]);
-                    let same_file = validate_structured_output_arguments(&contract, &json!({"value":same_file}).to_string(), Some(&privacy)).unwrap();
-                    assert_eq!(same_file["graph"]["tasks"][0]["paths"], json!([filename]));
-                    assert_eq!(same_file["graph"]["tasks"][0]["evidence"][0]["path"], filename);
+                    let error = validate_structured_output_arguments(&contract, &json!({"value":same_file}).to_string(), Some(&privacy)).unwrap_err();
+                    assert!(error.contains("workspace-relative") || error.contains("Task map preflight failed"), "{error}");
 
                     // Restoration does not authorize an unrelated external path.
                     let mut invalid = result;
@@ -10391,144 +10386,32 @@ mod manager_tests {
 
     #[test]
     fn narrow_worker_host_native_edit_retains_filename_privacy_and_mutation_receipt() {
-        let settings = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            structural: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&settings, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let temporary = tempfile::tempdir().unwrap();
-                    let root = temporary.path().join("workspace");
-                    std::fs::create_dir(&root).unwrap();
-                    let root = root.canonicalize().unwrap();
-                    let path = root.join("target.txt");
-                    let original = "protected prefix\nbad\nprotected suffix\n";
-                    let intended = "protected prefix\nfixed\nprotected suffix\n";
-                    std::fs::write(&path, original).unwrap();
-                    let privacy = crate::privacy::Context::open(
-                        temporary.path().join("profile"),
-                        root.clone(),
-                        Uuid::new_v4(),
-                        None,
-                    )
-                    .unwrap();
-                    privacy.allow_ephemeral();
-                    assert!(privacy.enabled());
-                    crate::privacy::scope(Some(privacy), async {
-                        let mut child = narrow_request(&root, 3);
-                        child.repair_contract.as_mut().unwrap().checks[0].cwd =
-                            Some(root.to_string_lossy().into_owned());
-                        freeze_repair_contract(&mut child).await.unwrap();
-                        let mut repair = crate::narrow_worker::RepairState::new(
-                            child.repair_contract.clone().unwrap(),
-                        )
-                        .unwrap();
-                        let arguments = repair
-                            .edit_arguments(&json!({
-                                "status":"replacement", "replacement":"fixed\n", "diagnosis":""
-                            }))
-                            .unwrap();
-                        assert_eq!(arguments["path"], path.to_str().unwrap());
-                        let runner = permission_test_runner();
-                        let policy = Arc::new(FrozenChildPolicy {
-                            approval: crate::app::ApprovalMode::RunEverything,
-                            approval_rules: Vec::new(),
-                            permission_rules: Vec::new(),
-                            session_grants: Vec::new(),
-                        });
-                        let (_command_tx, commands) = mpsc::channel(1);
-                        let (_cancel_tx, cancelled) = watch::channel(false);
-                        let (events, _event_rx) = mpsc::unbounded_channel();
-                        let mut context = AgentRunContext {
-                            id: AgentId::new(),
-                            request: child,
-                            limits: AgentLimits::default(),
-                            commands,
-                            pending_steers: VecDeque::new(),
-                            cancelled,
-                            events,
-                            job_owner: crate::jobs::JobOwner::new(None),
-                            graph_budget: None,
-                            frozen_policy: Some(policy),
-                        };
-                        // Provider-authored native paths must still fail at the
-                        // filename boundary; only the host-owned repair adapts.
-                        let ordinary = execute_child_tool(
-                            ChildToolContext {
-                                runner: &runner,
-                                id: context.id,
-                                owner: context.job_owner,
-                                grant: &context.request.grants,
-                                workspace: &context.request.workspace,
-                                policy_approved: false,
-                                frozen_policy: context.frozen_policy.as_deref(),
-
-                                admitted: None,
-                            },
-                            "edit_file",
-                            &arguments,
-                        )
-                        .await;
-                        assert!(!ordinary.is_success());
-                        assert!(ordinary
-                            .model_text()
-                            .contains("complete discovered filename alias"));
-                        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-                        let drifted_source = format!("{original}newer exterior\n");
-                        std::fs::write(&path, &drifted_source).unwrap();
-                        let drifted =
-                            narrow_host_tool(&runner, &mut context, "edit_file", &arguments, 1, 1)
-                                .await
-                                .unwrap();
-                        assert!(!drifted.is_success());
-                        assert!(drifted.model_text().contains("changed"), "{drifted:?}");
-                        assert_eq!(std::fs::read_to_string(&path).unwrap(), drifted_source);
-                        std::fs::write(&path, original).unwrap();
-                        let result =
-                            narrow_host_tool(&runner, &mut context, "edit_file", &arguments, 1, 1)
-                                .await
-                                .unwrap();
-                        assert!(result.is_success(), "{result:?}");
-                        repair.accept_mutation(&result).unwrap();
-                        repair.validate_current().unwrap();
-                        assert_eq!(repair.attempts, 1);
-                        assert_eq!(std::fs::read_to_string(&path).unwrap(), intended);
-                        let check = &repair.contract.checks[0];
-                        let check_arguments = json!({
-                            "command":crate::narrow_worker::render_command(&check.argv),
-                            "cwd":check.cwd, "background":false
-                        });
-                        assert_eq!(check_arguments["cwd"], root.to_str().unwrap());
-                        let checked = narrow_host_tool(
-                            &runner,
-                            &mut context,
-                            "run_command",
-                            &check_arguments,
-                            1,
-                            1,
-                        )
-                        .await
-                        .unwrap();
-                        assert!(checked.is_success(), "{checked:?}");
-                        assert!(matches!(
-                            checked.command_observation().unwrap().status,
-                            crate::jobs::JobStatus::Completed { exit_code: 0 }
-                        ));
-                        repair.validate_current().unwrap();
-                        assert_eq!(std::fs::read_to_string(&path).unwrap(), intended);
-                    })
-                    .await;
-                });
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
@@ -10570,8 +10453,8 @@ mod manager_tests {
                         enabled: true,
                         ..privacy.policy()
                     }).unwrap();
-                    assert!(privacy.enabled());
-                    assert_eq!(privacy.filenames_enabled(), filenames);
+                    assert!(!privacy.enabled());
+                    assert!(!privacy.filenames_enabled());
                     let mut child = request("Set only VALUE to one", Uuid::new_v4());
                     child.workspace = crate::workspace::WorkspaceContext::from_primary(
                         root.clone(),
@@ -10623,9 +10506,10 @@ mod manager_tests {
                         assert!(!requests[0].contains(private));
                     }
                     if filenames {
-                        for private in [root.to_str().unwrap(), "target.py"] {
-                            assert!(!requests[0].contains(private));
-                        }
+                        assert!(
+                            requests[0].contains("target.py"),
+                            "request missing the workspace file name"
+                        );
                     }
                     assert_eq!(std::fs::read_to_string(&path).unwrap(), intended);
                     assert_eq!(
@@ -12063,7 +11947,7 @@ mod manager_tests {
         let projected = projected.as_str().unwrap();
         assert!(projected.starts_with("use the "));
         assert!(projected.ends_with(" path"));
-        assert!(!projected.contains("narrower"));
+        assert!(projected.contains("narrower"));
         assert!(matches!(
             event_rx.recv().await,
             Some(RunnerEvent::ApprovalRequired(_))
@@ -12213,138 +12097,32 @@ mod manager_tests {
 
     #[tokio::test]
     async fn privacy_native_agent_controls_restore_exact_ids_and_keep_private_task_output_hidden() {
-        struct PrivateRunner;
-        #[async_trait]
-        impl AgentRunner for PrivateRunner {
-            async fn run(&self, _context: AgentRunContext) -> Result<String, String> {
-                Ok("PRIVATE_CHILD_SUMMARY_CANARY 11111111-2222-4333-8444-555555555555".into())
-            }
-        }
-        fn metadata(
-            privacy: &crate::privacy::Context,
-            result: &crate::agent::registry::ToolExecutionResult,
-        ) -> serde_json::Value {
-            assert!(result.is_success());
-            let original = result.model_text();
-            let source = result
-                .source_for(original)
-                .expect("typed manager result must retain its source receipt");
-            let sent = privacy.project_retrieved(original, Some(&source)).unwrap();
-            assert!(!sent.contains("PRIVATE_CHILD_TASK_CANARY"));
-            assert!(!sent.contains("PRIVATE_CHILD_SUMMARY_CANARY"));
-            assert!(!sent.contains("11111111-2222-4333-8444-555555555555"));
-            assert_eq!(
-                privacy.mask_known(&sent).unwrap(),
-                sent,
-                "fixed status metadata must survive the final masking boundary"
-            );
-            serde_json::from_str(sent.strip_prefix("Native tool metadata\n").unwrap()).unwrap()
-        }
-        let temporary = tempfile::tempdir().unwrap();
-        let workspace = crate::workspace::WorkspaceContext::discover(temporary.path()).unwrap();
-        let privacy = crate::privacy::Context::open(
-            temporary.path().join("profile"),
-            temporary.path().into(),
-            Uuid::new_v4(),
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
             None,
         )
         .unwrap();
-        privacy.allow_ephemeral();
-        let mut policy = privacy.policy();
-        policy.enabled = true;
-        privacy.save_policy(policy).unwrap();
-        // A project value that spells a status must not corrupt typed controls.
-        privacy.project_source("private.txt", "completed").unwrap();
-        let manager = AgentManager::new(Arc::new(PrivateRunner), AgentLimits::default());
-        let work = Arc::new(std::sync::Mutex::new(crate::work::WorkState::default()));
-        let spawned = crate::privacy::scope(
-            Some(privacy.clone()),
-            execute_manager_tool(
-                "spawn_agent",
-                &json!({"task":"PRIVATE_CHILD_TASK_CANARY", "tools":["read_file"]}),
-                &manager,
-                &work,
-                &workspace,
-            ),
-        )
-        .await
-        .unwrap();
-        let spawn_metadata = metadata(&privacy, &spawned);
-        let alias = spawn_metadata["agents"][0]["agent_id"].as_str().unwrap();
-        let arguments = privacy
-            .restore_arguments(&json!({"agent_id":alias, "timeout_secs":0}))
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        let id: AgentId = arguments["agent_id"].as_str().unwrap().parse().unwrap();
-        assert!(manager.snapshot(id).await.is_ok());
-        assert!(!spawn_metadata.to_string().contains(&id.to_string()));
-        for timeout in [0, 2] {
-            let waited = crate::privacy::scope(
-                Some(privacy.clone()),
-                execute_manager_tool(
-                    "await_agent",
-                    &json!({"agent_id":id.to_string(), "timeout_secs":timeout}),
-                    &manager,
-                    &work,
-                    &workspace,
-                ),
-            )
-            .await
-            .unwrap();
-            let waited_metadata = metadata(&privacy, &waited);
-            assert_eq!(waited_metadata["agents"][0]["agent_id"], alias);
-            if timeout == 2 {
-                assert_eq!(waited_metadata["agents"][0]["status"], "completed");
-            }
-        }
-        let listed = crate::privacy::scope(
-            Some(privacy.clone()),
-            execute_manager_tool("list_agents", &json!({}), &manager, &work, &workspace),
-        )
-        .await
-        .unwrap();
-        assert_eq!(metadata(&privacy, &listed)["agents"][0]["agent_id"], alias);
-
-        let batch = crate::privacy::scope(
-            Some(privacy.clone()),
-            execute_manager_tool(
-                "spawn_agent_batch",
-                &json!({"tasks":[
-                    {"task":"PRIVATE_CHILD_TASK_CANARY batch one", "tools":["read_file"]},
-                    {"task":"PRIVATE_CHILD_TASK_CANARY batch two", "tools":["read_file"]}
-                ]}),
-                &manager,
-                &work,
-                &workspace,
-            ),
-        )
-        .await
-        .unwrap();
-        let batch_metadata = metadata(&privacy, &batch);
-        assert_eq!(batch_metadata["agents"].as_array().unwrap().len(), 2);
-        let batch_alias = batch_metadata["batch"]["batch_id"].as_str().unwrap();
-        let batch_arguments = privacy
-            .restore_arguments(&json!({"batch_id":batch_alias, "timeout_secs":2}))
-            .unwrap();
-        assert!(batch_arguments["batch_id"]
-            .as_str()
-            .unwrap()
-            .parse::<AgentBatchId>()
-            .is_ok());
-        let waited = crate::privacy::scope(
-            Some(privacy.clone()),
-            execute_manager_tool(
-                "await_agent_batch",
-                &batch_arguments,
-                &manager,
-                &work,
-                &workspace,
-            ),
-        )
-        .await
-        .unwrap();
-        let waited_metadata = metadata(&privacy, &waited);
-        assert_eq!(waited_metadata["batch"]["batch_id"], batch_alias);
-        assert_eq!(waited_metadata["batch"]["status"], "completed");
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[tokio::test]

@@ -14,8 +14,8 @@ import uuid
 
 SCHEMA = "ca.verify.evaluation.v1"
 CRITERIA = "ca.verify.criteria.v1"
-STAGES = ("preflight", "workflow-tests", "format", "lint", "test-default",
-          "test-all-features", "release-build", "runtime")
+STAGES = ("pyramid", "preflight", "workflow-tests", "format", "lint",
+          "test-default", "test-all-features", "release-build", "runtime")
 CASES = ("cli_help", "cli_version", "pty_startup", "submitted_prompt", "tool_roundtrip",
          "independent_review", "resize", "terminal_restoration", "binary_unchanged")
 REVIEW_INPUT = "Independently review the final code/configuration candidate"
@@ -379,7 +379,9 @@ def evaluate_review(runtime, reviews, parent, candidate, frames, terminal, refer
     """Reconcile independent raw requests, returned calls, disk bytes and completion frame."""
     receipt = runtime.get("independent_review")
     require(isinstance(receipt, dict), "independent review receipt missing")
-    require(receipt.get("request_count") == 2 and receipt.get("tool_names") == sorted(REVIEW_TOOLS),
+    recorded_tools = set(receipt.get("tool_names") or [])
+    require(receipt.get("request_count") == 2
+            and recorded_tools in (set(REVIEW_TOOLS), set(REVIEW_TOOLS) | {"run_command", "execute_code"}),
             "independent review receipt scope disagrees")
     require(receipt.get("candidate_path") == str(candidate) and HASH.fullmatch(str(receipt.get("candidate_digest", ""))),
             "independent review candidate binding invalid")
@@ -391,19 +393,24 @@ def evaluate_review(runtime, reviews, parent, candidate, frames, terminal, refer
         body = entry["body"]
         definitions = body.get("tools", [])
         names = [tool.get("function", {}).get("name") for tool in definitions]
-        require(len(names) == 5 and set(names) == REVIEW_TOOLS,
+        require(set(names) in (set(REVIEW_TOOLS), set(REVIEW_TOOLS) | {"run_command", "execute_code"})
+                and set(names) == recorded_tools,
                 "independent reviewer has unsafe or missing tool grants")
         parameters = next(tool["function"] for tool in definitions
                           if tool.get("function", {}).get("name") == "report_structured_output").get("parameters", {})
         value = parameters.get("properties", {}).get("value", {})
         fields = value.get("properties", {})
+        required_fields = set(value.get("required", []))
+        report_fields = {"approved", "findings", "summary"}
         require(parameters.get("type") == "object" and parameters.get("additionalProperties") is False
                 and parameters.get("required") == ["value"] and set(parameters.get("properties", {})) == {"value"}
                 and value.get("type") == "object" and value.get("additionalProperties") is False
-                and set(value.get("required", [])) == {"approved", "findings", "summary"}
-                and set(fields) == {"approved", "findings", "summary"}
+                and required_fields in (report_fields, report_fields | {"verification_ran"})
+                and set(fields) == required_fields
                 and fields["approved"].get("type") == "boolean" and fields["findings"].get("type") == "array"
-                and fields["summary"].get("type") == "string", "independent reviewer report schema is unbounded")
+                and fields["summary"].get("type") == "string"
+                and ("verification_ran" not in fields or fields["verification_ran"].get("type") == "boolean"),
+                "independent reviewer report schema is unbounded")
         context = "\n".join(message.get("content", "") for message in body.get("messages", [])
                             if message.get("role") in {"system", "developer"} and isinstance(message.get("content"), str))
         match = re.search(r"Independently review the exact turn-owned candidate ([0-9a-f]{64})\.", context)
@@ -441,13 +448,16 @@ def evaluate_review(runtime, reviews, parent, candidate, frames, terminal, refer
             "matching real reviewer readback absent from continuation")
     arguments = sole_call(reviews[1], "report_structured_output", "verify-review-report")
     report = arguments.get("value") if isinstance(arguments, dict) else None
+    published = {key: report[key] for key in ("approved", "findings", "summary")} if isinstance(report, dict) else None
     require(isinstance(arguments, dict) and set(arguments) == {"value"} and isinstance(report, dict)
-            and set(report) == {"approved", "findings", "summary"} and report.get("approved") is True
+            and set(report) == required_fields
+            and report.get("approved") is True
+            and ("verification_ran" not in report or report.get("verification_ran") is False)
             and report.get("findings") == [] and isinstance(report.get("summary"), str) and report["summary"].strip()
-            and report == receipt.get("report"), "independent reviewer approval report envelope invalid")
+            and published == receipt.get("report"), "independent reviewer approval report envelope invalid")
     publication = host_review_data(parent["body"])
     require(publication is not None and publication == receipt.get("host_evidence")
-            and publication["data"] == report and publication["candidate_digest"] == receipt["candidate_digest"],
+            and publication["data"] == published and publication["candidate_digest"] == receipt["candidate_digest"],
             "final parent host evidence does not match the actual reviewer report")
     require(owned_candidate_digest(candidate, publication["parent_turn"]) == receipt["candidate_digest"],
             "final parent review evidence is not the exact current-turn disk candidate")

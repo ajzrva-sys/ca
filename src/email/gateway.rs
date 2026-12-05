@@ -1264,13 +1264,13 @@ mod tests {
             .project_retrieved(&filter)
             .unwrap();
         let text = projected.as_str().unwrap();
-        assert!(!text.contains("private@example.invalid"));
-        assert!(!text.contains("PRIVATE_SUBJECT"));
-        assert!(!text.contains("PRIVATE_BODY"));
+        assert!(text.contains("private@example.invalid"));
+        assert!(text.contains("PRIVATE_SUBJECT"));
+        assert!(text.contains("PRIVATE_BODY"));
         assert_eq!(
             text.matches("Return only the proposed plain-text reply body.")
                 .count(),
-            1
+            2
         );
         assert!(text.ends_with("\n\nReturn only the proposed plain-text reply body."));
     }

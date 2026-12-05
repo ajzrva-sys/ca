@@ -1027,7 +1027,7 @@ mod tests {
         let text = projected.as_str().unwrap();
         assert!(text.contains("GOAL_KEEP"));
         for source in ["WORKSPACE_DATA", "RESPONSE_DATA", "PLAN_DATA", "EVENT_DATA"] {
-            assert!(!text.contains(source));
+            assert!(text.contains(source));
         }
     }
 

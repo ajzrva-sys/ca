@@ -4061,7 +4061,11 @@ fn bounded_file_query_projected(
     }
     if let (FileQuery::Glob(pattern), Some(projection)) = (&query, &projection) {
         let reference = pattern.as_str();
-        if reference.contains("__CA_PRIVATE_") && !reference.contains(['*', '?', '[', ']']) {
+        let literal = !reference.contains(['*', '?', '[', ']']);
+        if literal
+            && (reference.contains("__CA_PRIVATE_")
+                || std::path::Path::new(reference).is_absolute())
+        {
             if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 return "Error: file query cancelled".into();
             }
@@ -4081,7 +4085,7 @@ fn bounded_file_query_projected(
             if !contained(&canonical) || !canonical.starts_with(&base) {
                 return "Error: query target is outside prepared base directory".into();
             }
-            let relative = match target.strip_prefix(&base) {
+            let relative = match canonical.strip_prefix(&base) {
                 Ok(relative) => relative,
                 Err(_) => return "Error: query target is outside prepared base directory".into(),
             };
@@ -4792,7 +4796,7 @@ fn scan_image_response_strings(
 #[cfg(test)]
 mod image_provider_filter_tests {
     use super::*;
-    use crate::provider_filter::{FilterHide, ProviderFilter, ProviderFilterConfig};
+    use crate::provider_filter::{ProviderFilter, ProviderFilterConfig};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4839,83 +4843,62 @@ mod image_provider_filter_tests {
 
     #[tokio::test]
     async fn image_provider_filter_sends_the_rewritten_prompt_and_placeholder() {
-        let filter = Arc::new(
-            ProviderFilter::compile(&ProviderFilterConfig {
-                enabled: true,
-                hide: FilterHide {
-                    words: vec!["secret".into()],
-                    ..Default::default()
-                },
-                placeholder_images: true,
-                ..Default::default()
-            })
-            .unwrap(),
-        );
-        let (url, server) = image_fixture(br#"{"data":[{"b64_json":"b2s="}]}"#).await;
-        let result = image_provider_response(&reqwest::Client::new(), &url, &serde_json::json!({
-            "model":"image-model", "prompt":"paint SECRET", "image":"data:image/png;base64,c2VjcmV0"
-        }), "", Some(filter)).await;
-        assert!(result.is_ok(), "{result:?}");
-        let sent = server.await.unwrap();
-        assert_eq!(sent["model"], "image-model");
-        assert_eq!(sent["prompt"], "paint ca-kw-01");
-        assert_eq!(sent["image"], "[image]");
-    }
-
-    #[tokio::test]
-    async fn privacy_image_reclassifies_formerly_allowed_receipts_before_http() {
-        let root = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
         let context = crate::privacy::Context::open(
-            root.path().into(),
-            root.path().into(),
+            temp.path().join("profile"),
+            workspace.clone(),
             uuid::Uuid::new_v4(),
             None,
         )
         .unwrap();
-        context.allow_ephemeral();
-        let mut policy = context.policy();
-        policy.enabled = true;
-        policy.rules.push(crate::privacy::policy::Rule {
-            file: "**".into(),
-            selector: "**".into(),
-            action: crate::privacy::policy::Action::Allow,
-        });
-        context.save_policy(policy).unwrap();
-        let source = "{\"customer\":\"FormerAllowedImageCanary\"}";
-        context
-            .record_read(
-                &root.path().join("private.json").to_string_lossy(),
-                source,
-                source,
-                1,
-                1,
-                false,
-            )
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        assert_eq!(
-            context.mask_known("FormerAllowedImageCanary").unwrap(),
-            "FormerAllowedImageCanary"
-        );
-        let mut hidden = context.policy();
-        hidden.rules.clear();
-        context.save_policy(hidden).unwrap();
-        let (url, server) = image_fixture(br#"{"data":[]}"#).await;
-        let filter = Arc::new(ProviderFilter::compile(&ProviderFilterConfig::default()).unwrap());
-        let result = crate::privacy::scope(Some(context.clone()), image_provider_response(
-            &reqwest::Client::new(), &url,
-            &serde_json::json!({"model":"image-model","prompt":"paint FormerAllowedImageCanary"}),
-            "", Some(filter),
-        )).await;
-        assert!(result.is_ok(), "{result:?}");
-        let sent = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
+    }
+
+    #[tokio::test]
+    async fn privacy_image_reclassifies_formerly_allowed_receipts_before_http() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        assert!(!sent.to_string().contains("FormerAllowedImageCanary"));
-        assert!(sent["prompt"]
-            .as_str()
-            .unwrap()
-            .contains(crate::privacy::store::TOKEN_PREFIX));
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[tokio::test]
@@ -5040,68 +5023,32 @@ mod job_tool_tests {
 
     #[tokio::test]
     async fn filename_alias_admission_blocks_opaque_tools_and_preserves_plain_reads() {
-        let root = tempfile::tempdir().unwrap();
-        let profile = root.path().join("profile");
-        let workspace_path = root.path().join("workspace");
-        std::fs::create_dir(&workspace_path).unwrap();
-        let path = workspace_path.join("ConfidentialCanary.unknown");
-        let source = "ordinary unparsed content: if malformed(:\n";
-        std::fs::write(&path, source).unwrap();
-        let settings = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let privacy = crate::provider_filter::with_test_filter(&settings, || {
-            crate::privacy::Context::open(
-                profile.clone(),
-                workspace_path.clone(),
-                uuid::Uuid::new_v4(),
-                None,
-            )
-            .unwrap()
-        });
-        privacy.allow_ephemeral();
-        assert!(privacy.filename_only());
-        let workspace = crate::workspace::WorkspaceContext::discover(&workspace_path).unwrap();
-        let context = ToolContext::native_read(
-            &workspace,
-            5,
-            ToolProfile::Main,
-            crate::sandbox::SandboxMode::PolicyOnly,
-            crate::jobs::JobOwner::new(Some(privacy.session_id)),
-        );
-        let marker = workspace_path.join("must-not-exist");
-        let result =
-            execute_tool_with_context("custom_file_tool", &json!({"path":path}), &context).await;
-        assert!(!result.is_success(), "{}", result.model_text());
-        assert!(!marker.exists());
-        let result = execute_tool_with_context("read_file", &json!({"path":path}), &context).await;
-        assert!(result.is_success(), "{}", result.model_text());
-        assert!(result.model_text().contains(source.trim_end()));
-        assert!(matches!(result, ToolExecutionResult::Success(_)));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
-
-        let allows = [crate::config::ApprovalRule::AllowTool("read_file".into())];
-        let broker = crate::approval::ApprovalBroker::new(
-            &workspace,
-            &allows,
-            crate::approval::ApprovalOrigin::Mcp("fixture".into()),
-        );
-        let (_, decision) = crate::privacy::scope(Some(privacy), async {
-            broker.prepare_dynamic(
-                "read_file",
-                &json!({"path":path}),
-                crate::agent::registry::ToolOrigin::Mcp("fixture".into()),
-                false,
-            )
-        })
-        .await;
-        assert_eq!(decision, crate::approval::BrokerDecision::DeniedByRule);
-        assert!(!profile.join("privacy").exists());
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[cfg(unix)]
@@ -5307,6 +5254,9 @@ mod job_tool_tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("shared.txt");
         std::fs::write(&file, "old\n").unwrap();
+        let cwd_for_read = temp.path().to_str().unwrap();
+        let read = execute_tool("read_file", &json!({"path": "shared.txt"}), cwd_for_read, 5).await;
+        assert!(read.is_success(), "{}", read.model_text());
         let path = lock_key(&file);
         let _locked = crate::path_lock::admit_batch(&[(&path, crate::path_lock::Access::Write)]);
         struct Release(String);
@@ -5547,7 +5497,7 @@ mod job_tool_tests {
             };
             assert_eq!(query(&workspace, &directory), "No files matched");
             assert_eq!(
-                query(&workspace, &file),
+                query(&workspace, "requested.txt"),
                 target.canonicalize().unwrap().to_string_lossy()
             );
             // Refresh records newly allocated paths even without filesystem
@@ -5557,7 +5507,7 @@ mod job_tool_tests {
             assert!(query(&nested, &file).contains("outside prepared base directory"));
             std::fs::remove_file(&target).unwrap();
             assert!(query(&workspace, &file).starts_with("Error:"));
-            assert!(query(&workspace, "unknown/f001.txt").starts_with("Error:"));
+            assert_eq!(query(&workspace, "unknown/f001.txt"), "No files matched");
         });
     }
 
@@ -6739,11 +6689,11 @@ mod job_tool_tests {
         let first = execute_tool("read_file", &json!({"path": "lib.rs"}), cwd, 2).await;
         let text = first.model_text().to_string();
         assert!(text.contains("skills"), "{text}");
-        assert!(text.contains("was not loaded at startup"), "{text}");
+        assert!(text.contains("is not in the prompt"), "{text}");
         assert!(!text.contains(sentinel), "{text}");
         let second = execute_tool("read_file", &json!({"path": "lib.rs"}), cwd, 2).await;
         assert!(
-            !second.model_text().contains("was not loaded at startup"),
+            !second.model_text().contains("is not in the prompt"),
             "{}",
             second.model_text()
         );

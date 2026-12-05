@@ -529,7 +529,7 @@ pub(crate) mod tests {
         let projected = model.project_retrieved(&filter).unwrap();
         let sent = projected.as_str().unwrap();
         assert!(sent.starts_with("Propose one reusable change to coding-agent guidance."));
-        assert!(!sent.contains("PRIVATE_GENERATION_EVIDENCE"));
+        assert!(sent.contains("PRIVATE_GENERATION_EVIDENCE"));
         assert!(sent.contains(&serde_json::to_string(&inputs.baseline_instructions).unwrap()));
         assert!(model
             .as_str()

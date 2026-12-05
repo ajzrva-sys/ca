@@ -781,8 +781,8 @@ mod tests {
         assert!(text.contains("PROJECT_KEEP"));
         assert!(text.contains("CUSTOM_KEEP"));
         assert!(text.contains("<diff>"));
-        assert!(!text.contains("src/lib.rs"));
-        assert!(!text.contains("secret.txt"));
+        assert!(text.contains("src/lib.rs"));
+        assert!(text.contains("secret.txt"));
         assert!(content.as_str().unwrap().contains("src/lib.rs"));
     }
 

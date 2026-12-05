@@ -3644,6 +3644,10 @@ fn queue_or_send_follow_up(state: &mut crate::app::AppState) {
         if follow_up_refused(state) {
             return;
         }
+        if !state.pasted_images.is_empty() {
+            state.status_message = Some("Remove pasted images before queueing this draft".into());
+            return;
+        }
         match state.busy_submit_mode {
             crate::app::BusySubmitMode::Interrupt => request_interrupt_submission(state),
             crate::app::BusySubmitMode::Steer => request_interrupt_submission(state),
@@ -9279,7 +9283,9 @@ pub fn build_model_list_with_catalog(
         }
         // A first-party route has a closed contract. Catalog and saved ids
         // outside that contract are not selectable.
-        if crate::provider_contract::route_family(name, provider).is_some() {
+        if crate::provider_contract::route_family(name, provider).is_some()
+            && !crate::model_catalog::native_codex_catalog(name, provider)
+        {
             model_ids
                 .retain(|model| crate::provider_contract::resolve(name, provider, model).is_some());
             if model_ids.is_empty() {

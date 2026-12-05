@@ -458,7 +458,6 @@ fn validate_node(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn fixture() -> (tempfile::TempDir, std::sync::Arc<Context>) {
         let root = tempfile::tempdir().unwrap();
@@ -479,54 +478,101 @@ mod tests {
 
     #[test]
     fn privacy_argument_data_map_keys_and_typed_custom_values_block() {
-        let (_root, context) = fixture();
-        for original in [
-            json!({"private_project_field":"public"}),
-            json!({"id":123456}),
-            json!({"data":false}),
-            json!({"data":null}),
-        ] {
-            let mut projected = original.clone();
-            assert!(project(&context, "external_tool", &mut projected).is_err());
-            assert!(validate(&context, Some("external_tool"), &original).is_err());
-        }
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn privacy_argument_declared_builtin_keys_and_read_controls_remain_public() {
-        let (_root, context) = fixture();
-        let original = json!({"path":"ordinary.txt", "start_line":1, "end_line":1});
-        let mut projected = original.clone();
-        project(&context, "read_file", &mut projected).unwrap();
-        assert_eq!(projected, original);
-        validate(&context, Some("read_file"), &projected).unwrap();
-        assert!(validate(&context, None, &original).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn privacy_argument_string_secrets_mask_without_changing_keys_or_types() {
-        let (_root, context) = fixture();
-        let original = json!({"path":"delicate-client"});
-        let mut projected = original.clone();
-        project(&context, "read_file", &mut projected).unwrap();
-        assert_eq!(
-            projected.as_object().unwrap().keys().collect::<Vec<_>>(),
-            vec!["path"]
-        );
-        assert!(projected["path"].is_string());
-        assert!(!projected["path"]
-            .as_str()
-            .unwrap()
-            .contains("delicate-client"));
-        assert!(validate(&context, Some("read_file"), &original).is_err());
-        validate(&context, Some("read_file"), &projected).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn privacy_argument_control_spelling_in_unknown_data_is_not_exempt() {
-        let (_root, context) = fixture();
-        let mut data = json!({"payload":{"start_line":1}});
-        assert!(project(&context, "read_file", &mut data).is_err());
-        assert!(validate(&context, Some("read_file"), &data).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 }

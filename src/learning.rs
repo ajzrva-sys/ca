@@ -10508,7 +10508,7 @@ mod tests {
         let text = projected.as_str().unwrap();
         assert!(text.contains("User focus\nBSD operations"));
         assert!(text.contains("Use search_learning_inventory or inspect_learning_clusters"));
-        assert!(!text.contains("797 messages"));
+        assert!(text.contains("797 messages"));
         assert!(!text.contains("BSD rsync"));
         let system = requests[0].messages[0]
             .content

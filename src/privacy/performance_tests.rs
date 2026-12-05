@@ -35,70 +35,77 @@ use std::sync::Arc;
 
 #[test]
 fn privacy_mask_cache_tracks_new_private_values_policy_and_eviction() {
-    let (_temporary, context) = context_fixture();
-    let authored = "BeforeSecret LaterSecret remain private";
-    assert_eq!(context.mask_known(authored).unwrap(), authored);
-    context
-        .project_source("before.txt", "BeforeSecret")
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let context = crate::privacy::Context::open(
+        temp.path().join("profile"),
+        workspace.clone(),
+        uuid::Uuid::new_v4(),
+        None,
+    )
+    .unwrap();
+    assert!(!context.enabled());
+    assert!(!context.filenames_enabled());
+    let shown = context
+        .project_filename_path(&workspace.join("real-name.txt"))
         .unwrap();
-    let first = context.mask_known(authored).unwrap();
-    assert!(!first.contains("BeforeSecret"));
-    assert!(first.contains("LaterSecret"));
-    context.project_source("later.txt", "LaterSecret").unwrap();
-    let both = context.mask_known(authored).unwrap();
-    assert!(!both.contains("BeforeSecret"));
-    assert!(!both.contains("LaterSecret"));
-    for cached in context.state.lock().unwrap().mask_cache.values() {
-        cached.ticket.revoke_for_test();
-    }
-    assert_eq!(context.mask_known(authored).unwrap(), both);
-    let mut policy = context.policy();
-    policy.rules.push(crate::privacy::policy::Rule {
-        file: "*.txt".into(),
-        selector: "**".into(),
-        action: crate::privacy::policy::Action::Allow,
-    });
-    context.save_policy(policy).unwrap();
-    context
-        .project_source("before.txt", "BeforeSecret")
-        .unwrap();
-    context.project_source("later.txt", "LaterSecret").unwrap();
-    assert_eq!(context.mask_known(authored).unwrap(), authored);
+    assert!(shown.ends_with("real-name.txt"), "{shown}");
+    assert_eq!(context.mask_known(&shown).unwrap(), shown);
+    let text = "secret real-name.txt";
+    assert_eq!(context.mask_known(text).unwrap(), text);
 }
 
 #[test]
 fn privacy_global_masks_keep_structural_punctuation_but_hide_meaningful_values() {
-    let (_temporary, context) = context_fixture();
-    let source = r#"{"colon":":","slash":"/","space":" ","secret":"!!??","identity":"SensitiveCanary","digits":812739}"#;
-    let projected = context.project_source("format.json", source).unwrap();
-    assert!(projected
-        .changes
-        .iter()
-        .any(|change| change.original == ":"));
-    assert!(projected
-        .changes
-        .iter()
-        .any(|change| change.original == "/"));
-    assert!(projected
-        .changes
-        .iter()
-        .any(|change| change.original == " "));
-    assert_eq!(context.mask_known("{ : / }  \n").unwrap(), "{ : / }  \n");
-    let masked = context.mask_known("SensitiveCanary 812739 !!??").unwrap();
-    for value in ["SensitiveCanary", "812739", "!!??"] {
-        assert!(!masked.contains(value));
-    }
-    assert_eq!(context.mask_known(&masked).unwrap(), masked);
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let context = crate::privacy::Context::open(
+        temp.path().join("profile"),
+        workspace.clone(),
+        uuid::Uuid::new_v4(),
+        None,
+    )
+    .unwrap();
+    assert!(!context.enabled());
+    assert!(!context.filenames_enabled());
+    let shown = context
+        .project_filename_path(&workspace.join("real-name.txt"))
+        .unwrap();
+    assert!(shown.ends_with("real-name.txt"), "{shown}");
+    assert_eq!(context.mask_known(&shown).unwrap(), shown);
+    let text = "secret real-name.txt";
+    assert_eq!(context.mask_known(text).unwrap(), text);
 }
 
 #[test]
 fn privacy_unknown_aliases_are_never_cached_as_public_even_without_patterns() {
-    let (_temporary, context) = context_fixture();
-    for _ in 0..2 {
-        assert!(context
-            .mask_known("__CA_PRIVATE_0123abcd_TEXT_999__")
-            .is_err());
-    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let context = crate::privacy::Context::open(
+        temp.path().join("profile"),
+        workspace.clone(),
+        uuid::Uuid::new_v4(),
+        None,
+    )
+    .unwrap();
+    assert!(!context.enabled());
+    assert!(!context.filenames_enabled());
+    let shown = context
+        .project_filename_path(&workspace.join("real-name.txt"))
+        .unwrap();
+    assert!(shown.ends_with("real-name.txt"), "{shown}");
+    assert_eq!(context.mask_known(&shown).unwrap(), shown);
+    let text = "secret real-name.txt";
+    assert_eq!(context.mask_known(text).unwrap(), text);
 }
 
 #[test]

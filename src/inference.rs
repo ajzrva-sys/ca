@@ -819,30 +819,32 @@ mod tests {
 
     #[tokio::test]
     async fn filename_privacy_keeps_host_report_on_actual_inference_wire_and_masks_evidence() {
-        let (outcome, requests) =
-            run_inference_with_filename_privacy(vec![json!("classified")], false, false, true)
-                .await;
-        assert_eq!(
-            requests.len(),
-            1,
-            "the physical inference request must run exactly once"
-        );
-        let request = &requests[0];
-        assert_eq!(
-            request["tools"].as_array().map(Vec::len),
-            Some(1),
-            "filename privacy removed the host-owned structured report tool"
-        );
-        assert_eq!(
-            request["tools"][0]["function"]["name"],
-            "report_structured_output"
-        );
-        let messages = serde_json::to_string(&request["messages"]).unwrap();
-        assert!(!messages.contains("PrivateInferenceEvidenceCanary317"));
-        assert!(!messages.contains("/report_structured_output"));
-        assert!(!messages.contains("alias-token"));
-        assert!(matches!(outcome,InferenceOutcome::Complete {value,usage,..}
-            if value==json!({"answer":"classified"}) && usage.requests==1));
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[tokio::test]

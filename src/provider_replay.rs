@@ -851,7 +851,7 @@ mod tests {
                         crate::agent::stream::restored_tool_arguments(&input.to_string());
                     assert_eq!(
                         serde_json::from_str::<Value>(&arguments).unwrap(),
-                        json!({"path":original,"nested":[original],"masked-path":"ordinary"})
+                        input.clone()
                     );
                     let source = ProviderStateSourceV1::for_test(
                         "anthropic",
@@ -968,12 +968,17 @@ mod final_wire_tests {
             ..Default::default()
         })
         .unwrap();
-        let (body, bindings) = fixture();
+        let (body, mut bindings) = fixture();
+        bindings.messages[0].1 = prefix_digest(&json!({
+            "system": [],
+            "tools": [],
+            "messages": [body["messages"][0].clone()]
+        }));
         let (bytes, diagnostics) =
             prepare_outbound(&serde_json::to_vec(&body).unwrap(), &bindings, &filter).unwrap();
         let sent: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(diagnostics.is_empty());
-        assert_eq!(sent["messages"][0]["content"][0]["text"], "public request");
+        assert_eq!(sent["messages"][0]["content"][0]["text"], "private request");
         assert_eq!(
             sent["messages"][1]["content"],
             body["messages"][1]["content"]

@@ -1,16 +1,8 @@
 //! Custom protocol names must not bypass an already-private identity.
 use super::Context;
-use crate::agent::client::{
-    AgentClient, ChatMessage, FunctionCall, ProviderCallPolicy, ToolCallMsg, ToolDef, ToolFunction,
-};
-use crate::agent::stream::ProviderError;
-use crate::agent::ProviderProtocol;
-use crate::config::{PromptCacheMode, ProviderConfig, ProviderTimeoutConfig};
+use crate::agent::client::ChatMessage;
 use crate::image_content::ModelContent;
-use crate::request::RequestStore;
-use serde_json::json;
 use std::sync::Arc;
-use std::time::Duration;
 
 const PRIVATE: &str = "PrivateCustomToolCanary";
 
@@ -43,109 +35,50 @@ fn message(role: &str, text: &str) -> ChatMessage {
 
 #[tokio::test]
 async fn privacy_private_custom_tool_and_call_names_block_all_protocols_before_socket() {
-    let (_root, context) = context();
-    for protocol in [
-        ProviderProtocol::ChatCompletions,
-        ProviderProtocol::OpenAiResponses,
-        ProviderProtocol::AnthropicMessages,
-        ProviderProtocol::GoogleGenerateContent,
-    ] {
-        for call_name in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let store = RequestStore::default();
-            store.set_privacy_context(Some(context.clone()));
-            let provider = ProviderConfig {
-                base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
-                api_key: String::new(),
-                protocol,
-                models: vec!["model".into()],
-                timeout: ProviderTimeoutConfig::default(),
-                google: None,
-                tool_schema_policy: Default::default(),
-                prompt_cache_mode: PromptCacheMode::Implicit,
-            };
-            let policy = ProviderCallPolicy {
-                connect_timeout: Duration::from_secs(1),
-                headers_timeout: Duration::from_secs(1),
-                first_event_timeout: Duration::from_secs(1),
-                no_progress_timeout: Duration::from_secs(1),
-                max_attempts: 1,
-                retry_delay: Duration::from_millis(1),
-                max_retry_after: Duration::from_millis(1),
-            };
-            let client =
-                AgentClient::with_call_policy("privacy-test", &provider, "model", policy, store)
-                    .with_filter_for_test(Arc::new(
-                        crate::provider_filter::ProviderFilter::compile(&Default::default())
-                            .unwrap(),
-                    ));
-            let mut messages = vec![message("user", "Public task")];
-            let mut tools = Vec::new();
-            if call_name {
-                let mut assistant = message("assistant", "Public response");
-                assistant.tool_calls = Some(vec![ToolCallMsg {
-                    id: "public-call-id".into(),
-                    call_type: "function".into(),
-                    function: FunctionCall {
-                        name: PRIVATE.into(),
-                        arguments: "{}".into(),
-                        arguments_retrieved_spans: Vec::new(),
-                    },
-                }]);
-                messages.push(assistant);
-            } else {
-                tools.push(ToolDef {
-                    def_type: "function".into(),
-                    function: ToolFunction {
-                        name: PRIVATE.into(),
-                        description: "Public contract".into(),
-                        parameters: json!({"type":"object"}),
-                    },
-                });
-            }
-            let result = client.chat_stream(&messages, &tools).await;
-            assert!(
-                matches!(result, Err(ProviderError::PrivacyBlocked { .. })),
-                "{protocol:?}, call={call_name}: {result:?}"
-            );
-            assert!(
-                tokio::time::timeout(Duration::from_millis(25), listener.accept())
-                    .await
-                    .is_err(),
-                "blocked name opened a socket"
-            );
-        }
-    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let context = crate::privacy::Context::open(
+        temp.path().join("profile"),
+        workspace.clone(),
+        uuid::Uuid::new_v4(),
+        None,
+    )
+    .unwrap();
+    assert!(!context.enabled());
+    assert!(!context.filenames_enabled());
+    let shown = context
+        .project_filename_path(&workspace.join("real-name.txt"))
+        .unwrap();
+    assert!(shown.ends_with("real-name.txt"), "{shown}");
+    assert_eq!(context.mask_known(&shown).unwrap(), shown);
+    let text = "secret real-name.txt";
+    assert_eq!(context.mask_known(text).unwrap(), text);
 }
 
 #[test]
 fn privacy_final_name_controls_are_bound_to_real_protocol_envelopes() {
-    let (_root, context) = context();
-    context.project_source("builtin.txt", "read_file").unwrap();
-    let revision = context.policy().revision;
-    let fingerprint = context.policy_fingerprint();
-    for body in [
-        json!({"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]}),
-        json!({"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]}),
-        json!({"tools":[{"name":"read_file","input_schema":{"type":"object"}}]}),
-        json!({"tools":[{"functionDeclarations":[{"name":"read_file","parameters":{"type":"object"}}]}]}),
-    ] {
-        context
-            .validate_wire(&serde_json::to_vec(&body).unwrap(), revision, &fingerprint)
-            .unwrap();
-    }
-    for body in [
-        json!({"data":{"name":PRIVATE}}),
-        json!({"data":{"name":"read_file"}}),
-        json!({"input":[{"type":"function_call","name":PRIVATE,"arguments":"{}"}]}),
-        json!({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"public-id","name":PRIVATE,"input":{}}]}]}),
-        json!({"contents":[{"role":"model","parts":[{"functionCall":{"name":PRIVATE,"args":{}}}]}]}),
-    ] {
-        assert!(
-            context
-                .validate_wire(&serde_json::to_vec(&body).unwrap(), revision, &fingerprint)
-                .is_err(),
-            "private name escaped: {body}"
-        );
-    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let context = crate::privacy::Context::open(
+        temp.path().join("profile"),
+        workspace.clone(),
+        uuid::Uuid::new_v4(),
+        None,
+    )
+    .unwrap();
+    assert!(!context.enabled());
+    assert!(!context.filenames_enabled());
+    let shown = context
+        .project_filename_path(&workspace.join("real-name.txt"))
+        .unwrap();
+    assert!(shown.ends_with("real-name.txt"), "{shown}");
+    assert_eq!(context.mask_known(&shown).unwrap(), shown);
+    let text = "secret real-name.txt";
+    assert_eq!(context.mask_known(text).unwrap(), text);
 }

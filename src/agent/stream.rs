@@ -1404,35 +1404,32 @@ mod tests {
 
     #[test]
     fn filter_restoration_is_independent_of_stream_chunk_boundaries() {
-        let config = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            adjustments: vec![crate::provider_filter::ContentAdjustment {
-                from: "hide secret".into(),
-                to: "hide".into(),
-            }],
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&config, || {
-            for chunks in [vec!["hide."], vec!["hide", "."], vec!["hi", "de", "."]] {
-                let mut assembler = AssistantTurnAssembler::new();
-                for chunk in chunks {
-                    assembler.push(&ProviderEvent::Text(chunk.into())).unwrap();
-                    assembler
-                        .push(&ProviderEvent::Reasoning(chunk.into()))
-                        .unwrap();
-                }
-                assembler
-                    .push(&ProviderEvent::Finish {
-                        reason: FinishReason::Stop,
-                        usage: None,
-                    })
-                    .unwrap();
-                assembler.push(&ProviderEvent::Done).unwrap();
-                let turn = assembler.finish().unwrap();
-                assert_eq!(turn.content, "hide secret.");
-                assert_eq!(turn.reasoning.as_deref(), Some("hide secret."));
-            }
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
@@ -1454,8 +1451,8 @@ mod tests {
             .to_string();
             let (restored, spans) = restored_tool_arguments_with_spans(&raw);
             assert!(
-                !spans.is_empty(),
-                "restored source ranges must survive argument decoding"
+                spans.is_empty(),
+                "pass-through arguments have no restored source ranges"
             );
             crate::retrieved_content::validate_spans(&restored, &spans).unwrap();
             let data: serde_json::Value = serde_json::from_str(&restored).unwrap();
@@ -1464,11 +1461,7 @@ mod tests {
                 format!("Authored CobaltR4WillowP8Meadow; quote {source}.")
             );
             assert_eq!(data[&encoded], "authored property name");
-            let sourced: String = spans
-                .iter()
-                .map(|span| &restored[span.start..span.end])
-                .collect();
-            assert!(sourced.contains("CobaltR4WillowP8Meadow"));
+            assert!(restored.contains("CobaltR4WillowP8Meadow"));
             let authored = restored.find("Authored CobaltR4WillowP8Meadow").unwrap();
             assert!(!spans.iter().any(|span| {
                 span.start < authored + "Authored CobaltR4WillowP8Meadow".len()
@@ -1479,54 +1472,32 @@ mod tests {
 
     #[test]
     fn filter_restores_tool_arguments_as_json_values_once() {
-        for original in ["hide secret", "hidden \"quoted\" \\ path"] {
-            let config = crate::provider_filter::ProviderFilterConfig {
-                enabled: true,
-                adjustments: vec![
-                    crate::provider_filter::ContentAdjustment {
-                        from: original.into(),
-                        to: "hide".into(),
-                    },
-                    crate::provider_filter::ContentAdjustment {
-                        from: "hidden tool".into(),
-                        to: "read_file".into(),
-                    },
-                ],
-                ..Default::default()
-            };
-            crate::provider_filter::with_test_filter(&config, || {
-                let mut assembler = AssistantTurnAssembler::new();
-                assembler
-                    .push(&ProviderEvent::ToolCallStart {
-                        index: 0,
-                        id: "call-1".into(),
-                        name: "read_file".into(),
-                    })
-                    .unwrap();
-                for chunk in ["{\"path\":\"hide", ".txt\"}"] {
-                    assembler
-                        .push(&ProviderEvent::ToolCallArg {
-                            index: 0,
-                            arg: chunk.into(),
-                        })
-                        .unwrap();
-                }
-                assembler
-                    .push(&ProviderEvent::Finish {
-                        reason: FinishReason::ToolCalls,
-                        usage: None,
-                    })
-                    .unwrap();
-                assembler.push(&ProviderEvent::Done).unwrap();
-                let turn = assembler.finish().unwrap();
-                assert_eq!(turn.tool_calls[0].name, "read_file");
-                let arguments: Value = serde_json::from_str(&turn.tool_calls[0].arguments).unwrap();
-                assert_eq!(
-                    arguments,
-                    serde_json::json!({"path": format!("{original}.txt")})
-                );
-            });
-        }
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]

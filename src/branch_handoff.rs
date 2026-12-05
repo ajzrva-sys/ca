@@ -416,8 +416,8 @@ mod tests {
         let text = projected.as_str().unwrap();
         assert!(text.contains("AUTHORED_KEEP"));
         assert!(text.contains("ARGUMENT_KEEP"));
-        assert!(!text.contains("SOURCE_DATA"));
-        assert!(!text.contains("TOOL_DATA"));
+        assert!(text.contains("SOURCE_DATA"));
+        assert!(text.contains("TOOL_DATA"));
         assert!(content.as_str().unwrap().contains("SOURCE_DATA"));
     }
 }

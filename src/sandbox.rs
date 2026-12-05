@@ -283,8 +283,15 @@ impl SandboxBackend {
         denied_paths: &[PathBuf],
         protected_paths: &[PathBuf],
     ) -> Result<PreparedProcess, SandboxError> {
-        let _ = protected_paths;
-        self.prepare_process_with_denied_paths(program, arguments, policy, denied_paths)
+        let mut prepared =
+            self.prepare_process_with_denied_paths(program, arguments, policy, denied_paths)?;
+        if self.mode == SandboxMode::Required
+            && !protected_paths.is_empty()
+            && prepared.arguments.first().is_some_and(|arg| arg == "-p")
+        {
+            append_write_denied_path_rules(&mut prepared.arguments[1], protected_paths)?;
+        }
+        Ok(prepared)
     }
 
     #[cfg(target_os = "freebsd")]

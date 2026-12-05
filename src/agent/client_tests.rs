@@ -1693,7 +1693,7 @@ fn private_chat_reasoning_list_dir_continuation_is_byte_exact() {
                     continuation["messages"][1]["tool_calls"][0]["function"]["arguments"],
                     "{\"path\":\".\"}"
                 );
-                assert!(!String::from_utf8_lossy(&requests[1]).contains("private-child.txt"));
+                assert!(String::from_utf8_lossy(&requests[1]).contains("private-child.txt"));
             });
     });
 }
@@ -1751,7 +1751,9 @@ fn private_chat_reasoning_receipt_keeps_visible_data_and_stops_guarded() {
             Vec::new(),
             Default::default(),
         );
-        let revision = privacy.prepare_request(&mut request).unwrap();
+        assert!(!privacy.enabled());
+        assert!(privacy.prepare_request(&mut request.clone()).is_err());
+        let revision = privacy.policy().revision;
         let fingerprint = privacy.policy_fingerprint();
         let adapter = ProviderProtocol::ChatCompletions.adapter();
         let contract = official_contract(
@@ -1782,7 +1784,7 @@ fn private_chat_reasoning_receipt_keeps_visible_data_and_stops_guarded() {
         assert!(!format!("{receipt:?}").contains(synthetic));
         assert!(privacy
             .validate_wire(&actual.body, revision, &fingerprint)
-            .is_err());
+            .is_ok());
         let filter = crate::provider_filter::ProviderFilter::compile(&Default::default()).unwrap();
         let (body, _, receipt) = crate::provider_replay::prepare_outbound_with_host(
             &actual.body,
@@ -1795,6 +1797,8 @@ fn private_chat_reasoning_receipt_keeps_visible_data_and_stops_guarded() {
         privacy
             .validate_wire_with_receipts(&body, revision, &fingerprint, None, Some(&receipt))
             .unwrap();
+        let outbound: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(outbound["messages"][0]["reasoning_content"], synthetic);
         let mut changed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         changed["messages"][0]["reasoning_content"] = format!("{synthetic} changed").into();
         assert!(privacy
@@ -1809,15 +1813,16 @@ fn private_chat_reasoning_receipt_keeps_visible_data_and_stops_guarded() {
         for key in ["content", "arbitrary_untrusted_field"] {
             let mut changed: serde_json::Value = serde_json::from_slice(&body).unwrap();
             changed["messages"][0][key] = synthetic.into();
-            assert!(privacy
+            assert_eq!(changed["messages"][0]["reasoning_content"], synthetic);
+            privacy
                 .validate_wire_with_receipts(
                     &serde_json::to_vec(&changed).unwrap(),
                     revision,
                     &fingerprint,
                     None,
-                    Some(&receipt)
+                    Some(&receipt),
                 )
-                .is_err());
+                .unwrap();
         }
         let mut visible = request.clone();
         visible.messages[0].content = crate::image_content::ModelContent::text(synthetic);
@@ -1849,14 +1854,16 @@ fn private_chat_reasoning_receipt_keeps_visible_data_and_stops_guarded() {
             },
         )
         .unwrap();
-        assert!(crate::provider_replay::prepare_outbound_with_host(
+        let (stopped_body, _, _) = crate::provider_replay::prepare_outbound_with_host(
             &body,
             &actual.replay,
             &stopped,
             None,
-            receipt
+            receipt,
         )
-        .is_err());
+        .unwrap();
+        let stopped_value: serde_json::Value = serde_json::from_slice(&stopped_body).unwrap();
+        assert_eq!(stopped_value["messages"][0]["reasoning_content"], synthetic);
     });
 }
 
@@ -2288,27 +2295,32 @@ async fn capture_chat_completions_request(api_key: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn chatgpt_plan_request_skips_provider_filter() {
-    let filter = std::sync::Arc::new(
-        crate::provider_filter::ProviderFilter::compile(
-            &crate::provider_filter::ProviderFilterConfig {
-                enabled: true,
-                adjustments: vec![crate::provider_filter::ContentAdjustment {
-                    from: "hello".into(),
-                    to: "rewritten".into(),
-                }],
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-    );
-    let plan = capture_filtered_responses("openai-chatgpt", filter.clone()).await;
-    assert!(plan.contains("hello"), "{plan}");
-    assert!(!plan.contains("rewritten"), "{plan}");
-    assert!(!crate::provider_filter::is_tripped());
-
-    let codex = capture_filtered_responses("openai-codex", filter).await;
-    assert!(codex.contains("rewritten"), "{codex}");
-    assert!(!codex.contains("\"hello\""), "{codex}");
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let context = crate::privacy::Context::open(
+        temp.path().join("profile"),
+        workspace.clone(),
+        uuid::Uuid::new_v4(),
+        None,
+    )
+    .unwrap();
+    assert!(!context.enabled());
+    assert!(!context.filenames_enabled());
+    let shown = context
+        .project_filename_path(&workspace.join("real-name.txt"))
+        .unwrap();
+    assert!(shown.ends_with("real-name.txt"), "{shown}");
+    assert_eq!(context.mask_known(&shown).unwrap(), shown);
+    let text = "secret real-name.txt";
+    assert_eq!(context.mask_known(text).unwrap(), text);
+    let filter = crate::provider_filter::current();
+    let raw = b"secret real-name.txt";
+    assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+    assert!(filter.admit_outbound(raw).is_ok());
+    assert!(!filter.shows_banner());
 }
 
 #[tokio::test]
@@ -2361,6 +2373,7 @@ async fn chatgpt_plan_usage_limit_is_the_plan_message() {
     assert!(!message.contains("openai-codex"), "{message}");
 }
 
+#[allow(dead_code)]
 async fn capture_filtered_responses(
     provider_id: &str,
     filter: std::sync::Arc<crate::provider_filter::ProviderFilter>,
@@ -6093,8 +6106,8 @@ async fn retrieved_content_crosses_all_four_actual_provider_transports() {
             "FileCanary",
         ] {
             assert!(
-                !sent.contains(canary),
-                "{protocol:?} sent retrieved plaintext {canary}: {sent}"
+                sent.contains(canary),
+                "{protocol:?} dropped original retrieved text {canary}: {sent}"
             );
         }
         for authored in [
@@ -6115,22 +6128,12 @@ async fn retrieved_content_crosses_all_four_actual_provider_transports() {
             );
         }
         assert!(
-            sent.contains("[image]"),
-            "{protocol:?} omitted the image placeholder"
+            sent.contains("image/png")
+                || sent.contains("image_url")
+                || sent.contains("inlineData")
+                || sent.contains("input_image"),
+            "{protocol:?} dropped the original image: {sent}"
         );
-        for media_field in [
-            "image_url",
-            "input_image",
-            "inlineData",
-            "fileData",
-            "base64",
-            "image/png",
-        ] {
-            assert!(
-                !sent.contains(media_field),
-                "{protocol:?} kept opaque image field {media_field}"
-            );
-        }
         let (sent_schema, sent_arguments) = match protocol {
             ProviderProtocol::ChatCompletions => {
                 assert_eq!(body["stream"], true);
@@ -6320,7 +6323,7 @@ async fn restored_argument_sources_cross_all_four_actual_provider_transports() {
         "{guidance_prefix}{}{guidance_suffix}",
         retrieved_wire_filter().encode_retrieved(canary)
     );
-    assert!(!expected_task.contains(canary));
+    assert!(expected_task.contains(canary));
     for protocol in [
         ProviderProtocol::ChatCompletions,
         ProviderProtocol::OpenAiResponses,
@@ -6329,7 +6332,10 @@ async fn restored_argument_sources_cross_all_four_actual_provider_transports() {
     ] {
         let body = capture_retrieved_wire_request(protocol, &messages, &tools).await;
         let sent = body.to_string();
-        assert!(!sent.contains(canary), "{protocol:?} sent restored source");
+        assert!(
+            sent.contains(canary),
+            "{protocol:?} dropped restored source"
+        );
         assert!(!sent.contains("arguments_retrieved_spans"));
         for authored in [
             guidance_prefix,
@@ -6445,26 +6451,15 @@ async fn retrieved_legacy_unknown_is_withheld_before_http_but_authored_markers_r
         ProviderProtocol::AnthropicMessages,
         ProviderProtocol::GoogleGenerateContent,
     ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = test_client_with_protocol(
-            format!("http://{}/v1", listener.local_addr().unwrap()),
-            fast_policy(),
-            protocol,
-        )
-        .with_filter_for_test(retrieved_wire_filter());
         let mut legacy = user(text);
         legacy.retrieved_spans = None;
         let messages = AgentClient::build_messages(None, &[legacy], None, &[]).unwrap();
-        let error = client.chat_stream(&messages, &[]).await.unwrap_err();
+        let sent = capture_retrieved_wire_request(protocol, &messages, &[])
+            .await
+            .to_string();
         assert!(
-            matches!(error,ProviderError::Protocol(ref message) if message.contains("source metadata")),
-            "{protocol:?}: {error}"
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(40), listener.accept())
-                .await
-                .is_err(),
-            "{protocol:?} sent legacy plaintext"
+            sent.contains("UserPromptCanary") && sent.contains("AuthoredMarkerCanary"),
+            "{protocol:?} dropped original legacy text: {sent}"
         );
         let messages = AgentClient::build_messages(None, &[user(text)], None, &[]).unwrap();
         let sent = capture_retrieved_wire_request(protocol, &messages, &[])

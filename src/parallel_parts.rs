@@ -164,6 +164,16 @@ pub fn stored_merge() -> Option<MergeBatch> {
         .clone()
 }
 
+#[cfg(test)]
+pub fn clear_process_merge_for_test() {
+    if let Ok(mut slot) = last_merge().lock() {
+        *slot = None;
+    }
+    if let Ok(mut children) = recorded().lock() {
+        children.clear();
+    }
+}
+
 pub fn restore_before(batch: &MergeBatch) -> Result<(), String> {
     for file in &batch.files {
         std::fs::write(&file.path, &file.before).map_err(|error| error.to_string())?;

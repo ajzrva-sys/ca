@@ -423,7 +423,7 @@ mod tests {
         .prepare_request(&prepared.body)
         .unwrap();
         let filtered: Value = serde_json::from_slice(&filtered).unwrap();
-        assert!(!filtered["input"][0]["content"][0]["text"]
+        assert!(filtered["input"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("privateword"));

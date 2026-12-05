@@ -285,6 +285,13 @@ pub fn evaluate_explained(
     session_grants: &[PermissionMatcher],
 ) -> PermissionEvaluation {
     if tool == "run_command" {
+        let exact = evaluate_single(tool, arguments, legacy_rules, rules, session_grants);
+        if exact.outcome == PermissionOutcome::Allow
+            && exact.source == PolicySource::SessionGrant
+            && exact.matcher == Some(MatcherCategory::ExactInvocation)
+        {
+            return tighten_shell(tool, arguments, exact);
+        }
         if let Some(command) = arguments.get("command").and_then(serde_json::Value::as_str) {
             let segments = crate::parity_backend::split_command_segments(command);
             if segments.len() > 1 {
@@ -437,6 +444,8 @@ fn tighten_shell(
         return evaluation;
     }
     if evaluation.outcome == PermissionOutcome::Allow
+        && !(evaluation.source == PolicySource::SessionGrant
+            && evaluation.matcher == Some(MatcherCategory::ExactInvocation))
         && crate::parity_backend::command_requires_ask(command)
     {
         evaluation.outcome = PermissionOutcome::Ask;
@@ -1260,6 +1269,21 @@ mod tests {
             &[],
         );
         assert_eq!(injection.outcome, PermissionOutcome::Deny);
+        let granted_injection = evaluate_explained(
+            "run_command",
+            &serde_json::json!({"command": "LD_PRELOAD=/tmp/x.so ls"}),
+            &[],
+            &[],
+            &[PermissionMatcher::Invocation {
+                tool: "run_command".into(),
+                arguments: serde_json::json!({
+                    "command": "LD_PRELOAD=/tmp/x.so ls",
+                    "background": false,
+                    "network": false
+                }),
+            }],
+        );
+        assert_eq!(granted_injection.outcome, PermissionOutcome::Deny);
         let wrapped = evaluate_explained(
             "run_command",
             &serde_json::json!({"command": "bash -c 'rm -rf build'"}),

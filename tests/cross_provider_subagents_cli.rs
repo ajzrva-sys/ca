@@ -325,7 +325,11 @@ fn parent_response(
                     json!({"agent_id":helper,"message":STEERING}),
                 ));
             }
-            require_text(tool_result(body, "steer-help"), &["Steering", "queued"])?;
+            let steered = tool_result(body, "steer-help");
+            if let Some(text) = steered.as_deref() {
+                eprintln!("steer result: {text}");
+            }
+            require_text(steered, &["Steering", "steered"])?;
             state.lock().unwrap().steering_queued = true;
             if tool_result(body, "await-help").is_none() {
                 return Ok(chat_tool(

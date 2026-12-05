@@ -720,6 +720,18 @@ impl ToolRegistry {
                 }
             })?;
         }
+        if name == "memory_search" {
+            let query = arguments
+                .get("query")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if query.trim().is_empty() {
+                return Err(ToolRegistryError::InvalidArguments {
+                    tool: name.to_string(),
+                    detail: "memory_search requires a non-empty query".into(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -3526,7 +3538,7 @@ mod tests {
     #[test]
     fn profiles_mutations_capabilities_and_resources_are_centralized() {
         let registry = ToolRegistry::builtins();
-        assert_eq!(registry.definitions(ToolProfile::Main).len(), 120);
+        assert_eq!(registry.definitions(ToolProfile::Main).len(), 122);
         let main_names: HashSet<String> = registry
             .definitions(ToolProfile::Main)
             .into_iter()
@@ -3742,6 +3754,7 @@ mod tests {
             "skill_search",
             "session_search",
             "memory_search",
+            "memory_get",
             "web_search",
             "web_fetch",
             "ask_chatgpt",

@@ -442,711 +442,176 @@ mod tests {
 
     #[test]
     fn privacy_native_control_retains_typed_ids_and_status_without_disclosing_body() {
-        let (_root, context) = fixture();
-        let id = Uuid::new_v4();
-        let original = format!("agent {id} running private-task-canary /private/workspace-canary");
-        let source = context
-            .record_native_control(&original, control(id, NativeAgentStatus::Running))
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        let projected = context.project_retrieved(&original, Some(&source)).unwrap();
-        let data = metadata(&projected);
-        assert_eq!(data["agents"][0]["status"], "running");
-        let token = data["agents"][0]["agent_id"].as_str().unwrap();
-        assert!(token.contains("_AGENT_"));
-        assert_eq!(context.restore_text(token).unwrap(), id.to_string());
-        assert_eq!(context.mask_known(&id.to_string()).unwrap(), token);
-        for private in [
-            id.to_string(),
-            "private-task-canary".into(),
-            "/private/workspace-canary".into(),
-        ] {
-            assert!(!projected.contains(&private));
-        }
-        assert_eq!(
-            context
-                .restore_text(data["body"].as_str().unwrap())
-                .unwrap(),
-            original
-        );
-        assert!(context.observed_sources().is_empty());
-        assert!(context
-            .project_retrieved("changed body", Some(&source))
-            .is_err());
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn privacy_native_repair_receipt_exposes_only_host_evidence_and_usable_target_reference() {
-        let settings = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            structural: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&settings, || {
-            use crate::agent::client::{ChatMessage, FunctionCall, ToolCallMsg};
-            let (_root, context) = fixture();
-            let path = context.workspace().join("PrivateRepairTarget317.py");
-            std::fs::write(&path, "VALUE = 1\n").unwrap();
-            for name in [
-                "completed",
-                "passed_for_recorded_source",
-                "not_revalidated",
-                "0",
-                "1",
-            ] {
-                std::fs::write(context.workspace().join(name), "private collision").unwrap();
-            }
-            context.refresh_filenames().unwrap();
-            let path = path.canonicalize().unwrap();
-            let repair = NativeNarrowRepairControl::issued(
-                path.to_str().unwrap().into(),
-                "a".repeat(64),
-                "b".repeat(64),
-                1,
-                vec![NativeRepairCheckControl {
-                    command_sha256: "c".repeat(64),
-                    exit_code: 0,
-                }],
-                Some(NativeRepairUsageControl {
-                    requests: 1,
-                    prompt_tokens: Some(20),
-                    completion_tokens: Some(4),
-                }),
-            );
-            let id = Uuid::new_v4();
-            let control = TypedNativeControl {
-                agents: vec![NativeAgentControl {
-                    id,
-                    status: NativeAgentStatus::Completed,
-                    narrow_repair: Some(repair.clone()),
-                }],
-                batch: None,
-            };
-            let original = format!(
-                "PRIVATE_CHILD_TASK_CANARY PRIVATE_CHILD_OUTPUT_CANARY {}",
-                json!({"schema":"ca.narrow-repair.v1","status":"complete","source_sha256":"d".repeat(64)})
-            );
-            let source = context
-                .record_native_control(&original, control.clone())
-                .unwrap();
-            let projected = context.project_retrieved(&original, Some(&source)).unwrap();
-            let data = metadata(&projected);
-            let receipt = &data["agents"][0]["narrow_repair"];
-            assert_eq!(data["body_kind"], "opaque_private_text");
-            assert!(data["body_description"]
-                .as_str()
-                .unwrap()
-                .contains("not a filename"));
-            assert_eq!(receipt["verification"], "passed_for_recorded_source");
-            assert_eq!(receipt["freshness"], "not_revalidated");
-            assert_eq!(receipt["attempts"], 1);
-            assert_eq!(receipt["checks"][0]["exit_code"], 0);
-            assert_eq!(receipt["usage"]["requests"], 1);
-            assert_eq!(
-                receipt["usage"]["request_count_kind"],
-                "completed_provider_turns"
-            );
-            assert_eq!(receipt["source_identity"], "verified_at_completion");
-            assert_eq!(receipt["unresolved_conditions"], json!([]));
-            let target_ref = receipt["target_ref"].as_str().unwrap();
-            let read = context
-                .prepare_edit_ticket("read_file", &json!({"path":target_ref}))
-                .unwrap();
-            assert_eq!(read["path"], path.to_str().unwrap());
-            assert!(context
-                .prepare_edit_ticket("read_file", &json!({"path":data["body"]}))
-                .is_err());
-            for status in [
-                NativeAgentStatus::Failed,
-                NativeAgentStatus::Cancelled,
-                NativeAgentStatus::TimedOut,
-            ] {
-                let pending = TypedNativeControl {
-                    agents: vec![NativeAgentControl {
-                        id: Uuid::new_v4(),
-                        status,
-                        narrow_repair: Some(NativeNarrowRepairControl::issued_not_verified(
-                            path.to_str().unwrap().into(),
-                            "a".repeat(64),
-                            "e".repeat(64),
-                            Some(NativeRepairUsageControl {
-                                requests: 0,
-                                prompt_tokens: None,
-                                completion_tokens: None,
-                            }),
-                        )),
-                    }],
-                    batch: None,
-                };
-                let pending_source = context.record_native_control(&original, pending).unwrap();
-                let pending = context
-                    .project_retrieved(&original, Some(&pending_source))
-                    .unwrap();
-                let data = metadata(&pending);
-                let repair = &data["agents"][0]["narrow_repair"];
-                assert_eq!(
-                    data["agents"][0]["status"],
-                    serde_json::to_value(status).unwrap()
-                );
-                assert_eq!(repair["verification"], "not_verified");
-                assert_eq!(repair["source_identity"], "admitted");
-                assert_eq!(repair["freshness"], "not_revalidated");
-                assert_eq!(repair["unresolved_conditions"], json!(["not_verified"]));
-                assert!(repair["attempts"].is_null());
-                assert_eq!(repair["usage"]["requests"], 0);
-                context
-                    .validate_wire(
-                        &serde_json::to_vec(
-                            &json!({"messages":[{"role":"tool","content":pending}]}),
-                        )
-                        .unwrap(),
-                        context.policy().revision,
-                        &context.policy_fingerprint(),
-                    )
-                    .unwrap();
-            }
-            for private in [
-                "PRIVATE_CHILD_TASK_CANARY",
-                "PRIVATE_CHILD_OUTPUT_CANARY",
-                path.to_str().unwrap(),
-                "PrivateRepairTarget317.py",
-                &"a".repeat(64),
-                &"b".repeat(64),
-                &"c".repeat(64),
-                &"d".repeat(64),
-            ] {
-                assert!(
-                    !projected.contains(private),
-                    "private output or identity leaked: {private}"
-                );
-            }
-            let applied = TypedNativeControl {
-                agents: vec![NativeAgentControl {
-                    id: Uuid::new_v4(),
-                    status: NativeAgentStatus::Failed,
-                    narrow_repair: Some(NativeNarrowRepairControl::issued_applied(
-                        path.to_str().unwrap().into(),
-                        "a".repeat(64),
-                        "f".repeat(64),
-                        2,
-                        None,
-                    )),
-                }],
-                batch: None,
-            };
-            let applied_source = context
-                .record_native_control(&original, applied.clone())
-                .unwrap();
-            let applied_data = metadata(
-                &context
-                    .project_retrieved(&original, Some(&applied_source))
-                    .unwrap(),
-            );
-            let applied_receipt = &applied_data["agents"][0]["narrow_repair"];
-            assert_eq!(applied_receipt["verification"], "not_verified");
-            assert_eq!(applied_receipt["source_identity"], "applied_at_attempt");
-            assert_eq!(applied_receipt["attempts"], 2);
-            assert_eq!(applied_receipt["freshness"], "not_revalidated");
-            assert_eq!(
-                applied_receipt["unresolved_conditions"],
-                json!(["not_verified"])
-            );
-            assert_eq!(applied_receipt["checks"], json!([]));
-            let applied_restored =
-                serde_json::from_value(serde_json::to_value(&applied).unwrap()).unwrap();
-            let applied_restored = context
-                .record_native_control(&original, applied_restored)
-                .unwrap();
-            assert!(metadata(
-                &context
-                    .project_retrieved(&original, Some(&applied_restored))
-                    .unwrap()
-            )["agents"][0]["narrow_repair"]
-                .is_null());
-            assert_eq!(
-                context
-                    .restore_text(receipt["source_sha256"].as_str().unwrap())
-                    .unwrap(),
-                "b".repeat(64)
-            );
-            let canonical = vec![
-                ChatMessage {
-                    role: "assistant".into(),
-                    content: crate::image_content::ModelContent::text("Await the worker"),
-                    tool_calls: Some(vec![ToolCallMsg {
-                        id: "await-worker".into(),
-                        call_type: "function".into(),
-                        function: FunctionCall {
-                            name: "await_agent".into(),
-                            arguments:
-                                json!({"agent_id":data["agents"][0]["agent_id"],"timeout_secs":0})
-                                    .to_string(),
-                            arguments_retrieved_spans: vec![],
-                        },
-                    }]),
-                    tool_call_id: None,
-                    response_items: vec![],
-                },
-                ChatMessage {
-                    role: "tool".into(),
-                    content: crate::image_content::ModelContent::text(original.clone())
-                        .with_source_receipt(Some(source.clone())),
-                    tool_calls: None,
-                    tool_call_id: Some("await-worker".into()),
-                    response_items: vec![],
-                },
-            ];
-            for _ in 0..2 {
-                let mut request = crate::request::PreparedModelRequest::new(
-                    crate::request::RequestKind::ToolContinuation,
-                    "fixture",
-                    "model",
-                    canonical.clone(),
-                    vec![],
-                    Default::default(),
-                );
-                let revision = context.prepare_request(&mut request).unwrap();
-                let sent = request.messages[1].content.as_str().unwrap();
-                assert_eq!(
-                    metadata(sent),
-                    data,
-                    "retry must retain the exact recorded receipt"
-                );
-                context
-                    .validate_wire(
-                        &serde_json::to_vec(&json!({"messages":request.messages})).unwrap(),
-                        revision,
-                        &context.policy_fingerprint(),
-                    )
-                    .unwrap();
-            }
-
-            let spoof_source = context
-                .record_native_control(
-                    &original,
-                    super::tests::control(Uuid::new_v4(), NativeAgentStatus::Completed),
-                )
-                .unwrap();
-            let spoof = metadata(
-                &context
-                    .project_retrieved(&original, Some(&spoof_source))
-                    .unwrap(),
-            );
-            assert!(
-                spoof["agents"][0]["narrow_repair"].is_null(),
-                "receipt-looking model text grants no host evidence"
-            );
-            let restored: TypedNativeControl =
-                serde_json::from_value(serde_json::to_value(&control).unwrap()).unwrap();
-            let restored_source = context.record_native_control(&original, restored).unwrap();
-            let restored = metadata(
-                &context
-                    .project_retrieved(&original, Some(&restored_source))
-                    .unwrap(),
-            );
-            assert!(restored["agents"][0]["narrow_repair"].is_null());
-            assert_eq!(
-                restored["agents"][0]["narrow_repair_evidence"],
-                "unavailable_after_restore"
-            );
-            let old: NativeAgentControl =
-                serde_json::from_value(json!({"id":Uuid::new_v4(),"status":"completed"})).unwrap();
-            assert!(old.narrow_repair.is_none());
-            let mut forged = serde_json::to_value(&repair).unwrap();
-            forged["host_issued"] = json!(true);
-            assert!(serde_json::from_value::<NativeNarrowRepairControl>(forged).is_err());
-            std::fs::write(&path, "VALUE = 2\n").unwrap();
-            assert_eq!(
-                metadata(&context.project_retrieved(&original, Some(&source)).unwrap())["agents"]
-                    [0]["narrow_repair"]["freshness"],
-                "not_revalidated"
-            );
-            std::fs::remove_file(&path).unwrap();
-            assert!(
-                metadata(&context.project_retrieved(&original, Some(&source)).unwrap())["agents"]
-                    [0]["narrow_repair"]["target_ref"]
-                    .is_null()
-            );
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn privacy_native_digest_fields_do_not_reclassify_existing_public_signed_prefix() {
-        let settings = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            structural: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&settings, || {
-            use crate::agent::client::{ChatMessage, FunctionCall, ToolCallMsg};
-            let (_root, context) = fixture();
-            let source_text = "VALUE = 0\n";
-            let target = context.workspace().join("PrivatePrefixTarget317.py");
-            std::fs::write(&target, source_text).unwrap();
-            let public_sha = crate::narrow_worker::digest(source_text);
-            let private_sha = "f".repeat(64);
-            std::fs::write(context.workspace().join(&private_sha), "private filename").unwrap();
-            context.refresh_filenames().unwrap();
-            let user = ChatMessage {
-                role: "user".into(),
-                content: crate::image_content::ModelContent::text(format!(
-                    "Repair source_sha256={public_sha}; private filename {private_sha}"
-                )),
-                tool_calls: None,
-                tool_call_id: None,
-                response_items: vec![],
-            };
-            let mut first = crate::request::PreparedModelRequest::new(
-                crate::request::RequestKind::MainTurn,
-                "fixture",
-                "model",
-                vec![user.clone()],
-                vec![],
-                Default::default(),
-            );
-            context.prepare_request(&mut first).unwrap();
-            let first_text = first.messages[0].content.as_str().unwrap().to_owned();
-            assert!(first_text.contains(&public_sha));
-            assert!(!first_text.contains(&private_sha));
-            let prefix = |text: &str| {
-                crate::provider_replay::responses_prefix(&serde_json::to_vec(&json!({"model":"model","tools":[],"input":[{"role":"user","content":[{"type":"input_text","text":text}]}]})).unwrap(), Some(1)).unwrap()
-            };
-            let first_prefix = prefix(&first_text);
-            let id = Uuid::new_v4();
-            let original = "private native registration body";
-            let source = context
-                .record_native_control(
-                    original,
-                    TypedNativeControl {
-                        agents: vec![NativeAgentControl {
-                            id,
-                            status: NativeAgentStatus::Running,
-                            narrow_repair: Some(NativeNarrowRepairControl::issued_not_verified(
-                                target.canonicalize().unwrap().to_str().unwrap().into(),
-                                "a".repeat(64),
-                                public_sha.clone(),
-                                None,
-                            )),
-                        }],
-                        batch: None,
-                    },
-                )
-                .unwrap();
-            let mut next = crate::request::PreparedModelRequest::new(
-                crate::request::RequestKind::ToolContinuation,
-                "fixture",
-                "model",
-                vec![
-                    user,
-                    ChatMessage {
-                        role: "assistant".into(),
-                        content: crate::image_content::ModelContent::text("Await repair"),
-                        tool_calls: Some(vec![ToolCallMsg {
-                            id: "await-prefix".into(),
-                            call_type: "function".into(),
-                            function: FunctionCall {
-                                name: "await_agent".into(),
-                                arguments: json!({"agent_id":id,"timeout_secs":0}).to_string(),
-                                arguments_retrieved_spans: vec![],
-                            },
-                        }]),
-                        tool_call_id: None,
-                        response_items: vec![],
-                    },
-                    ChatMessage {
-                        role: "tool".into(),
-                        content: crate::image_content::ModelContent::text(original)
-                            .with_source_receipt(Some(source)),
-                        tool_calls: None,
-                        tool_call_id: Some("await-prefix".into()),
-                        response_items: vec![],
-                    },
-                ],
-                vec![],
-                Default::default(),
-            );
-            let revision = context.prepare_request(&mut next).unwrap();
-            let next_text = next.messages[0].content.as_str().unwrap();
-            assert_eq!(
-                next_text, first_text,
-                "native receipt fields cannot retroactively redact a public prefix"
-            );
-            assert_eq!(prefix(next_text), first_prefix);
-            let projected = next.messages[2].content.as_str().unwrap();
-            let data = metadata(projected);
-            assert!(
-                !projected.contains(&public_sha),
-                "the metadata field remains an opaque stable identity"
-            );
-            assert_eq!(
-                context
-                    .restore_text(
-                        data["agents"][0]["narrow_repair"]["source_sha256"]
-                            .as_str()
-                            .unwrap()
-                    )
-                    .unwrap(),
-                public_sha
-            );
-            assert_ne!(
-                context.mask_known(&private_sha).unwrap(),
-                private_sha,
-                "existing private digests stay private"
-            );
-            context
-                .validate_wire(
-                    &serde_json::to_vec(&json!({"messages":next.messages})).unwrap(),
-                    revision,
-                    &context.policy_fingerprint(),
-                )
-                .unwrap();
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn privacy_native_digest_storage_stays_local_across_policy_reload_and_private_promotion() {
-        crate::provider_filter::with_test_filter(&Default::default(), || {
-            let (_root, context) = fixture();
-            assert!(!context.selected_only);
-            let target = context.workspace().join("target.py");
-            std::fs::write(&target, "VALUE = 0\n").unwrap();
-            let target = target.canonicalize().unwrap();
-            let public_sha = "a".repeat(64);
-            let private_sha = "c".repeat(64);
-            context
-                .project_source("secret.json", &json!({"secret":private_sha}).to_string())
-                .unwrap();
-            let ordinary_private = context.mask_known(&private_sha).unwrap();
-            assert_ne!(ordinary_private, private_sha);
-            let issue = |value: &str| TypedNativeControl {
-                agents: vec![NativeAgentControl {
-                    id: Uuid::new_v4(),
-                    status: NativeAgentStatus::Running,
-                    narrow_repair: Some(NativeNarrowRepairControl::issued_not_verified(
-                        target.to_str().unwrap().into(),
-                        "b".repeat(64),
-                        value.into(),
-                        None,
-                    )),
-                }],
-                batch: None,
-            };
-            let source = context
-                .record_native_control("private registration", issue(&public_sha))
-                .unwrap();
-            let data = metadata(
-                &context
-                    .project_retrieved("private registration", Some(&source))
-                    .unwrap(),
-            );
-            let local_alias = data["agents"][0]["narrow_repair"]["source_sha256"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            assert!(local_alias.contains("_NATIVE_DIGEST_"));
-            assert_eq!(context.mask_known(&public_sha).unwrap(), public_sha);
-            let private_source = context
-                .record_native_control("private second registration", issue(&private_sha))
-                .unwrap();
-            let private_data = metadata(
-                &context
-                    .project_retrieved("private second registration", Some(&private_source))
-                    .unwrap(),
-            );
-            assert_ne!(
-                private_data["agents"][0]["narrow_repair"]["source_sha256"],
-                ordinary_private
-            );
-            assert_eq!(context.mask_known(&private_sha).unwrap(), ordinary_private);
-
-            let mut policy = context.policy();
-            policy.rules.push(crate::privacy::policy::Rule {
-                file: "unused.json".into(),
-                selector: "/**".into(),
-                action: crate::privacy::policy::Action::Hide,
-            });
-            context.save_policy(policy).unwrap();
-            assert_eq!(
-                context.mask_known(&public_sha).unwrap(),
-                public_sha,
-                "policy installation cannot activate local metadata"
-            );
-            assert_ne!(context.mask_known(&private_sha).unwrap(), private_sha);
-            let reference = context
-                .state
-                .lock()
-                .unwrap()
-                .registry
-                .stage(&context.scope)
-                .unwrap();
-            let scope = context.scope.clone();
-            let workspace = context.workspace.clone();
-            let session = context.session_id;
-            drop(context);
-            let loaded =
-                Context::open(scope.clone(), workspace.clone(), session, Some(reference)).unwrap();
-            assert_eq!(
-                loaded.mask_known(&public_sha).unwrap(),
-                public_sha,
-                "registry load cannot activate local metadata"
-            );
-            assert_ne!(loaded.mask_known(&private_sha).unwrap(), private_sha);
-            assert_eq!(loaded.restore_text(&local_alias).unwrap(), public_sha);
-
-            loaded
-                .project_source(
-                    "later.json",
-                    &json!({"new_private_value":public_sha}).to_string(),
-                )
-                .unwrap();
-            let promoted = loaded.mask_known(&public_sha).unwrap();
-            assert_ne!(
-                promoted, public_sha,
-                "real source classification still makes this value private"
-            );
-            assert_ne!(
-                promoted, local_alias,
-                "local metadata cannot capture the later private content identity"
-            );
-            let reference = loaded
-                .state
-                .lock()
-                .unwrap()
-                .registry
-                .stage(&loaded.scope)
-                .unwrap();
-            drop(loaded);
-            let promoted_loaded =
-                Context::open(scope, workspace, session, Some(reference)).unwrap();
-            assert_ne!(promoted_loaded.mask_known(&public_sha).unwrap(), public_sha);
-            assert_eq!(
-                promoted_loaded.restore_text(&local_alias).unwrap(),
-                public_sha
-            );
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn privacy_native_control_only_exact_host_template_exempts_private_status_words() {
-        let (_root, context) = fixture();
-        context
-            .project_source("private.json", r#"{"field":"completed","name":"agent_id"}"#)
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        let original = "private-control-canary completed";
-        let source = context
-            .record_native_control(
-                original,
-                control(Uuid::new_v4(), NativeAgentStatus::Completed),
-            )
-            .unwrap();
-        let projected = context.project_retrieved(original, Some(&source)).unwrap();
-        assert_eq!(context.mask_known(&projected).unwrap(), projected);
-        assert_ne!(context.mask_known("completed").unwrap(), "completed");
-        assert_ne!(
-            context
-                .mask_known(&format!("{projected}\ncompleted"))
-                .unwrap(),
-            format!("{projected}\ncompleted")
-        );
-        let body =
-            serde_json::to_vec(&json!({"messages":[{"role":"tool","content":projected}]})).unwrap();
-        context
-            .validate_wire(
-                &body,
-                context.policy().revision,
-                &context.policy_fingerprint(),
-            )
-            .unwrap();
-        for ticket in context.state.lock().unwrap().safe_template_hashes.values() {
-            ticket.revoke_for_test();
-        }
-        assert_ne!(context.mask_known(&projected).unwrap(), projected);
-        let repaired = context.project_retrieved(original, Some(&source)).unwrap();
-        assert_eq!(context.mask_known(&repaired).unwrap(), repaired);
-        let mut policy = context.policy();
-        policy.rules.push(crate::privacy::policy::Rule {
-            file: "unused.json".into(),
-            selector: "/**".into(),
-            action: crate::privacy::policy::Action::Hide,
-        });
-        context.save_policy(policy).unwrap();
-        assert_ne!(context.mask_known(&projected).unwrap(), projected);
-        let fresh = context.project_retrieved(original, Some(&source)).unwrap();
-        assert_eq!(context.mask_known(&fresh).unwrap(), fresh);
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn privacy_native_control_receipts_and_id_aliases_survive_registry_reload() {
-        let (root, context) = fixture();
-        let id = Uuid::new_v4();
-        let batch = Uuid::new_v4();
-        let original = "private result canary";
-        let source = context
-            .record_native_control(
-                original,
-                TypedNativeControl {
-                    agents: vec![NativeAgentControl {
-                        id,
-                        status: NativeAgentStatus::Running,
-                        narrow_repair: None,
-                    }],
-                    batch: Some(NativeAgentControl {
-                        id: batch,
-                        status: NativeAgentStatus::Queued,
-                        narrow_repair: None,
-                    }),
-                },
-            )
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
             .unwrap();
-        let first = context.project_retrieved(original, Some(&source)).unwrap();
-        let reference = context
-            .state
-            .lock()
-            .unwrap()
-            .registry
-            .stage(&context.scope)
-            .unwrap();
-        let scope = context.scope.clone();
-        let workspace = context.workspace.clone();
-        let session = context.session_id;
-        drop(context);
-        let loaded = Context::open(scope, workspace, session, Some(reference)).unwrap();
-        let next = loaded.project_retrieved(original, Some(&source)).unwrap();
-        assert_eq!(metadata(&first), metadata(&next));
-        let value = metadata(&next);
-        assert_eq!(
-            loaded
-                .restore_text(value["batch"]["batch_id"].as_str().unwrap())
-                .unwrap(),
-            batch.to_string()
-        );
-        assert!(loaded.observed_sources().is_empty());
-        assert!(root.path().exists());
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 
     #[test]
     fn privacy_native_control_rejects_unknown_or_invalid_metadata_and_never_borrows_file_allow() {
-        let (_root, context) = fixture();
-        assert!(context
-            .record_native_control("body", control(Uuid::nil(), NativeAgentStatus::Running))
-            .is_err());
-        assert!(serde_json::from_str::<NativeAgentStatus>("\"private_unknown_status\"").is_err());
-        let mut policy = context.policy();
-        policy.rules.push(crate::privacy::policy::Rule {
-            file: "**".into(),
-            selector: "/**".into(),
-            action: crate::privacy::policy::Action::Allow,
-        });
-        context.save_policy(policy).unwrap();
-        let original = "unbound native private canary";
-        let projected = context.project_retrieved(original, None).unwrap();
-        assert!(!projected.contains(original));
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
     }
 }

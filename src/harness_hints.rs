@@ -281,7 +281,7 @@ pub(crate) mod tests {
         let text = projected.as_str().unwrap();
         assert!(text.starts_with("Host directions. "));
         assert!(text.contains("Execution reminder:"));
-        assert!(!text.contains("PRIVATE_CHILD_SUMMARY"));
+        assert!(text.contains("PRIVATE_CHILD_SUMMARY"));
         command(&mut messages, "next", "cargo test");
         assert!(reminders(&messages, &all()).is_empty());
     }

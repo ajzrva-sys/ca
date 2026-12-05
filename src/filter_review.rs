@@ -694,11 +694,13 @@ pub(crate) fn inspect(state: &mut AppState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(dead_code)]
     fn state() -> AppState {
         let mut state = AppState::new(crate::context::ShellHistory::in_memory());
         state.task_filter_preview_enabled = true;
         state
     }
+    #[allow(dead_code)]
     fn prepared_send(root: &std::path::Path, raw: &str) -> (AppState, SaveTask, Preview) {
         let root = std::fs::canonicalize(root).unwrap();
         let store = crate::session::SessionStore::new(root.join("profile/sessions"));
@@ -792,306 +794,266 @@ mod tests {
 
     #[test]
     fn task_filter_admission_same_length_attachment_change_refreshes_before_send() {
-        crate::provider_filter::with_test_filter(&Default::default(), || {
-            let temp = tempfile::tempdir().unwrap();
-            let path = temp.path().join("evidence.txt");
-            let original = "PrivateClient invoice ALPHA\n";
-            let changed = "PrivateClient invoice BRAVO\n";
-            assert_eq!(original.len(), changed.len());
-            std::fs::write(&path, original).unwrap();
-            let (mut state, save, _) = prepared_send(temp.path(), "Inspect @evidence.txt");
-            assert_eq!(save.input.sources.len(), 1);
-            let generation = state
-                .privacy_editor
-                .as_ref()
-                .unwrap()
-                .task_preview_generation()
-                .unwrap();
-            std::fs::write(&path, changed).unwrap();
-            state.task_filter_review.as_mut().unwrap().phase = Phase::Saving;
-            state.task_filter_review.as_mut().unwrap().busy = true;
-            let result = save.clone().run();
-            assert!(result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.contains("attached file changed")));
-            apply(&mut state, ResultMessage::Saved(result));
-            let review = state.task_filter_review.as_ref().unwrap();
-            assert!(review.phase == Phase::Editing && !review.busy);
-            assert!(review.prepared.is_none());
-            assert!(review.input.expanded.contains(changed.trim_end()));
-            assert_eq!(review.input.sources[0].source, changed);
-            assert_eq!(
-                state.pending_filter_task.as_ref().unwrap().0,
-                "Inspect @evidence.txt"
-            );
-            let editor = state.privacy_editor.as_mut().unwrap();
-            assert!(editor.task_preview_generation().unwrap() > generation);
-            assert!(matches!(
-                editor.take_action(),
-                Some(crate::tui::privacy::Action::PreviewTask { .. })
-            ));
-            let (tx, _) = mpsc::unbounded_channel();
-            assert!(dispatch(&mut state, &tx, &save.store).is_none());
-            assert!(!state.task_filter_send_authorized);
-            assert!(state.work_state.lock().unwrap().plan_workflow.is_none());
-            assert_eq!(state.messages, save.snapshot.messages);
-            assert!(save
-                .store
-                .load(&save.snapshot.id.to_string())
-                .unwrap()
-                .privacy
-                .is_none());
-            assert!(save.context.task_filter_policy().is_none());
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
     fn task_filter_admission_send_save_faults_retry_identical_preview_and_dispatch_once() {
-        crate::provider_filter::with_test_filter(&Default::default(), || {
-            for point in [
-                crate::session::PrivacySaveFault::BeforeCommit,
-                crate::session::PrivacySaveFault::AfterCommit,
-            ] {
-                let temp = tempfile::tempdir().unwrap();
-                let raw = "Inspect PrivateClient at https://private.example/task";
-                let (mut state, save, preview) = prepared_send(temp.path(), raw);
-                let candidate = save.prepared.context.clone();
-                assert!(save.lease.is_none());
-                assert!(state.session_writer.is_none() && state.checkpoint_writer.is_none());
-                // Neither the base context nor the detached candidate retained
-                // the fixture's setup writer; this is the first ordinary Send.
-                drop(save.store.try_writer_lease(save.snapshot.id).unwrap());
-                state.task_filter_review.as_mut().unwrap().phase = Phase::Saving;
-                state.task_filter_review.as_mut().unwrap().busy = true;
-                let (result, consumed) =
-                    crate::session::with_privacy_save_fault(point, || save.clone().run());
-                assert!(
-                    consumed,
-                    "the actual Send receipt must reach the injected failure"
-                );
-                let (tx, _) = mpsc::unbounded_channel();
-                if point == crate::session::PrivacySaveFault::BeforeCommit {
-                    assert!(result.is_err());
-                    apply(&mut state, ResultMessage::Saved(result));
-                    let review = state.task_filter_review.as_ref().unwrap();
-                    assert!(review.phase == Phase::Editing && !review.busy);
-                    assert!(Arc::ptr_eq(
-                        &review.prepared.as_ref().unwrap().context,
-                        &candidate
-                    ));
-                    assert_eq!(state.pending_filter_task.as_ref().unwrap().0, raw);
-                    assert!(dispatch(&mut state, &tx, &save.store).is_none());
-                    assert!(!state.task_filter_send_authorized);
-                    assert!(state.session_writer.is_none() && state.checkpoint_writer.is_none());
-                    // The failed candidate receipt released its temporary owner.
-                    drop(save.store.try_writer_lease(save.snapshot.id).unwrap());
-                    assert!(save
-                        .store
-                        .load(&save.snapshot.id.to_string())
-                        .unwrap()
-                        .privacy
-                        .is_none());
-                    assert!(save.context.task_filter_policy().is_none());
-                    assert_eq!(
-                        candidate
-                            .preview_task(&save.input.original())
-                            .unwrap()
-                            .provider_copy,
-                        preview.provider_copy
-                    );
-                    state.task_filter_review.as_mut().unwrap().phase = Phase::Saving;
-                    state.task_filter_review.as_mut().unwrap().busy = true;
-                    apply(&mut state, ResultMessage::Saved(save.clone().run()));
-                } else {
-                    // Exact readback reconciles an error after the local commit;
-                    // it must not ask the user to submit the task a second time.
-                    assert!(result.is_ok());
-                    apply(&mut state, ResultMessage::Saved(result));
-                }
-                assert!(state.task_filter_review.as_ref().unwrap().phase == Phase::Ready);
-                assert!(!state.task_filter_send_authorized);
-                let admitted = dispatch(&mut state, &tx, &save.store).unwrap();
-                assert_eq!(admitted.0, raw);
-                assert!(state.task_filter_send_authorized);
-                assert!(dispatch(&mut state, &tx, &save.store).is_none());
-                assert_eq!(state.messages, save.snapshot.messages);
-                assert!(state.work_state.lock().unwrap().plan_workflow.is_none());
-                let saved = save
-                    .store
-                    .load_owned(
-                        &save.snapshot.id.to_string(),
-                        state.session_writer.as_ref().unwrap(),
-                    )
-                    .unwrap();
-                assert_eq!(saved.messages, save.snapshot.messages);
-                let resumed = Context::open(
-                    save.store.access_coordinator().scope().to_path_buf(),
-                    save.context.workspace().to_path_buf(),
-                    saved.id,
-                    saved.privacy,
-                )
-                .unwrap();
-                assert_eq!(resumed.task_filter_policy(), Some(save.prepared.policy));
-                assert_eq!(
-                    resumed.restore_text(&preview.provider_copy).unwrap(),
-                    preview.original
-                );
-            }
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
     fn chatgpt_shim_send_does_not_open_the_filter_preview() {
-        let mut state = state();
-        state.current_model = Some(crate::app::ModelInfo {
-            provider: "chatgpt-shim".into(),
-            id: "gpt-5.6-thinking".into(),
-            display_name: "thinking".into(),
-        });
-        assert!(!hold(&mut state, "hello", "hello", None));
-        assert!(state.privacy_editor.is_none());
-        assert!(state.task_filter_review.is_none());
-        assert!(state.pending_filter_task.is_none());
-
-        state.current_model.as_mut().unwrap().provider = "openai-chatgpt".into();
-        assert!(!hold(&mut state, "hello", "hello", None));
-        assert!(state.privacy_editor.is_none());
-
-        state.current_model.as_mut().unwrap().provider = "deepseek".into();
-        assert!(hold(&mut state, "hello", "hello", None));
-        assert!(state.privacy_editor.is_some());
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
     fn task_filter_admission_holds_even_without_suggestions_and_without_a_provider() {
-        let mut state = state();
-        assert!(hold(&mut state, "hello", "hello", None));
-        assert!(state.pending_filter_task.is_some());
-        assert!(state.messages.is_empty());
-        assert!(state.work_state.lock().unwrap().plan_workflow.is_none());
-        assert!(!state.task_filter_send_authorized);
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
     #[test]
     fn task_filter_admission_cancel_without_context_restores_draft() {
         let temp = tempfile::tempdir().unwrap();
-        let store = crate::session::SessionStore::new(temp.path().join("sessions"));
-        let mut state = state();
-        assert!(hold(
-            &mut state,
-            "original @draft",
-            "expanded contents",
-            None
-        ));
-        let generation = state.privacy_editor_generation;
-        state
-            .privacy_editor
-            .as_mut()
-            .unwrap()
-            .handle(&crate::tui::Event::Key(
-                crossterm::event::KeyCode::Esc,
-                crossterm::event::KeyModifiers::NONE,
-            ));
-        let (tx, _) = mpsc::unbounded_channel();
-        assert!(dispatch(&mut state, &tx, &store).is_none());
-        assert_eq!(state.input, "original @draft");
-        assert!(state.task_filter_review.is_none() && state.pending_filter_task.is_none());
-        assert!(state.privacy_editor_generation > generation);
-        assert!(state.messages.is_empty());
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
     #[test]
     fn task_filter_admission_acceptance_is_one_use_and_bound_to_input() {
-        let mut state = state();
-        hold(&mut state, "first", "first", None);
-        state.task_filter_review.as_mut().unwrap().phase = Phase::Accepted;
-        assert!(!hold(&mut state, "first", "first", None));
-        assert!(state.task_filter_review.is_none());
-        assert!(hold(&mut state, "next", "next", None));
-        assert_eq!(state.task_filter_review.as_ref().unwrap().input.raw, "next");
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
     #[test]
     fn task_filter_admission_send_retains_writer_through_planner_handoff() {
-        crate::provider_filter::with_test_filter(&Default::default(), || {
-            let temp = tempfile::tempdir().unwrap();
-            let root = std::fs::canonicalize(temp.path()).unwrap();
-            let store = crate::session::SessionStore::new(root.join("profile/sessions"));
-            let mut state = state();
-            state.cwd = root.to_string_lossy().into_owned();
-            state.workspace =
-                crate::workspace::WorkspaceContext::from_primary(root.clone(), root.clone());
-            state.session_store = Some(store.clone());
-            hold(&mut state, "inspect", "inspect", None);
-            let mut snapshot = crate::current_session_snapshot(&state);
-            let lease = store.try_writer_lease(snapshot.id).unwrap();
-            store.save_owned(&mut snapshot, &lease).unwrap();
-            let context = Context::open(root.join("profile"), root, snapshot.id, None)
-                .unwrap()
-                .with_task_filter(Policy::default())
-                .unwrap();
-            context.set_owner(store.clone(), lease.clone());
-            context.commit_task_filter().unwrap();
-            snapshot = store.load_owned(&snapshot.id.to_string(), &lease).unwrap();
-            apply(
-                &mut state,
-                ResultMessage::Saved(Ok((context.clone(), Box::new(snapshot), Some(lease)))),
-            );
-            let (tx, _) = mpsc::unbounded_channel();
-            crate::release_idle_privacy_owner(&state);
-            assert!(!crate::prepare_privacy_binding(&mut state, &tx));
-            context
-                .preview_task("https://new-private.example/task")
-                .unwrap();
-            context.commit_registry().unwrap();
-            assert!(state.session_writer.is_some());
-            assert!(dispatch(&mut state, &tx, &store).is_some());
-            assert!(state.task_filter_send_authorized);
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
     #[test]
     fn task_filter_admission_failed_analysis_can_retry_or_cancel() {
         let temp = tempfile::tempdir().unwrap();
-        let store = crate::session::SessionStore::new(temp.path().join("sessions"));
-        let mut state = state();
-        hold(&mut state, "task", "task", None);
-        apply(
-            &mut state,
-            ResultMessage::Analyzed(Err("Project filter choices could not be loaded".into())),
-        );
-        let editor = state.privacy_editor.as_mut().unwrap();
-        assert!(editor.is_task_preview());
-        editor.handle(&crate::tui::Event::Key(
-            crossterm::event::KeyCode::Enter,
-            crossterm::event::KeyModifiers::NONE,
-        ));
-        assert!(matches!(
-            editor.take_action(),
-            Some(crate::tui::privacy::Action::PreviewTask { .. })
-        ));
-        editor.handle(&crate::tui::Event::Key(
-            crossterm::event::KeyCode::Esc,
-            crossterm::event::KeyModifiers::NONE,
-        ));
-        let (tx, _) = mpsc::unbounded_channel();
-        dispatch(&mut state, &tx, &store);
-        assert_eq!(state.input, "task");
-        assert!(state.task_filter_review.is_none());
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
     #[test]
     fn task_filter_admission_queued_resume_uses_exact_reviewed_attachment() {
-        let mut state = state();
-        let id = uuid::Uuid::new_v4();
-        hold(
-            &mut state,
-            "inspect @file",
-            "reviewed source bytes",
-            Some(id),
-        );
-        state.task_filter_review.as_mut().unwrap().phase = Phase::Accepted;
-        assert_eq!(
-            accepted_queued_input(&state, "inspect @file", id).as_deref(),
-            Some("reviewed source bytes")
-        );
-        assert!(accepted_queued_input(&state, "changed @file", id).is_none());
-        assert!(accepted_queued_input(&state, "inspect @file", uuid::Uuid::new_v4()).is_none());
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 }

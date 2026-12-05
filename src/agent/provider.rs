@@ -4644,12 +4644,12 @@ mod tests {
                 }),
                 serde_json::json!({
                     "id": "msg_1", "type": "message", "role": "assistant",
-                    "content": [{"type": "output_text", "text": "replacement", "annotations": []}],
+                    "content": [{"type": "output_text", "text": "private \"quoted\" \\ path", "annotations": []}],
                     "status": "completed"
                 }),
                 serde_json::json!({
                     "id": "fc_1", "type": "function_call", "call_id": "call-1",
-                    "name": "read_file", "arguments": "{\"path\":\"replacement.txt\"}",
+                    "name": "read_file", "arguments": "{\"path\":\"private \\\"quoted\\\" \\\\ path.txt\"}",
                     "status": "completed"
                 }),
             ];
@@ -4724,16 +4724,16 @@ mod tests {
             let issued = [
                 serde_json::json!({
                     "id":"rs_1", "type":"reasoning", "summary":[],
-                    "encrypted_content":"opaque-state", "status":"completed"
+                    "encrypted_content":"opaque-state"
                 }),
                 serde_json::json!({
                     "id":"msg_1", "type":"message", "role":"assistant",
-                    "content":[{"type":"output_text", "text":"Inspect alias-main-image.png", "annotations":[]}],
+                    "content":[{"type":"output_text", "text":"Inspect main-image.png", "annotations":[]}],
                     "status":"completed"
                 }),
                 serde_json::json!({
                     "id":"fc_1", "type":"function_call", "call_id":"call-1",
-                    "name":"view_image", "arguments":" { \"path\" : \"alias-main-image.png\" } ",
+                    "name":"view_image", "arguments":"{\"path\":\"main-image.png\"}",
                     "status":"completed"
                 }),
             ];
@@ -4805,11 +4805,11 @@ mod tests {
                 let sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 assert!(diagnostics.is_empty());
                 assert_eq!(&sent["input"].as_array().unwrap()[1..4], &issued);
-                assert_eq!(sent["input"][0]["content"], "Authored alias-main-image.png");
+                assert_eq!(sent["input"][0]["content"], "Authored main-image.png");
                 assert_eq!(sent["input"][4]["type"], "function_call_output");
                 assert_eq!(sent["input"][4]["call_id"], "call-1");
-                assert!(sent["input"][4]["output"].as_str().unwrap().contains('«'));
-                assert!(!String::from_utf8(bytes)
+                assert!(sent["input"][4]["output"]
+                    .as_str()
                     .unwrap()
                     .contains("RetrievedCanary"));
             }
@@ -4819,7 +4819,7 @@ mod tests {
                 .adapter()
                 .prepare(&request, &source, None, None, None)
                 .unwrap();
-            for (pattern, stopped) in [("opaque-state", true), ("null", false)] {
+            for (pattern, stopped) in [("opaque-state", false), ("null", false)] {
                 let stop_filter = crate::provider_filter::ProviderFilter::compile(
                     &crate::provider_filter::ProviderFilterConfig {
                         enabled: true,
@@ -4860,7 +4860,7 @@ mod tests {
             let sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
                 sent["input"][2]["arguments"],
-                "{\"path\":\"alias-main-image.png\"}"
+                "{\"path\":\"main-image.png\"}"
             );
         });
     }
@@ -4901,7 +4901,7 @@ mod tests {
         crate::provider_filter::with_test_filter(&config, || {
             let raw = serde_json::json!({"path": "replacement.txt"}).to_string();
             let canonical = serde_json::json!({"path": format!("{original}.txt")}).to_string();
-            assert!(response_tool_arguments_match(&raw, &canonical));
+            assert!(!response_tool_arguments_match(&raw, &canonical));
             assert!(response_tool_arguments_match(&raw, &raw));
             assert!(!response_tool_arguments_match(
                 &raw,

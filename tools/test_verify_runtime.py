@@ -266,6 +266,21 @@ class IndependentReviewFixtureTests(unittest.TestCase):
         self.assertEqual(arguments["value"]["findings"], [])
         self.assertIs(arguments["value"]["approved"], True)
 
+    def test_required_verification_ran_is_served_false(self):
+        value = self.body["tools"][-1]["function"]["parameters"]["properties"]["value"]
+        value["required"] = ["approved", "findings", "summary", "verification_ran"]
+        value["properties"]["verification_ran"] = {"type": "boolean"}
+        calls, _ = runtime.fixture_response(self.body, self.workspace)
+        self.body["messages"].extend([
+            {"role": "assistant", "tool_calls": calls},
+            {"role": "tool", "tool_call_id": runtime.REVIEW_READ_ID,
+             "content": "1: " + runtime.TOOL_CONTENT},
+        ])
+        calls, _ = runtime.fixture_response(self.body, self.workspace)
+        arguments = json.loads(calls[0]["function"]["arguments"])
+        self.assertEqual(arguments["value"]["verification_ran"], False)
+        self.assertEqual(set(arguments["value"]), set(runtime.REVIEW_REPORT) | {"verification_ran"})
+
     def test_unsafe_or_missing_review_grants_are_rejected(self):
         for name in ("write_file", "run_command", "spawn_agent", "web_fetch"):
             with self.subTest(name=name):

@@ -331,9 +331,19 @@ fn serve(
                     "search_files",
                     "glob",
                     "list_dir",
+                    "run_command",
+                    "execute_code",
                     "report_structured_output",
                 ]
                 .map(String::from),
+            );
+            eprintln!(
+                "reviewer tools: {}",
+                names
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
             );
             if names != expected {
                 return Err(format!("unsafe reviewer grants: {names:?}"));
@@ -358,7 +368,7 @@ fn serve(
                     Some((
                         "report_structured_output",
                         "review-result",
-                        json!({"value":{"approved":true,"findings":[],"summary":"Exact alpha.rs candidate read and reviewed."}}),
+                        json!({"value":{"approved":true,"findings":[],"summary":"Exact alpha.rs candidate read and reviewed.","verification_ran":false}}),
                     )),
                     "",
                 )

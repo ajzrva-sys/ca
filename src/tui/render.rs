@@ -805,12 +805,7 @@ fn provider_pane_width(area: Rect, state: &AppState) -> u16 {
     if !state.provider_pane.visible.get() || state.privacy_editor.is_some() {
         return 0;
     }
-    let summary_empty = filter_summary_text(state).is_empty();
-    if filter_presentation(state).status == crate::provider_filter::FilterStatus::Off
-        || (state.provider_pane.is_empty() && summary_empty)
-        || area.width < 80
-        || area.height < 8
-    {
+    if area.width < 80 || area.height < 8 {
         return 0;
     }
     let pane = u16::try_from(u32::from(area.width) * 2 / 5).unwrap_or(area.width);

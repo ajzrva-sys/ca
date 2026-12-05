@@ -251,6 +251,22 @@ def review_candidate_digest(body, workspace, reference=None):
     return digest.group(1)
 
 
+def served_review_report(body):
+    """The report value the fixture returns for this request's schema.
+
+    The product schema requires ``verification_ran``. The host publication
+    still stores the three fields in ``REVIEW_REPORT``.
+    """
+    report = dict(REVIEW_REPORT)
+    definitions = body.get("tools") or []
+    definition = next((tool.get("function", {}) for tool in definitions
+                       if tool.get("function", {}).get("name") == REVIEW_REPORT_TOOL), {})
+    required = set(definition.get("parameters", {}).get("properties", {}).get("value", {}).get("required", []))
+    if "verification_ran" in required:
+        report["verification_ran"] = False
+    return report
+
+
 def fixture_response(body, workspace, prior_requests=()):
     """Serve only the original two flows and the exact bounded reviewer flow."""
     messages = body.get("messages", [])
@@ -273,13 +289,7 @@ def fixture_response(body, workspace, prior_requests=()):
         if (digests != [evidence["candidate_digest"]] * 2
                 or turn_owned_candidate_digest(workspace, evidence["parent_turn"]) != digests[0]):
             raise ValueError("host review evidence is not the exact current-turn candidate")
-        report = dict(REVIEW_REPORT)
-        stored_report = reviews[1].get("response_tool_calls") or []
-        if stored_report:
-            stored_value = json.loads(stored_report[0]["function"]["arguments"]).get("value", {})
-            if (stored_value.get("verification_ran") is False
-                    and set(stored_value) == set(REVIEW_REPORT) | {"verification_ran"}):
-                report["verification_ran"] = False
+        report = served_review_report(reviews[1]["body"])
         if (reviews[0].get("response_tool_calls") != [function_call(REVIEW_READ_ID, "read_file", {"path": read_path})]
                 or reviews[1].get("response_tool_calls") != [function_call(REVIEW_REPORT_ID, REVIEW_REPORT_TOOL, {"value": report})]
                 or fixture_response(reviews[0]["body"], workspace, prior_requests[:3])[0] != reviews[0]["response_tool_calls"]
@@ -337,10 +347,7 @@ def fixture_response(body, workspace, prior_requests=()):
             or "[tool failed]" in message_text(reads[0])
             or TOOL_CONTENT.strip() not in message_text(reads[0])):
         raise ValueError("independent reviewer read result did not prove the requested real file read")
-    report = dict(REVIEW_REPORT)
-    if "verification_ran" in required_fields:
-        report["verification_ran"] = False
-    return [function_call(REVIEW_REPORT_ID, REVIEW_REPORT_TOOL, {"value": report})], ""
+    return [function_call(REVIEW_REPORT_ID, REVIEW_REPORT_TOOL, {"value": served_review_report(body)})], ""
 
 
 def review_finalization_offset(raw, rows, after_offset):
@@ -771,10 +778,14 @@ def main():
                 require(digests[0] == digests[1], "review candidate changed between read and report")
                 require(reviews[0]["response_tool_calls"] == [function_call(REVIEW_READ_ID, "read_file", {"path": read_path})],
                         "reviewer did not request the real changed file")
-                require(reviews[1]["response_tool_calls"] == [function_call(REVIEW_REPORT_ID, REVIEW_REPORT_TOOL, {"value": REVIEW_REPORT})],
+                require(reviews[1]["response_tool_calls"] == [function_call(
+                            REVIEW_REPORT_ID, REVIEW_REPORT_TOOL,
+                            {"value": served_review_report(reviews[1]["body"])})],
                         "reviewer did not return a sole value-enveloped report")
                 result["independent_review"] = {
-                    "request_count": 2, "tool_names": sorted((*REVIEW_READ_TOOLS, REVIEW_REPORT_TOOL)),
+                    "request_count": 2,
+                    "tool_names": sorted(tool.get("function", {}).get("name")
+                                         for tool in reviews[0]["body"].get("tools", [])),
                     "candidate_path": str(workspace / TOOL_PATH), "candidate_digest": digests[0],
                     "readback": True, "readonly": True, "report": dict(REVIEW_REPORT),
                     "host_evidence": review_evidence(parents[0]["body"]),

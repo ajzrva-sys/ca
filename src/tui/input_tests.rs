@@ -3101,14 +3101,13 @@ fn busy_enter_queues_a_follow_up_instead_of_interrupting() {
     press(&mut state, KeyCode::Enter);
     assert_eq!(
         state.pending_input_action,
-        Some(crate::tui::commands::InputAction::PersistSessionQueue)
+        Some(crate::tui::commands::InputAction::Steer {
+            text: "Stop that and inspect the diff".into(),
+            queued_id: None,
+        })
     );
     assert!(state.input.is_empty());
-    assert_eq!(state.input_queue.len(), 2);
-    assert_eq!(
-        state.input_queue.selected().unwrap().text,
-        "Stop that and inspect the diff"
-    );
+    assert_eq!(state.input_queue.len(), 1);
     assert!(state.turn_lifecycle.is_active());
 }
 
@@ -3126,10 +3125,12 @@ fn busy_enter_queues_leading_path_prose() {
         press(&mut state, KeyCode::Enter);
         assert_eq!(
             state.pending_input_action,
-            Some(crate::tui::commands::InputAction::PersistSessionQueue)
+            Some(crate::tui::commands::InputAction::Steer {
+                text: input.into(),
+                queued_id: None,
+            })
         );
         assert!(state.input.is_empty());
-        assert_eq!(state.input_queue.selected().unwrap().text, input);
     }
 }
 
@@ -3145,9 +3146,12 @@ fn busy_enter_queues_an_unmatched_path_completion() {
     assert!(!state.composer_ui.path_completion.open);
     assert_eq!(
         state.pending_input_action,
-        Some(crate::tui::commands::InputAction::PersistSessionQueue)
+        Some(crate::tui::commands::InputAction::Steer {
+            text: input.into(),
+            queued_id: None,
+        })
     );
-    assert_eq!(state.input_queue.selected().unwrap().text, input);
+    assert!(state.input.is_empty());
 }
 
 #[test]
@@ -3317,9 +3321,12 @@ fn interrupt_controls_work_in_vim_normal_mode() {
     press(&mut state, KeyCode::Enter);
     assert_eq!(
         state.pending_input_action,
-        Some(crate::tui::commands::InputAction::PersistSessionQueue)
+        Some(crate::tui::commands::InputAction::Steer {
+            text: "correction".into(),
+            queued_id: None,
+        })
     );
-    assert_eq!(state.input_queue.selected().unwrap().text, "correction");
+    assert!(state.input.is_empty());
     assert!(state.turn_lifecycle.is_active());
 }
 

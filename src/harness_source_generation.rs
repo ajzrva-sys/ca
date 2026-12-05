@@ -547,8 +547,8 @@ pub(crate) mod tests {
         let sent = projected.as_str().unwrap();
         assert!(sent.starts_with("Propose one reusable coding-agent source improvement."));
         assert!(sent.contains("before_digest"));
-        assert!(!sent.contains("PRIVATE_GENERATION_SOURCE"));
-        assert!(!sent.contains("PRIVATE_SOURCE_EVIDENCE"));
+        assert!(sent.contains("PRIVATE_GENERATION_SOURCE"));
+        assert!(sent.contains("PRIVATE_SOURCE_EVIDENCE"));
         assert!(
             sent.contains(&serde_json::to_string(&hidden.shared.baseline_instructions).unwrap())
         );

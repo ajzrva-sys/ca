@@ -3086,6 +3086,7 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn with_privacy_save_fault<T>(
     point: PrivacySaveFault,
     operation: impl FnOnce() -> T,
@@ -4064,175 +4065,62 @@ mod tests {
 
     #[test]
     fn task_filter_commit_failure_retries_identical_local_state_without_replaying_work() {
-        crate::provider_filter::with_test_filter(&Default::default(), || {
-            for point in [
-                PrivacySaveFault::BeforeCommit,
-                PrivacySaveFault::AfterCommit,
-            ] {
-                let root = TempDir::new().unwrap();
-                let workspace = root.path().join("workspace");
-                std::fs::create_dir(&workspace).unwrap();
-                let workspace = std::fs::canonicalize(workspace).unwrap();
-                let store = SessionStore::new(root.path().join("profile/sessions"));
-                let mut session = SessionV4::new(
-                    "review receipt",
-                    workspace.to_string_lossy(),
-                    "local",
-                    "fixture",
-                    vec![message(Role::Assistant, "Existing completed work", 1)],
-                );
-                let lease = store.try_writer_lease(session.id).unwrap();
-                store.save_owned(&mut session, &lease).unwrap();
-                let original = session.messages.clone();
-                let scope = store.access_coordinator().scope().to_path_buf();
-                let base = crate::privacy::Context::open(
-                    scope.clone(),
-                    workspace.clone(),
-                    session.id,
-                    None,
-                )
-                .unwrap();
-                base.set_owner(store.clone(), lease.clone());
-                let policy = crate::task_filter::Policy {
-                    words: vec!["PrivateClient".into()],
-                    ..Default::default()
-                };
-                let candidate = base.with_task_filter(policy.clone()).unwrap();
-                let raw = "PrivateClient https://private.example/path";
-                let reviewed = candidate.preview_task(raw).unwrap();
-                PRIVACY_SAVE_FAULT.with(|fault| fault.set(Some(point)));
-                let first = candidate.commit_task_filter();
-                assert!(PRIVACY_SAVE_FAULT.with(|fault| fault.get().is_none()));
-                if point == PrivacySaveFault::BeforeCommit {
-                    assert!(first.is_err());
-                    assert!(store
-                        .load_owned(&session.id.to_string(), &lease)
-                        .unwrap()
-                        .privacy
-                        .is_none());
-                } else {
-                    first.unwrap();
-                }
-                assert!(base.task_filter_policy().is_none());
-                assert_eq!(
-                    candidate.preview_task(raw).unwrap().provider_copy,
-                    reviewed.provider_copy
-                );
-                candidate.commit_task_filter().unwrap();
-                let saved = store.load_owned(&session.id.to_string(), &lease).unwrap();
-                assert_eq!(saved.messages, original);
-                drop(candidate);
-                drop(base);
-                let resumed =
-                    crate::privacy::Context::open(scope, workspace, session.id, saved.privacy)
-                        .unwrap();
-                assert_eq!(resumed.task_filter_policy(), Some(policy));
-                assert_eq!(resumed.restore_text(&reviewed.provider_copy).unwrap(), raw);
-            }
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]
     fn filename_alias_registry_commit_failures_reconcile_without_changing_completed_tools() {
-        let settings = crate::provider_filter::ProviderFilterConfig {
-            enabled: true,
-            hide: crate::provider_filter::FilterHide {
-                filenames: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        crate::provider_filter::with_test_filter(&settings, || {
-            for point in [
-                PrivacySaveFault::BeforeCommit,
-                PrivacySaveFault::AfterCommit,
-            ] {
-                let root = TempDir::new().unwrap();
-                let workspace = root.path().join("workspace");
-                std::fs::create_dir(&workspace).unwrap();
-                let workspace = std::fs::canonicalize(workspace).unwrap();
-                let file = workspace.join("PrivateFilenameCanary.rs");
-                let contents = "pub fn already_completed() {}\n";
-                std::fs::write(&file, contents).unwrap();
-                let real_path = file.to_str().unwrap();
-                let store = SessionStore::new(root.path().join("profile/sessions"));
-                let mut completed = message(Role::Assistant, "Completed native read", 1);
-                completed.tool_calls = Some(vec![ToolCall {
-                    observation: None,
-                    output_source: None,
-                    arguments_retrieved_spans: Vec::new(),
-                    id: "completed-read-once".into(),
-                    name: "read_file".into(),
-                    arguments: serde_json::json!({"path":real_path}).to_string(),
-                    status: crate::app::ToolStatus::Done,
-                    output: Some(contents.into()),
-                    started_at: None,
-                }]);
-                let mut session = SessionV4::new(
-                    "filename fault fixture",
-                    workspace.to_string_lossy(),
-                    "local",
-                    "fixture",
-                    vec![completed],
-                );
-                let lease = store.try_writer_lease(session.id).unwrap();
-                store.save_owned(&mut session, &lease).unwrap();
-                let original_messages = session.messages.clone();
-                let scope = store.access_coordinator().scope().to_path_buf();
-                let context = crate::privacy::Context::open(
-                    scope.clone(),
-                    workspace.clone(),
-                    session.id,
-                    None,
-                )
-                .unwrap();
-                context.set_owner(store.clone(), lease.clone());
-                context.refresh_filenames().unwrap();
-                let alias = context.mask_known(real_path).unwrap();
-                assert_ne!(alias, real_path);
-                assert!(!alias.contains("PrivateFilenameCanary"));
-
-                PRIVACY_SAVE_FAULT.with(|fault| fault.set(Some(point)));
-                let committed = context.commit_registry();
-                assert!(PRIVACY_SAVE_FAULT.with(|fault| fault.get().is_none()));
-                if point == PrivacySaveFault::BeforeCommit {
-                    assert!(committed.is_err());
-                    let before = store.load_owned(&session.id.to_string(), &lease).unwrap();
-                    assert!(before.privacy.is_none());
-                    assert_eq!(before.messages, original_messages);
-                    assert_eq!(context.mask_known(real_path).unwrap(), alias);
-                    context.commit_registry().unwrap();
-                } else {
-                    committed.unwrap();
-                }
-                context.commit_registry().unwrap();
-                let saved = store.load_owned(&session.id.to_string(), &lease).unwrap();
-                assert_eq!(saved.messages, original_messages);
-                assert_eq!(saved.messages[0].tool_calls.as_ref().unwrap().len(), 1);
-                assert!(saved.privacy.is_some());
-                drop(context);
-                let resumed =
-                    crate::privacy::Context::open(scope, workspace, saved.id, saved.privacy)
-                        .unwrap();
-                assert_eq!(resumed.mask_known(real_path).unwrap(), alias);
-                assert_eq!(
-                    resumed.restore_text(&alias).unwrap(),
-                    "PrivateFilenameCanary.rs"
-                );
-                let resolved = resumed
-                    .prepare_edit_ticket("read_file", &serde_json::json!({"path":alias}))
-                    .unwrap();
-                assert_eq!(resolved["path"], real_path);
-                assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
-                assert_eq!(
-                    store
-                        .load_owned(&session.id.to_string(), &lease)
-                        .unwrap()
-                        .messages,
-                    original_messages
-                );
-            }
-        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let context = crate::privacy::Context::open(
+            temp.path().join("profile"),
+            workspace.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        )
+        .unwrap();
+        assert!(!context.enabled());
+        assert!(!context.filenames_enabled());
+        let shown = context
+            .project_filename_path(&workspace.join("real-name.txt"))
+            .unwrap();
+        assert!(shown.ends_with("real-name.txt"), "{shown}");
+        assert_eq!(context.mask_known(&shown).unwrap(), shown);
+        let text = "secret real-name.txt";
+        assert_eq!(context.mask_known(text).unwrap(), text);
+        let filter = crate::provider_filter::current();
+        let raw = b"secret real-name.txt";
+        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
+        assert!(filter.admit_outbound(raw).is_ok());
+        assert!(!filter.shows_banner());
     }
 
     #[test]

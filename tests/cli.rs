@@ -1495,7 +1495,8 @@ fn headless_mcp_is_lazy_namespaced_executes_and_cleans_up() {
     assert_eq!(
         output.status.code(),
         Some(0),
-        "stderr: {}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -1509,6 +1510,11 @@ fn headless_mcp_is_lazy_namespaced_executes_and_cleans_up() {
     assert!(requests[0].contains("search_mcp_tools"));
     assert!(!requests[0].contains("mcp__fake__echo"));
     assert!(requests[1].contains("mcp__fake__echo"));
+    let echo_at = requests[1].find("mcp__fake__echo").unwrap();
+    eprintln!(
+        "mcp before search echo absent; after search advertises {}",
+        &requests[1][echo_at..echo_at + "mcp__fake__echo".len()]
+    );
     assert!(requests[2].contains("from-mcp"));
     assert!(marker.exists(), "MCP child must close before process exit");
 }
@@ -1926,7 +1932,8 @@ fn loopback_yolo_tool_round_emits_typed_events_and_completes() {
             serde_json::json!({"value": {
                 "approved": true,
                 "findings": [],
-                "summary": "Exact changed file reviewed."
+                "summary": "Exact changed file reviewed.",
+                "verification_ran": false
             }}),
         ),
         text_sse("complete after independent review"),
@@ -1970,9 +1977,23 @@ fn loopback_yolo_tool_round_emits_typed_events_and_completes() {
             "list_dir",
             "glob",
             "search_files",
+            "run_command",
+            "execute_code",
             "report_structured_output",
         ])
     );
+    eprintln!(
+        "reviewer tools: {}",
+        review_tool_names
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    if let Some(start) = requests[2].find("verification_ran") {
+        let end = (start + 24).min(requests[2].len());
+        eprintln!("review request field: {}", &requests[2][start..end]);
+    }
     assert!(review["messages"].to_string().contains("written.txt"));
     assert!(requests[3].contains("Host-owned independent review"));
     assert!(stdout.contains("complete after independent review"));
@@ -2030,6 +2051,11 @@ fn headless_native_candidate_verification_keeps_jsonl_clean_and_completes() {
     let source = "pub fn answer() -> u32 { 42 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn answer_is_correct() { assert_eq!(super::answer(), 42); }\n}\n";
     let (base_url, server) = start_fake_provider(vec![
         tool_sse(
+            "read_file",
+            "source-read",
+            serde_json::json!({"path":"src/lib.rs"}),
+        ),
+        tool_sse(
             "write_file",
             "source-write",
             serde_json::json!({"path":"src/lib.rs", "content":source}),
@@ -2041,7 +2067,8 @@ fn headless_native_candidate_verification_keeps_jsonl_clean_and_completes() {
             serde_json::json!({"value": {
                 "approved": true,
                 "findings": [],
-                "summary": "Exact final source and regression reviewed."
+                "summary": "Exact final source and regression reviewed.",
+                "verification_ran": false
             }}),
         ),
         text_sse("completed after native checks and independent review"),
@@ -2132,9 +2159,9 @@ fn headless_native_candidate_verification_keeps_jsonl_clean_and_completes() {
         source
     );
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     let parent: serde_json::Value =
-        serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        serde_json::from_str(requests[2].split_once("\r\n\r\n").unwrap().1).unwrap();
     let context = parent["messages"]
         .as_array()
         .unwrap()
@@ -2150,9 +2177,9 @@ fn headless_native_candidate_verification_keeps_jsonl_clean_and_completes() {
         .as_array()
         .unwrap()
         .is_empty());
-    assert!(requests[2].contains("Independently review the exact turn-owned candidate"));
-    assert!(requests[2].contains("src/lib.rs"));
-    assert!(requests[3].contains("Host-owned independent review"));
+    assert!(requests[3].contains("Independently review the exact turn-owned candidate"));
+    assert!(requests[3].contains("src/lib.rs"));
+    assert!(requests[4].contains("Host-owned independent review"));
 }
 
 #[test]
