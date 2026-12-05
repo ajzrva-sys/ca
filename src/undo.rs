@@ -99,6 +99,11 @@ impl FileMutationReceipt {
     }
 }
 
+pub struct ExternalHunkRead {
+    pub path: PathBuf,
+    pub disk: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct FileMutationBatchReceipt {
     id: uuid::Uuid,
@@ -385,8 +390,10 @@ impl UndoStack {
         })
     }
 
-    /// Re-read recent agent receipts and mark one external when the bytes differ.
-    pub fn refresh_external_hunks(&mut self) {
+    /// Note agent paths whose mtime moved. A missing path clears the disk side.
+    /// A file larger than 256 KiB is noted and not returned. This does not read
+    /// file contents.
+    pub fn schedule_external_hunk_reads(&mut self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         for batch in self.undo.iter().rev().take(32) {
             for receipt in batch.receipts() {
@@ -397,29 +404,49 @@ impl UndoStack {
         }
         paths.sort();
         paths.dedup();
+        let mut pending = Vec::new();
         for path in paths {
-            let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
-            if let Some(modified) = modified {
-                if self.seen_mtime.get(&path) == Some(&modified) {
-                    continue;
+            match fs::metadata(&path) {
+                Ok(meta) => {
+                    if let Ok(modified) = meta.modified() {
+                        if self.seen_mtime.get(&path) == Some(&modified) {
+                            continue;
+                        }
+                        self.seen_mtime.insert(path.clone(), modified);
+                    }
+                    if meta.len() > 256 * 1024 {
+                        continue;
+                    }
+                    pending.push(path);
                 }
-                self.seen_mtime.insert(path.clone(), modified);
+                Err(_) => self.apply_external_hunk(&path, ""),
             }
+        }
+        pending
+    }
+
+    pub fn apply_external_hunk(&mut self, path: &Path, disk: &str) {
+        for batch in self.undo.iter_mut().rev() {
+            if let Some(receipt) = batch
+                .receipts_mut()
+                .iter_mut()
+                .find(|receipt| receipt.path == path)
+            {
+                receipt.attribute_disk(disk);
+                break;
+            }
+        }
+    }
+
+    /// Re-read recent agent receipts and mark one external when the bytes differ.
+    pub fn refresh_external_hunks(&mut self) {
+        for path in self.schedule_external_hunk_reads() {
             let disk = match fs::metadata(&path) {
                 Ok(meta) if meta.len() > 256 * 1024 => continue,
                 Ok(_) => fs::read_to_string(&path).unwrap_or_default(),
                 Err(_) => String::new(),
             };
-            for batch in self.undo.iter_mut().rev() {
-                if let Some(receipt) = batch
-                    .receipts_mut()
-                    .iter_mut()
-                    .find(|receipt| receipt.path == path)
-                {
-                    receipt.attribute_disk(&disk);
-                    break;
-                }
-            }
+            self.apply_external_hunk(&path, &disk);
         }
     }
 
@@ -1294,6 +1321,35 @@ mod tests {
         ));
         fs::write(&path, "external\n").unwrap();
         stack.refresh_external_hunks();
+        assert_eq!(
+            stack.persisted_batches().0[0].receipts()[0].author,
+            HunkAuthor::External
+        );
+    }
+
+    #[test]
+    fn external_hunk_tick_records_mtime_and_applies_disk_bytes_later() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file.txt");
+        fs::write(&path, "agent\n").unwrap();
+        let mut stack = UndoStack::new();
+        stack.record(FileMutationReceipt::new(
+            path.clone(),
+            "write",
+            FileState::Missing,
+            FileState::Utf8("agent\n".into()),
+        ));
+        fs::write(&path, "external\n").unwrap();
+        let pending = stack.schedule_external_hunk_reads();
+        assert_eq!(pending, vec![path.clone()]);
+        assert_eq!(
+            stack.persisted_batches().0[0].receipts()[0].author,
+            HunkAuthor::Agent
+        );
+        assert!(stack.schedule_external_hunk_reads().is_empty());
+        let disk = fs::read_to_string(&path).unwrap();
+        stack.apply_external_hunk(&path, &disk);
+        assert_eq!(disk, "external\n");
         assert_eq!(
             stack.persisted_batches().0[0].receipts()[0].author,
             HunkAuthor::External

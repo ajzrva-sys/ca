@@ -1392,7 +1392,10 @@ impl ChildApprovalCard {
 
     /// Mirror the activity snapshot: enqueue agents now waiting for approval,
     /// drop resolved or vanished ones, keep snapshot order and one entry each.
-    pub fn sync(&mut self, snapshots: &[crate::agent::subagent::AgentActivitySnapshot]) {
+    pub fn sync(
+        &mut self,
+        snapshots: &[std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot>],
+    ) {
         self.pending.retain(|request| {
             snapshots.iter().any(|snapshot| {
                 snapshot.id == request.agent_id
@@ -2627,7 +2630,7 @@ pub struct AppState {
     pub show_assistant_footers: bool,
     pub transcript_agent_summaries: Vec<TranscriptAgentSummary>,
     pub active_agent_turn_id: Option<uuid::Uuid>,
-    pub live_agent_activity: Vec<crate::agent::subagent::AgentActivitySnapshot>,
+    pub live_agent_activity: Vec<std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot>>,
     pub agent_activity_now: chrono::DateTime<chrono::Utc>,
     pub(crate) automatic_review: crate::automatic_review::ReviewTracker,
     pub(crate) host_evidence: crate::host_evidence::HostEvidence,
@@ -2799,8 +2802,11 @@ pub struct AppState {
     pub self_improve_request: Option<SelfImproveRequest>,
     pub self_improve_review: Option<SelfImproveReview>,
     pub agents: Option<std::sync::Arc<crate::agent::subagent::AgentManager>>,
-    pub agent_activity_rx:
-        Option<tokio::sync::watch::Receiver<Vec<crate::agent::subagent::AgentActivitySnapshot>>>,
+    pub agent_activity_rx: Option<
+        tokio::sync::watch::Receiver<
+            Vec<std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot>>,
+        >,
+    >,
     pub agents_request: Option<String>,
     pub agent_activity_action_pending: bool,
     pub review_request: Option<String>,
@@ -4093,11 +4099,11 @@ mod child_approval_card_tests {
     fn sync_enqueues_a_waiting_child_with_label_and_message() {
         let id = crate::agent::subagent::AgentId::new();
         let mut card = ChildApprovalCard::default();
-        card.sync(&[agent(
+        card.sync(&[std::sync::Arc::new(agent(
             id,
             crate::agent::subagent::AgentStatus::WaitingApproval,
             "Reviewer",
-        )]);
+        ))]);
         let request = card.current().expect("waiting child queued");
         assert_eq!(request.agent_id, id);
         assert_eq!(request.label, "Reviewer");
@@ -4113,13 +4119,16 @@ mod child_approval_card_tests {
             crate::agent::subagent::AgentStatus::WaitingApproval,
             "Reviewer",
         );
-        card.sync(&[waiting.clone(), waiting]);
+        card.sync(&[
+            std::sync::Arc::new(waiting.clone()),
+            std::sync::Arc::new(waiting),
+        ]);
         assert!(card.current().is_some());
-        card.sync(&[agent(
+        card.sync(&[std::sync::Arc::new(agent(
             id,
             crate::agent::subagent::AgentStatus::Running,
             "Reviewer",
-        )]);
+        ))]);
         assert!(card.is_empty());
     }
 
@@ -4129,16 +4138,16 @@ mod child_approval_card_tests {
         let second = crate::agent::subagent::AgentId::new();
         let mut card = ChildApprovalCard::default();
         card.sync(&[
-            agent(
+            std::sync::Arc::new(agent(
                 first,
                 crate::agent::subagent::AgentStatus::WaitingApproval,
                 "One",
-            ),
-            agent(
+            )),
+            std::sync::Arc::new(agent(
                 second,
                 crate::agent::subagent::AgentStatus::WaitingApproval,
                 "Two",
-            ),
+            )),
         ]);
         assert_eq!(card.take_current().expect("first").agent_id, first);
         assert_eq!(card.take_current().expect("second").agent_id, second);
@@ -4148,11 +4157,11 @@ mod child_approval_card_tests {
     #[test]
     fn selection_starts_on_run_once_and_wraps() {
         let mut card = ChildApprovalCard::default();
-        card.sync(&[agent(
+        card.sync(&[std::sync::Arc::new(agent(
             crate::agent::subagent::AgentId::new(),
             crate::agent::subagent::AgentStatus::WaitingApproval,
             "Reviewer",
-        )]);
+        ))]);
         assert_eq!(card.selected_index(), 0);
         card.move_selection(true);
         assert_eq!(card.selected_index(), 1);

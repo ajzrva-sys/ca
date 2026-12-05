@@ -137,7 +137,7 @@ impl ProactiveTracker {
         state.turn == Some(turn) && state.child.is_some() && !state.integrated
     }
 
-    pub fn ready(&self, snapshots: &[AgentActivitySnapshot]) -> Option<HelperResult> {
+    pub fn ready(&self, snapshots: &[Arc<AgentActivitySnapshot>]) -> Option<HelperResult> {
         let mut state = self
             .state
             .lock()

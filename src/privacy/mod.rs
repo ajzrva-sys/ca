@@ -1061,7 +1061,10 @@ impl Context {
         create: bool,
     ) -> Result<PathBuf, String> {
         if !self.filename_mode {
-            return Ok(PathBuf::from(reference));
+            let restored = self
+                .restore_text(reference)
+                .unwrap_or_else(|_| reference.to_string());
+            return Ok(PathBuf::from(restored));
         }
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let names = state
@@ -1818,8 +1821,17 @@ impl Context {
             .task_filter
             .as_ref()
             .map(|filter| filter.restore_text(text));
-        self.restore_with_spans(task_restored.as_deref().unwrap_or(text))
-            .map(|(text, _)| text)
+        let text = task_restored.as_deref().unwrap_or(text);
+        if let Ok(restored) = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .registry
+            .restore_exact(text)
+        {
+            return Ok(restored.to_string());
+        }
+        self.restore_with_spans(text).map(|(text, _)| text)
     }
 
     pub(crate) fn restore_with_spans(

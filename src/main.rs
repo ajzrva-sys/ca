@@ -4822,25 +4822,27 @@ mod turn_animation_frame {
         let mut state = crate::app::AppState::new(crate::context::ShellHistory::in_memory());
         let stale = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         state.agent_activity_now = stale;
-        state.live_agent_activity = vec![crate::agent::subagent::AgentActivitySnapshot {
-            id: crate::agent::subagent::AgentId::new(),
-            parent_turn: uuid::Uuid::new_v4(),
-            parent: None,
-            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
-            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
-            status: crate::agent::subagent::AgentStatus::Running,
-            task: "Prepare a focused task plan for the user to review.".into(),
-            role: Some("Worker".into()),
-            model: Some("grok-4.7".into()),
-            provider: Some("xai-oauth".into()),
-            phase: crate::agent::subagent::AgentExecutionPhase::Tool,
-            current_action: Some("read_todos".into()),
-            created_at: stale,
-            updated_at: stale,
-            result_summary: None,
-            recent_output: String::new(),
-            events: Vec::new(),
-        }];
+        state.live_agent_activity = vec![std::sync::Arc::new(
+            crate::agent::subagent::AgentActivitySnapshot {
+                id: crate::agent::subagent::AgentId::new(),
+                parent_turn: uuid::Uuid::new_v4(),
+                parent: None,
+                origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+                purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+                status: crate::agent::subagent::AgentStatus::Running,
+                task: "Prepare a focused task plan for the user to review.".into(),
+                role: Some("Worker".into()),
+                model: Some("grok-4.7".into()),
+                provider: Some("xai-oauth".into()),
+                phase: crate::agent::subagent::AgentExecutionPhase::Tool,
+                current_action: Some("read_todos".into()),
+                created_at: stale,
+                updated_at: stale,
+                result_summary: None,
+                recent_output: String::new(),
+                events: Vec::new(),
+            },
+        )];
         let now = stale + chrono::Duration::seconds(12);
         assert!(note_animation_frame(&mut state, now));
         assert_eq!(state.agent_activity_now, now);
@@ -5631,6 +5633,8 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     let mut path_completion_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
     let mut attachment_frecency_task_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut undo_task_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut undo_hunk_read: Option<tokio::task::JoinHandle<Vec<crate::undo::ExternalHunkRead>>> =
+        None;
     let mut terminal_task_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut ui_save_task_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut status_command_task_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -11366,8 +11370,50 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
 
                                 // Advance cursor blink phase on idle ticks; fade status messages.
                                 if let tui::Event::Tick = &event {
-                                    if state.turn_lifecycle.is_active() {
-                                        state.undo_stack.refresh_external_hunks();
+                                    if undo_hunk_read.as_ref().is_some_and(|handle| handle.is_finished())
+                                    {
+                                        if let Some(handle) = undo_hunk_read.take() {
+                                            if let Ok(reads) = handle.await {
+                                                for read in reads {
+                                                    if let Some(disk) = read.disk {
+                                                        state
+                                                            .undo_stack
+                                                            .apply_external_hunk(&read.path, &disk);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if state.turn_lifecycle.is_active() && undo_hunk_read.is_none()
+                                    {
+                                        let pending = state.undo_stack.schedule_external_hunk_reads();
+                                        if !pending.is_empty() {
+                                            undo_hunk_read =
+                                                Some(tokio::task::spawn_blocking(move || {
+                                                    pending
+                                                        .into_iter()
+                                                        .map(|path| {
+                                                            let disk = match std::fs::metadata(&path)
+                                                            {
+                                                                Ok(meta)
+                                                                    if meta.len() > 256 * 1024 =>
+                                                                {
+                                                                    None
+                                                                }
+                                                                Ok(_) => Some(
+                                                                    std::fs::read_to_string(&path)
+                                                                        .unwrap_or_default(),
+                                                                ),
+                                                                Err(_) => Some(String::new()),
+                                                            };
+                                                            crate::undo::ExternalHunkRead {
+                                                                path,
+                                                                disk,
+                                                            }
+                                                        })
+                                                        .collect()
+                                                }));
+                                        }
                                     }
                                     cache_memory::configure(config.memory.cache_budget_mib);
                                     state.memory_observer.observe(&state);
@@ -31786,7 +31832,7 @@ fn record_turn_completion_annotation(
 
 fn apply_agent_activity_snapshot(
     state: &mut AppState,
-    snapshots: Vec<agent::subagent::AgentActivitySnapshot>,
+    snapshots: Vec<std::sync::Arc<agent::subagent::AgentActivitySnapshot>>,
 ) -> bool {
     let mut changed = false;
     for snapshot in snapshots.iter().filter(|snapshot| {
@@ -31835,7 +31881,12 @@ fn apply_agent_activity_snapshot(
             changed = true;
         }
     }
-    let activity_changed = state.live_agent_activity != snapshots;
+    let activity_changed = state.live_agent_activity.len() != snapshots.len()
+        || state
+            .live_agent_activity
+            .iter()
+            .zip(&snapshots)
+            .any(|(current, next)| !std::sync::Arc::ptr_eq(current, next));
     state.child_approval_card.sync(&snapshots);
     state.live_agent_activity = snapshots;
     if changed || activity_changed {
@@ -47137,7 +47188,7 @@ mod tests {
                 total_turn_duration_ms: None,
                 terminal_outcome: None,
             });
-        let snapshot = agent::subagent::AgentActivitySnapshot {
+        let snapshot = std::sync::Arc::new(agent::subagent::AgentActivitySnapshot {
             id: agent::subagent::AgentId::new(),
             parent_turn: origin_turn,
             parent: None,
@@ -47155,17 +47206,20 @@ mod tests {
             result_summary: Some("fixture is valid".into()),
             recent_output: String::new(),
             events: Vec::new(),
-        };
+        });
 
         assert!(apply_agent_activity_snapshot(
             &mut state,
-            vec![snapshot.clone()]
+            vec![std::sync::Arc::clone(&snapshot)]
         ));
         assert_eq!(state.pending_agent_completions.len(), 1);
-        assert!(!apply_agent_activity_snapshot(&mut state, vec![snapshot]));
+        assert!(!apply_agent_activity_snapshot(
+            &mut state,
+            vec![std::sync::Arc::clone(&snapshot)]
+        ));
         assert_eq!(state.pending_agent_completions.len(), 1);
 
-        let foreign = agent::subagent::AgentActivitySnapshot {
+        let foreign = std::sync::Arc::new(agent::subagent::AgentActivitySnapshot {
             id: agent::subagent::AgentId::new(),
             parent_turn: uuid::Uuid::new_v4(),
             parent: None,
@@ -47183,7 +47237,7 @@ mod tests {
             result_summary: Some("must not cross sessions".into()),
             recent_output: String::new(),
             events: Vec::new(),
-        };
+        });
         assert!(!apply_agent_activity_snapshot(&mut state, vec![foreign]));
         assert_eq!(state.pending_agent_completions.len(), 1);
 
@@ -47211,7 +47265,7 @@ mod tests {
                 total_turn_duration_ms: None,
                 terminal_outcome: None,
             });
-        let snapshot = agent::subagent::AgentActivitySnapshot {
+        let snapshot = std::sync::Arc::new(agent::subagent::AgentActivitySnapshot {
             id: agent::subagent::AgentId::new(),
             parent_turn: origin_turn,
             parent: None,
@@ -47229,25 +47283,28 @@ mod tests {
             result_summary: Some("fixture is valid".into()),
             recent_output: String::new(),
             events: Vec::new(),
-        };
+        });
         assert!(apply_agent_activity_snapshot(
             &mut state,
-            vec![snapshot.clone()]
+            vec![std::sync::Arc::clone(&snapshot)]
         ));
         let published = state.transcript_cache.revision();
         assert!(published > 0);
         assert!(!apply_agent_activity_snapshot(
             &mut state,
-            vec![snapshot.clone()]
+            vec![std::sync::Arc::clone(&snapshot)]
         ));
         assert_eq!(
             state.transcript_cache.revision(),
             published,
             "a second publish with no change must not force a transcript rebuild"
         );
-        let mut grown = snapshot;
+        let mut grown = (*snapshot).clone();
         grown.result_summary = Some("fixture is valid and measured".into());
-        assert!(apply_agent_activity_snapshot(&mut state, vec![grown]));
+        assert!(apply_agent_activity_snapshot(
+            &mut state,
+            vec![std::sync::Arc::new(grown)]
+        ));
         assert!(
             state.transcript_cache.revision() > published,
             "a changed row must force a transcript rebuild"

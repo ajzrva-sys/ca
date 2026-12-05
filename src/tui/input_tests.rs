@@ -4833,11 +4833,11 @@ fn agent_activity_chord_focuses_and_controls_are_cancel_first() {
     let mut state = state_with_input("keep draft", 10);
     let turn = uuid::Uuid::new_v4();
     let id = crate::agent::subagent::AgentId::new();
-    state.live_agent_activity = vec![live_agent(
+    state.live_agent_activity = vec![std::sync::Arc::new(live_agent(
         id,
         turn,
         crate::agent::subagent::AgentStatus::Running,
-    )];
+    ))];
 
     press_ctrl(&mut state, 'x');
     press(&mut state, KeyCode::Down);
@@ -4906,7 +4906,7 @@ fn subtree_stop_includes_descendants_and_skips_an_unrelated_child() {
     agents[1].parent = Some(root);
     agents[2].parent = Some(child);
     agents[3].parent = Some(crate::agent::subagent::AgentId::new());
-    state.live_agent_activity = agents;
+    state.live_agent_activity = agents.into_iter().map(std::sync::Arc::new).collect();
     state.agent_activity_focus = Some(crate::app::AgentActivityFocusState {
         turn_id: turn,
         selected_agent: Some(root),
@@ -4932,11 +4932,11 @@ fn focused_agent_message_and_approval_actions_are_exact() {
     let mut state = state_with_input("composer", 8);
     let turn = uuid::Uuid::new_v4();
     let id = crate::agent::subagent::AgentId::new();
-    state.live_agent_activity = vec![live_agent(
+    state.live_agent_activity = vec![std::sync::Arc::new(live_agent(
         id,
         turn,
         crate::agent::subagent::AgentStatus::Running,
-    )];
+    ))];
     press_ctrl(&mut state, 'x');
     press(&mut state, KeyCode::Down);
 
@@ -4952,7 +4952,8 @@ fn focused_agent_message_and_approval_actions_are_exact() {
     assert_eq!(state.input, "composer");
 
     state.agents_request = None;
-    state.live_agent_activity[0].status = crate::agent::subagent::AgentStatus::WaitingApproval;
+    std::sync::Arc::make_mut(&mut state.live_agent_activity[0]).status =
+        crate::agent::subagent::AgentStatus::WaitingApproval;
     press(&mut state, KeyCode::Char('y'));
     assert_eq!(state.agents_request, Some(format!("approve {id}")));
     state.agents_request = None;
@@ -4969,8 +4970,12 @@ fn focused_agent_navigation_scrolls_and_terminal_summaries_are_read_only() {
     let mut first_snapshot = live_agent(first, turn, crate::agent::subagent::AgentStatus::Running);
     first_snapshot.updated_at = chrono::Utc::now() - chrono::Duration::seconds(1);
     state.live_agent_activity = vec![
-        first_snapshot,
-        live_agent(second, turn, crate::agent::subagent::AgentStatus::Running),
+        std::sync::Arc::new(first_snapshot),
+        std::sync::Arc::new(live_agent(
+            second,
+            turn,
+            crate::agent::subagent::AgentStatus::Running,
+        )),
     ];
 
     press_ctrl(&mut state, 'x');
@@ -5042,7 +5047,7 @@ fn focused_agent_navigation_keeps_roster_order_when_activity_updates() {
             let mut agent = live_agent(*id, turn, crate::agent::subagent::AgentStatus::Running);
             agent.created_at = at + chrono::Duration::seconds(index as i64);
             agent.updated_at = at + chrono::Duration::seconds(10 - index as i64);
-            agent
+            std::sync::Arc::new(agent)
         })
         .collect();
     state.agent_activity_focus = Some(crate::app::AgentActivityFocusState {
@@ -5055,7 +5060,8 @@ fn focused_agent_navigation_keeps_roster_order_when_activity_updates() {
         state.agent_activity_focus.as_ref().unwrap().selected_agent,
         Some(ids[2])
     );
-    state.live_agent_activity[2].updated_at = at + chrono::Duration::seconds(20);
+    std::sync::Arc::make_mut(&mut state.live_agent_activity[2]).updated_at =
+        at + chrono::Duration::seconds(20);
     press(&mut state, KeyCode::Up);
     assert_eq!(
         state.agent_activity_focus.as_ref().unwrap().selected_agent,
@@ -5532,11 +5538,13 @@ fn first_escape_parks_a_choice_question() {
 fn state_with_waiting_child() -> (AppState, crate::agent::subagent::AgentId) {
     let mut state = AppState::new(ShellHistory::in_memory());
     let id = crate::agent::subagent::AgentId::new();
-    state.child_approval_card.sync(&[live_agent(
-        id,
-        uuid::Uuid::new_v4(),
-        crate::agent::subagent::AgentStatus::WaitingApproval,
-    )]);
+    state
+        .child_approval_card
+        .sync(&[std::sync::Arc::new(live_agent(
+            id,
+            uuid::Uuid::new_v4(),
+            crate::agent::subagent::AgentStatus::WaitingApproval,
+        ))]);
     (state, id)
 }
 

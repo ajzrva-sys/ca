@@ -244,6 +244,14 @@ impl Context {
         self.commit_registry()
     }
 
+    pub(crate) fn native_control_message(
+        &self,
+        original: &str,
+        control: TypedNativeControl,
+    ) -> Result<String, String> {
+        project(self, original, &control)
+    }
+
     pub(crate) fn record_native_control(
         &self,
         original: &str,

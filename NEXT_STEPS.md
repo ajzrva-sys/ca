@@ -8,18 +8,18 @@ Install receipts that used to fill this file are in [docs/archive/NEXT_STEPS-ins
 
 ## Incomplete plan inventory (2026-09-03 audit)
 
-- The host command step is in ca 0.1.223. [verify-drive](docs/exec-plans/completed/verify-drive.md) is complete at M3. No edit gate and no visible stop were added. The earlier three steps in [docs/ca-next-recommendations.md](docs/ca-next-recommendations.md) are done in ca 0.1.224 and 0.1.225. The next recommendation in that file is recorded against ca 0.1.225. It is not the queue. The remaining failures are named in [CONTINUITY.md](CONTINUITY.md). Receipt `scratch/verify/20261205T025109Z-12077/report.json` lists 11 `ca` binary names. Focused runs after that receipt leave three: the narrow-worker secret-redaction stop, the reverted `builtin_workflow_tree` snapshot, and the missing verify-ca features fixture.
+- The host command step is in ca 0.1.223. [verify-drive](docs/exec-plans/completed/verify-drive.md) is complete at M3. No edit gate and no visible stop were added. The recommendation in [docs/ca-next-recommendations.md](docs/ca-next-recommendations.md), recorded against ca 0.1.225 on 2026-12-05, is performance and security: share unchanged activity rows, read changed undo files off the UI tick, then send the host envelope for a narrow-worker await. It is not the queue. Receipt `scratch/verify/20261205T025109Z-12077/report.json` still lists the earlier 11 names; focused runs leave three, and only the narrow-worker wire is in this recommendation.
 - Queued design: [AGT-272](docs/exec-plans/active/AGT-272-agent-groups-shared-log.md) DRAFT, M1–M8 unstarted. Do not start until the user asks.
 - Validation-gated holds (implementation complete, only duration/model/install gates open): BUG-257, ORC-258 (×3), ORC-291.
 - HELD backlog and why each is not the continuation: [docs/exec-plans/README.md](docs/exec-plans/README.md) — AGT-269, AUT-231, INT-151, LRN-150, REL-156, SEC-158, install-binary-tool, BUG-provider-timeout-recovery (status banner added 2026-09-03).
 - Explicitly deferred: LRN-166 (user manual-learning decision), MAIN-SPLIT (below), LoopForge slice 2 ([docs/loopforge-ca-recommendations.md](docs/loopforge-ca-recommendations.md)), AGT-271 live cheaper-quality claim (below).
 - [grok-align-four-subsystems](docs/exec-plans/completed/grok-align-four-subsystems.md) is COMPLETE and filed under `completed/` as of 2026-09-03.
 - `active/` clutter noted in [docs/exec-plans/README.md](docs/exec-plans/README.md): `AUT-231-resume/`, two `.status.gz.b64` files. Not plans.
-- Red baseline tax: `./scripts/verify.sh` stays red on 4 Clippy findings, stale `queue`→`steer` label snapshots, and removed-`provider_filter` tests; triage is queued and snapshot edits need explicit sign-off.
+- Red baseline tax: receipt `scratch/verify/20261205T025109Z-12077/report.json` failed `test-default` and `test-all-features` on 11 `ca` binary names. Focused runs after it leave three. [docs/ca-next-recommendations.md](docs/ca-next-recommendations.md) takes the narrow-worker wire as the security step and leaves the mode-cycle fixture and the workflow-tree digest. Steer snapshots are already signed off.
 
 `python3 scripts/check-pyramid.py` is the comment ceiling, the `src/tui/` blocking-call ban, and the oracle include ban. It is not a new ExecPlan. Do not start another file in `docs/exec-plans/active/` unless the task names it. [verify-drive](docs/exec-plans/completed/verify-drive.md) is complete at M3. M1 through M3 are in ca 0.1.187. No edit gate and no visible stop were added.
 
-The host command step is in ca 0.1.223. The recommendation is [docs/ca-next-recommendations.md](docs/ca-next-recommendations.md).
+The host command step is in ca 0.1.223. The recommendation, recorded against ca 0.1.225 on 2026-12-05, is [docs/ca-next-recommendations.md](docs/ca-next-recommendations.md). It is performance and security. It is not the queue.
 
 ca 0.1.222 is installed at `/Users/aji/.local/bin/ca` (SHA-256 `a5bc559ed03638c67709beea6621599b8403f30d36ae8ae401b1f9bf455f1163`). Activity publish reuses an unchanged row from the last watch-channel list. Focused check `scratch/check-change/runs/20261203T091913Z-97758/report.json` passed. It is not a full gate. A new process is required. The FreeBSD binary remains 0.1.221.
 

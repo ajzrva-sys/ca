@@ -2145,7 +2145,7 @@ fn render_task_graph_manager(frame: &mut ratatui::Frame, area: Rect, state: &App
                     )
                 })
                 .collect::<Vec<_>>();
-            if let Some(progress) = live.and_then(task_progress) {
+            if let Some(progress) = live.and_then(|row| task_progress(row)) {
                 wrapped.extend(progress.lines().flat_map(|line| {
                     wrap_plan_text(
                         &crate::terminal_text::sanitize_terminal_text(line),
@@ -8645,6 +8645,7 @@ fn live_child_agents(state: &AppState) -> Vec<&crate::agent::subagent::AgentActi
         .live_agent_activity
         .iter()
         .filter(|agent| !agent.status.terminal())
+        .map(std::sync::Arc::as_ref)
         .collect()
 }
 
@@ -13600,9 +13601,11 @@ fn render_live_task_map(lines: &mut Vec<Line<'static>>, state: &AppState, width:
                 .failure
                 .as_deref()
                 .or_else(|| {
-                    status.and_then(task_progress).and_then(|progress| {
-                        progress.lines().rev().find(|line| !line.trim().is_empty())
-                    })
+                    status
+                        .and_then(|row| task_progress(row))
+                        .and_then(|progress| {
+                            progress.lines().rev().find(|line| !line.trim().is_empty())
+                        })
                 })
                 .or_else(|| {
                     status.and_then(|row| {

@@ -4,64 +4,50 @@ This file is a recommendation. It is not `NEXT_STEPS.md`. verify-drive is
 complete at M3. No edit gate and no visible stop were added. The host
 command step is in ca 0.1.223. No oracle source was copied into `src/`.
 
-Recorded against installed ca 0.1.225 on 2026-12-04. The earlier three
-steps in this file are done in ca 0.1.224 and 0.1.225. The receipt is
-`scratch/verify/20261204T171817Z-98084/report.json`. `CONTINUITY.md` names
-the remaining failures. Do not restore the provider filter.
+Recorded against installed ca 0.1.225 on 2026-12-05. The three steps
+below are installed. The mode-cycle fixture and the workflow-tree digest
+stay outside this pass. `admit_outbound` stays `Ok(())`.
+`privacy::Context::enabled()` and `filenames_enabled()` stay false.
 
-## Already in CA
+## Already in place
 
 Leave these in place.
 
-- The `ca` binary finishes. `tests::await_job_tool_batch_reports_waiting_for_managed_job` returns. Workers use a 32MB stack. Neither test log contains `stack overflow`.
-- Runtime `submitted_prompt`, `tool_roundtrip`, `binary_unchanged`, and `terminal_restoration` passed on that receipt.
-- The phrase-stop names called out beside that receipt are not in the 304. `admit_outbound` and `admit_outbound_chunk` still return `Ok(())`.
-- The ten snapshot files named in the 0.1.225 paragraph of `CONTINUITY.md` are signed off. Do not edit them again for this gate.
-- Hermes newline floor, the Grok path gaps, LoopForge send-back, SoreQen, Terminess, the parallel merge, and the transcript slices. Those comparison slices name a passing test. LoopForge slice 2 is `command_step_stores_the_transcript_digest_and_a_later_check_fails_after_the_file_changes`.
+- A child output chunk redraws the spinner on the 180 ms frame. Token events still draw immediately. `a_running_turn_does_not_redraw_on_every_tick`.
+- The memory observer walks 64 messages and 8192 nodes per 50 ms tick.
+- `publish_activity` skips `send_replace` when the rebuilt list compares equal, and `activity_publish_reuses_an_unchanged_row` shows an unchanged row is projected once. `apply_agent_activity_snapshot` invalidates the transcript only when a summary or the live list changes. The event ring is a `VecDeque` capped at 128.
+- Reasoning replay is capped at 256 KiB per request. Runtime workers use a 32 MB stack.
+- An exact session grant still hits `command_requires_deny`. `LD_PRELOAD=/tmp/x.so ls` is `Deny`. The privilege helper redacts its captured stream with `StreamingRedactor`. A protected workspace path is write-denied after the ordinary sandbox allows.
+- The provider filter stays off. Requests send real paths and command text. The transcript has no filter status row.
 
 ## Steps
 
-Do these in order. Stop when the step's done line is true.
+Do these in order. Stop when the step's done line is true. Each Rust step
+uses one `python3 scripts/check-change.py` run, then
+`bash tools/bug257_install.sh` on that same artifact.
 
-### 1. Teach the evaluator the pyramid stage
+### 1. Share unchanged activity rows
 
-Done. `tools/verify_evaluate.py` `STAGES` is `pyramid`, `preflight`, `workflow-tests`, `format`, `lint`, `test-default`, `test-all-features`, `release-build`, `runtime`. `candidate-sign` stays in `report["candidate_sign"]`. `python3 -m unittest discover -s tools -p test_verify_evaluate.py` passed (67 tests). A failed `test-default` still fails the receipt.
+Done. The watch value and `live_agent_activity` hold `Arc<AgentActivitySnapshot>`. An unchanged row keeps its `Arc`. `activity_publish_reuses_an_unchanged_row` checks `Arc::ptr_eq`, including after a later publish that repeats the edited agent's output. Transcript invalidation follows a new row pointer. Focused check `scratch/check-change/runs/20261205T114254Z-87214/report.json` passed. It is not a full gate. Installed readback SHA-256 `b7c92f9cf43008a252d3c380497f72fda286b367cc8e5294db1a5db0c05fa2d9`. Recovery of the previous binary: `/Users/aji/.local/bin/.ca-release-stage.KF9N90/ca.recovery-ORC258-20261205T114919Z-169c33e96ba79026a1ca89adfed59699bb8121d1e63ae0fb3ed0227a8c1879a0`. Running sessions were not changed. `ca --version` reports `ca 0.1.225`.
 
-### 2. Accept the four-field review report
+### 2. Read changed undo files off the UI tick
 
-Done for the smoke. The reviewer tool call is `REVIEW_REPORT` plus `verification_ran: false` when the schema requires that field. The host publication stays the three fields `HostEvidence::review` writes (`approved`, `findings`, `summary`). `python3 -m unittest discover -s tools -p 'test_verify_runtime.py'` passed (20 tests). The evaluator unittest above covers a four-field tool report whose host data stays three fields.
+Done. The 50 ms tick calls `schedule_external_hunk_reads`, which records the new mtime and does not read file contents. A changed file is read with `spawn_blocking`, and a later tick applies those bytes. A missing file still clears the disk side on the tick. The turn-start `refresh_external_hunks` stays synchronous. Focused check `scratch/check-change/runs/20261205T115751Z-89302/report.json` passed. It is not a full gate. Installed readback SHA-256 `3215f5a71350c090ab6133b799218242df59817b380b59c13ce4b41aa7998fd6`. Recovery of the previous binary: `/Users/aji/.local/bin/.ca-release-stage.Yfmgnu/ca.recovery-ORC258-20261205T120249Z-b7c92f9cf43008a252d3c380497f72fda286b367cc8e5294db1a5db0c05fa2d9`. Running sessions were not changed. `ca --version` reports `ca 0.1.225`.
 
-The seven integration tests passed. They expect `run_command` and `execute_code` on the reviewer, `mcp__fake__echo` only after `search_mcp_tools`, and `Steering` in the steered tool result. The served review value includes `verification_ran` set to false.
+### 3. Send the host envelope for a narrow-worker await
 
-### 3. Retire the tests that still require the removed filter
-
-Done. Receipt `scratch/verify/20261205T025109Z-12077/report.json`. Both matrices list the same 11 `ca` binary names. Focused runs after that receipt pass eight of them. Three stay, and each reason is in `CONTINUITY.md`: `agent::subagent::manager_tests::narrow_worker_await_wire_exposes_only_host_issued_completion_and_progress` (secret redaction; the parent wire must start with `Native tool metadata` and omit the private diagnosis, exterior, and workspace path), `tui::render_tests::builtin_workflow_tree_snapshots` (`builtin_workflow_tree.snap` stays reverted), and `verify_drive::tests::every_feature_script_drives` (`.ca/` is gitignored; no feature pages were invented). The removed-filter rewrite names from the 84-name receipt are gone. Runtime passed. `admit_outbound` stays `Ok(())`.
-
-228 of the 304 names on that receipt are privacy, rewrite, banner, filename-alias, or filter-stop checks. The filter was removed in ca 0.1.181. The plan is [remove-filter.md](exec-plans/completed/remove-filter.md). A new process sends real paths, file text, and shell commands. Nothing is rewritten to `__CA_PATH_` or `__CA_NAME_`. A phrase does not stop the session. The transcript has no filter status row.
-
-Delete a test that only proves a rewrite, a phrase stop, a filename alias, or a Filter status row, or rewrite it so it asserts that pass-through. Leave a test that checks a real approval rule, a sandbox root, or secret redaction. `provider_filter::tests` and the compact-filter render tests are in this step. The other 76 names are step 4.
-
-Done when a new `./scripts/verify.sh` receipt's `ca` binary failure list no longer contains those 228 names. Name whatever remains in `CONTINUITY.md` beside that receipt.
-
-### 4. Fix the other 76, one cluster at a time
-
-These are in the same 304 and are not the filter. Do not batch them into one snapshot refresh. A `.snap` edit still needs an explicit sign-off in the same change. The ten files already signed off stay.
-
-1. The five `tui::input_tests`: `busy_enter_queues_a_follow_up_instead_of_interrupting`, `busy_enter_queues_an_unmatched_path_completion`, `busy_enter_queues_leading_path_prose`, `interrupt_controls_work_in_vim_normal_mode`, `pasted_images_stay_in_the_composer_when_enter_would_queue`. These are live composer behavior.
-2. Render snapshots that are not the filter row: `queue_preview_snapshots`, `streaming_snapshots`, `soft_pause_boundary_snapshots`, `loop_guard_dialog_snapshots`, `plan_card_stays_hidden_for_running_and_restored_work`, `builtin_workflow_tree_snapshots`, `model_picker_native_codex_live_cached_and_configured_snapshots`, the four `provider_copy_pane_*` tests, `dynamic_keymap_help_labels_follow_the_effective_bindings`, `bug292_await_preview_preserves_composer_controls_in_short_terminals`, `busy_interrupt_controls_survive_status_messages`. Several of these still expect the old `queue` label. The product says `steer`. Sign off before editing the `.snap` files.
-3. The rest, one module at a time. Start with the three `context::tests` checkpoint cases and `agent::subagent::manager_tests::steering_received_during_approval_reaches_the_next_provider_boundary`. Then the seven `headless::tests`, the three `tests::native_codex_*` cases, `tests::http_fallback_allows_429_but_not_auth_route_or_protocol_failures`, `tests::interactive_network_command_respects_one_explicit_ask_and_deny`, `tests::workflow_step_request_is_transient_exact_route_and_tool_restricted`, `tests::undo_and_redo_commands_use_generation_safe_process_history_only`, and `verify_drive::tests::every_feature_script_drives`.
-
-Done when the receipt names only tests that were checked and still fail for a written reason, or the list is empty.
-
-Done. Receipt `scratch/verify/20261205T025109Z-12077/report.json`. Both matrices list the same 11 `ca` binary names. Focused runs after that receipt pass eight of them. The three that stay have checked reasons in `CONTINUITY.md`: `agent::subagent::manager_tests::narrow_worker_await_wire_exposes_only_host_issued_completion_and_progress` (secret redaction), `tui::render_tests::builtin_workflow_tree_snapshots` (the workflow-tree snapshot stays reverted), and `verify_drive::tests::every_feature_script_drives` (the features directory is not in the tree). No feature pages were invented. No second full gate was run.
+Done. `await_agent` under a current privacy context returns the host envelope from `project`. `model_text()` and `persistent_text()` are that envelope, including the spoof arm where `narrow_repair` is absent. `enabled()` and `filenames_enabled()` stay false. `admit_outbound` stays `Ok(())`. A spawn result with privacy off stays the plain `Spawned agent` line. A batch await stays on the `enabled()` gate. A bare alias token restores through `restore_text`, and `resolve_filename_path` uses that when filename mode is off. Focused check `scratch/check-change/runs/20261205T120851Z-90240/report.json` passed. It is not a full gate. Installed readback SHA-256 `6ab3365993d8b52c6af8081e738487256bdf2bd3e3d09026a10048b549711966`. Recovery of the previous binary: `/Users/aji/.local/bin/.ca-release-stage.D8A7Xo/ca.recovery-ORC258-20261205T121437Z-3215f5a71350c090ab6133b799218242df59817b380b59c13ce4b41aa7998fd6`. Running sessions were not changed. `ca --version` reports `ca 0.1.225`.
 
 ## Leave alone
 
+- The mode-cycle page under `.ca/skills/verify-ca/` and the digest prefix in `ca__tui__render_tests__builtin_workflow_tree.snap`.
+- The three `model_picker_native_codex_*.snap` files. They stay on the eight-model list.
 - AGT-272 agent groups. Queued design. Start it only when asked.
 - MAIN-SPLIT. Stopped. Moving one function out of `src/main.rs` does not compile.
 - AGT-271 live cheaper-quality claim. Separately authorized. No second executor.
 - LRN-166 background learning. Deferred by the manual-learning decision.
+- SEC-158. Held. The privilege helper and the deny floor stay as they are.
 - LoopForge slice 2. The host command step is already in ca 0.1.223. verify-drive stays complete at M3.
-- Copying Hermes, Grok, LoopForge, SoreQen, or Terminess source. The do-not-port lists in those files stay.
-- FreeBSD provider config and the jail sandbox. `~/.config/ca` on that host is empty on purpose. The FreeBSD binary is 0.1.225 at `/home/aji/bin/ca`. Do not copy secrets.
+- Copying Hermes, Grok, LoopForge, SoreQen, or Terminess source.
+- FreeBSD provider config and the jail sandbox. `~/.config/ca` on that host is empty on purpose. The FreeBSD binary is 0.1.225 at `/home/aji/bin/ca`.
 - Restoring the provider filter, project privacy, or the filter status row.

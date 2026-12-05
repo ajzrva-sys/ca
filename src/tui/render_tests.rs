@@ -165,9 +165,8 @@ fn automatic_map_inspector_keeps_latest_long_progress_and_footer_visible() {
         }))
         .unwrap()];
     }
-    state
-        .live_agent_activity
-        .push(crate::agent::subagent::AgentActivitySnapshot {
+    state.live_agent_activity.push(std::sync::Arc::new(
+        crate::agent::subagent::AgentActivitySnapshot {
             id: crate::agent::subagent::AgentId(id),
             parent_turn: uuid::Uuid::nil(),
             parent: None,
@@ -192,13 +191,14 @@ fn automatic_map_inspector_keeps_latest_long_progress_and_footer_visible() {
                     "old progress line\n".repeat(100)
                 ),
             }],
-        });
+        },
+    ));
     for width in [60, 100] {
         let first = render_to_text(&state, width, 24);
         assert!(first.contains("FIRST-LONG-PENDING"), "{first}");
         assert!(first.contains("back to map"), "{first}");
     }
-    state.live_agent_activity[0].events[0].message = format!(
+    std::sync::Arc::make_mut(&mut state.live_agent_activity[0]).events[0].message = format!(
         "Progress: {}SECOND-LONG-PENDING",
         "old progress line\n".repeat(100)
     );
@@ -2723,7 +2723,10 @@ fn live_child_dock_pins_running_children_above_the_composer() {
         child("dock-alpha", crate::agent::subagent::AgentStatus::Running),
         child("dock-beta", crate::agent::subagent::AgentStatus::Running),
         child("dock-done", crate::agent::subagent::AgentStatus::Completed),
-    ];
+    ]
+    .into_iter()
+    .map(std::sync::Arc::new)
+    .collect();
     let text = render_to_text(&state, 100, 30);
     let composer = text
         .lines()
@@ -2779,7 +2782,8 @@ fn running_grok_plan_author_is_visible_without_prompt_tail() {
         "Plan workflow goal: testing\nPROMPT_CANARY {}\nsuccess evidence for the required native tool",
         "x".repeat(400)
     );
-    state.live_agent_activity = vec![crate::agent::subagent::AgentActivitySnapshot {
+    state.live_agent_activity = vec![std::sync::Arc::new(
+        crate::agent::subagent::AgentActivitySnapshot {
         id: crate::agent::subagent::AgentId::new(),
         parent_turn: uuid::Uuid::new_v4(),
         parent: None,
@@ -2799,7 +2803,7 @@ fn running_grok_plan_author_is_visible_without_prompt_tail() {
             "success evidence for the required native tool; use artifact or closed_command evidence"
                 .into(),
         events: Vec::new(),
-    }];
+    })];
     let text = render_to_text(&state, 120, 24);
     assert!(
         text.contains("Planning with grok-4.7"),
@@ -2818,25 +2822,27 @@ fn plan_author_dock_shows_elapsed_past_zero() {
     let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
     state.agent_activity_now = now;
     let task = "Prepare a focused task plan for the user to review before implementation.";
-    state.live_agent_activity = vec![crate::agent::subagent::AgentActivitySnapshot {
-        id: crate::agent::subagent::AgentId::new(),
-        parent_turn: uuid::Uuid::new_v4(),
-        parent: None,
-        origin: crate::agent::subagent::AgentRunOrigin::Conversation,
-        purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
-        status: crate::agent::subagent::AgentStatus::Running,
-        task: task.into(),
-        role: Some("Worker".into()),
-        model: Some("grok-4.7".into()),
-        provider: Some("xai-oauth".into()),
-        phase: crate::agent::subagent::AgentExecutionPhase::Tool,
-        current_action: Some("read_todos".into()),
-        created_at: now - chrono::Duration::seconds(12),
-        updated_at: now,
-        result_summary: None,
-        recent_output: String::new(),
-        events: Vec::new(),
-    }];
+    state.live_agent_activity = vec![std::sync::Arc::new(
+        crate::agent::subagent::AgentActivitySnapshot {
+            id: crate::agent::subagent::AgentId::new(),
+            parent_turn: uuid::Uuid::new_v4(),
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status: crate::agent::subagent::AgentStatus::Running,
+            task: task.into(),
+            role: Some("Worker".into()),
+            model: Some("grok-4.7".into()),
+            provider: Some("xai-oauth".into()),
+            phase: crate::agent::subagent::AgentExecutionPhase::Tool,
+            current_action: Some("read_todos".into()),
+            created_at: now - chrono::Duration::seconds(12),
+            updated_at: now,
+            result_summary: None,
+            recent_output: String::new(),
+            events: Vec::new(),
+        },
+    )];
     let text = render_to_text(&state, 100, 24);
     assert!(text.contains("Worker"), "{text}");
     assert!(text.contains("read_todos"), "{text}");
@@ -2880,32 +2886,34 @@ fn waiting_plan_author_shows_the_phase_and_stream_preview() {
         let workflow = work.plan_workflow.as_mut().unwrap();
         workflow.steps[0].status = crate::plan_workflow::WorkflowStageStatus::Running;
     }
-    state.live_agent_activity = vec![crate::agent::subagent::AgentActivitySnapshot {
-        id: crate::agent::subagent::AgentId::new(),
-        parent_turn: uuid::Uuid::new_v4(),
-        parent: None,
-        origin: crate::agent::subagent::AgentRunOrigin::Conversation,
-        purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
-        status: crate::agent::subagent::AgentStatus::Running,
-        task: format!("PROMPT_CANARY {}", "hidden host task ".repeat(8)),
-        role: Some("Author".into()),
-        model: Some("grok-4.7".into()),
-        provider: Some("xai-oauth".into()),
-        phase: crate::agent::subagent::AgentExecutionPhase::WaitingForResponse,
-        current_action: None,
-        created_at: now,
-        updated_at: now,
-        result_summary: None,
-        recent_output: "success evidence for the required native tool".into(),
-        events: vec![crate::agent::subagent::AgentEvent {
-            sequence: 1,
-            at: now,
-            message: format!(
-                "{}narrowing the task to a reviewable plan",
-                crate::agent::subagent::TASK_PROGRESS_PREFIX
-            ),
-        }],
-    }];
+    state.live_agent_activity = vec![std::sync::Arc::new(
+        crate::agent::subagent::AgentActivitySnapshot {
+            id: crate::agent::subagent::AgentId::new(),
+            parent_turn: uuid::Uuid::new_v4(),
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status: crate::agent::subagent::AgentStatus::Running,
+            task: format!("PROMPT_CANARY {}", "hidden host task ".repeat(8)),
+            role: Some("Author".into()),
+            model: Some("grok-4.7".into()),
+            provider: Some("xai-oauth".into()),
+            phase: crate::agent::subagent::AgentExecutionPhase::WaitingForResponse,
+            current_action: None,
+            created_at: now,
+            updated_at: now,
+            result_summary: None,
+            recent_output: "success evidence for the required native tool".into(),
+            events: vec![crate::agent::subagent::AgentEvent {
+                sequence: 1,
+                at: now,
+                message: format!(
+                    "{}narrowing the task to a reviewable plan",
+                    crate::agent::subagent::TASK_PROGRESS_PREFIX
+                ),
+            }],
+        },
+    )];
     let text = render_to_text(&state, 100, 24);
     assert!(text.contains("Planning with grok-4.7"), "{text}");
     assert!(text.contains("Waiting for response"), "{text}");
@@ -4164,7 +4172,7 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
         terminal_outcome: None,
     }];
     state.live_agent_activity = vec![
-        crate::agent::subagent::AgentActivitySnapshot {
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
             id: first,
             parent_turn: turn_id,
             parent: None,
@@ -4186,8 +4194,8 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
                 at: fixed_time(),
                 message: "started read_file".into(),
             }],
-        },
-        crate::agent::subagent::AgentActivitySnapshot {
+        }),
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
             id: second,
             parent_turn: turn_id,
             parent: None,
@@ -4209,7 +4217,7 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
                 at: fixed_time(),
                 message: "approval required for run_command".into(),
             }],
-        },
+        }),
     ];
 
     let collapsed = render_to_text(&state, 100, 30);
@@ -4316,27 +4324,29 @@ fn charcoal_reference_state() -> AppState {
         total_turn_duration_ms: None,
         terminal_outcome: None,
     }];
-    state.live_agent_activity = vec![crate::agent::subagent::AgentActivitySnapshot {
-        id: crate::agent::subagent::AgentId(
-            uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
-        ),
-        parent_turn: turn_id,
-        parent: None,
-        origin: crate::agent::subagent::AgentRunOrigin::AutomaticReview,
-        purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
-        status: crate::agent::subagent::AgentStatus::Running,
-        task: "Public release".into(),
-        role: Some("Reviewer".into()),
-        model: Some("fixture-review-model".into()),
-        provider: Some("fixture".into()),
-        phase: crate::agent::subagent::AgentExecutionPhase::WaitingForResponse,
-        current_action: None,
-        created_at: at,
-        updated_at: at,
-        result_summary: None,
-        recent_output: String::new(),
-        events: Vec::new(),
-    }];
+    state.live_agent_activity = vec![std::sync::Arc::new(
+        crate::agent::subagent::AgentActivitySnapshot {
+            id: crate::agent::subagent::AgentId(
+                uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+            ),
+            parent_turn: turn_id,
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::AutomaticReview,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status: crate::agent::subagent::AgentStatus::Running,
+            task: "Public release".into(),
+            role: Some("Reviewer".into()),
+            model: Some("fixture-review-model".into()),
+            provider: Some("fixture".into()),
+            phase: crate::agent::subagent::AgentExecutionPhase::WaitingForResponse,
+            current_action: None,
+            created_at: at,
+            updated_at: at,
+            result_summary: None,
+            recent_output: String::new(),
+            events: Vec::new(),
+        },
+    )];
     state
 }
 
@@ -4391,7 +4401,7 @@ fn inline_agent_timer_advances_once_per_second_and_freezes_on_completion() {
     state.agent_activity_now += chrono::Duration::seconds(1);
     assert!(render_to_text(&state, 100, 30).contains("7m08s"));
     assert_eq!(state.transcript_cache.debug_stats().0, builds + 1);
-    let agent = &mut state.live_agent_activity[0];
+    let agent = std::sync::Arc::make_mut(&mut state.live_agent_activity[0]);
     agent.status = crate::agent::subagent::AgentStatus::Completed;
     agent.phase = crate::agent::subagent::AgentExecutionPhase::Finished;
     agent.updated_at = agent.created_at + chrono::Duration::seconds(430);
@@ -13709,7 +13719,7 @@ fn child_approval_card_rises_for_a_parked_subagent() {
     let id = crate::agent::subagent::AgentId(
         uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
     );
-    let snapshot = crate::agent::subagent::AgentActivitySnapshot {
+    let snapshot = std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
         id,
         parent_turn: uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
         parent: None,
@@ -13731,7 +13741,7 @@ fn child_approval_card_rises_for_a_parked_subagent() {
             at: fixed_time(),
             message: "permission policy requires approval for run_command".into(),
         }],
-    };
+    });
     state
         .child_approval_card
         .sync(std::slice::from_ref(&snapshot));
@@ -13749,7 +13759,7 @@ fn child_approval_card_yields_to_the_main_approval_card() {
     let id = crate::agent::subagent::AgentId(
         uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
     );
-    let snapshot = crate::agent::subagent::AgentActivitySnapshot {
+    let snapshot = std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
         id,
         parent_turn: uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
         parent: None,
@@ -13771,7 +13781,7 @@ fn child_approval_card_yields_to_the_main_approval_card() {
             at: fixed_time(),
             message: "permission policy requires approval for run_command".into(),
         }],
-    };
+    });
     state
         .child_approval_card
         .sync(std::slice::from_ref(&snapshot));

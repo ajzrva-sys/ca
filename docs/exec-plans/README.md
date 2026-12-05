@@ -4,7 +4,7 @@ Use an ExecPlan when the work is risky, unclear, multi-file, or likely to span s
 
 ## Next plan
 
-[verify-drive](completed/verify-drive.md) is complete at M3. M1 through M3 are in ca 0.1.187. No edit gate and no visible stop were added. [NEXT_STEPS.md](../../NEXT_STEPS.md) names the host command step as the open work.
+[verify-drive](completed/verify-drive.md) is complete at M3. M1 through M3 are in ca 0.1.187. No edit gate and no visible stop were added. The host command step is in ca 0.1.223. [docs/ca-next-recommendations.md](../ca-next-recommendations.md) is performance and security. It is not the queue.
 
 [AGT-271](active/AGT-271-task-first-economic-delegation.md) finished M5. A live cheaper-quality claim stays separately authorized.
 

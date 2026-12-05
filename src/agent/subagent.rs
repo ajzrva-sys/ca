@@ -762,7 +762,7 @@ pub struct AgentActivitySnapshot {
     pub events: Vec<AgentEvent>,
 }
 
-pub fn subtree_ids(agents: &[AgentActivitySnapshot], root: AgentId) -> Vec<AgentId> {
+pub fn subtree_ids(agents: &[Arc<AgentActivitySnapshot>], root: AgentId) -> Vec<AgentId> {
     let mut ids = vec![root];
     let mut index = 0;
     while index < ids.len() {
@@ -3448,14 +3448,27 @@ pub async fn execute_manager_tool_with_provenance(
             };
             match manager.await_agent_bounded(id, timeout_secs).await {
                 Ok(snapshot) => {
-                    manager_control_success(
-                        format_agent_snapshot(&snapshot),
-                        crate::privacy::native_control::TypedNativeControl {
-                            agents: vec![native_agent_control(&snapshot)],
-                            batch: None,
-                        },
-                    )
-                    .await
+                    let text = format_agent_snapshot(&snapshot);
+                    let control = crate::privacy::native_control::TypedNativeControl {
+                        agents: vec![native_agent_control(&snapshot)],
+                        batch: None,
+                    };
+                    if let Some(context) = crate::privacy::current() {
+                        let original = text.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            context.native_control_message(&original, control)
+                        })
+                        .await
+                        {
+                            Ok(Ok(envelope)) => ToolExecutionResult::Success(envelope),
+                            Ok(Err(error)) => successful_control_error(text, error),
+                            Err(_) => {
+                                successful_control_error(text, "local metadata worker stopped")
+                            }
+                        }
+                    } else {
+                        ToolExecutionResult::Success(text)
+                    }
                 }
                 Err(error) => failure(error),
             }
@@ -4178,7 +4191,7 @@ pub struct AgentManager {
     artifact_root: PathBuf,
     lifecycle_hooks: std::sync::RwLock<HashMap<Uuid, LifecycleHooks>>,
     recovery_contexts: std::sync::RwLock<HashMap<Uuid, crate::recovery::RecoveryContext>>,
-    activity_tx: watch::Sender<Vec<AgentActivitySnapshot>>,
+    activity_tx: watch::Sender<Vec<Arc<AgentActivitySnapshot>>>,
     graph_budget:
         std::sync::Mutex<Option<(crate::work::PlanId, crate::agent_graph::AgentAutonomyBudget)>>,
     policy_generation: std::sync::atomic::AtomicU64,
@@ -4560,7 +4573,7 @@ impl AgentManager {
             .map(|(_, outcome)| outcome.clone())
     }
 
-    pub fn subscribe_activity(&self) -> watch::Receiver<Vec<AgentActivitySnapshot>> {
+    pub fn subscribe_activity(&self) -> watch::Receiver<Vec<Arc<AgentActivitySnapshot>>> {
         self.activity_tx.subscribe()
     }
 
@@ -6980,7 +6993,7 @@ fn project_activity_row(record: &AgentRecord) -> AgentActivitySnapshot {
 
 fn publish_activity(
     inner: &mut AgentManagerInner,
-    sender: &watch::Sender<Vec<AgentActivitySnapshot>>,
+    sender: &watch::Sender<Vec<Arc<AgentActivitySnapshot>>>,
 ) {
     let mut reusable = HashMap::new();
     {
@@ -6988,7 +7001,7 @@ fn publish_activity(
         for record in inner.records.values() {
             if record.activity_revision == record.published_revision {
                 if let Some(row) = previous.iter().find(|row| row.id == record.snapshot.id) {
-                    reusable.insert(record.snapshot.id, row.clone());
+                    reusable.insert(record.snapshot.id, Arc::clone(row));
                 }
             }
         }
@@ -6999,7 +7012,7 @@ fn publish_activity(
             snapshots.push(row);
             continue;
         }
-        snapshots.push(project_activity_row(record));
+        snapshots.push(Arc::new(project_activity_row(record)));
         record.published_revision = record.activity_revision;
     }
     snapshots.sort_by_key(|snapshot| snapshot.created_at);
@@ -7016,7 +7029,14 @@ fn publish_activity(
             }
         });
     }
-    let unchanged = *sender.borrow() == snapshots;
+    let unchanged = {
+        let previous = sender.borrow();
+        previous.len() == snapshots.len()
+            && previous
+                .iter()
+                .zip(&snapshots)
+                .all(|(left, right)| Arc::ptr_eq(left, right))
+    };
     if !unchanged {
         sender.send_replace(snapshots);
     }
@@ -7560,12 +7580,25 @@ fn activity_publish_reuses_an_unchanged_row() {
     let second = sender.borrow().clone();
     let kept_before = first.iter().find(|row| row.id == kept_id).unwrap();
     let kept_after = second.iter().find(|row| row.id == kept_id).unwrap();
-    assert_eq!(kept_before, kept_after);
+    assert!(Arc::ptr_eq(kept_before, kept_after));
     assert_eq!(kept_after.recent_output, "output-kept");
     assert_eq!(
         second.iter().find(|row| row.id == changed_id).unwrap().task,
         "edited"
     );
+    let kept_arc = Arc::clone(kept_after);
+    {
+        let record = inner.records.get_mut(&changed_id).unwrap();
+        record.snapshot.recent_output = "output-changed".into();
+        touch_activity(record);
+    }
+    ACTIVITY_PROJECTIONS.with(|count| count.set(0));
+    publish_activity(&mut inner, &sender);
+    assert_eq!(ACTIVITY_PROJECTIONS.with(|count| count.get()), 1);
+    let third = sender.borrow().clone();
+    let kept_third = third.iter().find(|row| row.id == kept_id).unwrap();
+    assert!(Arc::ptr_eq(&kept_arc, kept_third));
+    assert_eq!(kept_third.recent_output, "output-kept");
 }
 
 #[cfg(test)]
@@ -10538,6 +10571,37 @@ mod manager_tests {
             std::fs::read_to_string(temp.path().join("target.txt")).unwrap(),
             "prefix\nwrong\nsuffix\n"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_result_stays_plain_text_while_privacy_is_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let context =
+            crate::privacy::Context::open(temp.path().join("profile"), root, Uuid::new_v4(), None)
+                .unwrap();
+        assert!(!context.enabled());
+        let manager = AgentManager::new(Arc::new(FakeRunner), AgentLimits::default());
+        let work = Arc::new(std::sync::Mutex::new(crate::work::WorkState::default()));
+        let workspace = crate::workspace::WorkspaceContext::discover("/tmp").unwrap();
+        let result = crate::privacy::scope(
+            Some(context.clone()),
+            execute_manager_tool(
+                "spawn_agent",
+                &json!({"task":"done", "tools":["read_file"]}),
+                &manager,
+                &work,
+                &workspace,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!context.enabled());
+        let text = result.model_text();
+        assert!(text.starts_with("Spawned agent "), "{text}");
+        assert!(!text.contains("Native tool metadata"), "{text}");
+        assert_eq!(result.persistent_text(), text);
+        manager.shutdown().await;
     }
 
     #[test]
