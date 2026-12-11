@@ -291,8 +291,8 @@ pub enum WorkError {
     EmptyPlan,
     #[error("unknown task: {0}")]
     UnknownTask(TaskId),
-    #[error("unknown validation event: {0}")]
-    UnknownEvent(WorkEventId),
+    #[error("unknown validation event: {0}. Use the `recorded_event_id: <id>` line appended to run_command output (not the Stored log artifact_id). Most recent recorded ids: {1}")]
+    UnknownEvent(WorkEventId, String),
     #[error("completed tasks require successful recorded evidence")]
     CompletionWithoutEvidence,
     #[error("blocked tasks require a blocked reason")]
@@ -471,7 +471,18 @@ impl WorkState {
                 ..
             } => {
                 if !self.events.iter().any(|event| event.id == event_id) {
-                    return Err(WorkError::UnknownEvent(event_id));
+                    let recent = if self.events.is_empty() {
+                        "none recorded".to_string()
+                    } else {
+                        self.events
+                            .iter()
+                            .rev()
+                            .take(5)
+                            .map(|event| event.id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    return Err(WorkError::UnknownEvent(event_id, recent));
                 }
                 let plan = self.plan.as_mut().ok_or(WorkError::NoPlan)?;
                 let task = plan
@@ -1588,12 +1599,20 @@ pub fn execute_model_tool(
     ) {
         return None;
     }
-    let invalid = || WorkError::InvalidArguments(name.to_string());
+    let invalid = |field: &'static str, expected: &'static str| {
+        WorkError::InvalidArguments(format!("{name}: {field} {expected}"))
+    };
+    const EVENT_ID_EXPECTED: &str = "must be the UUID surfaced as `recorded_event_id: <id>` in run_command output (not the Stored log artifact_id)";
     let mutation = (|| -> Result<WorkMutation, WorkError> {
         let expected_revision = arguments
             .get("expected_revision")
             .and_then(serde_json::Value::as_u64)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| {
+                invalid(
+                    "expected_revision",
+                    "must be the current plan revision number",
+                )
+            })?;
         Ok(match name {
             "propose_plan" => WorkMutation::Propose {
                 expected_revision,
@@ -1604,12 +1623,12 @@ pub fn execute_model_tool(
                 title: arguments
                     .get("title")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(invalid)?
+                    .ok_or_else(|| invalid("title", "must be a non-empty plan title string"))?
                     .to_string(),
                 tasks: arguments
                     .get("tasks")
                     .and_then(serde_json::Value::as_array)
-                    .ok_or_else(invalid)?
+                    .ok_or_else(|| invalid("tasks", "must be an array of task strings"))?
                     .iter()
                     .filter_map(|value| value.as_str().map(str::to_string))
                     .collect(),
@@ -1642,14 +1661,17 @@ pub fn execute_model_tool(
                         arguments
                             .get("task_id")
                             .and_then(serde_json::Value::as_str)
-                            .ok_or_else(invalid)?,
+                            .ok_or_else(|| invalid("task_id", "must be a plan task UUID string"))?,
                     )
-                    .map_err(|_| invalid())?,
+                    .map_err(|_| invalid("task_id", "must be a plan task UUID string"))?,
                 ),
                 status: serde_json::from_value(
-                    arguments.get("status").cloned().ok_or_else(invalid)?,
+                    arguments
+                        .get("status")
+                        .cloned()
+                        .ok_or_else(|| invalid("status", "must be a task status value"))?,
                 )
-                .map_err(|_| invalid())?,
+                .map_err(|_| invalid("status", "must be a task status value"))?,
                 blocked_reason: arguments
                     .get("blocked_reason")
                     .and_then(serde_json::Value::as_str)
@@ -1662,28 +1684,30 @@ pub fn execute_model_tool(
                         arguments
                             .get("task_id")
                             .and_then(serde_json::Value::as_str)
-                            .ok_or_else(invalid)?,
+                            .ok_or_else(|| invalid("task_id", "must be a plan task UUID string"))?,
                     )
-                    .map_err(|_| invalid())?,
+                    .map_err(|_| invalid("task_id", "must be a plan task UUID string"))?,
                 ),
                 event_id: WorkEventId(
                     Uuid::parse_str(
                         arguments
                             .get("event_id")
                             .and_then(serde_json::Value::as_str)
-                            .ok_or_else(invalid)?,
+                            .ok_or_else(|| invalid("event_id", EVENT_ID_EXPECTED))?,
                     )
-                    .map_err(|_| invalid())?,
+                    .map_err(|_| invalid("event_id", EVENT_ID_EXPECTED))?,
                 ),
                 note: arguments
                     .get("note")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(invalid)?
+                    .ok_or_else(|| invalid("note", "must be a note string"))?
                     .to_string(),
             },
             "configure_agent_graph" => {
                 let parsed: crate::agent_graph::ConfigureAgentGraphArgs =
-                    serde_json::from_value(arguments.clone()).map_err(|_| invalid())?;
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        invalid("graph", "must be a valid agent graph configuration")
+                    })?;
                 WorkMutation::ConfigureAgentGraph {
                     expected_revision: parsed.expected_revision,
                     budget: parsed.budget,
@@ -1835,6 +1859,50 @@ mod tests {
         })
         .unwrap();
         assert_eq!(work.revision(), 3);
+    }
+
+    #[test]
+    fn record_plan_evidence_invalid_arguments_name_field_and_format() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(proposed()));
+        let task_id = {
+            let work = state.lock().unwrap_or_else(|poison| poison.into_inner());
+            work.plan.as_ref().unwrap().tasks[0].id.to_string()
+        };
+        let result = execute_model_tool(
+            "record_plan_evidence",
+            &serde_json::json!({
+                "event_id": "zzz",
+                "expected_revision": 1,
+                "note": "x",
+                "task_id": task_id
+            }),
+            &state,
+        );
+        let error = result
+            .expect("tool recognized")
+            .expect_err("garbage event_id must fail");
+        let message = error.to_string();
+        assert!(message.contains("event_id"), "{message}");
+        assert!(message.contains("recorded_event_id"), "{message}");
+    }
+
+    #[test]
+    fn record_plan_evidence_unknown_event_lists_recent_ids() {
+        let mut work = proposed();
+        let first = work.record_event(WorkEventKind::Test, "cargo test", true);
+        let second = work.record_event(WorkEventKind::Command, "cargo build", true);
+        let task_id = work.plan.as_ref().unwrap().tasks[0].id;
+        let error = work
+            .apply_model_mutation(WorkMutation::RecordEvidence {
+                expected_revision: 1,
+                task_id,
+                event_id: WorkEventId::new(),
+                note: "x".into(),
+            })
+            .expect_err("an unregistered event id must fail");
+        let message = error.to_string();
+        assert!(message.contains(&first.to_string()), "{message}");
+        assert!(message.contains(&second.to_string()), "{message}");
     }
 
     #[test]

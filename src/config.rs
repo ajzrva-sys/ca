@@ -1857,6 +1857,9 @@ pub struct AgentConfig {
     pub command_output: CommandOutputPolicy,
     #[serde(default)]
     pub tool_discovery: ToolDiscoveryMode,
+    /// One host line after a finished reply that made no tool call. Off unless set.
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pub model_meter: bool,
     #[serde(default = "default_sandbox_mode")]
     pub sandbox_mode: String,
     #[serde(default = "default_subagent_concurrency")]
@@ -1886,6 +1889,10 @@ pub struct AgentConfig {
     /// Two-pass residual, shared prefix, and reused search index. Off unless set.
     #[serde(default, skip_serializing_if = "skip_false")]
     pub loop_refine: bool,
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pub runbooks: bool,
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pub decision_graph: bool,
     /// Optional check run after a local edit. Unset runs nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_check_command: Option<String>,
@@ -1900,15 +1907,17 @@ pub enum ToolDiscoveryMode {
     #[default]
     Eager,
     Lazy,
+    Thin,
 }
 
 impl ToolDiscoveryMode {
-    pub const ALL: [Self; 2] = [Self::Eager, Self::Lazy];
+    pub const ALL: [Self; 3] = [Self::Eager, Self::Lazy, Self::Thin];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Eager => "Eager",
             Self::Lazy => "Lazy",
+            Self::Thin => "Thin",
         }
     }
 
@@ -1916,6 +1925,7 @@ impl ToolDiscoveryMode {
         match self {
             Self::Eager => "eager",
             Self::Lazy => "lazy",
+            Self::Thin => "thin",
         }
     }
 }
@@ -2014,6 +2024,7 @@ impl Default for AgentConfig {
             command_timeout_secs: default_command_timeout(),
             command_output: CommandOutputPolicy::Bounded,
             tool_discovery: ToolDiscoveryMode::Eager,
+            model_meter: false,
             sandbox_mode: default_sandbox_mode(),
             subagent_concurrency: default_subagent_concurrency(),
             subagent_max_depth: default_subagent_depth(),
@@ -2026,6 +2037,8 @@ impl Default for AgentConfig {
             compaction_model: None,
             resume_rate_limited_children: false,
             loop_refine: false,
+            runbooks: false,
+            decision_graph: false,
             local_check_command: None,
             local_cache_type: None,
         }
@@ -8988,9 +9001,15 @@ open_editor = "ctrl+k"
     fn discovery_and_local_recall_defaults_are_explicit_opt_ins() {
         let default: CaConfig = toml::from_str("").unwrap();
         assert_eq!(default.agent.tool_discovery, ToolDiscoveryMode::Eager);
+        assert!(!default.agent.model_meter);
         assert!(default.memory.local_hybrid.is_none());
         let configured: CaConfig = toml::from_str("[agent]\ntool_discovery = 'lazy'\n[memory.local_hybrid]\nruntime_id = 'local-runtime'\nmodel_id = 'embedding-model'\n").unwrap();
         assert_eq!(configured.agent.tool_discovery, ToolDiscoveryMode::Lazy);
+        assert!(!configured.agent.model_meter);
+        let thin: CaConfig =
+            toml::from_str("[agent]\ntool_discovery = 'thin'\nmodel_meter = true\n").unwrap();
+        assert_eq!(thin.agent.tool_discovery, ToolDiscoveryMode::Thin);
+        assert!(thin.agent.model_meter);
         let local = configured.memory.local_hybrid.as_ref().unwrap();
         assert_eq!(local.context_size, 2048);
         assert_eq!(local.startup_timeout_secs, 30);

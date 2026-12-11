@@ -42,7 +42,7 @@ Done. `await_agent` under a current privacy context returns the host envelope fr
 
 - The mode-cycle page under `.ca/skills/verify-ca/` and the digest prefix in `ca__tui__render_tests__builtin_workflow_tree.snap`.
 - The three `model_picker_native_codex_*.snap` files. They stay on the eight-model list.
-- AGT-272 agent groups. Queued design. Start it only when asked.
+- AGT-272 agent groups. Complete. The plan is in `docs/exec-plans/completed/`.
 - MAIN-SPLIT. Stopped. Moving one function out of `src/main.rs` does not compile.
 - AGT-271 live cheaper-quality claim. Separately authorized. No second executor.
 - LRN-166 background learning. Deferred by the manual-learning decision.

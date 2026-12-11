@@ -1,8 +1,8 @@
 # AGT-272 — Agent groups that work together and chat and share
 
-Status: DRAFT
-Owner/session: design delivered 2026-11-25; implementation unstarted
-Last updated: 2026-11-25
+Status: COMPLETE
+Owner/session: implementation finished 2026-12-09
+Last updated: 2026-12-09
 
 This plan is named by the agent-groups design task (2026-11-25), which
 explicitly requires an ExecPlan at `docs/exec-plans/active/<task-id>-<slug>.md`
@@ -847,14 +847,14 @@ only if the implementing session widens scope.
 
 ## Progress
 
-- [ ] M1 group data model + tests
-- [ ] M2 session persistence + tests
-- [ ] M3 manager groups + spawn plumbing + test
-- [ ] M4 peer routing + manager methods + tests
-- [ ] M5 tool surface + child dispatch + tests
-- [ ] M6 reader contract + test
-- [ ] M7 TUI feed card + tests
-- [ ] M8 acceptance + gates + install
+- [x] M1 group data model + tests
+- [x] M2 session persistence + tests
+- [x] M3 manager groups + spawn plumbing + test
+- [x] M4 peer routing + manager methods + tests
+- [x] M5 tool surface + child dispatch + tests
+- [x] M6 reader contract + test
+- [x] M7 TUI feed card + tests
+- [x] M8 acceptance + gates + install
 
 ## Decisions
 
@@ -896,6 +896,10 @@ only if the implementing session widens scope.
 
 ## Surprises and Discoveries
 
+- M1 and M2 passed focused check `scratch/check-change/runs/20261208T145753Z-83398/report.json` on 2026-12-08. Installed SHA-256 `d924b8f3d7a9e29a950c480fb982d24bf90d7fcf0a6514d81a928dbcbfeff651`. Recovery `/Users/aji/.local/bin/.ca-release-stage.cATwpV/ca.recovery-ORC258-20261208T150343Z-2d9102deeab0c41e6851d859af0ddd356b0f9ddccc0c3bf71997224565d514d9`.
+- M5 registers `post_group_entry`, `send_peer_message`, and `read_group_log` on the Subagent profile only. M6 injects `Instruction::GroupReaderContract` after `Instruction::Child` when `group_id` is set. Focused check `scratch/check-change/runs/20261208T233133Z-87514/report.json` passed. Installed SHA-256 `21d3c3f6b8cddfa761021690600b6382732e8e94a72adaebd965eb14365294c4`. Recovery `/Users/aji/.local/bin/.ca-release-stage.g7b10r/ca.recovery-ORC258-20261208T233716Z-ddfc22888c5831edeb6c104841438700697d02baef79c55a002dc5ee2daf4a70`.
+- M3 creates a group from `group_label` on `spawn_agent` and a nested spawn inherits `group_id`. The 17th new group returns `GroupLimit`. M4 keeps `send_delivered(..., None)` on the existing steer path. A peer send requires the same group, writes the log first, and prefixes the inbox text with `[peer · role · id · entry …]`. Focused check `scratch/check-change/runs/20261208T225054Z-86489/report.json` passed. Installed SHA-256 `ddfc22888c5831edeb6c104841438700697d02baef79c55a002dc5ee2daf4a70`. Recovery `/Users/aji/.local/bin/.ca-release-stage.nkairx/ca.recovery-ORC258-20261208T225711Z-d924b8f3d7a9e29a950c480fb982d24bf90d7fcf0a6514d81a928dbcbfeff651`.
+
 - `ToolPrivacy::for_handler` is an exhaustive match with no wildcard
   (`src/privacy/tool_contract.rs:16-118`) — a new `ToolHandler` variant will
   not compile until it picks a contract. Recorded so M5 is not surprised.
@@ -926,9 +930,13 @@ field). Runtime application state is disposable per AGENTS.md.
 
 ## Completion Record
 
-Changed files: (to be filled)
-Commands and results: (to be filled)
-Artifacts (receipt paths, logs): (to be filled)
-Remaining risks: (to be filled)
-Harness updates: (to be filled)
+Changed files: `src/agent/group.rs`, `src/agent/mod.rs`, `src/agent/subagent.rs`, `src/agent/registry.rs`, `src/agent/tools.rs`, `src/agent/lifecycle.rs`, `src/privacy/tool_contract.rs`, `src/host_instructions.rs`, `src/session.rs`, `src/app.rs`, `src/main.rs`, `src/tui/render.rs`, `src/tui/render_tests.rs`, `src/tui/snapshots/ca__tui__render_tests__group_feed_card.snap`, `src/plan_workflow_runtime.rs`, `src/proactive_delegation.rs`, `src/automatic_review.rs`, `NEXT_STEPS.md`, `CONTINUITY.md`, this plan.
+
+Commands and results: M1–M2 check `scratch/check-change/runs/20261208T145753Z-83398/report.json` passed. M3–M4 check `scratch/check-change/runs/20261208T225054Z-86489/report.json` passed. M5–M6 check `scratch/check-change/runs/20261208T233133Z-87514/report.json` passed. Completion check `scratch/check-change/runs/20261209T000807Z-88470/report.json` passed: pyramid, `group_feed_card_snapshots`, `group_chat_share_acceptance`, `inline_agent_activity_collapsed_and_focused_snapshots`, `asynchronous_agents_snapshots`, `focused_agent_message_and_approval_actions_are_exact`, format, lint, and the release build. `./scripts/verify.sh` was not run. `ca --version` reports `ca 0.1.225`.
+
+Artifacts (receipt paths, logs): Installed `/Users/aji/.local/bin/ca` SHA-256 `fcec2c6aad09b36fcf50942f10ac3f4e53aa36eedd17141406a93f5097414e0f`. Recovery `/Users/aji/.local/bin/.ca-release-stage.GgsU6O/ca.recovery-ORC258-20261209T001337Z-21d3c3f6b8cddfa761021690600b6382732e8e94a72adaebd965eb14365294c4`.
+
+Remaining risks: a second `spawn_agent` that repeats only `group_label` mints a new group. Joining uses `group_id` or nested inheritance. The feed card is a watch surface and has no keyboard focus. `src/agent_graph.rs` was not edited. The full `./scripts/verify.sh` gate was not run.
+
+Harness updates: `CONTINUITY.md` records the install. The plan moves to `docs/exec-plans/completed/`.
 

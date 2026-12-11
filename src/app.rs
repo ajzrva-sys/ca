@@ -2807,6 +2807,9 @@ pub struct AppState {
             Vec<std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot>>,
         >,
     >,
+    pub agent_groups: Vec<crate::agent::group::AgentGroupWire>,
+    pub agent_group_rx:
+        Option<tokio::sync::watch::Receiver<Vec<crate::agent::group::AgentGroupWire>>>,
     pub agents_request: Option<String>,
     pub agent_activity_action_pending: bool,
     pub review_request: Option<String>,
@@ -2893,6 +2896,11 @@ pub struct AppState {
     pub soft_pause: crate::activity::SoftPauseState,
     pub loop_guard: crate::loop_guard::LoopGuard,
     pub loop_refine: crate::loop_refine::Session,
+    pub runbook_library: std::sync::Arc<std::sync::Mutex<crate::runbook::Library>>,
+    pub runbook_dir: std::path::PathBuf,
+    pub runbook_load_started: std::sync::atomic::AtomicBool,
+    pub runbook_injected: Vec<String>,
+    pub decision_reuse: crate::decision_graph::Controller,
     pub local_finish: std::sync::Arc<std::sync::Mutex<crate::local_finish::LocalFinish>>,
     pub pending_loop_incident: Option<crate::loop_guard::LoopIncident>,
     pub loop_guard_interaction: Option<crate::loop_guard::LoopGuardInteraction>,
@@ -3315,6 +3323,8 @@ impl AppState {
     /// conversation, approval, goal, workflow, job, queue, undo, and session state isolated.
     pub fn new_pane_from(&self) -> Self {
         let mut pane = Self::new(self.shell_history.clone());
+        pane.runbook_library = self.runbook_library.clone();
+        pane.runbook_dir = self.runbook_dir.clone();
         pane.pane_deck = None;
         pane.runtime_diagnostics = self.runtime_diagnostics.clone();
         pane.active_profile = self.active_profile.clone();
@@ -3563,6 +3573,8 @@ impl AppState {
             self_improve_review: None,
             agents: None,
             agent_activity_rx: None,
+            agent_groups: Vec::new(),
+            agent_group_rx: None,
             agents_request: None,
             agent_activity_action_pending: false,
             review_request: None,
@@ -3649,6 +3661,13 @@ impl AppState {
             soft_pause: crate::activity::SoftPauseState::default(),
             loop_guard: crate::loop_guard::LoopGuard::default(),
             loop_refine: crate::loop_refine::Session::default(),
+            runbook_library: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::runbook::Library::default(),
+            )),
+            runbook_dir: std::path::PathBuf::new(),
+            runbook_load_started: std::sync::atomic::AtomicBool::new(false),
+            runbook_injected: Vec::new(),
+            decision_reuse: crate::decision_graph::Controller::default(),
             local_finish: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::local_finish::LocalFinish::default(),
             )),

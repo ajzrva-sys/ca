@@ -332,6 +332,8 @@ mod tests {
             admitted: None,
             reads_only: false,
             max_turns: None,
+            group_id: None,
+            group_label: None,
         }
     }
 

@@ -270,6 +270,7 @@ pub struct OutcomeTracker {
 
     /// Track which (turn_generation, tool_id) pairs we've already counted.
     seen_tools: std::collections::HashSet<(u64, String)>,
+    reuse_certificates: std::collections::VecDeque<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -399,7 +400,48 @@ impl OutcomeTracker {
             harness: HarnessSnapshot::default(),
             harness_epochs: Vec::new(),
             seen_tools: std::collections::HashSet::new(),
+            reuse_certificates: std::collections::VecDeque::new(),
         }
+    }
+
+    pub fn focused_check_passed(&self) -> bool {
+        self.verification == VerificationStatus::Passed
+            && self.verification_scope == VerificationScope::FocusedChecks
+    }
+
+    pub fn user_rejected(&self) -> bool {
+        self.feedback == UserFeedback::Rejected || self.signals.undo_count > 0
+    }
+
+    pub fn verification_is_stale(&self) -> bool {
+        self.verification == VerificationStatus::Stale
+    }
+
+    pub fn record_partial_progress(&mut self, checks_passed: u32) {
+        self.event(
+            "partial_progress",
+            None,
+            None,
+            Some(checks_passed > 0),
+            &checks_passed.to_string(),
+        );
+    }
+
+    pub fn record_runbook_decision(&mut self, kind: &str) {
+        self.event("runbook", None, None, None, kind);
+    }
+
+    pub fn record_reuse_certificate(&mut self, hash: &str) {
+        if self.reuse_certificates.len() == 32 {
+            self.reuse_certificates.pop_front();
+        }
+        self.reuse_certificates.push_back(hash.to_string());
+        self.event("decision_certificate", None, None, Some(true), hash);
+    }
+
+    #[cfg(test)]
+    fn reuse_certificate_count(&self) -> usize {
+        self.reuse_certificates.len()
     }
 
     pub fn for_run(session_id: String, task_id: uuid::Uuid, cwd: &str) -> Self {
@@ -1235,6 +1277,30 @@ mod tests {
 #[cfg(test)]
 mod task_evidence_tests {
     use super::*;
+
+    #[test]
+    fn runbook_events_and_certificate_ring() {
+        let mut tracker = OutcomeTracker::new("session".into(), "/tmp/project");
+        tracker.record_partial_progress(0);
+        tracker.record_runbook_decision("rejected_leak");
+        for index in 0..33 {
+            tracker.record_reuse_certificate(&format!("hash-{index}"));
+        }
+        assert_eq!(tracker.reuse_certificate_count(), 32);
+        let finished = tracker.finish();
+        assert!(finished
+            .events
+            .iter()
+            .any(|event| event.kind == "partial_progress" && event.excerpt == "0"));
+        assert_eq!(
+            finished
+                .events
+                .iter()
+                .filter(|event| event.kind == "decision_certificate")
+                .count(),
+            33
+        );
+    }
 
     #[test]
     fn hrs253_host_verification_preserves_scope_and_invalidates_mutations() {

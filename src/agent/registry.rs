@@ -175,6 +175,9 @@ pub enum ToolHandler {
     AwaitAgent,
     AwaitAgentBatch,
     SendAgentMessage,
+    PostGroupEntry,
+    SendPeerMessage,
+    ReadGroupLog,
     CancelAgent,
     SetAgentSpawning,
     CancelAgentJob,
@@ -1340,7 +1343,8 @@ pub(crate) mod arguments {
         /// The id of a recorded command/test/review event. It is surfaced to
         /// you as `recorded_event_id: <id>` in the output of the shell command
         /// that produced the event. Use that exact id; guessing a background
-        /// job id will be rejected as an unknown event.
+        /// job id or a `Stored log` artifact_id will be rejected as an unknown
+        /// event or invalid arguments.
         event_id: String,
         note: String,
     }
@@ -1475,6 +1479,12 @@ pub(crate) mod arguments {
         output_schema: Option<Value>,
         /// Optional dedicated Git worktree. Shared preserves existing behavior.
         isolation: Option<crate::agent::subagent::AgentIsolation>,
+        /// Optional label for a shared group. The first child creates it.
+        #[serde(default)]
+        group_label: Option<String>,
+        /// Optional existing group id. This chooses the group directly.
+        #[serde(default)]
+        group_id: Option<String>,
     }
     #[derive(Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
@@ -1536,6 +1546,32 @@ pub(crate) mod arguments {
         message: String,
         #[serde(default)]
         delivery: Option<String>,
+    }
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct PostGroupEntryArgs {
+        kind: String,
+        body: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+    }
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct SendPeerMessageArgs {
+        to: String,
+        message: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+    }
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ReadGroupLogArgs {
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        limit: Option<u64>,
     }
     #[derive(Deserialize, JsonSchema)]
     pub(super) struct ActivateSkillArgs {
@@ -2051,7 +2087,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             RecordPlanEvidence,
             RecordPlanEvidenceArgs,
             "record_plan_evidence",
-            "Attach an existing recorded command, test, or review event to a plan task; the event_id is surfaced as recorded_event_id in the shell command output that produced it",
+            "Attach an existing recorded command, test, or review event to a plan task; the event_id is surfaced as recorded_event_id in the shell command output that produced it; copy the UUID from recorded_event_id, not the Stored log artifact_id",
             Mutating,
             [Interaction],
             [],
@@ -2389,6 +2425,36 @@ fn builtin_specs() -> Vec<ToolSpec> {
             [Subagent],
             [],
             main.clone()
+        ),
+        spec!(
+            PostGroupEntry,
+            PostGroupEntryArgs,
+            "post_group_entry",
+            "Append one attributed entry (claim, finding, decision, or message) to this agent's shared group log; authorship is recorded and readers resolve contradictions themselves",
+            Mutating,
+            [Subagent],
+            [],
+            vec![ToolProfile::Subagent]
+        ),
+        spec!(
+            SendPeerMessage,
+            SendPeerMessageArgs,
+            "send_peer_message",
+            "Send one attributed message to one live peer agent in the same group and record it in the shared group log; there is no group broadcast",
+            Mutating,
+            [Subagent],
+            [],
+            vec![ToolProfile::Subagent]
+        ),
+        spec!(
+            ReadGroupLog,
+            ReadGroupLogArgs,
+            "read_group_log",
+            "Read one bounded page of attributed entries from this agent's shared group log; later entries may contradict earlier ones",
+            ReadOnly,
+            [Subagent],
+            [],
+            vec![ToolProfile::Subagent]
         ),
         spec!(
             CancelAgent,
@@ -3012,7 +3078,7 @@ mod tests {
             assert_eq!(spec.origin, ToolOrigin::BuiltIn);
             assert_eq!(spec.schema["type"], "object", "{} schema", spec.name);
         }
-        assert_eq!(names.len(), 128);
+        assert_eq!(names.len(), 131);
 
         let valid_arguments = [
             (
@@ -3236,6 +3302,15 @@ mod tests {
             ),
             ("list_agents", json!({})),
             ("list_agent_routes", json!({})),
+            (
+                "post_group_entry",
+                json!({"kind":"finding", "body":"fixture finding"}),
+            ),
+            (
+                "send_peer_message",
+                json!({"to":"peer-1", "message":"fixture message"}),
+            ),
+            ("read_group_log", json!({"limit":25})),
             ("plan_workflow", json!({"action":"status"})),
             ("git_status", json!({})),
             ("git_diff", json!({})),
@@ -3533,6 +3608,62 @@ mod tests {
             );
         }
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn group_tools_mutation_classes_match_send_agent_message() {
+        let registry = ToolRegistry::builtins();
+        let message = registry.get("send_agent_message").unwrap();
+        let listed = registry.get("list_agents").unwrap();
+        let post = registry.get("post_group_entry").unwrap();
+        let peer = registry.get("send_peer_message").unwrap();
+        let read = registry.get("read_group_log").unwrap();
+        assert_eq!(post.mutation, message.mutation);
+        assert_eq!(peer.mutation, message.mutation);
+        assert_eq!(post.mutation, ToolMutation::Mutating);
+        assert_eq!(read.mutation, listed.mutation);
+        assert_eq!(read.mutation, ToolMutation::ReadOnly);
+        let local = crate::privacy::tool_contract::ToolPrivacy::Local;
+        assert_eq!(message.privacy, local);
+        for spec in [&post, &peer, &read] {
+            assert_eq!(spec.profiles.as_slice(), &[ToolProfile::Subagent]);
+            assert_eq!(spec.privacy, local);
+            assert!(spec.capabilities.contains(&ToolCapability::Subagent));
+        }
+        assert!(registry
+            .definitions(ToolProfile::Main)
+            .iter()
+            .all(|definition| {
+                !matches!(
+                    definition.function.name.as_str(),
+                    "post_group_entry" | "send_peer_message" | "read_group_log"
+                )
+            }));
+        registry
+            .validate(
+                "post_group_entry",
+                &json!({"kind":"claim","body":"0123456789abcdef"}),
+            )
+            .unwrap();
+        assert!(registry
+            .validate(
+                "post_group_entry",
+                &json!({"kind":"nope","body":"0123456789abcdef","extra":1})
+            )
+            .is_err());
+        registry
+            .validate(
+                "send_peer_message",
+                &json!({"to":"00000000-0000-0000-0000-000000000001","message":"hello"}),
+            )
+            .unwrap();
+        registry.validate("read_group_log", &json!({})).unwrap();
+        registry
+            .validate(
+                "spawn_agent",
+                &json!({"task":"look","tools":[],"group_label":"lane"}),
+            )
+            .unwrap();
     }
 
     #[test]

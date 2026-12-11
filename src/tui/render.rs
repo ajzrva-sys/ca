@@ -992,7 +992,12 @@ fn render_pane(
     let compact = state.ui_compact_mode;
     let key_rows: u16 = 1;
     let mut identity_rows: u16 = u16::from(!compact);
-    let mut card_rows = pin_card_height(state, area.width);
+    let approval_card = pin_card_height(state, area.width) > 0;
+    let mut card_rows = if approval_card {
+        pin_card_height(state, area.width)
+    } else {
+        group_feed_card_height(state, area.width)
+    };
     let chrome = |input, identity, card| input + key_rows + identity + card + 1;
     if area.height < chrome(input_height, identity_rows, card_rows) {
         identity_rows = 0;
@@ -1029,7 +1034,11 @@ fn render_pane(
     let transcript_top = render_conversation(frame, chunks[0], state, focused);
     render_toast(frame, chunks[1], state);
     render_background_activity(frame, chunks[2], state);
-    render_pin_card(frame, chunks[3], state);
+    if approval_card {
+        render_pin_card(frame, chunks[3], state);
+    } else {
+        render_group_feed_card(frame, chunks[3], state);
+    }
     render_input(frame, chunks[4], state, focused);
     render_identity(frame, chunks[5], state);
     render_key_row(frame, chunks[6], state);
@@ -13235,6 +13244,129 @@ fn interaction_card_lines(state: &AppState, _width: u16) -> Vec<Line<'static>> {
         Style::default().fg(theme.muted),
     )));
     lines
+}
+
+fn watched_group(state: &AppState) -> Option<&crate::agent::group::AgentGroupWire> {
+    state
+        .agent_groups
+        .iter()
+        .filter(|group| !group.entries.is_empty())
+        .max_by_key(|group| {
+            let last = group
+                .entries
+                .last()
+                .map(|entry| (entry.at, entry.seq))
+                .unwrap_or((group.created_at, 0));
+            (last, group.created_at)
+        })
+}
+
+fn group_kind_letter(kind: crate::agent::group::GroupEntryKind) -> char {
+    match kind {
+        crate::agent::group::GroupEntryKind::Message => 'M',
+        crate::agent::group::GroupEntryKind::Claim => 'C',
+        crate::agent::group::GroupEntryKind::Finding => 'F',
+        crate::agent::group::GroupEntryKind::Decision => 'D',
+    }
+}
+
+fn group_feed_title(group: &crate::agent::group::AgentGroupWire) -> String {
+    let mut title = format!(" Group feed · {} ", group.label);
+    if group.dropped_oldest > 0 {
+        title.push_str(&format!("(+{} trimmed) ", group.dropped_oldest));
+    }
+    if group.integrity_mismatch {
+        title.push_str("(integrity mismatch) ");
+    }
+    title
+}
+
+fn group_feed_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<'static>> {
+    let Some(group) = watched_group(state) else {
+        return Vec::new();
+    };
+    if budget == 0 {
+        return Vec::new();
+    }
+    let theme = palette(state);
+    let inner = usize::from(width.saturating_sub(2)).max(1);
+    let mut lines = Vec::new();
+    for entry in &group.entries {
+        let role = entry
+            .author
+            .role
+            .as_deref()
+            .filter(|role| !role.is_empty())
+            .unwrap_or("-");
+        let role: String = role.chars().take(16).collect();
+        let author = entry
+            .author
+            .agent_id
+            .map(|id| id.0.to_string())
+            .unwrap_or_else(|| "host".into());
+        let author: String = author.chars().take(8).collect();
+        let mut prefix = format!(
+            "{}  {}  {role} {author}",
+            entry.at.format("%H:%M:%S"),
+            group_kind_letter(entry.kind)
+        );
+        if let Some(audience) = entry.audience {
+            let id: String = audience.0.to_string().chars().take(8).collect();
+            prefix.push_str(" → ");
+            prefix.push_str(&id);
+        }
+        prefix.push_str("  ");
+        let text = format!("{prefix}{}", entry.body);
+        for row in crate::tui::output_layout::wrap_cells(&text, inner) {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(theme.text),
+            )));
+        }
+    }
+    if lines.len() > budget {
+        lines.drain(0..lines.len() - budget);
+    }
+    lines
+}
+
+fn group_feed_card_height(state: &AppState, width: u16) -> u16 {
+    let count = group_feed_card_lines(state, width, 8).len();
+    if count == 0 {
+        0
+    } else {
+        (count as u16).saturating_add(2).clamp(3, 10)
+    }
+}
+
+fn render_group_feed_card(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let Some(group) = watched_group(state) else {
+        return;
+    };
+    let lines = group_feed_card_lines(
+        state,
+        area.width,
+        usize::from(area.height.saturating_sub(2)),
+    );
+    if lines.is_empty() {
+        return;
+    }
+    let theme = palette(state);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(group_feed_title(group))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.plan)),
+            )
+            .wrap(Wrap { trim: false })
+            .style(painted(theme.text, theme.surface)),
+        area,
+    );
 }
 
 fn pin_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<'static>> {

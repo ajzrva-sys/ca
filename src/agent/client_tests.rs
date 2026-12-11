@@ -1726,7 +1726,7 @@ fn private_chat_reasoning_receipt_keeps_visible_data_and_stops_guarded() {
         let mut source =
             ProviderStateSourceV1::for_test("deepseek", ProviderProtocol::ChatCompletions);
         source.privacy_policy_digest = Some(privacy.policy_fingerprint());
-        let mut request = crate::request::PreparedModelRequest::new(
+        let request = crate::request::PreparedModelRequest::new(
             crate::request::RequestKind::ToolContinuation,
             "deepseek",
             "deepseek-v4-pro",

@@ -1331,9 +1331,9 @@ impl AgentClient {
         // A tool continuation ends in assistant/tool state, but the original
         // turn images still belong to its latest user message. Keeping that
         // multimodal envelope byte-identical is part of the cache epoch.
-        let last_user_idx = messages
-            .iter()
-            .rposition(|message| message.role == Role::User);
+        let last_user_idx = messages.iter().rposition(|message| {
+            message.role == Role::User && !crate::model_meter::is_host_meter(message)
+        });
 
         for (i, msg) in messages.iter().enumerate().skip(leading_system_messages) {
             if msg.role == Role::User && Some(i) == last_user_idx && !pasted_images.is_empty() {

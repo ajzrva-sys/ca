@@ -4,7 +4,7 @@ expression: "wide_narrow(render_to_text(&definition, 100, 30),\nrender_to_text(&
 ---
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Workflow tree · deep-research                                                                     │
-│Definition: builtin:deep-research · digest 2c3dba134f38b81b                                       │
+│Definition: builtin:deep-research · digest 93d34f752151a44c                                       │
 │Budgets: 64 steps · 256 provider attempts · 262144 bytes retained output                          │
 │Prompts and dependency output are intentionally hidden.                                           │
 │                                                                                                  │
@@ -36,7 +36,7 @@ expression: "wide_narrow(render_to_text(&definition, 100, 30),\nrender_to_text(&
 ┌──────────────────────────────────────────────────────────┐
 │Workflow tree · deep-research                             │
 │Definition: builtin:deep-research · digest                │
-│2c3dba134f38b81b                                          │
+│93d34f752151a44c                                          │
 │Budgets: 64 steps · 256 provider attempts · 262144 bytes  │
 │retained output                                           │
 │Prompts and dependency output are intentionally hidden.   │

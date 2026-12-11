@@ -1222,6 +1222,112 @@ fn scrolled_transcript_keeps_keys_and_shows_the_suffix_when_it_fits() {
     assert!(narrow.contains("commands"), "{narrow}");
 }
 
+fn group_feed_entry(
+    seq: u64,
+    stamp: &str,
+    kind: crate::agent::group::GroupEntryKind,
+    role: &str,
+    author: &str,
+    audience: Option<&str>,
+    body: &str,
+) -> crate::agent::group::GroupLogEntry {
+    let at = chrono::DateTime::parse_from_rfc3339(stamp)
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    crate::agent::group::GroupLogEntry {
+        id: uuid::Uuid::from_u128(u128::from(seq)),
+        seq,
+        at,
+        author: crate::agent::group::GroupEntryAuthor {
+            agent_id: Some(crate::agent::subagent::AgentId(
+                uuid::Uuid::parse_str(author).unwrap(),
+            )),
+            role: Some(role.into()),
+        },
+        kind,
+        audience: audience
+            .map(|id| crate::agent::subagent::AgentId(uuid::Uuid::parse_str(id).unwrap())),
+        reply_to: None,
+        source: None,
+        body: body.into(),
+    }
+}
+
+#[test]
+fn group_feed_card_snapshots() {
+    let mut state = test_state();
+    let empty = render_to_text(&state, 100, 30);
+    assert!(!empty.contains("Group feed"), "{empty}");
+    state.agent_groups = vec![crate::agent::group::AgentGroupWire {
+        schema: "ca.agent-group.v1".into(),
+        id: crate::agent::group::AgentGroupId(uuid::Uuid::from_u128(9)),
+        label: "lane".into(),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-12-08T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        created_by: None,
+        dropped_oldest: 2,
+        integrity_mismatch: true,
+        entries_sha256: "ab".into(),
+        entries: vec![
+            group_feed_entry(
+                1,
+                "2026-12-08T15:04:01Z",
+                crate::agent::group::GroupEntryKind::Message,
+                "Reviewer",
+                "3f2a1b0c-1111-4111-8111-111111111111",
+                Some("9d8e7f6e-2222-4222-8222-222222222222"),
+                "shared the fixture",
+            ),
+            group_feed_entry(
+                2,
+                "2026-12-08T15:04:02Z",
+                crate::agent::group::GroupEntryKind::Claim,
+                "Worker",
+                "3f2a1b0c-1111-4111-8111-111111111111",
+                None,
+                "the file is missing",
+            ),
+            group_feed_entry(
+                3,
+                "2026-12-08T15:04:03Z",
+                crate::agent::group::GroupEntryKind::Finding,
+                "ImplementationLeadExtra",
+                "3f2a1b0c-1111-4111-8111-111111111111",
+                None,
+                "the shared fixture needs a second look before the lane continues",
+            ),
+        ],
+    }];
+    let wide = render_to_text(&state, 100, 30);
+    let narrow = render_to_text(&state, 60, 24);
+    assert!(wide.contains("Group feed · lane"), "{wide}");
+    assert!(wide.contains("(+2 trimmed)"), "{wide}");
+    assert!(wide.contains("(integrity mismatch)"), "{wide}");
+    assert!(
+        wide.contains("15:04:01  M  Reviewer 3f2a1b0c → 9d8e7f6e"),
+        "{wide}"
+    );
+    assert!(wide.contains("15:04:02  C  Worker 3f2a1b0c"), "{wide}");
+    assert!(
+        wide.contains("15:04:03  F  ImplementationLe 3f2a1b0c"),
+        "{wide}"
+    );
+    assert!(narrow.contains("Group feed · lane"), "{narrow}");
+    insta::assert_snapshot!("group_feed_card", wide_narrow(wide, narrow));
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"true"}"#.into(),
+        tool_id: "call-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let covered = render_to_text(&state, 100, 30);
+    assert!(!covered.contains("Group feed"), "{covered}");
+    assert!(covered.contains("Approval"), "{covered}");
+}
+
 #[test]
 fn approval_card_says_a_draft_stays_typeable() {
     let mut state = test_state();

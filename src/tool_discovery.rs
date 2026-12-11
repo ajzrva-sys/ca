@@ -48,13 +48,70 @@ const CORE: &[&str] = &[
     SEARCH_TOOLS_NAME,
 ];
 
-#[derive(Default)]
+/// First-request set for `tool_discovery = "thin"`. Everything else stays
+/// registered and appears through `search_tools` on the next request.
+pub(crate) const THIN: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "search_files",
+    "glob",
+    "write_file",
+    "edit_file",
+    "run_command",
+    "request_user_input",
+    "spawn_agent",
+    "await_agent",
+    SEARCH_TOOLS_NAME,
+];
+
+#[cfg(test)]
+fn lazy_core_names() -> &'static [&'static str] {
+    CORE
+}
+
+/// Advertised names and serialized schema bytes for one discovery mode.
+/// This is an offline comparison fixture, not a benchmark runner.
+#[cfg(test)]
+fn discovery_arm_record(
+    mode: ToolDiscoveryMode,
+    registry: &crate::agent::registry::ToolRegistry,
+    profile: crate::agent::registry::ToolProfile,
+    constraints: &crate::tool_selection::ToolSelectionConstraints,
+) -> Result<(Vec<String>, usize), crate::tool_selection::ToolSelectionError> {
+    let policy = ToolSelectionPolicy::default().with_discovery_mode(mode);
+    let authorized = crate::tool_selection::resolve_tools(registry, profile, &policy, constraints)?
+        .into_definitions();
+    let advertised = ToolDiscoverySession::default().advertise(authorized, &policy);
+    let schema_bytes = serde_json::to_vec(&advertised).map_or(0, |bytes| bytes.len());
+    let mut names = advertised
+        .into_iter()
+        .map(|tool| tool.function.name)
+        .collect::<Vec<_>>();
+    names.sort();
+    Ok((names, schema_bytes))
+}
+
 struct DiscoveryInner {
     authorized: Vec<ToolDef>,
     active: HashMap<String, u64>,
     sequence: u64,
     batch_id: u64,
     pending: Option<Vec<String>>,
+    /// Names already on the request. Commit does not spend an activation slot on them.
+    always_advertised: &'static [&'static str],
+}
+
+impl Default for DiscoveryInner {
+    fn default() -> Self {
+        Self {
+            authorized: Vec::new(),
+            active: HashMap::new(),
+            sequence: 0,
+            batch_id: 0,
+            pending: None,
+            always_advertised: CORE,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -88,10 +145,25 @@ impl ToolDiscoverySession {
             .active
             .retain(|name, _| authorized_names.contains(name));
         inner.authorized = authorized.clone();
-        if policy.discovery_mode() == ToolDiscoveryMode::Eager
-            || policy.has_explicit_replacement()
-            || !authorized_names.contains(SEARCH_TOOLS_NAME)
+        inner.always_advertised = match policy.discovery_mode() {
+            ToolDiscoveryMode::Thin => THIN,
+            ToolDiscoveryMode::Eager | ToolDiscoveryMode::Lazy => CORE,
+        };
+        if policy.has_explicit_replacement() || policy.discovery_mode() == ToolDiscoveryMode::Eager
         {
+            return authorized;
+        }
+        if policy.discovery_mode() == ToolDiscoveryMode::Thin {
+            let pinned = policy.pinned_names().collect::<HashSet<_>>();
+            return authorized
+                .into_iter()
+                .filter(|tool| {
+                    let name = tool.function.name.as_str();
+                    THIN.contains(&name) || pinned.contains(name) || inner.active.contains_key(name)
+                })
+                .collect();
+        }
+        if !authorized_names.contains(SEARCH_TOOLS_NAME) {
             return authorized;
         }
         let pinned = policy.pinned_names().collect::<HashSet<_>>();
@@ -241,7 +313,7 @@ impl DiscoveryBatch {
         if inner.batch_id == self.id {
             if let Some(pending) = inner.pending.take() {
                 for name in pending {
-                    if CORE.contains(&name.as_str()) {
+                    if inner.always_advertised.contains(&name.as_str()) {
                         continue;
                     }
                     inner.sequence = inner.sequence.wrapping_add(1);
@@ -549,5 +621,109 @@ mod tests {
         ] {
             assert!(!session.search(&args).is_success());
         }
+    }
+
+    #[test]
+    fn thin_first_request_is_the_named_set() {
+        let mut catalog = lazy_core_names()
+            .iter()
+            .map(|name| tool(name))
+            .collect::<Vec<_>>();
+        catalog.push(tool("execute_code"));
+        let policy = ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Thin);
+        let advertised = ToolDiscoverySession::default().advertise(catalog, &policy);
+        let mut advertised_names = names(&advertised);
+        advertised_names.sort_unstable();
+        let mut expected = THIN.to_vec();
+        expected.sort_unstable();
+        assert_eq!(advertised_names, expected);
+        assert!(advertised_names.contains(&"request_user_input"));
+        assert!(advertised_names.contains(&SEARCH_TOOLS_NAME));
+        assert!(!advertised_names.contains(&"execute_code"));
+        assert!(!advertised_names.contains(&"git_status"));
+        assert!(!advertised_names.contains(&"browser"));
+        let exact = ToolSelectionPolicy::replacing(&["git_status", "execute_code"])
+            .with_discovery_mode(ToolDiscoveryMode::Thin);
+        assert_eq!(
+            names(
+                &ToolDiscoverySession::default()
+                    .advertise(vec![tool("git_status"), tool("execute_code")], &exact,)
+            ),
+            ["git_status", "execute_code"]
+        );
+    }
+
+    #[test]
+    fn lazy_core_stays_thirty_one_on_a_synthetic_catalog() {
+        assert_eq!(lazy_core_names().len(), 31);
+        let mut catalog = lazy_core_names()
+            .iter()
+            .map(|name| tool(name))
+            .collect::<Vec<_>>();
+        catalog.push(tool("execute_code"));
+        let advertised = ToolDiscoverySession::default().advertise(catalog, &policy());
+        assert_eq!(names(&advertised), lazy_core_names());
+        assert!(!names(&advertised).contains(&"execute_code"));
+    }
+
+    #[test]
+    fn thin_search_hides_git_status_until_the_batch_commits() {
+        let session = ToolDiscoverySession::default();
+        let full = lazy_core_names()
+            .iter()
+            .map(|name| tool(name))
+            .collect::<Vec<_>>();
+        let policy = ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Thin);
+        let initial = session.advertise(full.clone(), &policy);
+        assert!(!names(&initial).contains(&"git_status"));
+        let batch = session.begin_batch();
+        let result = session.search(&serde_json::json!({"query":"git_status","limit":1}));
+        assert!(result.is_success());
+        assert!(result
+            .model_text()
+            .contains("cannot be called in the current batch"));
+        assert!(result.model_text().contains("git_status"));
+        assert!(!names(&session.advertise(full.clone(), &policy)).contains(&"git_status"));
+        batch.commit();
+        assert!(names(&session.advertise(full, &policy)).contains(&"git_status"));
+    }
+
+    #[test]
+    fn discovery_arm_record_locks_thin_names_and_eager_omits_search_tools() {
+        use crate::agent::registry::{ToolProfile, ToolRegistry};
+        let registry = ToolRegistry::builtins();
+        let constraints = crate::tool_selection::ToolSelectionConstraints::default();
+        let (thin, thin_bytes) = discovery_arm_record(
+            ToolDiscoveryMode::Thin,
+            registry,
+            ToolProfile::Main,
+            &constraints,
+        )
+        .unwrap();
+        let mut expected = THIN
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(thin, expected);
+        assert!(thin_bytes > 0);
+        let (eager, eager_bytes) = discovery_arm_record(
+            ToolDiscoveryMode::Eager,
+            registry,
+            ToolProfile::Main,
+            &constraints,
+        )
+        .unwrap();
+        assert!(!eager.iter().any(|name| name == "search_tools"));
+        assert!(eager_bytes > thin_bytes);
+        let (lazy, _) = discovery_arm_record(
+            ToolDiscoveryMode::Lazy,
+            registry,
+            ToolProfile::Main,
+            &constraints,
+        )
+        .unwrap();
+        assert!(lazy.iter().any(|name| name == "search_tools"));
+        assert!(lazy.len() > thin.len());
     }
 }

@@ -232,7 +232,7 @@ where
 }
 
 fn record_review_on_plain(messages: &mut [Message], review: &DiffReview) {
-    let Some(message) = messages.last_mut() else {
+    let Some(message) = crate::model_meter::last_non_meter_mut(messages) else {
         return;
     };
     if message.role != Role::Assistant {

@@ -1,5 +1,6 @@
 pub mod client;
 pub(crate) mod dsml;
+pub(crate) mod group;
 pub mod lifecycle;
 pub mod provider;
 pub mod registry;

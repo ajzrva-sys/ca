@@ -47,6 +47,7 @@ mod crash_report;
 mod credential_paths;
 mod dashboard_presence;
 mod dashboard_snapshot;
+mod decision_graph;
 mod device_paths;
 mod direct_check;
 mod doctor;
@@ -142,6 +143,7 @@ mod memory_observer;
 mod mermaid;
 mod mimo_auth;
 mod model_catalog;
+mod model_meter;
 mod model_preferences;
 mod monitor_automation;
 mod multi_run;
@@ -209,6 +211,7 @@ mod review_convergence;
 mod role_run;
 mod rules;
 mod run_environment;
+mod runbook;
 mod runtime;
 mod runtime_diagnostics;
 mod sandbox;
@@ -5527,6 +5530,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
 
     let agent_manager = create_tui_agent_manager(&state, &config);
     state.agent_activity_rx = Some(agent_manager.subscribe_activity());
+    state.agent_group_rx = Some(agent_manager.subscribe_group_feed());
     state.agents = Some(agent_manager);
     refresh_agent_routing(&state, &config, &base_runtime_paths, &cli.active_profile);
     let hook_runner = hooks::HookRunner::new_with_runtime(
@@ -6036,6 +6040,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                     }
                     let pane_agent_manager = create_tui_agent_manager(&added, &config);
                     added.agent_activity_rx = Some(pane_agent_manager.subscribe_activity());
+                    added.agent_group_rx = Some(pane_agent_manager.subscribe_group_feed());
                     added.agents = Some(pane_agent_manager);
                     refresh_agent_routing(
                         &added,
@@ -11483,6 +11488,22 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             );
                                         }
                                     }
+                                    let group_feed = state.agent_group_rx.as_mut().and_then(|receiver| {
+                                        receiver
+                                            .has_changed()
+                                            .unwrap_or(false)
+                                            .then(|| receiver.borrow_and_update().clone())
+                                    });
+                                    if let Some(groups) = group_feed {
+                                        if apply_group_feed_snapshot(&mut state, groups) {
+                                            if let Err(error) =
+                                                save_current_session(&mut state, &session_store)
+                                            {
+                                                state.status_message =
+                                                    Some(format!("Group feed save failed: {error}"));
+                                            }
+                                        }
+                                    }
                                     if !provider_filter_stopped
                                         && learning_task_handle.is_none()
                                         && !harness_idle.busy()
@@ -12864,6 +12885,13 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     .saturating_add(usage.completion_tokens);
                                             }
                                         }
+                                        let meter_usage = state
+                                            .streaming
+                                            .as_ref()
+                                            .and_then(|streaming| streaming.last_usage.clone());
+                                        let meter_elapsed = state.streaming.as_ref().and_then(|streaming| {
+                                            streaming.generation_duration_at(std::time::Instant::now())
+                                        });
                                         if let Some(streaming) = state.streaming.take() {
                                             let (tool_calls, recovered_unavailable) = finalized_tool_calls
                                                 .expect("streaming tool calls were finalized above")
@@ -12924,6 +12952,13 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 &mut state,
                                                 message_timestamp,
                                                 reasoning_duration,
+                                            );
+                                            crate::model_meter::append_model_meter(
+                                                &mut state,
+                                                config.agent.model_meter,
+                                                meter_usage.as_ref(),
+                                                meter_elapsed,
+                                                has_tools,
                                             );
 
                                             if session_title_task_handle.is_none()
@@ -13638,6 +13673,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     }
                                     StreamMsg::AutomaticVerificationFinished(outcome, _) => {
                                         state.outcome_tracker.record_host_verification(&outcome);
+                                        note_verified_runbook(&mut state, &config, &outcome);
                                         state.mechanistic_verification_in_flight = false;
                                         let terminal_origin = outcome
                                             .job_id
@@ -14928,6 +14964,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         if apply_new_session_result(&mut state, result, generation) {
                                             let manager = create_tui_agent_manager(&state, &config);
                                             state.agent_activity_rx = Some(manager.subscribe_activity());
+                                            state.agent_group_rx = Some(manager.subscribe_group_feed());
                                             state.agents = Some(manager);
                                             refresh_agent_routing(&state, &config, &base_runtime_paths, &cli.active_profile);
                                         }
@@ -20154,8 +20191,8 @@ fn open_config_hub(
             crate::app::ConfigHubSection::AgentApproval,
             "Tool discovery",
             config.agent.tool_discovery.label(),
-            "tool discovery eager lazy",
-            "Whether tools are listed up front or discovered",
+            "tool discovery eager lazy thin",
+            "Eager lists tools. Lazy and Thin keep a core and discover the rest",
             crate::app::ConfigHubAction::ToolDiscoverySave(config.agent.tool_discovery),
         )
         .with_choices(
@@ -29436,6 +29473,7 @@ fn portable_session_snapshot(state: &AppState) -> session::SessionV2 {
     snapshot.messages = state.messages.clone();
     snapshot.transcript_annotations = state.transcript_annotations.clone();
     snapshot.transcript_agent_summaries = state.transcript_agent_summaries.clone();
+    snapshot.agent_groups = state.agent_groups.clone();
     snapshot.goal_state = state.goal_state.clone();
     snapshot.workflow_run = state.workflow_run.clone();
     // The artifact ledger and worktree attachment are local runtime resources,
@@ -30775,6 +30813,7 @@ fn apply_session_state(
     state.transcript_scroll = tui::transcript::TranscriptScrollState::default();
     state.transcript_annotations = loaded.transcript_annotations.clone();
     state.transcript_agent_summaries = loaded.transcript_agent_summaries.clone();
+    state.agent_groups = loaded.agent_groups.clone();
     state.active_agent_turn_id = None;
     state.live_agent_activity.clear();
     state.pending_agent_completions.clear();
@@ -31095,6 +31134,7 @@ fn current_session_snapshot(state: &AppState) -> session::SessionV2 {
     current.messages = state.messages.clone();
     current.transcript_annotations = state.transcript_annotations.clone();
     current.transcript_agent_summaries = state.transcript_agent_summaries.clone();
+    current.agent_groups = state.agent_groups.clone();
     current.context_checkpoint = state.context_checkpoint.clone();
     current.host_contexts = state.request_store.host_contexts(current.id);
     current.queued_inputs = state.input_queue.persisted_items();
@@ -31827,6 +31867,17 @@ fn record_turn_completion_annotation(
     };
     annotation.total_turn_duration_ms = duration_millis(Some(completion.duration));
     annotation.terminal_outcome = Some(outcome);
+    true
+}
+
+fn apply_group_feed_snapshot(
+    state: &mut AppState,
+    groups: Vec<crate::agent::group::AgentGroupWire>,
+) -> bool {
+    if state.agent_groups == groups {
+        return false;
+    }
+    state.agent_groups = groups;
     true
 }
 
@@ -37090,6 +37141,37 @@ fn start_llm_turn(
             prompt_state = stored.clone();
         }
     }
+    if new_user_turn {
+        state.decision_reuse.reset();
+    }
+    if new_user_turn && config.agent.runbooks {
+        ensure_runbook_library(state);
+        let query = state
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        let preface = {
+            let library = state
+                .runbook_library
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            runbook::preface(true, &library, &query)
+        };
+        if let Some((text, ids)) = preface {
+            state.runbook_injected = ids;
+            state.outcome_tracker.record_runbook_decision("injected");
+            if state.active_turn_prompt.is_none() {
+                state.active_turn_prompt = Some(prompt_state.clone());
+            }
+            if let Some(stored) = state.active_turn_prompt.as_mut() {
+                stored.transient_user_prompts.push(text);
+                prompt_state = stored.clone();
+            }
+        }
+    }
     let harness_policy = format!(
         "{:?} {:?} {:?}",
         config.agent.approval_mode, state.tool_policy, config.agent.sandbox_mode
@@ -38650,7 +38732,7 @@ enum InteractiveReviewDisposition {
 }
 
 fn assistant_is_waiting(messages: &[Message]) -> bool {
-    let Some(message) = messages.last() else {
+    let Some(message) = crate::model_meter::last_non_meter(messages) else {
         return false;
     };
     message.role == Role::Assistant
@@ -38660,6 +38742,9 @@ fn assistant_is_waiting(messages: &[Message]) -> bool {
 fn user_just_answered_choice(messages: &[Message]) -> bool {
     let mut answered = false;
     for message in messages.iter().rev() {
+        if crate::model_meter::is_host_meter(message) {
+            continue;
+        }
         match message.role {
             Role::User if !answered => answered = true,
             Role::Tool if answered => continue,
@@ -39365,9 +39450,7 @@ fn retry_empty_reply(
     stream_tx: &mpsc::UnboundedSender<StreamMsg>,
     cancel_handle: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> bool {
-    let content = state
-        .messages
-        .last()
+    let content = crate::model_meter::last_non_meter(&state.messages)
         .filter(|message| message.role == Role::Assistant && message.tool_calls.is_none())
         .map(|message| message.content.clone())
         .unwrap_or_else(|| "visible".into());
@@ -39378,7 +39461,7 @@ fn retry_empty_reply(
         return false;
     }
     if state.empty_reply_retried {
-        if let Some(message) = state.messages.last_mut() {
+        if let Some(message) = crate::model_meter::last_non_meter_mut(&mut state.messages) {
             message.content = crate::request_repair::EMPTY_REPLY_MARKER.to_string();
         }
         return false;
@@ -39500,7 +39583,7 @@ fn finalize_completed_plain_response(
         &mut state.automatic_review,
         crate::turn_ledger::host_diff_reviewer,
     );
-    if let Some(message) = state.messages.last_mut() {
+    if let Some(message) = crate::model_meter::last_non_meter_mut(&mut state.messages) {
         crate::turn_ledger::apply_ledger(message);
     }
     install_host_publish_card(state);
@@ -39525,9 +39608,7 @@ fn finalize_completed_plain_response(
         reset_loop_guard_state(state);
     }
     state.active_turn_route = None;
-    let content = state
-        .messages
-        .last()
+    let content = crate::model_meter::last_non_meter(&state.messages)
         .map(|message| message.content.clone())
         .unwrap_or_default();
     email::scrub_messages_in_place(&mut state.messages);
@@ -39659,9 +39740,7 @@ fn finalize_completed_plain_response(
         .clear();
     state.retry_boundary = None;
     state.active_turn_start_message_count = None;
-    let empty_reply = state
-        .messages
-        .last()
+    let empty_reply = crate::model_meter::last_non_meter(&state.messages)
         .is_some_and(|message| message.content == crate::request_repair::EMPTY_REPLY_MARKER);
     state.status_message = Some(if empty_reply {
         "Empty reply".into()
@@ -41290,7 +41369,7 @@ async fn execute_tool_dispatch_with_email(
         );
         execution
     };
-    record_plan_workflow_command(name, arguments, &mut execution, work_state);
+    record_run_command_event(name, arguments, &mut execution, work_state);
     let event = if execution.is_success() {
         hooks::HookEvent::PostToolUse
     } else {
@@ -41675,7 +41754,7 @@ async fn execute_tool_dispatch_unhooked(
     result
 }
 
-fn record_plan_workflow_command(
+fn record_run_command_event(
     name: &str,
     arguments: &serde_json::Value,
     result: &mut crate::agent::registry::ToolExecutionResult,
@@ -41684,29 +41763,32 @@ fn record_plan_workflow_command(
     if name != "run_command" {
         return;
     }
+    let command = arguments
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("run_command");
+    let kind = if command.contains("test") {
+        work::WorkEventKind::Test
+    } else {
+        work::WorkEventKind::Command
+    };
     let mut work = work_state
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    if plan_workflow_runtime::implementation_active(&work).is_none() {
-        return;
-    }
-    if let crate::agent::registry::ToolExecutionResult::Command {
-        model_text,
-        success,
-        ..
-    } = result
-    {
-        let command = arguments
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("run_command");
-        let kind = if command.contains("test") {
-            work::WorkEventKind::Test
-        } else {
-            work::WorkEventKind::Command
-        };
-        let event_id = work.record_event(kind, command, *success);
-        model_text.push_str(&format!("\nrecorded_event_id: {event_id}"));
+    match result {
+        crate::agent::registry::ToolExecutionResult::Command {
+            model_text,
+            success,
+            ..
+        } => {
+            let event_id = work.record_event(kind, command, *success);
+            model_text.push_str(&format!("\nrecorded_event_id: {event_id}"));
+        }
+        crate::agent::registry::ToolExecutionResult::Success(text) => {
+            let event_id = work.record_event(kind, command, true);
+            text.push_str(&format!("\nrecorded_event_id: {event_id}"));
+        }
+        _ => {}
     }
 }
 
@@ -42169,6 +42251,280 @@ fn reclassify_pending_approval(
     })
 }
 
+fn ensure_runbook_library(state: &mut AppState) {
+    if state.runbook_dir.as_os_str().is_empty() {
+        if let Ok(paths) = runtime::RuntimePaths::discover() {
+            state.runbook_dir = paths
+                .profile_data_dir(&state.active_profile)
+                .join("runbooks");
+        }
+    }
+    if state.runbook_dir.as_os_str().is_empty()
+        || state
+            .runbook_load_started
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let dir = state.runbook_dir.clone();
+    let library = state.runbook_library.clone();
+    tokio::spawn(async move {
+        let loaded = tokio::task::spawn_blocking(move || runbook::Library::load(&dir)).await;
+        if let Ok(loaded) = loaded {
+            if let Ok(mut guard) = library.lock() {
+                guard.merge_disk(loaded);
+            }
+        }
+    });
+}
+
+fn current_trajectory(state: &AppState) -> runbook::Trajectory {
+    let goal = state
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+    let mut trajectory = runbook::Trajectory::new(&goal);
+    for message in &state.messages {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        for call in message.tool_calls.as_deref().unwrap_or(&[]) {
+            let ok = call.status == ToolStatus::Done;
+            trajectory.push(
+                &call.name,
+                &call.arguments,
+                call.output.as_deref().unwrap_or(""),
+                ok,
+            );
+        }
+    }
+    trajectory
+}
+
+fn note_verified_runbook(
+    state: &mut AppState,
+    config: &CaConfig,
+    outcome: &crate::mechanistic_delegation::AutomaticVerificationOutcome,
+) {
+    if !config.agent.runbooks {
+        return;
+    }
+    let passed = matches!(
+        outcome.status,
+        crate::mechanistic_delegation::AutomaticVerificationStatus::Passed
+    );
+    let checks = if passed {
+        u32::try_from(outcome.selected_recipes.len()).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+    state.outcome_tracker.record_partial_progress(checks);
+    let gate = runbook::VerifiedCapture {
+        enabled: true,
+        verification_passed: state.outcome_tracker.focused_check_passed(),
+        focused_scope: state.outcome_tracker.focused_check_passed(),
+        user_rejected: state.outcome_tracker.user_rejected(),
+        stale: state.outcome_tracker.verification_is_stale(),
+    };
+    if !gate.eligible() {
+        return;
+    }
+    ensure_runbook_library(state);
+    let injected = state.runbook_injected.clone();
+    if !injected.is_empty() {
+        if let Ok(mut library) = state.runbook_library.lock() {
+            library.note_fresh_pass(&injected);
+        }
+        state.outcome_tracker.record_runbook_decision("fresh_pass");
+    }
+    let trajectory = current_trajectory(state);
+    let mut denylist = Vec::new();
+    if let Some(session) = state.current_session.as_ref() {
+        denylist.push(session.id.to_string());
+    }
+    for message in &state.messages {
+        for call in message.tool_calls.as_deref().unwrap_or(&[]) {
+            denylist.push(call.id.clone());
+        }
+    }
+    match runbook::judge(&trajectory, &denylist) {
+        Ok(draft) => {
+            state.outcome_tracker.record_runbook_decision("captured");
+            let dir = state.runbook_dir.clone();
+            let library = state.runbook_library.clone();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let id = {
+                        let mut guard = match library.lock() {
+                            Ok(guard) => guard,
+                            Err(poison) => poison.into_inner(),
+                        };
+                        guard.insert_draft(&draft, 0)
+                    };
+                    if id.is_ok() {
+                        let snapshot = match library.lock() {
+                            Ok(guard) => guard.clone(),
+                            Err(poison) => poison.into_inner().clone(),
+                        };
+                        if !dir.as_os_str().is_empty() {
+                            let _ = snapshot.save(&dir);
+                        }
+                    }
+                })
+                .await;
+            });
+        }
+        Err(_) => state
+            .outcome_tracker
+            .record_runbook_decision("rejected_leak"),
+    }
+}
+
+fn workspace_file_exists(cwd: &std::path::Path, relative: &str) -> bool {
+    if relative.starts_with('/') || relative.split(['/', '\\']).any(|part| part == "..") {
+        return false;
+    }
+    cwd.join(relative).is_file()
+}
+
+fn settle_decision_receipts(state: &mut AppState) {
+    let observed = state
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| message.tool_calls.as_deref().unwrap_or(&[]))
+        .filter(|call| matches!(call.status, ToolStatus::Done | ToolStatus::Error))
+        .map(|call| {
+            let ok = call.status == ToolStatus::Done;
+            let exit_code = (call.name == "run_command").then_some(i32::from(!ok));
+            (call.id.clone(), call.name.clone(), ok, exit_code)
+        })
+        .collect::<Vec<_>>();
+    let trace_dir = state
+        .provider_trace
+        .as_ref()
+        .map(|hub| hub.directory().to_path_buf());
+    for (id, name, ok, exit_code) in observed {
+        if let Some(certificate) = state.decision_reuse.observe_tool(&id, &name, ok, exit_code) {
+            let line = certificate.audit_line();
+            state
+                .outcome_tracker
+                .record_reuse_certificate(&certificate.receipt_hash);
+            if let Some(dir) = trace_dir.clone() {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            decision_graph::append_certificate_line(&dir, &line)
+                        })
+                        .await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn try_certified_reuse(
+    state: &mut AppState,
+    config: &CaConfig,
+    stream_tx: &mpsc::UnboundedSender<StreamMsg>,
+) -> bool {
+    if !config.agent.decision_graph {
+        return false;
+    }
+    settle_decision_receipts(state);
+    let Some(runner) = state.hook_runner.clone() else {
+        return false;
+    };
+    if state
+        .messages
+        .last()
+        .is_none_or(|message| message.role != Role::Assistant)
+    {
+        return false;
+    }
+    let content = state
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+    state.decision_reuse.sync_graph(&content);
+    let cwd = std::path::PathBuf::from(&state.cwd);
+    let mut session_grants = state
+        .session_grants
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .snapshot();
+    if let Some(execution) = &state.workflow_execution {
+        session_grants.extend(execution.grants.clone());
+    }
+    let Some(call) = state.decision_reuse.step(
+        |tool, arguments| {
+            if crate::permission::evaluate(
+                tool,
+                arguments,
+                &config.approval_rules,
+                &config.permission_rules,
+                &session_grants,
+            ) == crate::permission::PermissionOutcome::Allow
+            {
+                decision_graph::Perm::Allow
+            } else {
+                decision_graph::Perm::Ask
+            }
+        },
+        |path| workspace_file_exists(&cwd, path),
+    ) else {
+        return false;
+    };
+    if call.node_id.is_empty()
+        || !call
+            .tool_call_id
+            .starts_with(&format!("edg-{}-", call.node_id))
+    {
+        state.decision_reuse.abandon(&call.tool_call_id);
+        return false;
+    }
+    let arguments = match serde_json::to_string(&call.arguments) {
+        Ok(arguments) => arguments,
+        Err(_) => {
+            state.decision_reuse.abandon(&call.tool_call_id);
+            return false;
+        }
+    };
+    let Some(message) = state
+        .messages
+        .iter_mut()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+    else {
+        state.decision_reuse.abandon(&call.tool_call_id);
+        return false;
+    };
+    let tool_call = ToolCall {
+        observation: None,
+        output_source: None,
+        id: call.tool_call_id,
+        name: call.tool,
+        arguments,
+        arguments_retrieved_spans: Vec::new(),
+        status: ToolStatus::Running,
+        output: None,
+        started_at: Some(chrono::Utc::now()),
+    };
+    message
+        .tool_calls
+        .get_or_insert_with(Vec::new)
+        .push(tool_call);
+    let _ = start_completed_tool_batch(state, config, stream_tx, &runner);
+    true
+}
+
 fn continue_after_tool_resolutions(
     state: &mut AppState,
     config: &CaConfig,
@@ -42321,7 +42677,9 @@ fn continue_after_tool_resolutions(
     }
     if !reach_soft_pause(state, activity::SoftPauseBoundary::Provider) {
         inject_queued_steers(state);
-        start_llm_turn(state, config, stream_tx, cancel_handle);
+        if !try_certified_reuse(state, config, stream_tx) {
+            start_llm_turn(state, config, stream_tx, cancel_handle);
+        }
     }
 }
 
@@ -44724,7 +45082,11 @@ async fn perform_multi_run_start(
             isolation: agent::subagent::AgentIsolation::Shared,
 
         admitted: None,
-        reads_only: plan_reads_only, max_turns: None,};
+        reads_only: plan_reads_only,
+        max_turns: None,
+        group_id: None,
+        group_label: None,
+    };
         match manager
             .spawn_with_origin(request, agent::subagent::AgentRunOrigin::MultiRun)
             .await
@@ -45629,6 +45991,8 @@ async fn perform_agent_graph_tick_inner(
             admitted: None,
             reads_only: plan_reads_only,
             max_turns: None,
+            group_id: None,
+            group_label: None,
         };
         let reservation = agent::subagent::AgentId(uuid::Uuid::new_v4());
         if let Some(persistence) = persistence.as_deref_mut() {
@@ -66935,6 +67299,8 @@ tools = ["read_file", "search_files", "list_dir"]
                 admitted: None,
                 reads_only: state.mode == AgentMode::Plan,
                 max_turns: None,
+                group_id: None,
+                group_label: None,
             })
             .await
             .unwrap();
@@ -71837,5 +72203,121 @@ mod flt300_submission_tests {
         assert_eq!(state.messages[0].retrieved_spans, Some(Vec::new()));
         assert_eq!(state.messages[1].retrieved_spans, Some(spans));
         assert!(state.pending_input_provenance.is_none());
+    }
+
+    #[test]
+    fn run_command_result_carries_recorded_event_id_for_plan_evidence() {
+        use crate::work::{WorkMutation, WorkState};
+        use std::sync::{Arc, Mutex};
+
+        let work_state: Arc<Mutex<WorkState>> = Arc::new(Mutex::new(WorkState::default()));
+        {
+            let mut work = work_state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            work.apply_model_mutation(WorkMutation::Propose {
+                expected_revision: 0,
+                body: None,
+                title: "Evidence loop".into(),
+                tasks: vec!["Run tests".into()],
+            })
+            .unwrap();
+        }
+        let arguments = serde_json::json!({ "command": "cargo test -p chat" });
+        let observation = crate::command_output::CommandObservation {
+            log_artifact: None,
+            build_diagnosis: None,
+            command: "cargo test -p chat".into(),
+            cwd: "/workspace/demo".into(),
+            protected_sources: false,
+            network_requested: false,
+            status: crate::jobs::JobStatus::Completed { exit_code: 0 },
+            stdout: "test result: ok.".into(),
+            stderr: String::new(),
+            stdout_omitted_bytes: 0,
+            stderr_omitted_bytes: 0,
+            bounded_model_text: "test result: ok.".into(),
+        };
+        let mut result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: "exit code: 0\nstdout:\ntest result: ok.".into(),
+            observation,
+            success: true,
+            mutation: None,
+        };
+        record_run_command_event("run_command", &arguments, &mut result, &work_state);
+        let text = match &result {
+            crate::agent::registry::ToolExecutionResult::Command { model_text, .. } => {
+                model_text.clone()
+            }
+            _ => panic!("unexpected result shape"),
+        };
+        let id_lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("recorded_event_id: "))
+            .collect();
+        assert_eq!(id_lines.len(), 1, "{text}");
+        let event_id =
+            uuid::Uuid::parse_str(id_lines[0].trim_start_matches("recorded_event_id: ").trim())
+                .expect("recorded_event_id must be a UUID");
+        let (task_id, revision) = {
+            let work = work_state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            assert!(
+                work.events
+                    .iter()
+                    .any(|event| event.id.0 == event_id && event.succeeded),
+                "event must be registered in WorkState"
+            );
+            let plan = work.plan.as_ref().unwrap();
+            (plan.tasks[0].id.to_string(), plan.revision)
+        };
+        assert_eq!(revision, 1);
+        let outcome = crate::work::execute_model_tool(
+            "record_plan_evidence",
+            &serde_json::json!({
+                "expected_revision": revision,
+                "task_id": task_id,
+                "event_id": event_id.to_string(),
+                "note": "cargo test passed"
+            }),
+            &work_state,
+        );
+        assert!(
+            matches!(outcome, Some(Ok(ref text)) if text.contains("revision 2")),
+            "surfaced id must attach as evidence, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn run_command_cache_replay_carries_recorded_event_id_for_plan_evidence() {
+        use crate::work::WorkState;
+        use std::sync::{Arc, Mutex};
+
+        let work_state: Arc<Mutex<WorkState>> = Arc::new(Mutex::new(WorkState::default()));
+        let arguments = serde_json::json!({ "command": "cargo test -p chat" });
+        let mut result = crate::agent::registry::ToolExecutionResult::Success(
+            "exit code: 0\nstdout:\ntest result: ok.".into(),
+        );
+        record_run_command_event("run_command", &arguments, &mut result, &work_state);
+        let text = match &result {
+            crate::agent::registry::ToolExecutionResult::Success(text) => text.clone(),
+            _ => panic!("unexpected result shape"),
+        };
+        let id_lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("recorded_event_id: "))
+            .collect();
+        assert_eq!(id_lines.len(), 1, "{text}");
+        let event_id =
+            uuid::Uuid::parse_str(id_lines[0].trim_start_matches("recorded_event_id: ").trim())
+                .expect("recorded_event_id must be a UUID");
+        let work = work_state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert!(work
+            .events
+            .iter()
+            .any(|event| event.id.0 == event_id && event.succeeded));
     }
 }

@@ -1,0 +1,59 @@
+---
+source: src/tui/render_tests.rs
+expression: "wide_narrow(wide, narrow)"
+---
+
+  Try one of these, or ask anything:
+
+    · Fix the failing tests in this repo
+    · Explain how the approval flow works
+    · Summarize what changed in this workspace
+
+  / shows commands · /help for help · /keymap for keys
+
+
+
+
+
+
+
+
+
+
+
+┌ Group feed · lane (+2 trimmed) (integrity mismatch) ─────────────────────────────────────────────┐
+│15:04:01  M  Reviewer 3f2a1b0c → 9d8e7f6e  shared the fixture                                     │
+│15:04:02  C  Worker 3f2a1b0c  the file is missing                                                 │
+│15:04:03  F  ImplementationLe 3f2a1b0c  the shared fixture needs a second look before the lane con│
+│tinues                                                                                            │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask anything…                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history
+-- narrow --
+
+  Try one of these, or ask anything:
+
+    · Fix the failing tests in this repo
+    · Explain how the approval flow works
+    · Summarize what changed in this workspace
+
+  / shows commands · /help for help · /keymap for keys
+
+
+
+
+┌ Group feed · lane (+2 trimmed) (integrity mismatch) ─────┐
+│15:04:01  M  Reviewer 3f2a1b0c → 9d8e7f6e  shared the fixt│
+│ure                                                       │
+│15:04:02  C  Worker 3f2a1b0c  the file is missing         │
+│15:04:03  F  ImplementationLe 3f2a1b0c  the shared fixture│
+│ needs a second look before the lane continues            │
+└──────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────╮
+│› Ask anything…                                           │
+╰──────────────────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history

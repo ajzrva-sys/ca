@@ -9,13 +9,15 @@ Install receipts that used to fill this file are in [docs/archive/NEXT_STEPS-ins
 ## Incomplete plan inventory (2026-09-03 audit)
 
 - The host command step is in ca 0.1.223. [verify-drive](docs/exec-plans/completed/verify-drive.md) is complete at M3. No edit gate and no visible stop were added. The recommendation in [docs/ca-next-recommendations.md](docs/ca-next-recommendations.md), recorded against ca 0.1.225 on 2026-12-05, is performance and security: share unchanged activity rows, read changed undo files off the UI tick, then send the host envelope for a narrow-worker await. It is not the queue. Receipt `scratch/verify/20261205T025109Z-12077/report.json` still lists the earlier 11 names; focused runs leave three, and only the narrow-worker wire is in this recommendation.
-- Queued design: [AGT-272](docs/exec-plans/active/AGT-272-agent-groups-shared-log.md) DRAFT, M1–M8 unstarted. Do not start until the user asks.
+- [AGT-272](docs/exec-plans/completed/AGT-272-agent-groups-shared-log.md) is complete. M1 through M8 are installed.
 - Validation-gated holds (implementation complete, only duration/model/install gates open): BUG-257, ORC-258 (×3), ORC-291.
 - HELD backlog and why each is not the continuation: [docs/exec-plans/README.md](docs/exec-plans/README.md) — AGT-269, AUT-231, INT-151, LRN-150, REL-156, SEC-158, install-binary-tool, BUG-provider-timeout-recovery (status banner added 2026-09-03).
 - Explicitly deferred: LRN-166 (user manual-learning decision), MAIN-SPLIT (below), LoopForge slice 2 ([docs/loopforge-ca-recommendations.md](docs/loopforge-ca-recommendations.md)), AGT-271 live cheaper-quality claim (below).
 - [grok-align-four-subsystems](docs/exec-plans/completed/grok-align-four-subsystems.md) is COMPLETE and filed under `completed/` as of 2026-09-03.
 - `active/` clutter noted in [docs/exec-plans/README.md](docs/exec-plans/README.md): `AUT-231-resume/`, two `.status.gz.b64` files. Not plans.
 - Red baseline tax: receipt `scratch/verify/20261205T025109Z-12077/report.json` failed `test-default` and `test-all-features` on 11 `ca` binary names. Focused runs after it leave three. [docs/ca-next-recommendations.md](docs/ca-next-recommendations.md) takes the narrow-worker wire as the security step and leaves the mode-cycle fixture and the workflow-tree digest. Steer snapshots are already signed off.
+
+`tool_discovery = "thin"` and `agent.model_meter` are opt-in and off by default. Eager is unchanged. A frontier-versus-local comparison of those arms is not started.
 
 `python3 scripts/check-pyramid.py` is the comment ceiling, the `src/tui/` blocking-call ban, and the oracle include ban. It is not a new ExecPlan. Do not start another file in `docs/exec-plans/active/` unless the task names it. [verify-drive](docs/exec-plans/completed/verify-drive.md) is complete at M3. M1 through M3 are in ca 0.1.187. No edit gate and no visible stop were added.
 
@@ -38,33 +40,6 @@ ca 0.1.216 makes `mimo-v2.6-pro-ultraspeed` a first-party Mimo contract model so
 The provider filter and project-privacy rewriter are removed in ca 0.1.181. The plan is [docs/exec-plans/completed/remove-filter.md](docs/exec-plans/completed/remove-filter.md). `[provider_filter]` still parses and does nothing. The previous sources are in [docs/archive/filter-removed-2026-11-18/](docs/archive/filter-removed-2026-11-18/). Focused check `scratch/check-change/runs/20261118T122653Z-6694/report.json` passed. It is not a full gate. A new process is required.
 
 The latest local fix is ca 0.1.167. Shift+Tab cycles Normal, Plan, Auto-review, and Always-approve. The installed file matches candidate `41c41bf9d7ec5218887df025b5df548114b26de8c78725f626aabc16408825eb`. Focused check `scratch/check-change/runs/20261117T032757Z-88374/report.json` passed. A batch that completes the goal and then waits for approval keeps that goal completed. Tool dispatch publishes the active `/goal` goal before `update_goal` and copies it back after. `scheduler_create` enables a `ScheduleStoreV2` record that `claim_due` can run and honors `fire_immediately`. The built-in spec count is 126. ca 0.1.162 added `search_replace`, `todo_write`, `update_goal`, `enter_plan_mode`, `exit_plan_mode`, `lsp`, `scheduler_create`, `scheduler_list`, `scheduler_delete`, and `monitor`. ca 0.1.163 added `image_gen`, `image_edit`, `image_to_video`, and `reference_to_video`. Focused check `scratch/check-change/runs/20261117T030121Z-87653/report.json` passed. Those receipts are not a full gate. A new process is required. `workflow` stays unspecified and is not added. verify-drive is the named plan; do not start a different file in `docs/exec-plans/active/`.
-
-## AGT-272: Agent groups that work together and chat and share
-
-Status: DRAFT (design delivered; implementation unstarted)
-Priority: Medium
-
-Named by the 2026-11-25 agent-groups design task, which required an ExecPlan in
-`docs/exec-plans/active/` and a link here — so this file does not violate the
-"do not start another file in `active/`" rule. The plan is
-[AGT-272-agent-groups-shared-log.md](docs/exec-plans/active/AGT-272-agent-groups-shared-log.md)
-and holds the steps. Not the verify-drive continuation.
-
-Context:
-- Group = label + shared append-only bounded log hanging off the spawn tree
-  (`AgentSpawnRequest.group_id`); provenance replaces locks; peer chat is
-  agent-to-agent to one named peer (no fan-out); the user watches the feed.
-- `src/agent_graph.rs` stays untouched. No approval bypass. Comment-ceiling
-  rule: doc comments only in the whole diff.
-
-Instructions:
-1. Execute M1–M8 in the plan, one focused test per milestone.
-2. Do not start it before the user asks; it is queued design work.
-
-Acceptance criteria: the eight criteria in the plan (attributed peer delivery,
-cross-group gate, bounded append-only log, session roundtrip with integrity
-flag, reader-contract injection, tool classification alignment, feed card
-snapshot, agent_graph byte-identical + pyramid clean).
 
 ## AGT-271: Task-first economic delegation
 
@@ -147,7 +122,20 @@ Priority: High
 
 The local queue after this is Held plans in `docs/exec-plans/README.md` and stopped MAIN-SPLIT. Do not start those.
 
+## RPE-001: Repaired the recorded test-default failures
+
+Status: Done
+Priority: High
+
+The four test-default failures recorded on 2026-12-10 are repaired and the full `bash scripts/verify.sh` gate is green (`scratch/verify/20261211T135606Z-24322`; test-default 5390 passed, test-all-features 5546 passed, 0 failed). The builtin-tool lock counts 131 with valid-argument samples for `post_group_entry`, `send_peer_message`, and `read_group_log`; the `builtin_workflow_tree` snapshot carries the current definition digest; the lost `.ca/skills/verify-ca` skill is reconstructed from the locked MODE_CYCLE script; and `await_agent` projects the native-control envelope only while a privacy policy, provider filter, or narrow repair is active, so child summaries reach the parent wire in unprotected contexts (`await_result_stays_plain_text_while_privacy_is_off_and_no_repair_is_bound`).
+
 ## Done
+
+RPE-001 is done. Every model-initiated `run_command` result carries `recorded_event_id` and `record_plan_evidence` errors are self-correcting. The plan is [record-plan-evidence-event-id.md](docs/exec-plans/completed/record-plan-evidence-event-id.md). Focused check `scratch/check-change/runs/20261210T041900Z-7659/report.json` passed; full `verify.sh` gate green at `scratch/verify/20261211T135606Z-24322`.
+
+AGT-272 is done. Grouped children share one append-only log, message one named peer, and the TUI shows the feed when no approval card is up. The plan is [AGT-272-agent-groups-shared-log.md](docs/exec-plans/completed/AGT-272-agent-groups-shared-log.md). Focused check `scratch/check-change/runs/20261209T000807Z-88470/report.json` passed. It is not a full gate.
+
+RSI-274 is done. `agent.runbooks` and `agent.decision_graph` stay off. The plan is [RSI-274-verified-runbooks-and-guarded-reuse.md](docs/exec-plans/completed/RSI-274-verified-runbooks-and-guarded-reuse.md). Focused check `scratch/check-change/runs/20261208T140631Z-82595/report.json` passed. It is not a full gate. LRN-166 stays held.
 
 DOC-001 is done. Completed-plan narration from `docs/.INDEX.md` is in [docs/archive/INDEX-completed-plans.md](docs/archive/INDEX-completed-plans.md). Active-plan links stayed in the index.
 

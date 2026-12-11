@@ -252,3 +252,23 @@ Formatter execution also requires an allowed `run_command` policy; saved Ask or 
 chat turn. Set it to `true` to prepare a read-only plan and start its executable
 task map. Explicit Plan mode keeps plan review. This setting does not disable
 `/plan`, `/tasks`, or the approval broker.
+
+## Tool discovery and the model meter
+
+`[agent] tool_discovery` defaults to `"eager"`. Eager sends the eligible tool
+list and omits `search_tools` unless that name is pinned. `"lazy"` keeps the
+current 31-name core and reaches the rest through `search_tools` on the next
+request. `"thin"` keeps a smaller first request: `read_file`, `list_dir`,
+`search_files`, `glob`, `write_file`, `edit_file`, `run_command`,
+`request_user_input`, `spawn_agent`, `await_agent`, and `search_tools`.
+
+Other registered tools, including `execute_code`, stay available through
+`search_tools` after the current batch commits. A match cannot run in the same
+batch. An explicit replacement list is sent as given.
+
+`[agent] model_meter` defaults to `false`. When `true`, a finished reply with
+no tool calls appends one host line: turn, context tokens, the window when it
+is known, cached tokens, elapsed time, and cost when the price is known. The
+model cannot edit that line. It is not part of the cached system prefix.
+Compaction may summarize older lines with the rest of the history. The newest
+line is appended again after the next finished reply.

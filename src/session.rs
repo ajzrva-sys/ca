@@ -400,6 +400,16 @@ where
     }))
 }
 
+fn deserialize_agent_groups<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::agent::group::AgentGroupWire>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(crate::agent::group::normalize_loaded_groups(values))
+}
+
 fn deserialize_manual_rule_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -566,6 +576,12 @@ pub struct SessionV4 {
     pub transcript_annotations: Vec<crate::app::TranscriptMessageAnnotation>,
     #[serde(default)]
     pub transcript_agent_summaries: Vec<crate::app::TranscriptAgentSummary>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_agent_groups"
+    )]
+    pub agent_groups: Vec<crate::agent::group::AgentGroupWire>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub provider: String,
@@ -650,6 +666,7 @@ impl SessionV4 {
             agent_summaries: Vec::new(),
             transcript_annotations: Vec::new(),
             transcript_agent_summaries: Vec::new(),
+            agent_groups: Vec::new(),
             created_at: now,
             updated_at: now,
             provider: provider.into(),
@@ -3288,6 +3305,7 @@ fn convert_v1(legacy: SessionV1, storage_key: &str) -> SessionV2 {
         agent_summaries: Vec::new(),
         transcript_annotations: Vec::new(),
         transcript_agent_summaries: Vec::new(),
+        agent_groups: Vec::new(),
         created_at,
         updated_at: created_at,
         provider: legacy.provider,
@@ -3664,6 +3682,74 @@ mod tests {
         );
         assert!(store.load(&public_session_id(isolated.id)).is_err());
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_v2_agent_groups_roundtrip_and_default() {
+        let temp = TempDir::new().unwrap();
+        let store = SessionStore::new(temp.path());
+        let mut group = crate::agent::group::AgentGroup::new(
+            crate::agent::group::AgentGroupId(Uuid::new_v4()),
+            "lane",
+            None,
+        );
+        group
+            .append(crate::agent::group::GroupEntryInput {
+                author: crate::agent::group::GroupEntryAuthor {
+                    agent_id: Some(crate::agent::subagent::AgentId::new()),
+                    role: Some("Worker".into()),
+                },
+                kind: crate::agent::group::GroupEntryKind::Message,
+                audience: None,
+                reply_to: None,
+                source: None,
+                body: "shared note".into(),
+            })
+            .unwrap();
+        let mut session = test_session();
+        session.agent_groups = vec![group.wire()];
+        store.save(&mut session).unwrap();
+        let loaded = store.load(&session.id.to_string()).unwrap();
+        assert_eq!(loaded.agent_groups, session.agent_groups);
+        assert!(!loaded.agent_groups[0].integrity_mismatch);
+
+        let mut value = serde_json::to_value(&session).unwrap();
+        value.as_object_mut().unwrap().remove("agent_groups");
+        let bare: SessionV2 = serde_json::from_value(value).unwrap();
+        assert!(bare.agent_groups.is_empty());
+    }
+
+    #[test]
+    fn session_v2_agent_groups_corrupt_digest_is_flagged_not_dropped() {
+        let temp = TempDir::new().unwrap();
+        let store = SessionStore::new(temp.path());
+        let mut group = crate::agent::group::AgentGroup::new(
+            crate::agent::group::AgentGroupId(Uuid::new_v4()),
+            "lane",
+            None,
+        );
+        group
+            .append(crate::agent::group::GroupEntryInput {
+                author: crate::agent::group::GroupEntryAuthor {
+                    agent_id: None,
+                    role: Some("Worker".into()),
+                },
+                kind: crate::agent::group::GroupEntryKind::Message,
+                audience: None,
+                reply_to: None,
+                source: None,
+                body: "original body".into(),
+            })
+            .unwrap();
+        let mut wire = group.wire();
+        wire.entries[0].body = "tampered body".into();
+        let mut session = test_session();
+        session.agent_groups = vec![wire];
+        store.save(&mut session).unwrap();
+        let loaded = store.load(&session.id.to_string()).unwrap();
+        assert_eq!(loaded.agent_groups.len(), 1);
+        assert!(loaded.agent_groups[0].integrity_mismatch);
+        assert_eq!(loaded.agent_groups[0].entries[0].body, "tampered body");
     }
 
     #[test]

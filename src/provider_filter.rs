@@ -1357,6 +1357,10 @@ pub struct ProviderFilter {
 }
 
 impl ProviderFilter {
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.config.is_disabled()
+    }
+
     /// Compile a reviewed task without changing the process's saved baseline.
     pub(crate) fn for_task(
         baseline: Arc<Self>,
