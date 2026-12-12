@@ -1721,7 +1721,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             Browser,
             BrowserArgs,
             "browser",
-            "Drive a local Chromium page: start, navigate, snapshot visible text, list controls and form fields, read one element's HTML, scroll, click, type, press a key, screenshot, download, or close. Navigate needs network approval. Click, type, and HTML use a CSS selector from controls. Scroll uses a selector to bring an element into view, or text up, down, top, or bottom.",
+            "Drive a local Chromium page: start, navigate, snapshot visible text, list controls and form fields, read one element's HTML, scroll, click, type, press a key, screenshot, download, or close. start attaches a literal loopback cdp_url or a user-started local Chrome debugging port before launching an ephemeral browser. Navigate needs network approval. Click, type, and HTML use a CSS selector from controls. Scroll uses a selector to bring an element into view, or text up, down, top, or bottom. While the user has taken the browser, every action returns waiting for user to release browser.",
             Mutating,
             [Process],
             [
@@ -1734,7 +1734,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             BrowserExec,
             BrowserExecArgs,
             "browser_exec",
-            "Run several steps in the persistent browser. Start code with one # comment of at most 60 characters; the terminal shows that comment as the step. Then one helper per line: goto URL (needs network approval), wait, page, controls, html SELECTOR, click SELECTOR, click text LABEL, fill SELECTOR TEXT, scroll up|down|top|bottom|SELECTOR, press KEY, js EXPRESSION, click_at X Y, shot. shot attaches the screenshot to this result. The session stays open across calls. A cdp_url in ~/.config/ca/browser.toml uses that endpoint instead of launching Chromium. Do not guess, ask for, or repeat a password; use browser_vault.",
+            "Run several steps in the persistent browser. Start code with one # comment of at most 60 characters; the terminal shows that comment as the step. Then one helper per line: goto URL (needs network approval), wait, page, controls, html SELECTOR, click SELECTOR, click text LABEL, fill SELECTOR TEXT, scroll up|down|top|bottom|SELECTOR, press KEY, js EXPRESSION, click_at X Y, shot. shot attaches the screenshot to this result. The session stays open across calls. A literal loopback cdp_url in ~/.config/ca/browser.toml, or a user-started local Chrome debugging port, is attached instead of launching Chromium. While the user has taken the browser, every action waits until the user releases it. Do not guess, ask for, or repeat a password; use browser_vault.",
             Mutating,
             [Process],
             [],

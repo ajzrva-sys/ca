@@ -13987,3 +13987,46 @@ fn transcript_page_up_moves_exactly_one_page() {
         }
     }
 }
+
+#[test]
+fn browser_card_shows_attachment_pause_and_screenshot_preview() {
+    let card = crate::browser::BrowserCard {
+        attachment: crate::browser::BrowserAttachment::LocalProfile,
+        endpoint: "127.0.0.1:9222".into(),
+        page_url: "https://mail.example/inbox".into(),
+        page_title: "Inbox".into(),
+        paused: true,
+        screenshot: Some(crate::browser::ScreenshotCard {
+            width: 1280,
+            height: 800,
+            bytes: 84213,
+            preview: "░░▒▒▓▓██".into(),
+        }),
+    };
+    let _guard = crate::browser::BrowserManager::show_card_for_test(card);
+    let state = test_state();
+    let screen = render_to_text(&state, 80, 40);
+    assert!(screen.contains("local Chrome"), "{screen}");
+    assert!(screen.contains("127.0.0.1:9222"), "{screen}");
+    assert!(
+        screen.contains("waiting for user to release browser"),
+        "{screen}"
+    );
+    assert!(screen.contains("Inbox"), "{screen}");
+    assert!(screen.contains("https://mail.example/inbox"), "{screen}");
+    assert!(screen.contains("1280×800"), "{screen}");
+    assert!(screen.contains("84213"), "{screen}");
+    assert!(screen.contains("░░▒▒▓▓██"), "{screen}");
+    assert!(screen.contains("/browser release"), "{screen}");
+}
+
+#[test]
+fn idle_browser_card_does_not_change_the_composer() {
+    let state = test_state();
+    let screen = render_to_text(&state, 80, 30);
+    assert!(
+        !screen.contains("waiting for user to release browser"),
+        "{screen}"
+    );
+    assert!(!screen.contains("local Chrome"), "{screen}");
+}

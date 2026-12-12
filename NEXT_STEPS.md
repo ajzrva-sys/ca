@@ -2,6 +2,8 @@
 
 ## Queue rules
 
+Local Chrome attach, the screenshot card, and `/browser take|release` are in [brw-local-chrome-attach](docs/exec-plans/active/brw-local-chrome-attach.md).
+
 Small local work uses the task template in this file. Risky, multi-file, protocol, event-loop, approval, or session-format work gets an ExecPlan under `docs/exec-plans/active/` that follows `.agent/PLANS.md`. Link the plan here. The plan holds the steps.
 
 Install receipts that used to fill this file are in [docs/archive/NEXT_STEPS-install-notes-2026-11-13.md](docs/archive/NEXT_STEPS-install-notes-2026-11-13.md).

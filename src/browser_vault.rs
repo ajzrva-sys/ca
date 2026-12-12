@@ -130,17 +130,26 @@ async fn fill(
         .into_iter()
         .find(|item| item.handle == handle)
         .ok_or_else(|| format!("no saved login {handle}"))?;
-    let origin = manager
-        .page_origin(context)
-        .await
-        .map_err(|_| "start the browser and open the login page before filling".to_string())?;
+    let origin = manager.page_origin(context).await.map_err(|error| {
+        if error == crate::browser::BrowserError::UserHold {
+            error.to_string()
+        } else {
+            "start the browser and open the login page before filling".to_string()
+        }
+    })?;
     if origin != login.origin {
         return Err("the page origin does not match this saved login".into());
     }
     let filled = manager
         .fill_login(&login.username, &login.password, context)
         .await
-        .map_err(|_| format!("could not fill {handle}"))?;
+        .map_err(|error| {
+            if error == crate::browser::BrowserError::UserHold {
+                error.to_string()
+            } else {
+                format!("could not fill {handle}")
+            }
+        })?;
     Ok(format!("Filled {filled} fields for {handle}"))
 }
 
