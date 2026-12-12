@@ -1,8 +1,8 @@
 # AGT-272 — Agent groups that work together and chat and share
 
-Status: DRAFT
-Owner/session: design delivered 2026-11-25; implementation unstarted
-Last updated: 2026-11-25
+Status: ACTIVE
+Owner/session: implementation 2026-12-12
+Last updated: 2026-12-12
 
 This plan is named by the agent-groups design task (2026-11-25), which
 explicitly requires an ExecPlan at `docs/exec-plans/active/<task-id>-<slug>.md`
@@ -847,14 +847,14 @@ only if the implementing session widens scope.
 
 ## Progress
 
-- [ ] M1 group data model + tests
-- [ ] M2 session persistence + tests
-- [ ] M3 manager groups + spawn plumbing + test
-- [ ] M4 peer routing + manager methods + tests
-- [ ] M5 tool surface + child dispatch + tests
-- [ ] M6 reader contract + test
-- [ ] M7 TUI feed card + tests
-- [ ] M8 acceptance + gates + install
+- [x] M1 group data model + tests
+- [x] M2 session persistence + tests
+- [x] M3 manager groups + spawn plumbing + test
+- [x] M4 peer routing + manager methods + tests
+- [x] M5 tool surface + child dispatch + tests
+- [x] M6 reader contract + test
+- [x] M7 TUI feed card + tests
+- [x] M8 acceptance tests, pyramid, format, and a separate release build. Install is blocked on this Linux host (`tools/bug257_install.sh` requires macOS `codesign` and an installed `ca`). Workspace Clippy `-D warnings` still fails on pre-existing Linux casts in `ca-automation` and dead code in `src/worktree.rs`.
 
 ## Decisions
 
@@ -907,6 +907,21 @@ only if the implementing session widens scope.
   "Error: agent manager context is unavailable" (`tools.rs:2392-2395`); the
   working child->manager precedent is the `manager_link` special case, not
   generic forwarding.
+- The session type is `SessionV4`, with `type SessionV2 = SessionV4`. The
+  group log is an additive `SessionV4.agent_groups` field. `publish_group_feed`
+  skips `send_replace` when every group's revision is unchanged.
+- `spawn_agent` mints `AgentGroupId` from `group_label` when `group_id` is
+  absent. Direct `AgentManager::spawn` still requires `group_id`; the label is
+  used only when that record is first created.
+- Grouped children receive `post_group_entry`, `send_peer_message`, and
+  `read_group_log` on their grant list after spawn validation. Those names are
+  not in `available_subagent_tools`, so a model that lists them in `tools`
+  still fails the existing non-agent grant check. The host adds them when the
+  spawn already carries a group.
+- On Linux, `cargo clippy --bin ca -- -D warnings` fails in pre-existing
+  `ca-automation` casts and `src/worktree.rs` dead code before it reports
+  anything in this change. `tools/bug257_install.sh` needs macOS `codesign`
+  and an already installed `ca`.
 
 ## Recovery and Rollback
 
@@ -926,9 +941,19 @@ field). Runtime application state is disposable per AGENTS.md.
 
 ## Completion Record
 
-Changed files: (to be filled)
-Commands and results: (to be filled)
-Artifacts (receipt paths, logs): (to be filled)
-Remaining risks: (to be filled)
-Harness updates: (to be filled)
+Changed files: `src/agent/group.rs` (new), `src/agent/mod.rs`, `src/agent/subagent.rs`, `src/agent/registry.rs`, `src/agent/tools.rs`, `src/agent/lifecycle.rs`, `src/privacy/tool_contract.rs`, `src/host_instructions.rs`, `src/session.rs`, `src/app.rs`, `src/main.rs`, `src/tui/render.rs`, `src/tui/render_tests.rs`, `src/tui/snapshots/ca__tui__render_tests__group_feed_card_snapshots.snap` (new), `src/automatic_review.rs`, `src/plan_workflow_runtime.rs`, `src/proactive_delegation.rs`, `NEXT_STEPS.md`, this plan. `src/agent_graph.rs` has no diff.
+
+Commands and results:
+- The two failures from the first test run are fixed. `read_group_log` accepts an empty object because every argument is optional, and the feed snapshot is now `src/tui/snapshots/ca__tui__render_tests__group_feed_card_snapshots.snap`.
+- `python3 scripts/check-change.py --release` with the new selectors plus `inline_agent_activity_collapsed_and_focused_snapshots`, `asynchronous_agents_snapshots`, and `focused_agent_message_and_approval_actions_are_exact`: pyramid passed, focused tests passed, format passed. Lint failed on pre-existing Linux Clippy diagnostics in `crates/ca-automation` (`unnecessary_cast`, `useless_conversion`, `manual_range_contains`, unused `isolation_profile`) before the script reached its release stage. Receipt: `scratch/check-change/runs/20261212T151606Z-16650/report.json` (10:16–10:23 AM ET).
+- `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` also stops on pre-existing `src/worktree.rs` dead code and Linux `u32::from` casts in `src/role_run.rs` and `src/workspace_materialization.rs`. None of those diagnostics are in the group-log diff.
+- `cargo build --release --bin ca --all-features` finished. Candidate `target/release/ca` is `ca 0.1.225`, SHA-256 `34d1c9c321252f21579f1532d7d4e945a7e4c00d2611314bd520e2f07c76220e`.
+- `bash tools/bug257_install.sh` was not run. The script calls macOS `codesign` and `stat -f`, and this host has no installed `ca` to replace.
+- `./scripts/verify.sh` was not run. The same Clippy gate fails first on this Linux host, and `CONTINUITY.md` already records a large pre-existing `test-default` failure set. This change does not clear that matrix.
+
+Artifacts: release binary SHA-256 above. Focused receipt `scratch/check-change/runs/20261212T151606Z-16650/report.json`.
+
+Remaining risks: a resumed session shows the saved log until the next live group publish; that publish upserts by group id and does not reload historical groups into the manager. Peer delivery still uses provider role `user` with the host-written `[peer · …]` header. Linux workspace Clippy remains red for reasons outside this plan.
+
+Harness updates: `NEXT_STEPS.md` AGT-272 status, this plan's progress and discoveries. `CONTINUITY.md` records the focused receipt and the blocked install.
 

@@ -72,6 +72,9 @@ impl ToolPrivacy {
             | AwaitAgent
             | AwaitAgentBatch
             | SendAgentMessage
+            | PostGroupEntry
+            | SendPeerMessage
+            | ReadGroupLog
             | CancelAgent
             | SetAgentSpawning
             | CancelAgentJob

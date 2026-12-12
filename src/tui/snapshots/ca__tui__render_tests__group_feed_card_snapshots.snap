@@ -1,0 +1,205 @@
+---
+source: src/tui/render_tests.rs
+assertion_line: 13959
+expression: "format!(\"empty\\n{}\\n-- populated --\\n{}\\n-- flagged --\\n{}\\n-- approval --\\n{}\",\nwide_narrow(empty_text, render_to_text(&empty, 48, 24)),\nwide_narrow(wide, narrow),\nwide_narrow(flagged_text, render_to_text(&flagged, 48, 24)),\nwide_narrow(hidden, render_to_text(&approval, 48, 24)))"
+---
+empty
+
+  Try one of these, or ask anything:
+
+    · Fix the failing tests in this repo
+    · Explain how the approval flow works
+    · Summarize what changed in this workspace
+
+  / shows commands · /help for help · /keymap for keys
+
+
+
+
+
+
+
+
+
+
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask anything…                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history
+-- narrow --
+
+  Try one of these, or ask anything:
+
+    · Fix the failing tests in this repo
+    · Explain how the approval flow works
+    · Summarize what changed in this workspace
+
+  / shows commands · /help for help · /keymap
+for keys
+
+
+
+
+
+
+
+
+
+
+╭──────────────────────────────────────────────╮
+│› Ask anything…                               │
+╰──────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history
+-- populated --
+
+  Try one of these, or ask anything:
+
+    · Fix the failing tests in this repo
+    · Explain how the approval flow works
+    · Summarize what changed in this workspace
+
+  / shows commands · /help for help · /keymap for keys
+
+
+
+
+
+
+┌ Group feed · shared (+2 trimmed) ────────────────────────────────────────────────────────────────┐
+│22:13:21  C  Reviewer 3f2a1b0c  claim stays visible                                               │
+│22:13:22  F  Reviewer 3f2a1b0c  finding follows                                                   │
+│22:13:23  M  Reviewer 3f2a1b0c → 9d8e7f6a  message names its peer                                 │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask anything…                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history
+-- narrow --
+
+  Try one of these, or ask anything:
+
+    · Fix the failing tests in this repo
+    · Explain how the approval flow works
+    · Summarize what changed in this workspace
+
+  / shows commands · /help for help · /keymap
+for keys
+
+
+┌ Group feed · shared (+2 trimmed) ────────────┐
+│22:13:21  C  Reviewer 3f2a1b0c  claim stays   │
+│visible                                       │
+│22:13:22  F  Reviewer 3f2a1b0c  finding foll  │
+│ows                                           │
+│22:13:23  M  Reviewer 3f2a1b0c → 9d8e7f6a  m  │
+│essage names its peer                         │
+└──────────────────────────────────────────────┘
+╭──────────────────────────────────────────────╮
+│› Ask anything…                               │
+╰──────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history
+-- flagged --
+
+  Try one of these, or ask anything:
+
+    · Fix the failing tests in this repo
+    · Explain how the approval flow works
+    · Summarize what changed in this workspace
+
+  / shows commands · /help for help · /keymap for keys
+
+
+
+
+
+
+┌ Group feed · shared (+2 trimmed) (integrity mismatch) ───────────────────────────────────────────┐
+│22:13:21  C  Reviewer 3f2a1b0c  claim stays visible                                               │
+│22:13:22  F  Reviewer 3f2a1b0c  finding follows                                                   │
+│22:13:23  M  Reviewer 3f2a1b0c → 9d8e7f6a  message names its peer                                 │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask anything…                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history
+-- narrow --
+
+  Try one of these, or ask anything:
+
+    · Fix the failing tests in this repo
+    · Explain how the approval flow works
+    · Summarize what changed in this workspace
+
+  / shows commands · /help for help · /keymap
+for keys
+
+
+┌ Group feed · shared (+2 trimmed) (integrity m┐
+│22:13:21  C  Reviewer 3f2a1b0c  claim stays   │
+│visible                                       │
+│22:13:22  F  Reviewer 3f2a1b0c  finding foll  │
+│ows                                           │
+│22:13:23  M  Reviewer 3f2a1b0c → 9d8e7f6a  m  │
+│essage names its peer                         │
+└──────────────────────────────────────────────┘
+╭──────────────────────────────────────────────╮
+│› Ask anything…                               │
+╰──────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history
+-- approval --
+
+
+
+
+
+┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
+│  Approve command [1/1] — run_command                                                             │
+│    Reason: local process execution                                                               │
+│    Command: true                                                                                 │
+│    ▸ 1  run once  [y]                                                                            │
+│      2  grant this exact command for this run  [g]                                               │
+│      3  this tool always  [s]                                                                    │
+│      4  this path always  [p]                                                                    │
+│      5  edit the command  [e]                                                                    │
+│      6  yolo, stop asking  [a]                                                                   │
+│      7  always deny  [x]                                                                         │
+│      8  deny  [n]                                                                                │
+│    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny · v more                                │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask anything…                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ca · model auto
+Enter confirm “run once” · ↑↓ select · 1-8 pick · Esc deny
+-- narrow --
+
+
+
+
+
+┌ Approval ────────────────────────────────────┐
+│  Approve command [1/1] — run_command         │
+│    Reason: local process execution           │
+│    Command: true                             │
+│    ▸ 1  run once  [y]                        │
+│      2  grant this exact command for this ru…│
+│      3  this tool always  [s]                │
+│      4  this path always  [p]                │
+│      5  edit the command  [e]                │
+│      6  yolo, stop asking  [a]               │
+│      7  always deny  [x]                     │
+│      8  deny  [n]                            │
+│    Enter confirm · ↑↓ select · 1-8 quick pic…│
+└──────────────────────────────────────────────┘
+╭──────────────────────────────────────────────╮
+│› Ask anything…                               │
+╰──────────────────────────────────────────────╯
+ca · model auto
+Enter confirm “run once” · ↑↓ select · 1-8 pick…

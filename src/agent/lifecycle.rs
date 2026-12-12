@@ -307,6 +307,8 @@ mod tests {
 
     fn request(turn: Uuid) -> AgentSpawnRequest {
         AgentSpawnRequest {
+            group_id: None,
+            group_label: None,
             repair_contract: None,
             task_retrieved_spans: Vec::new(),
             host_task: None,

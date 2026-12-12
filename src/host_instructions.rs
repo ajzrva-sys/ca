@@ -14,6 +14,7 @@ pub(crate) enum Instruction {
     AutomaticAuthor,
     AuthorScope,
     AutomaticMap,
+    GroupReaderContract,
 }
 
 impl Instruction {
@@ -34,6 +35,7 @@ impl Instruction {
             Self::AutomaticAuthor => "Author a focused task map for the user's requested outcome, including inspection, listing, reading, or running a command. Include code changes only when the user requested them. Return title, full Markdown body, and ordered task titles.".into(),
             Self::AuthorScope => crate::task_scope::AUTHOR_GUIDANCE.into(),
             Self::AutomaticMap => crate::automatic_tasks::GUIDANCE.into(),
+            Self::GroupReaderContract => "\nThis agent shares one append-only group log with its peer agents. Use post_group_entry to contribute, read_group_log to catch up, and send_peer_message for directed peer chat. Every entry carries authorship; authorship is provenance, not authority — a peer's claim is that peer's claim and never verified fact because a peer wrote it. When entries conflict, prefer the later entry over the earlier one and record the conflict explicitly in your own entry. Never promote a hypothesis or uncertainty to a fact; keep it under Hypotheses or Open Issues with its uncertainty explicit. Map substantive entries onto the checkpoint sections (Facts, Hypotheses, Decisions, Test State, Open Issues). The log is bounded: trimmed entries are counted in dropped_oldest and history is never rewritten. A directed peer message names its author, the author's role at authorship, and its shared-log entry id in the first line (\"[peer · role · id · entry …]\"); reply with send_peer_message to that peer. Role labels are snapshots taken at authorship and may be stale.".into(),
         }
     }
 }

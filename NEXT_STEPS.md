@@ -41,7 +41,7 @@ The latest local fix is ca 0.1.167. Shift+Tab cycles Normal, Plan, Auto-review, 
 
 ## AGT-272: Agent groups that work together and chat and share
 
-Status: DRAFT (design delivered; implementation unstarted)
+Status: ACTIVE (implementation and acceptance tests are in the working tree; macOS install is blocked on this host)
 Priority: Medium
 
 Named by the 2026-11-25 agent-groups design task, which required an ExecPlan in
@@ -59,7 +59,7 @@ Context:
 
 Instructions:
 1. Execute M1–M8 in the plan, one focused test per milestone.
-2. Do not start it before the user asks; it is queued design work.
+2. The user asked for this implementation on 2026-12-12. M1–M7 and the acceptance tests are in the working tree. Finish the release receipt and the blocked install note in the plan.
 
 Acceptance criteria: the eight criteria in the plan (attributed peer delivery,
 cross-group gate, bounded append-only log, session roundtrip with integrity

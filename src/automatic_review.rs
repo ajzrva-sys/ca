@@ -743,7 +743,7 @@ pub(crate) async fn run(
         let schema=review_report_schema();
         let contract=crate::headless_contract::StructuredOutputContract::from_bytes(&serde_json::to_vec(&schema).map_err(|_| "review schema encoding failed")?)?;
         let route=manager.default_delegation_route_for_turn(turn);
-        let request=AgentSpawnRequest { repair_contract: None, task_retrieved_spans: Vec::new(), host_task: None, parent:None,parent_turn:turn,task_id:None,task:task.into(),context_mode:AgentContextMode::Summary,context_summary:review_prompt_for_child(candidate.prompt(&workspace,&original_request)),grants:review_child_grants(&workspace),workspace:workspace.clone(),depth:1,route,purpose:AgentRunPurpose::Subagent,output_contract:Some(contract),isolation:AgentIsolation::Shared, admitted: None, reads_only: false, max_turns: Some(REVIEW_CHILD_MAX_TURNS) };
+        let request=AgentSpawnRequest { group_id: None, group_label: None, repair_contract: None, task_retrieved_spans: Vec::new(), host_task: None, parent:None,parent_turn:turn,task_id:None,task:task.into(),context_mode:AgentContextMode::Summary,context_summary:review_prompt_for_child(candidate.prompt(&workspace,&original_request)),grants:review_child_grants(&workspace),workspace:workspace.clone(),depth:1,route,purpose:AgentRunPurpose::Subagent,output_contract:Some(contract),isolation:AgentIsolation::Shared, admitted: None, reads_only: false, max_turns: Some(REVIEW_CHILD_MAX_TURNS) };
         let mut turn_exhaustions=0u32;
         let snapshot=loop {
             let id=manager.spawn_with_origin(request.clone(),AgentRunOrigin::AutomaticReview).await.map_err(|error|error.to_string())?;

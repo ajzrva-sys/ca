@@ -2807,6 +2807,9 @@ pub struct AppState {
             Vec<std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot>>,
         >,
     >,
+    pub agent_groups: Vec<crate::agent::group::AgentGroupWire>,
+    pub agent_group_rx:
+        Option<tokio::sync::watch::Receiver<Vec<crate::agent::group::AgentGroupWire>>>,
     pub agents_request: Option<String>,
     pub agent_activity_action_pending: bool,
     pub review_request: Option<String>,
@@ -3563,6 +3566,8 @@ impl AppState {
             self_improve_review: None,
             agents: None,
             agent_activity_rx: None,
+            agent_groups: Vec::new(),
+            agent_group_rx: None,
             agents_request: None,
             agent_activity_action_pending: false,
             review_request: None,

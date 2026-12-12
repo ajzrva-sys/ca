@@ -2388,6 +2388,9 @@ async fn execute_builtin(
         | ToolHandler::AwaitAgent
         | ToolHandler::AwaitAgentBatch
         | ToolHandler::SendAgentMessage
+        | ToolHandler::PostGroupEntry
+        | ToolHandler::SendPeerMessage
+        | ToolHandler::ReadGroupLog
         | ToolHandler::CancelAgent
         | ToolHandler::SetAgentSpawning
         | ToolHandler::CancelAgentJob

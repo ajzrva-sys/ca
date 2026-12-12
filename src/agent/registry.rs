@@ -175,6 +175,9 @@ pub enum ToolHandler {
     AwaitAgent,
     AwaitAgentBatch,
     SendAgentMessage,
+    PostGroupEntry,
+    SendPeerMessage,
+    ReadGroupLog,
     CancelAgent,
     SetAgentSpawning,
     CancelAgentJob,
@@ -1475,6 +1478,10 @@ pub(crate) mod arguments {
         output_schema: Option<Value>,
         /// Optional dedicated Git worktree. Shared preserves existing behavior.
         isolation: Option<crate::agent::subagent::AgentIsolation>,
+        /// Creates a shared group when no group_id is set. Ignored after the group exists.
+        group_label: Option<String>,
+        /// Joins an existing group. A label without an id creates one.
+        group_id: Option<String>,
     }
     #[derive(Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
@@ -1536,6 +1543,34 @@ pub(crate) mod arguments {
         message: String,
         #[serde(default)]
         delivery: Option<String>,
+    }
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct PostGroupEntryArgs {
+        /// claim, finding, decision, or message.
+        kind: String,
+        body: String,
+        /// Optional earlier entry id this entry answers.
+        reply_to: Option<String>,
+        /// Host-style receipt label. Authorship stays the calling agent.
+        source: Option<String>,
+    }
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct SendPeerMessageArgs {
+        /// One live peer in the same group. There is no group broadcast.
+        to: String,
+        message: String,
+        /// Optional shared-log entry id this message answers.
+        reply_to: Option<String>,
+    }
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ReadGroupLogArgs {
+        /// Exclusive entry id. Absent reads from the start of the retained log.
+        after: Option<String>,
+        /// Page size, clamped to the group read cap.
+        limit: Option<u64>,
     }
     #[derive(Deserialize, JsonSchema)]
     pub(super) struct ActivateSkillArgs {
@@ -2389,6 +2424,36 @@ fn builtin_specs() -> Vec<ToolSpec> {
             [Subagent],
             [],
             main.clone()
+        ),
+        spec!(
+            PostGroupEntry,
+            PostGroupEntryArgs,
+            "post_group_entry",
+            "Append one attributed entry (claim, finding, decision, or message) to this agent's shared group log; authorship is recorded and readers resolve contradictions themselves",
+            Mutating,
+            [Subagent],
+            [],
+            vec![ToolProfile::Subagent]
+        ),
+        spec!(
+            SendPeerMessage,
+            SendPeerMessageArgs,
+            "send_peer_message",
+            "Send one attributed message to one live peer agent in the same group and record it in the shared group log; there is no group broadcast",
+            Mutating,
+            [Subagent],
+            [],
+            vec![ToolProfile::Subagent]
+        ),
+        spec!(
+            ReadGroupLog,
+            ReadGroupLogArgs,
+            "read_group_log",
+            "Read one bounded page of attributed entries from this agent's shared group log; later entries may contradict earlier ones",
+            ReadOnly,
+            [Subagent],
+            [],
+            vec![ToolProfile::Subagent]
         ),
         spec!(
             CancelAgent,
@@ -4016,5 +4081,52 @@ mod tests {
                 &json!({"program":"/usr/bin/id","args":[],"password":"secret"}),
             )
             .is_err());
+    }
+
+    #[test]
+    fn group_tools_mutation_classes_match_send_agent_message() {
+        let registry = ToolRegistry::builtins();
+        let main: HashSet<_> = registry
+            .definitions(ToolProfile::Main)
+            .into_iter()
+            .map(|definition| definition.function.name)
+            .collect();
+        assert_eq!(main.len(), 122);
+        let send = registry.get("send_agent_message").unwrap();
+        assert_eq!(send.mutation, ToolMutation::Mutating);
+        for (name, mutation) in [
+            ("post_group_entry", ToolMutation::Mutating),
+            ("send_peer_message", ToolMutation::Mutating),
+            ("read_group_log", ToolMutation::ReadOnly),
+        ] {
+            let spec = registry.get(name).unwrap();
+            assert_eq!(spec.mutation, mutation, "{name}");
+            assert!(
+                spec.capabilities.contains(&ToolCapability::Subagent),
+                "{name}"
+            );
+            assert_eq!(spec.profiles, vec![ToolProfile::Subagent], "{name}");
+            assert_eq!(
+                spec.privacy,
+                crate::privacy::tool_contract::ToolPrivacy::Local,
+                "{name}"
+            );
+            assert!(!main.contains(name), "{name}");
+        }
+        assert!(registry.validate("post_group_entry", &json!({})).is_err());
+        assert!(registry.validate("send_peer_message", &json!({})).is_err());
+        assert!(registry.validate("read_group_log", &json!({})).is_ok());
+        assert!(registry
+            .validate(
+                "post_group_entry",
+                &json!({"kind": "claim", "body": "a substantive shared claim"})
+            )
+            .is_ok());
+        let list = registry.get("list_agents").unwrap();
+        assert_eq!(list.mutation, ToolMutation::ReadOnly);
+        assert_eq!(
+            registry.get("read_group_log").unwrap().mutation,
+            list.mutation
+        );
     }
 }

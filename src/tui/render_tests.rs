@@ -13881,3 +13881,96 @@ fn transcript_page_up_moves_exactly_one_page() {
         }
     }
 }
+
+#[test]
+fn group_feed_card_snapshots() {
+    use crate::agent::group::{
+        AgentGroupId, AgentGroupWire, GroupEntryAuthor, GroupEntryKind, GroupLogEntry,
+    };
+    use crate::agent::subagent::AgentId;
+    let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let author = AgentId(uuid::Uuid::from_u128(
+        0x3f2a1b0c_0000_4000_8000_000000000001,
+    ));
+    let peer = AgentId(uuid::Uuid::from_u128(
+        0x9d8e7f6a_0000_4000_8000_000000000002,
+    ));
+    let entry = |seq: u64, kind, body: &str, audience| GroupLogEntry {
+        id: uuid::Uuid::from_u128(seq as u128),
+        seq,
+        at: at + chrono::Duration::seconds(seq as i64),
+        author: GroupEntryAuthor {
+            agent_id: Some(author),
+            role: Some("Reviewer".into()),
+        },
+        kind,
+        audience,
+        reply_to: None,
+        source: None,
+        body: body.into(),
+    };
+    let wire = AgentGroupWire {
+        schema: crate::agent::group::AGENT_GROUP_SCHEMA.into(),
+        id: AgentGroupId(uuid::Uuid::from_u128(1)),
+        label: "shared".into(),
+        created_at: at,
+        created_by: Some(author),
+        dropped_oldest: 2,
+        entries_sha256: "abc".into(),
+        integrity_mismatch: false,
+        entries: vec![
+            entry(1, GroupEntryKind::Claim, "claim stays visible", None),
+            entry(2, GroupEntryKind::Finding, "finding follows", None),
+            entry(
+                3,
+                GroupEntryKind::Message,
+                "message names its peer",
+                Some(peer),
+            ),
+        ],
+    };
+    let empty = test_state();
+    let empty_text = render_to_text(&empty, 100, 24);
+    assert!(!empty_text.contains("Group feed"), "{empty_text}");
+    let mut populated = test_state();
+    populated.agent_groups = vec![wire.clone()];
+    let wide = render_to_text(&populated, 100, 24);
+    let narrow = render_to_text(&populated, 48, 24);
+    assert!(wide.contains("Group feed · shared"), "{wide}");
+    assert!(wide.contains("(+2 trimmed)"), "{wide}");
+    assert!(wide.contains("Reviewer"), "{wide}");
+    assert!(wide.contains("3f2a1b0c"), "{wide}");
+    assert!(wide.contains("→ 9d8e7f6a"), "{wide}");
+    assert!(wide.contains("claim stays visible"), "{wide}");
+    let mut flagged = test_state();
+    flagged.agent_groups = vec![wire.clone()];
+    flagged.agent_groups[0].integrity_mismatch = true;
+    let flagged_text = render_to_text(&flagged, 100, 24);
+    assert!(
+        flagged_text.contains("(integrity mismatch)"),
+        "{flagged_text}"
+    );
+    let mut approval = test_state();
+    approval.agent_groups = vec![wire];
+    approval.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: "{\"command\":\"true\"}".into(),
+        tool_id: "call-1".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let hidden = render_to_text(&approval, 100, 24);
+    assert!(hidden.contains("Approve"), "{hidden}");
+    assert!(!hidden.contains("Group feed"), "{hidden}");
+    insta::assert_snapshot!(
+        "group_feed_card_snapshots",
+        format!(
+            "empty\n{}\n-- populated --\n{}\n-- flagged --\n{}\n-- approval --\n{}",
+            wide_narrow(empty_text, render_to_text(&empty, 48, 24)),
+            wide_narrow(wide, narrow),
+            wide_narrow(flagged_text, render_to_text(&flagged, 48, 24)),
+            wide_narrow(hidden, render_to_text(&approval, 48, 24))
+        )
+    );
+}

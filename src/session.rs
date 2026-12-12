@@ -387,6 +387,37 @@ impl MechanisticCheckpointV1 {
     }
 }
 
+fn deserialize_agent_groups<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::agent::group::AgentGroupWire>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    let mut groups = Vec::new();
+    for value in values {
+        match crate::agent::group::AgentGroupWire::sanitize_loaded(value) {
+            Ok(Some(group)) => groups.push(group),
+            Ok(None) => {
+                tracing::warn!(
+                    "dropped an agent group with an unsupported schema during session load"
+                );
+            }
+            Err(error) => {
+                tracing::warn!("dropped an unreadable agent group during session load: {error}");
+            }
+        }
+    }
+    if groups.len() > crate::agent::group::MAX_AGENT_GROUPS {
+        let overflow = groups.len() - crate::agent::group::MAX_AGENT_GROUPS;
+        groups.sort_by_key(|group| group.created_at);
+        let skip = groups.len() - crate::agent::group::MAX_AGENT_GROUPS;
+        groups.drain(0..skip);
+        tracing::warn!("dropped {overflow} agent groups above the session cap during load");
+    }
+    Ok(groups)
+}
+
 fn deserialize_mechanistic_checkpoint<'de, D>(
     deserializer: D,
 ) -> Result<Option<MechanisticCheckpointV1>, D::Error>
@@ -566,6 +597,12 @@ pub struct SessionV4 {
     pub transcript_annotations: Vec<crate::app::TranscriptMessageAnnotation>,
     #[serde(default)]
     pub transcript_agent_summaries: Vec<crate::app::TranscriptAgentSummary>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_agent_groups"
+    )]
+    pub agent_groups: Vec<crate::agent::group::AgentGroupWire>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub provider: String,
@@ -650,6 +687,7 @@ impl SessionV4 {
             agent_summaries: Vec::new(),
             transcript_annotations: Vec::new(),
             transcript_agent_summaries: Vec::new(),
+            agent_groups: Vec::new(),
             created_at: now,
             updated_at: now,
             provider: provider.into(),
@@ -3288,6 +3326,7 @@ fn convert_v1(legacy: SessionV1, storage_key: &str) -> SessionV2 {
         agent_summaries: Vec::new(),
         transcript_annotations: Vec::new(),
         transcript_agent_summaries: Vec::new(),
+        agent_groups: Vec::new(),
         created_at,
         updated_at: created_at,
         provider: legacy.provider,
@@ -6387,5 +6426,63 @@ mod tests {
             .unwrap()
             .file_type()
             .is_fifo());
+    }
+
+    fn sample_group() -> crate::agent::group::AgentGroupWire {
+        let mut group = crate::agent::group::AgentGroup::new(
+            crate::agent::group::AgentGroupId(Uuid::from_u128(9)),
+            "shared".into(),
+            Some(crate::agent::subagent::AgentId(Uuid::from_u128(4))),
+        );
+        group.append(crate::agent::group::GroupEntryDraft {
+            id: Uuid::from_u128(11),
+            at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            author: crate::agent::group::GroupEntryAuthor {
+                agent_id: Some(crate::agent::subagent::AgentId(Uuid::from_u128(4))),
+                role: Some("Worker".into()),
+            },
+            kind: crate::agent::group::GroupEntryKind::Claim,
+            audience: None,
+            reply_to: None,
+            source: Some("ca.host.receipt.v1:sample".into()),
+            body: "a substantive shared claim".into(),
+        });
+        group.wire()
+    }
+
+    #[test]
+    fn session_v2_agent_groups_roundtrip_and_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(temp.path());
+        let mut session = test_session();
+        session.agent_groups = vec![sample_group()];
+        store.save(&mut session).unwrap();
+        let loaded = store.load(&session.id.to_string()).unwrap();
+        assert_eq!(loaded.agent_groups, session.agent_groups);
+        assert!(!loaded.agent_groups[0].integrity_mismatch);
+        let mut value = serde_json::to_value(&test_session()).unwrap();
+        value.as_object_mut().unwrap().remove("agent_groups");
+        let missing: SessionV2 = serde_json::from_value(value).unwrap();
+        assert!(missing.agent_groups.is_empty());
+        let mut foreign = serde_json::to_value(&session).unwrap();
+        foreign["agent_groups"][0]["schema"] = serde_json::json!("ca.agent-group.v0");
+        let dropped: SessionV2 = serde_json::from_value(foreign).unwrap();
+        assert!(dropped.agent_groups.is_empty());
+    }
+
+    #[test]
+    fn session_v2_agent_groups_corrupt_digest_is_flagged_not_dropped() {
+        let mut session = test_session();
+        session.agent_groups = vec![sample_group()];
+        let mut value = serde_json::to_value(&session).unwrap();
+        value["agent_groups"][0]["entries"][0]["body"] =
+            serde_json::json!("tampered substantive body");
+        let loaded: SessionV2 = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.agent_groups.len(), 1);
+        assert!(loaded.agent_groups[0].integrity_mismatch);
+        assert_eq!(
+            loaded.agent_groups[0].entries[0].body,
+            "tampered substantive body"
+        );
     }
 }

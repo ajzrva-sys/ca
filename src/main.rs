@@ -5527,6 +5527,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
 
     let agent_manager = create_tui_agent_manager(&state, &config);
     state.agent_activity_rx = Some(agent_manager.subscribe_activity());
+    state.agent_group_rx = Some(agent_manager.subscribe_group_feed());
     state.agents = Some(agent_manager);
     refresh_agent_routing(&state, &config, &base_runtime_paths, &cli.active_profile);
     let hook_runner = hooks::HookRunner::new_with_runtime(
@@ -6036,6 +6037,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                     }
                     let pane_agent_manager = create_tui_agent_manager(&added, &config);
                     added.agent_activity_rx = Some(pane_agent_manager.subscribe_activity());
+                    added.agent_group_rx = Some(pane_agent_manager.subscribe_group_feed());
                     added.agents = Some(pane_agent_manager);
                     refresh_agent_routing(
                         &added,
@@ -11483,6 +11485,20 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             );
                                         }
                                     }
+                                    let group_feed = state.agent_group_rx.as_mut().and_then(|receiver| {
+                                        receiver
+                                            .has_changed()
+                                            .unwrap_or(false)
+                                            .then(|| receiver.borrow_and_update().clone())
+                                    });
+                                    if let Some(groups) = group_feed {
+                                        if apply_group_feed_snapshot(&mut state, groups) {
+                                            if let Err(error) = save_current_session(&mut state, &session_store) {
+                                                state.status_message =
+                                                    Some(format!("Agent group save failed: {error}"));
+                                            }
+                                        }
+                                    }
                                     if !provider_filter_stopped
                                         && learning_task_handle.is_none()
                                         && !harness_idle.busy()
@@ -14928,6 +14944,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         if apply_new_session_result(&mut state, result, generation) {
                                             let manager = create_tui_agent_manager(&state, &config);
                                             state.agent_activity_rx = Some(manager.subscribe_activity());
+                                            state.agent_group_rx = Some(manager.subscribe_group_feed());
                                             state.agents = Some(manager);
                                             refresh_agent_routing(&state, &config, &base_runtime_paths, &cli.active_profile);
                                         }
@@ -22794,6 +22811,7 @@ fn execute_command_action(
             state.messages.clear();
             state.transcript_annotations.clear();
             state.transcript_agent_summaries.clear();
+            state.agent_groups.clear();
             state.active_agent_turn_id = None;
             state.live_agent_activity.clear();
             state.pending_agent_completions.clear();
@@ -29436,6 +29454,7 @@ fn portable_session_snapshot(state: &AppState) -> session::SessionV2 {
     snapshot.messages = state.messages.clone();
     snapshot.transcript_annotations = state.transcript_annotations.clone();
     snapshot.transcript_agent_summaries = state.transcript_agent_summaries.clone();
+    snapshot.agent_groups = state.agent_groups.clone();
     snapshot.goal_state = state.goal_state.clone();
     snapshot.workflow_run = state.workflow_run.clone();
     // The artifact ledger and worktree attachment are local runtime resources,
@@ -30285,6 +30304,7 @@ fn apply_new_session_result(
         .clear();
     state.agents = None;
     state.agent_activity_rx = None;
+    state.agent_group_rx = None;
     state.job_stdin_target = None;
     state.take_composer_text();
     state.pasted_images.clear();
@@ -30775,6 +30795,7 @@ fn apply_session_state(
     state.transcript_scroll = tui::transcript::TranscriptScrollState::default();
     state.transcript_annotations = loaded.transcript_annotations.clone();
     state.transcript_agent_summaries = loaded.transcript_agent_summaries.clone();
+    state.agent_groups = loaded.agent_groups.clone();
     state.active_agent_turn_id = None;
     state.live_agent_activity.clear();
     state.pending_agent_completions.clear();
@@ -31095,6 +31116,7 @@ fn current_session_snapshot(state: &AppState) -> session::SessionV2 {
     current.messages = state.messages.clone();
     current.transcript_annotations = state.transcript_annotations.clone();
     current.transcript_agent_summaries = state.transcript_agent_summaries.clone();
+    current.agent_groups = state.agent_groups.clone();
     current.context_checkpoint = state.context_checkpoint.clone();
     current.host_contexts = state.request_store.host_contexts(current.id);
     current.queued_inputs = state.input_queue.persisted_items();
@@ -31828,6 +31850,35 @@ fn record_turn_completion_annotation(
     annotation.total_turn_duration_ms = duration_millis(Some(completion.duration));
     annotation.terminal_outcome = Some(outcome);
     true
+}
+
+fn apply_group_feed_snapshot(
+    state: &mut AppState,
+    groups: Vec<crate::agent::group::AgentGroupWire>,
+) -> bool {
+    let mut changed = false;
+    for group in groups {
+        if let Some(existing) = state
+            .agent_groups
+            .iter_mut()
+            .find(|existing| existing.id == group.id)
+        {
+            if existing != &group {
+                *existing = group;
+                changed = true;
+            }
+        } else {
+            state.agent_groups.push(group);
+            changed = true;
+        }
+    }
+    if state.agent_groups.len() > crate::agent::group::MAX_AGENT_GROUPS {
+        state.agent_groups.sort_by_key(|group| group.created_at);
+        let skip = state.agent_groups.len() - crate::agent::group::MAX_AGENT_GROUPS;
+        state.agent_groups.drain(0..skip);
+        changed = true;
+    }
+    changed
 }
 
 fn apply_agent_activity_snapshot(
@@ -44690,6 +44741,8 @@ async fn perform_multi_run_start(
             .map(|candidate| candidate.definition.route.clone())
             .ok_or_else(|| "candidate disappeared during start".to_string())?;
         let request = agent::subagent::AgentSpawnRequest {
+            group_id: None,
+            group_label: None,
             repair_contract: None,
             task_retrieved_spans: Vec::new(),
             host_task: None,
@@ -45599,6 +45652,8 @@ async fn perform_agent_graph_tick_inner(
             tools.push("request_graph_clarification".into());
         }
         let request = agent::subagent::AgentSpawnRequest {
+            group_id: None,
+            group_label: None,
             repair_contract: None,
             task_retrieved_spans: Vec::new(),
             host_task: None,
@@ -66904,6 +66959,8 @@ tools = ["read_file", "search_files", "list_dir"]
         bind_interactive_child_lifecycle_hooks(&state).unwrap();
         let child = manager
             .spawn(agent::subagent::AgentSpawnRequest {
+                group_id: None,
+                group_label: None,
                 repair_contract: None,
                 task_retrieved_spans: Vec::new(),
                 host_task: None,

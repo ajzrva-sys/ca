@@ -623,6 +623,8 @@ pub async fn poll(
     };
     crate::update_agent_request_options(state, config);
     let request = AgentSpawnRequest {
+        group_id: None,
+        group_label: None,
         repair_contract: None,
         task_retrieved_spans: Vec::new(),
         host_task: Some(dispatch.host_prompt.clone()),

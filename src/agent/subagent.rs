@@ -125,6 +125,10 @@ impl AgentLimits {
 
 #[derive(Debug, Clone)]
 pub struct AgentSpawnRequest {
+    /// Shared spawn-tree group. None keeps this agent out of every group log.
+    pub group_id: Option<crate::agent::group::AgentGroupId>,
+    /// Consumed only when this spawn creates the group record.
+    pub group_label: Option<String>,
     pub parent: Option<AgentId>,
     pub parent_turn: Uuid,
     pub task_id: Option<crate::work::TaskId>,
@@ -678,6 +682,7 @@ pub struct AgentSnapshot {
     pub provider: Option<String>,
     pub phase: AgentExecutionPhase,
     pub parent: Option<AgentId>,
+    pub group_id: Option<crate::agent::group::AgentGroupId>,
     pub depth: u8,
     pub context_mode: AgentContextMode,
     pub grants: AgentGrant,
@@ -2262,7 +2267,14 @@ async fn execute_nested_spawn_with_provenance(
             )
         }
     };
+    let (group_id, group_label) =
+        match group_assignment_from_arguments(arguments, context.request.group_id) {
+            Ok(assigned) => assigned,
+            Err(error) => return crate::agent::registry::ToolExecutionResult::Failure(error),
+        };
     let request = AgentSpawnRequest {
+        group_id,
+        group_label,
         parent: Some(context.id),
         parent_turn: context.request.parent_turn,
         task_id: None,
@@ -2412,6 +2424,9 @@ fn initial_child_messages(
     use crate::host_instructions::{Instruction, Text};
     let mut system = Text::default();
     system.instruction(Instruction::Child);
+    if request.group_id.is_some() {
+        system.instruction(Instruction::GroupReaderContract);
+    }
     if crate::privacy::current().is_some_and(|context| context.filenames_enabled()) {
         system.instruction(Instruction::FilenamesAliased);
     }
@@ -2843,6 +2858,147 @@ async fn execute_child_exact_range_edit(
     execute_child_tool_with_formatting(context, "edit_file", arguments, false).await
 }
 
+async fn execute_child_group_tool(
+    context: &ChildToolContext<'_>,
+    name: &str,
+    arguments: &serde_json::Value,
+) -> crate::agent::registry::ToolExecutionResult {
+    use crate::agent::registry::ToolExecutionResult;
+    let Some(manager) = context
+        .runner
+        .manager_link
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+    else {
+        return ToolExecutionResult::Failure("Error: agent manager context is unavailable".into());
+    };
+    let unavailable = |error: AgentManagerError| {
+        if matches!(error, AgentManagerError::NotGroupMember) {
+            ToolExecutionResult::Failure(format!("{name} is available only inside a group"))
+        } else {
+            ToolExecutionResult::Failure(error.to_string())
+        }
+    };
+    match name {
+        "post_group_entry" => {
+            let kind = arguments
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::agent::group::GroupEntryKind::parse);
+            let Some(kind) = kind else {
+                return ToolExecutionResult::Failure(
+                    "kind must be claim, finding, decision, or message".into(),
+                );
+            };
+            let Some(body) = arguments.get("body").and_then(serde_json::Value::as_str) else {
+                return ToolExecutionResult::Failure("post_group_entry requires body".into());
+            };
+            let reply_to = match optional_uuid_argument(arguments, "reply_to") {
+                Ok(value) => value,
+                Err(error) => return ToolExecutionResult::Failure(error),
+            };
+            let source = arguments
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            match manager
+                .post_group_entry(context.id, kind, body.to_string(), reply_to, source)
+                .await
+            {
+                Ok(entry) => ToolExecutionResult::Success(format!(
+                    "Recorded {} {} seq {}",
+                    entry.kind.as_str(),
+                    entry.id,
+                    entry.seq
+                )),
+                Err(error) => unavailable(error),
+            }
+        }
+        "send_peer_message" => {
+            let Some(to) = arguments
+                .get("to")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| value.parse::<AgentId>().ok())
+            else {
+                return ToolExecutionResult::Failure("to must be an agent id".into());
+            };
+            let Some(message) = arguments.get("message").and_then(serde_json::Value::as_str) else {
+                return ToolExecutionResult::Failure("send_peer_message requires message".into());
+            };
+            let reply_to = match optional_uuid_argument(arguments, "reply_to") {
+                Ok(value) => value,
+                Err(error) => return ToolExecutionResult::Failure(error),
+            };
+            match manager
+                .send_peer_message(context.id, to, message.to_string(), reply_to)
+                .await
+            {
+                Ok(receipt) => ToolExecutionResult::Success(format!(
+                    "Sent peer message {} to {to} as log entry {}",
+                    receipt.steer_id, receipt.entry_id
+                )),
+                Err(error) => unavailable(error),
+            }
+        }
+        "read_group_log" => {
+            let after = match optional_uuid_argument(arguments, "after") {
+                Ok(value) => value,
+                Err(error) => return ToolExecutionResult::Failure(error),
+            };
+            let limit = arguments
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(crate::agent::group::MAX_GROUP_READ_LIMIT as u64)
+                as usize;
+            match manager.read_group_log(context.id, after, limit).await {
+                Ok(entries) => ToolExecutionResult::Success(format_group_page(&entries)),
+                Err(error) => unavailable(error),
+            }
+        }
+        _ => ToolExecutionResult::Failure(format!("unknown group tool: {name}")),
+    }
+}
+
+fn optional_uuid_argument(
+    arguments: &serde_json::Value,
+    field: &str,
+) -> Result<Option<Uuid>, String> {
+    match arguments.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("{field} must be a UUID"))?;
+            Uuid::parse_str(text)
+                .map(Some)
+                .map_err(|_| format!("{field} must be a UUID"))
+        }
+    }
+}
+
+fn format_group_page(entries: &[crate::agent::group::GroupLogEntry]) -> String {
+    if entries.is_empty() {
+        return "No group entries".into();
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let author = entry
+                .author
+                .agent_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "host".into());
+            format!(
+                "seq {} {} {author} {}",
+                entry.seq,
+                entry.kind.as_str(),
+                entry.body
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 async fn execute_child_tool_with_formatting(
     context: ChildToolContext<'_>,
     name: &str,
@@ -2890,6 +3046,12 @@ async fn execute_child_tool_with_formatting(
         Ok(prepared) => prepared,
         Err(result) => return *result,
     };
+    if matches!(
+        name,
+        "post_group_entry" | "send_peer_message" | "read_group_log"
+    ) {
+        return execute_child_group_tool(&context, name, &prepared.arguments).await;
+    }
     if configured_formatting {
         if let Err(error) = crate::formatting::prepare_with_authority(
             name,
@@ -3259,7 +3421,13 @@ pub async fn execute_manager_tool_with_provenance(
                 Ok(resolved) => resolved,
                 Err(error) => return Some(ToolExecutionResult::Failure(error)),
             };
+            let (group_id, group_label) = match group_assignment_from_arguments(arguments, None) {
+                Ok(assigned) => assigned,
+                Err(error) => return Some(ToolExecutionResult::Failure(error)),
+            };
             let request = AgentSpawnRequest {
+                group_id,
+                group_label,
                 parent: None,
                 parent_turn: manager.parent_turn(),
                 task_id,
@@ -3531,6 +3699,7 @@ pub async fn execute_manager_tool_with_provenance(
                     message_spans,
                     delivery,
                     crate::parity_backend::MAX_IN_FLIGHT_STEERS,
+                    None,
                 )
                 .await
             {
@@ -3701,6 +3870,8 @@ pub async fn execute_manager_tool_with_provenance(
                 Err(error) => return Some(ToolExecutionResult::Failure(error)),
             };
             let request = AgentSpawnRequest {
+                group_id: None,
+                group_label: None,
                 parent: None,
                 parent_turn: manager.parent_turn(),
                 task_id: None,
@@ -3772,6 +3943,45 @@ pub async fn execute_manager_tool_with_provenance(
         _ => return None,
     };
     Some(result)
+}
+
+fn group_assignment_from_arguments(
+    arguments: &serde_json::Value,
+    inherited: Option<crate::agent::group::AgentGroupId>,
+) -> Result<(Option<crate::agent::group::AgentGroupId>, Option<String>), String> {
+    let label = match arguments.get("group_label") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "group_label must be non-empty text".to_string())?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err("group_label must be non-empty text".into());
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    let explicit_id = match arguments.get("group_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "group_id must be a UUID".to_string())?;
+            Some(
+                text.parse::<crate::agent::group::AgentGroupId>()
+                    .map_err(|_| "group_id must be a UUID".to_string())?,
+            )
+        }
+    };
+    match (explicit_id, label) {
+        (Some(id), label) => Ok((Some(id), label)),
+        (None, Some(label)) => Ok((
+            Some(crate::agent::group::AgentGroupId(Uuid::new_v4())),
+            Some(label),
+        )),
+        (None, None) => Ok((inherited, None)),
+    }
 }
 
 fn parse_agent_id(arguments: &serde_json::Value) -> Option<AgentId> {
@@ -3879,8 +4089,11 @@ fn build_spawn_request(
                 .ok_or_else(|| "commands must contain strings".to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let (group_id, group_label) = group_assignment_from_arguments(arguments, None)?;
     Ok((
         AgentSpawnRequest {
+            group_id,
+            group_label,
             parent: None,
             parent_turn: manager.parent_turn(),
             task_id,
@@ -4151,8 +4364,16 @@ struct AgentRecord {
     published_revision: u64,
 }
 
+struct GroupSlot {
+    group: crate::agent::group::AgentGroup,
+    revision: u64,
+    published_revision: u64,
+    published: Option<crate::agent::group::AgentGroupWire>,
+}
+
 struct AgentManagerInner {
     records: HashMap<AgentId, AgentRecord>,
+    groups: HashMap<crate::agent::group::AgentGroupId, GroupSlot>,
     batches: HashMap<AgentBatchId, Vec<AgentId>>,
     mutations: Vec<AgentMutationReceipt>,
     incomplete_mutation_turns: HashSet<Uuid>,
@@ -4163,6 +4384,12 @@ pub struct AgentBatchSnapshot {
     pub id: AgentBatchId,
     pub agents: Vec<AgentSnapshot>,
     pub terminal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerMessageReceipt {
+    pub steer_id: Uuid,
+    pub entry_id: Uuid,
 }
 
 pub struct AgentManager {
@@ -4192,6 +4419,7 @@ pub struct AgentManager {
     lifecycle_hooks: std::sync::RwLock<HashMap<Uuid, LifecycleHooks>>,
     recovery_contexts: std::sync::RwLock<HashMap<Uuid, crate::recovery::RecoveryContext>>,
     activity_tx: watch::Sender<Vec<Arc<AgentActivitySnapshot>>>,
+    group_feed_tx: watch::Sender<Vec<crate::agent::group::AgentGroupWire>>,
     graph_budget:
         std::sync::Mutex<Option<(crate::work::PlanId, crate::agent_graph::AgentAutonomyBudget)>>,
     policy_generation: std::sync::atomic::AtomicU64,
@@ -4249,6 +4477,16 @@ pub enum AgentManagerError {
     GraphBudget(crate::agent_graph::AgentBudgetLimitKind),
     #[error("{0}")]
     Admission(String),
+    #[error("agent is not a member of that group")]
+    NotGroupMember,
+    #[error("unknown agent group: {0}")]
+    UnknownGroup(crate::agent::group::AgentGroupId),
+    #[error("agent group limit of 16 reached")]
+    GroupLimit,
+    #[error("invalid group entry: {0}")]
+    InvalidGroupEntry(String),
+    #[error("{reason}; the shared log recorded entry {entry}")]
+    PeerDelivery { entry: Uuid, reason: String },
 }
 
 impl AgentManager {
@@ -4270,9 +4508,11 @@ impl AgentManager {
         images_supported: bool,
     ) -> Arc<Self> {
         let (activity_tx, _) = watch::channel(Vec::new());
+        let (group_feed_tx, _) = watch::channel(Vec::new());
         Arc::new(Self {
             inner: Arc::new(Mutex::new(AgentManagerInner {
                 records: HashMap::new(),
+                groups: HashMap::new(),
                 batches: HashMap::new(),
                 mutations: Vec::new(),
                 incomplete_mutation_turns: HashSet::new(),
@@ -4303,6 +4543,7 @@ impl AgentManager {
             lifecycle_hooks: std::sync::RwLock::new(HashMap::new()),
             recovery_contexts: std::sync::RwLock::new(HashMap::new()),
             activity_tx,
+            group_feed_tx,
             graph_budget: std::sync::Mutex::new(None),
             policy_generation: std::sync::atomic::AtomicU64::new(1),
             child_execution_block: std::sync::RwLock::new(None),
@@ -4575,6 +4816,12 @@ impl AgentManager {
 
     pub fn subscribe_activity(&self) -> watch::Receiver<Vec<Arc<AgentActivitySnapshot>>> {
         self.activity_tx.subscribe()
+    }
+
+    pub fn subscribe_group_feed(
+        &self,
+    ) -> watch::Receiver<Vec<crate::agent::group::AgentGroupWire>> {
+        self.group_feed_tx.subscribe()
     }
 
     pub async fn available_graph_slots(&self) -> usize {
@@ -5150,6 +5397,8 @@ impl AgentManager {
             };
             {
                 let mut inner = self.inner.lock().await;
+                attach_group_tools(&mut request);
+                ensure_agent_group(&mut inner, id, &request)?;
                 insert_agent_record(
                     &mut inner, id, origin, &request, None, job_owner, command_tx, cancel_tx,
                     notify, None, None,
@@ -5162,6 +5411,7 @@ impl AgentManager {
                     record.full_output = summary;
                 }
                 publish_activity(&mut inner, &self.activity_tx);
+                publish_group_feed(&mut inner, &self.group_feed_tx);
             }
             return Ok(id);
         }
@@ -5219,6 +5469,7 @@ impl AgentManager {
             request.route = self.default_delegation_route_for_turn(request.parent_turn);
         }
         self.validate_spawn_request(&request)?;
+        attach_group_tools(&mut request);
         let graph_budget = if origin == AgentRunOrigin::TaskGraph {
             let budget = self
                 .current_graph_budget()
@@ -5275,6 +5526,7 @@ impl AgentManager {
                 frozen_policy = inherited_policy
                     .clone()
                     .or_else(|| self.frozen_parent_policy(request.parent_turn));
+                ensure_agent_group(&mut inner, id, &request)?;
                 insert_agent_record(
                     &mut inner,
                     id,
@@ -5289,6 +5541,7 @@ impl AgentManager {
                     outcome_parent.as_ref(),
                 );
                 publish_activity(&mut inner, &self.activity_tx);
+                publish_group_feed(&mut inner, &self.group_feed_tx);
                 Ok(())
             }
         };
@@ -5376,6 +5629,7 @@ impl AgentManager {
                 request.route = self.default_delegation_route_for_turn(request.parent_turn);
             }
             self.validate_spawn_request(request)?;
+            attach_group_tools(request);
         }
         let graph_budget = if origin == AgentRunOrigin::TaskGraph {
             let budget = self
@@ -5450,7 +5704,11 @@ impl AgentManager {
             } else if used.saturating_add(ids.len()) > limit {
                 Err(AgentManagerError::ChildrenPerTurn(limit))
             } else {
-                for (id, request, worktree) in prepared.take().unwrap_or_default() {
+                let launching = prepared.take().unwrap_or_default();
+                for (id, request, _) in &launching {
+                    ensure_agent_group(&mut inner, *id, request)?;
+                }
+                for (id, request, worktree) in launching {
                     let (command_tx, command_rx) = mpsc::channel(32);
                     let (cancel_tx, cancel_rx) = watch::channel(false);
                     let notify = Arc::new(Notify::new());
@@ -5481,6 +5739,7 @@ impl AgentManager {
                 }
                 inner.batches.insert(batch_id, ids.clone());
                 publish_activity(&mut inner, &self.activity_tx);
+                publish_group_feed(&mut inner, &self.group_feed_tx);
                 Ok(())
             }
         };
@@ -6631,6 +6890,7 @@ impl AgentManager {
             retrieved_spans,
             crate::parity_backend::SteerDelivery::Steer,
             MAX_PENDING_STEERS,
+            None,
         )
         .await
     }
@@ -6642,6 +6902,7 @@ impl AgentManager {
         retrieved_spans: Vec<crate::retrieved_content::RetrievedSpan>,
         delivery: crate::parity_backend::SteerDelivery,
         cap: usize,
+        from: Option<AgentId>,
     ) -> Result<Uuid, AgentManagerError> {
         crate::retrieved_content::validate_spans(&message, &retrieved_spans)
             .map_err(|error| AgentManagerError::InvalidSteer(error.to_string()))?;
@@ -6656,6 +6917,23 @@ impl AgentManager {
             )));
         }
         let mut inner = self.inner.lock().await;
+        if let Some(from) = from {
+            let sender_group = inner
+                .records
+                .get(&from)
+                .ok_or(AgentManagerError::Unknown(from))?
+                .snapshot
+                .group_id;
+            let recipient_group = inner
+                .records
+                .get(&id)
+                .ok_or(AgentManagerError::Unknown(id))?
+                .snapshot
+                .group_id;
+            if sender_group.is_none() || sender_group != recipient_group {
+                return Err(AgentManagerError::NotGroupMember);
+            }
+        }
         let record = inner
             .records
             .get_mut(&id)
@@ -6690,6 +6968,144 @@ impl AgentManager {
         push_event(record, format!("steering {steer_id} queued"));
         publish_activity(&mut inner, &self.activity_tx);
         Ok(steer_id)
+    }
+
+    pub async fn post_group_entry(
+        &self,
+        from: AgentId,
+        kind: crate::agent::group::GroupEntryKind,
+        body: String,
+        reply_to: Option<Uuid>,
+        source: Option<String>,
+    ) -> Result<crate::agent::group::GroupLogEntry, AgentManagerError> {
+        let body = crate::agent::group::prepare_group_body(kind, &body)
+            .map_err(AgentManagerError::InvalidGroupEntry)?;
+        let mut inner = self.inner.lock().await;
+        let (group_id, role) = member_group(&inner, from)?;
+        let entry = append_group_entry(
+            &mut inner,
+            group_id,
+            crate::agent::group::GroupEntryDraft {
+                id: Uuid::nil(),
+                at: Utc::now(),
+                author: crate::agent::group::GroupEntryAuthor {
+                    agent_id: Some(from),
+                    role,
+                },
+                kind,
+                audience: None,
+                reply_to,
+                source,
+                body,
+            },
+        )?;
+        publish_group_feed(&mut inner, &self.group_feed_tx);
+        Ok(entry)
+    }
+
+    pub async fn send_peer_message(
+        &self,
+        from: AgentId,
+        to: AgentId,
+        message: String,
+        reply_to: Option<Uuid>,
+    ) -> Result<PeerMessageReceipt, AgentManagerError> {
+        let body = crate::agent::group::prepare_group_body(
+            crate::agent::group::GroupEntryKind::Message,
+            &message,
+        )
+        .map_err(AgentManagerError::InvalidGroupEntry)?;
+        let (group_id, role, entry) = {
+            let mut inner = self.inner.lock().await;
+            let (sender_group, role) = member_group(&inner, from)?;
+            let recipient_group = inner
+                .records
+                .get(&to)
+                .ok_or(AgentManagerError::Unknown(to))?
+                .snapshot
+                .group_id;
+            if recipient_group != Some(sender_group) {
+                return Err(AgentManagerError::NotGroupMember);
+            }
+            let entry_id = Uuid::new_v4();
+            let source = Some(format!("ca.agent-group.peer.v1:{sender_group}:{entry_id}"));
+            let entry = append_group_entry(
+                &mut inner,
+                sender_group,
+                crate::agent::group::GroupEntryDraft {
+                    id: entry_id,
+                    at: Utc::now(),
+                    author: crate::agent::group::GroupEntryAuthor {
+                        agent_id: Some(from),
+                        role: role.clone(),
+                    },
+                    kind: crate::agent::group::GroupEntryKind::Message,
+                    audience: Some(to),
+                    reply_to,
+                    source,
+                    body,
+                },
+            )?;
+            publish_group_feed(&mut inner, &self.group_feed_tx);
+            (sender_group, role, entry)
+        };
+        let role_label = role.unwrap_or_else(|| "agent".to_string());
+        let composed = format!(
+            "[peer · {role_label} · {} · entry {}]\n{message}",
+            &from.0.to_string()[..8],
+            &entry.id.to_string()[..8]
+        );
+        let source = format!("ca.agent-group.peer.v1:{group_id}:{}", entry.id);
+        let mut spans = crate::retrieved_content::full_span(&composed);
+        for span in &mut spans {
+            span.source = Some(source.clone());
+        }
+        match self
+            .send_delivered(
+                to,
+                composed,
+                spans,
+                crate::parity_backend::SteerDelivery::Steer,
+                crate::parity_backend::MAX_IN_FLIGHT_STEERS,
+                Some(from),
+            )
+            .await
+        {
+            Ok(steer_id) => Ok(PeerMessageReceipt {
+                steer_id,
+                entry_id: entry.id,
+            }),
+            Err(error) => Err(AgentManagerError::PeerDelivery {
+                entry: entry.id,
+                reason: error.to_string(),
+            }),
+        }
+    }
+
+    pub async fn read_group_log(
+        &self,
+        from: AgentId,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<crate::agent::group::GroupLogEntry>, AgentManagerError> {
+        let inner = self.inner.lock().await;
+        let (group_id, _) = member_group(&inner, from)?;
+        let slot = inner
+            .groups
+            .get(&group_id)
+            .ok_or(AgentManagerError::UnknownGroup(group_id))?;
+        let entries: Vec<_> = slot.group.entries.iter().cloned().collect();
+        let start = if let Some(after) = after {
+            entries
+                .iter()
+                .position(|entry| entry.id == after)
+                .ok_or_else(|| AgentManagerError::InvalidGroupEntry("unknown group entry".into()))?
+                + 1
+        } else {
+            0
+        };
+        let limit = limit.min(crate::agent::group::MAX_GROUP_READ_LIMIT);
+        Ok(entries.into_iter().skip(start).take(limit).collect())
     }
 
     pub async fn resolve_approval(
@@ -6825,6 +7241,115 @@ impl AgentManager {
     }
 }
 
+fn attach_group_tools(request: &mut AgentSpawnRequest) {
+    if request.group_id.is_none() {
+        return;
+    }
+    for name in ["post_group_entry", "send_peer_message", "read_group_log"] {
+        if !request.grants.tools.iter().any(|tool| tool == name) {
+            request.grants.tools.push((*name).to_string());
+        }
+    }
+}
+
+fn member_group(
+    inner: &AgentManagerInner,
+    id: AgentId,
+) -> Result<(crate::agent::group::AgentGroupId, Option<String>), AgentManagerError> {
+    let record = inner
+        .records
+        .get(&id)
+        .ok_or(AgentManagerError::Unknown(id))?;
+    let group_id = record
+        .snapshot
+        .group_id
+        .ok_or(AgentManagerError::NotGroupMember)?;
+    Ok((group_id, record.snapshot.role.clone()))
+}
+
+fn append_group_entry(
+    inner: &mut AgentManagerInner,
+    group_id: crate::agent::group::AgentGroupId,
+    draft: crate::agent::group::GroupEntryDraft,
+) -> Result<crate::agent::group::GroupLogEntry, AgentManagerError> {
+    let slot = inner
+        .groups
+        .get_mut(&group_id)
+        .ok_or(AgentManagerError::UnknownGroup(group_id))?;
+    let entry = slot.group.append(draft);
+    slot.revision = slot.revision.wrapping_add(1);
+    Ok(entry)
+}
+
+fn ensure_agent_group(
+    inner: &mut AgentManagerInner,
+    agent_id: AgentId,
+    request: &AgentSpawnRequest,
+) -> Result<(), AgentManagerError> {
+    let Some(id) = request.group_id else {
+        return Ok(());
+    };
+    if inner.groups.contains_key(&id) {
+        return Ok(());
+    }
+    if inner.groups.len() >= crate::agent::group::MAX_AGENT_GROUPS {
+        return Err(AgentManagerError::GroupLimit);
+    }
+    inner.groups.insert(
+        id,
+        GroupSlot {
+            group: crate::agent::group::AgentGroup::new(
+                id,
+                crate::agent::group::group_label(request.group_label.as_deref(), &request.task),
+                Some(agent_id),
+            ),
+            revision: 1,
+            published_revision: 0,
+            published: None,
+        },
+    );
+    Ok(())
+}
+
+fn publish_group_feed(
+    inner: &mut AgentManagerInner,
+    sender: &watch::Sender<Vec<crate::agent::group::AgentGroupWire>>,
+) {
+    if inner
+        .groups
+        .values()
+        .all(|slot| slot.published.is_some() && slot.revision == slot.published_revision)
+    {
+        return;
+    }
+    let mut ids: Vec<_> = inner.groups.keys().copied().collect();
+    ids.sort_by_key(|id| {
+        inner
+            .groups
+            .get(id)
+            .map(|slot| slot.group.created_at)
+            .unwrap_or_else(Utc::now)
+    });
+    let mut wires = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(slot) = inner.groups.get_mut(&id) else {
+            continue;
+        };
+        if slot.revision != slot.published_revision || slot.published.is_none() {
+            slot.published = Some(slot.group.wire());
+            slot.published_revision = slot.revision;
+        }
+        if let Some(wire) = slot.published.clone() {
+            wires.push(wire);
+        }
+    }
+    if wires.len() > crate::agent::group::MAX_GROUP_FEED_ROWS {
+        let skip = wires.len() - crate::agent::group::MAX_GROUP_FEED_ROWS;
+        wires.drain(0..skip);
+    }
+    sender.send_replace(wires);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_agent_record(
     inner: &mut AgentManagerInner,
@@ -6881,6 +7406,7 @@ fn insert_agent_record(
                 provider: request.route.as_ref().map(|route| route.provider.clone()),
                 phase: AgentExecutionPhase::Queued,
                 parent: request.parent,
+                group_id: request.group_id,
                 depth: request.depth,
                 context_mode: request.context_mode.clone(),
                 grants: request.grants.clone(),
@@ -7539,6 +8065,7 @@ pub async fn run_subagent(
 fn activity_publish_reuses_an_unchanged_row() {
     let mut inner = AgentManagerInner {
         records: HashMap::new(),
+        groups: HashMap::new(),
         batches: HashMap::new(),
         mutations: Vec::new(),
         incomplete_mutation_turns: HashSet::new(),
@@ -8711,6 +9238,8 @@ mod manager_tests {
     pub(super) fn request(task: &str, turn: Uuid) -> AgentSpawnRequest {
         let workspace = crate::workspace::WorkspaceContext::discover("/tmp").unwrap();
         AgentSpawnRequest {
+            group_id: None,
+            group_label: None,
             parent: None,
             parent_turn: turn,
             task_id: None,
@@ -13748,6 +14277,8 @@ mod manager_tests {
         let context = AgentRunContext {
             id: AgentId::new(),
             request: AgentSpawnRequest {
+                group_id: None,
+                group_label: None,
                 parent: None,
                 parent_turn: Uuid::new_v4(),
                 task_id: None,
@@ -14059,6 +14590,8 @@ mod manager_tests {
     fn child_modes_keep_ask_from_writing_and_handoff_off_the_transcript() {
         let workspace = tempfile::tempdir().unwrap();
         let mut request = AgentSpawnRequest {
+            group_id: None,
+            group_label: None,
             parent: None,
             parent_turn: Uuid::new_v4(),
             task_id: None,
@@ -14146,6 +14679,8 @@ mod manager_tests {
         let turn = manager.begin_parent_turn();
         let workspace = crate::workspace::WorkspaceContext::discover(repo).unwrap();
         let request = AgentSpawnRequest {
+            group_id: None,
+            group_label: None,
             parent: None,
             parent_turn: turn,
             task_id: None,
@@ -14309,6 +14844,8 @@ mod manager_tests {
         turn: Uuid,
     ) -> AgentSpawnRequest {
         let base = AgentSpawnRequest {
+            group_id: None,
+            group_label: None,
             parent: None,
             parent_turn: turn,
             task_id: None,
@@ -14399,5 +14936,546 @@ mod manager_tests {
             .result_summary
             .unwrap_or_default()
             .contains("named file was not validated"));
+    }
+
+    fn spawned_agent_id(result: &crate::agent::registry::ToolExecutionResult) -> AgentId {
+        result
+            .model_text()
+            .split_whitespace()
+            .find_map(|word| word.parse().ok())
+            .expect("spawn result names an agent id")
+    }
+
+    #[tokio::test]
+    async fn spawn_with_group_label_creates_group_and_nested_spawn_inherits() {
+        let limits = AgentLimits {
+            max_children_per_turn: 32,
+            ..AgentLimits::default()
+        };
+        let manager = AgentManager::new(Arc::new(FakeRunner), limits);
+        let work = Arc::new(std::sync::Mutex::new(crate::work::WorkState::default()));
+        let workspace = crate::workspace::WorkspaceContext::discover("/tmp").unwrap();
+        let spawned = execute_manager_tool(
+            "spawn_agent",
+            &serde_json::json!({
+                "task": "done",
+                "tools": ["read_file"],
+                "group_label": "shared"
+            }),
+            &manager,
+            &work,
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert!(spawned.is_success(), "{spawned:?}");
+        let parent_id = spawned_agent_id(&spawned);
+        let parent = manager.snapshot(parent_id).await.unwrap();
+        let group_id = parent.group_id.expect("grouped spawn records a group");
+        let feed = manager.subscribe_group_feed().borrow().clone();
+        let group = feed
+            .iter()
+            .find(|group| group.id == group_id)
+            .expect("feed publishes the new group");
+        assert_eq!(group.label, "shared");
+        assert!(parent
+            .grants
+            .tools
+            .iter()
+            .any(|tool| tool == "read_group_log"));
+
+        let link = std::sync::OnceLock::new();
+        link.set(Arc::downgrade(&manager)).unwrap();
+        let (_command_tx, commands) = mpsc::channel(1);
+        let (_cancel_tx, cancelled) = watch::channel(false);
+        let (events, _event_rx) = mpsc::unbounded_channel();
+        let mut parent_request = request("parent", parent_id.0);
+        parent_request.group_id = Some(group_id);
+        parent_request.grants = parent.grants.clone();
+        let context = AgentRunContext {
+            id: parent_id,
+            request: parent_request,
+            limits: AgentLimits::default(),
+            commands,
+            pending_steers: VecDeque::new(),
+            cancelled,
+            events,
+            job_owner: crate::jobs::JobOwner::new(None),
+            graph_budget: None,
+            frozen_policy: None,
+        };
+        let nested = execute_nested_spawn(
+            &context,
+            &serde_json::json!({"task": "done", "tools": ["read_file"]}),
+            &link,
+        )
+        .await;
+        assert!(nested.is_success(), "{nested:?}");
+        let child_id = spawned_agent_id(&nested);
+        assert_eq!(
+            manager.snapshot(child_id).await.unwrap().group_id,
+            Some(group_id)
+        );
+        let overridden = execute_nested_spawn(
+            &context,
+            &serde_json::json!({
+                "task": "done",
+                "tools": ["read_file"],
+                "group_label": "other"
+            }),
+            &link,
+        )
+        .await;
+        assert!(overridden.is_success(), "{overridden:?}");
+        let other_id = spawned_agent_id(&overridden);
+        let other_group = manager.snapshot(other_id).await.unwrap().group_id;
+        assert!(other_group.is_some() && other_group != Some(group_id));
+
+        let mut created = manager.subscribe_group_feed().borrow().len();
+        while created < crate::agent::group::MAX_AGENT_GROUPS {
+            let mut next = request("done", Uuid::new_v4());
+            next.group_id = Some(crate::agent::group::AgentGroupId(Uuid::new_v4()));
+            next.group_label = Some(format!("extra-{created}"));
+            manager.spawn(next).await.unwrap();
+            created += 1;
+        }
+        let mut overflow = request("done", Uuid::new_v4());
+        overflow.group_id = Some(crate::agent::group::AgentGroupId(Uuid::new_v4()));
+        overflow.group_label = Some("seventeenth".into());
+        assert_eq!(
+            manager.spawn(overflow).await.unwrap_err(),
+            AgentManagerError::GroupLimit
+        );
+    }
+
+    #[tokio::test]
+    async fn send_delivered_peer_scope_requires_shared_group_and_keeps_steer_path() {
+        let manager = AgentManager::new(Arc::new(FakeRunner), AgentLimits::default());
+        let turn = Uuid::new_v4();
+        let waiting = manager.spawn(request("wait", turn)).await.unwrap();
+        let steer = manager
+            .send_delivered(
+                waiting,
+                "hello".into(),
+                Vec::new(),
+                crate::parity_backend::SteerDelivery::Steer,
+                MAX_PENDING_STEERS,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!steer.is_nil());
+        assert_eq!(
+            manager
+                .await_agent(waiting)
+                .await
+                .unwrap()
+                .result_summary
+                .as_deref(),
+            Some("hello")
+        );
+        let again = manager
+            .send_delivered(
+                waiting,
+                "too late".into(),
+                Vec::new(),
+                crate::parity_backend::SteerDelivery::Steer,
+                MAX_PENDING_STEERS,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(again, AgentManagerError::AlreadyTerminal(_)));
+        let fresh = manager
+            .spawn(request("wait", Uuid::new_v4()))
+            .await
+            .unwrap();
+        let oversized = "x".repeat(MAX_STEER_CHARS + 1);
+        assert!(matches!(
+            manager
+                .send_delivered(
+                    fresh,
+                    oversized,
+                    Vec::new(),
+                    crate::parity_backend::SteerDelivery::Steer,
+                    MAX_PENDING_STEERS,
+                    None,
+                )
+                .await
+                .unwrap_err(),
+            AgentManagerError::InvalidSteer(_)
+        ));
+        manager.cancel(fresh).await.unwrap();
+
+        let mut left_request = request("wait", Uuid::new_v4());
+        left_request.group_id = Some(crate::agent::group::AgentGroupId(Uuid::new_v4()));
+        left_request.group_label = Some("left".into());
+        let left = manager.spawn(left_request).await.unwrap();
+        let mut right_request = request("wait", Uuid::new_v4());
+        right_request.group_id = Some(crate::agent::group::AgentGroupId(Uuid::new_v4()));
+        right_request.group_label = Some("right".into());
+        let right = manager.spawn(right_request).await.unwrap();
+        assert!(matches!(
+            manager
+                .send_peer_message(left, right, "cross".into(), None)
+                .await
+                .unwrap_err(),
+            AgentManagerError::NotGroupMember
+        ));
+        manager.cancel(left).await.unwrap();
+        manager.cancel(right).await.unwrap();
+
+        let mut sender_request = request("wait", Uuid::new_v4());
+        sender_request.group_id = Some(crate::agent::group::AgentGroupId(Uuid::new_v4()));
+        sender_request.group_label = Some("peers".into());
+        let sender = manager.spawn(sender_request).await.unwrap();
+        let shared = manager.snapshot(sender).await.unwrap().group_id.unwrap();
+        let mut peer_request = request("wait", Uuid::new_v4());
+        peer_request.group_id = Some(shared);
+        let peer = manager.spawn(peer_request).await.unwrap();
+        manager
+            .send_peer_message(sender, peer, "same group".into(), None)
+            .await
+            .unwrap();
+        let delivered = manager.await_agent(peer).await.unwrap();
+        let text = delivered.result_summary.unwrap();
+        assert!(text.starts_with("[peer · Worker · "), "{text}");
+        assert!(text.contains("\nsame group"), "{text}");
+        let page = manager.read_group_log(sender, None, 16).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].audience, Some(peer));
+        assert_eq!(page[0].author.agent_id, Some(sender));
+        assert_eq!(page[0].author.role.as_deref(), Some("Worker"));
+        assert!(page[0]
+            .source
+            .as_deref()
+            .unwrap()
+            .starts_with(&format!("ca.agent-group.peer.v1:{shared}:")));
+
+        let mut done_request = request("done", Uuid::new_v4());
+        done_request.group_id = Some(shared);
+        let done = manager.spawn(done_request).await.unwrap();
+        manager.await_agent(done).await.unwrap();
+        let error = manager
+            .send_peer_message(sender, done, "after the fact".into(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shared log"), "{error}");
+        assert!(error.contains("already terminal"), "{error}");
+        let logged = manager.read_group_log(sender, None, 16).await.unwrap();
+        assert!(logged.iter().any(|entry| entry.body == "after the fact"));
+        manager.cancel(sender).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_log_entry_attribution_carries_author_and_source() {
+        let manager = AgentManager::new(Arc::new(FakeRunner), AgentLimits::default());
+        let mut request = request("done", Uuid::new_v4());
+        request.group_id = Some(crate::agent::group::AgentGroupId(Uuid::new_v4()));
+        request.group_label = Some("notes".into());
+        let id = manager.spawn(request).await.unwrap();
+        let entry = manager
+            .post_group_entry(
+                id,
+                crate::agent::group::GroupEntryKind::Finding,
+                "the fixture boundary is stable".into(),
+                None,
+                Some("ca.host.receipt.v1:fixture".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry.author.agent_id, Some(id));
+        assert_eq!(entry.author.role.as_deref(), Some("Worker"));
+        assert_eq!(entry.audience, None);
+        assert_eq!(entry.source.as_deref(), Some("ca.host.receipt.v1:fixture"));
+        assert_eq!(entry.seq, 1);
+    }
+
+    #[tokio::test]
+    async fn child_group_tool_dispatch_posts_and_messages_peer() {
+        let manager = AgentManager::new(Arc::new(FakeRunner), AgentLimits::default());
+        let runner = permission_test_runner();
+        runner.manager_link.set(Arc::downgrade(&manager)).unwrap();
+        let mut first = request("wait", Uuid::new_v4());
+        first.group_id = Some(crate::agent::group::AgentGroupId(Uuid::new_v4()));
+        first.group_label = Some("dispatch".into());
+        let author = manager.spawn(first).await.unwrap();
+        let group_id = manager.snapshot(author).await.unwrap().group_id.unwrap();
+        let mut second = request("wait", Uuid::new_v4());
+        second.group_id = Some(group_id);
+        let peer = manager.spawn(second).await.unwrap();
+        let grant = manager.snapshot(author).await.unwrap().grants;
+        let workspace = crate::workspace::WorkspaceContext::discover("/tmp").unwrap();
+        let owner = crate::jobs::JobOwner::new(None);
+        let posted = execute_child_tool(
+            ChildToolContext {
+                runner: &runner,
+                id: author,
+                owner,
+                grant: &grant,
+                admitted: None,
+                workspace: &workspace,
+                policy_approved: false,
+                frozen_policy: None,
+            },
+            "post_group_entry",
+            &serde_json::json!({
+                "kind": "claim",
+                "body": "the shared claim is long enough"
+            }),
+        )
+        .await;
+        assert!(posted.is_success(), "{posted:?}");
+        let sent = execute_child_tool(
+            ChildToolContext {
+                runner: &runner,
+                id: author,
+                owner,
+                grant: &grant,
+                admitted: None,
+                workspace: &workspace,
+                policy_approved: false,
+                frozen_policy: None,
+            },
+            "send_peer_message",
+            &serde_json::json!({"to": peer.to_string(), "message": "ping the peer"}),
+        )
+        .await;
+        assert!(sent.is_success(), "{sent:?}");
+        let received = manager
+            .await_agent(peer)
+            .await
+            .unwrap()
+            .result_summary
+            .unwrap();
+        assert!(received.starts_with("[peer · Worker · "), "{received}");
+        let page = execute_child_tool(
+            ChildToolContext {
+                runner: &runner,
+                id: author,
+                owner,
+                grant: &grant,
+                admitted: None,
+                workspace: &workspace,
+                policy_approved: false,
+                frozen_policy: None,
+            },
+            "read_group_log",
+            &serde_json::json!({"limit": 10}),
+        )
+        .await;
+        let text = page.model_text().to_string();
+        assert!(text.contains("the shared claim is long enough"), "{text}");
+        assert!(text.contains("ping the peer"), "{text}");
+        let claim_at = text.find("the shared claim is long enough").unwrap();
+        let ping_at = text.find("ping the peer").unwrap();
+        assert!(claim_at < ping_at, "{text}");
+
+        let outsider = manager
+            .spawn(request("done", Uuid::new_v4()))
+            .await
+            .unwrap();
+        let denied = execute_child_tool(
+            ChildToolContext {
+                runner: &runner,
+                id: outsider,
+                owner,
+                grant: &grant,
+                admitted: None,
+                workspace: &workspace,
+                policy_approved: false,
+                frozen_policy: None,
+            },
+            "post_group_entry",
+            &serde_json::json!({
+                "kind": "message",
+                "body": "not in a group"
+            }),
+        )
+        .await;
+        assert_eq!(
+            denied.model_text(),
+            "post_group_entry is available only inside a group"
+        );
+        let unlinked = permission_test_runner();
+        let missing = execute_child_tool(
+            ChildToolContext {
+                runner: &unlinked,
+                id: author,
+                owner,
+                grant: &grant,
+                admitted: None,
+                workspace: &workspace,
+                policy_approved: false,
+                frozen_policy: None,
+            },
+            "read_group_log",
+            &serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            missing.model_text(),
+            "Error: agent manager context is unavailable"
+        );
+        let bad_kind = execute_child_tool(
+            ChildToolContext {
+                runner: &runner,
+                id: author,
+                owner,
+                grant: &grant,
+                admitted: None,
+                workspace: &workspace,
+                policy_approved: false,
+                frozen_policy: None,
+            },
+            "post_group_entry",
+            &serde_json::json!({"kind": "guess", "body": "not a real kind of entry"}),
+        )
+        .await;
+        assert_eq!(
+            bad_kind.model_text(),
+            "kind must be claim, finding, decision, or message"
+        );
+        manager.cancel(author).await.unwrap();
+    }
+
+    #[test]
+    fn group_reader_contract_injected_only_for_group_children() {
+        let mut grouped = request("task", Uuid::new_v4());
+        grouped.group_id = Some(crate::agent::group::AgentGroupId(Uuid::new_v4()));
+        let with_group = initial_child_messages(&grouped, None, "", "", None, false).unwrap();
+        let system = with_group[0].content.as_str().unwrap();
+        assert!(system.contains("You are a bounded child coding agent"));
+        assert!(system.contains(
+            "Never promote a hypothesis or uncertainty to a fact; keep it under Hypotheses or Open Issues with its uncertainty explicit."
+        ));
+        assert!(system.contains("[peer · role · id · entry …]"));
+        let plain =
+            initial_child_messages(&request("task", Uuid::new_v4()), None, "", "", None, false)
+                .unwrap();
+        let plain_system = plain[0].content.as_str().unwrap();
+        assert!(plain_system.contains("You are a bounded child coding agent"));
+        assert!(!plain_system.contains("append-only group log"));
+    }
+
+    #[tokio::test]
+    async fn group_chat_share_acceptance() {
+        let limits = AgentLimits {
+            max_children_per_turn: 8,
+            ..AgentLimits::default()
+        };
+        let manager = AgentManager::new(Arc::new(FakeRunner), limits);
+        let work = Arc::new(std::sync::Mutex::new(crate::work::WorkState::default()));
+        let workspace = crate::workspace::WorkspaceContext::discover("/tmp").unwrap();
+        let spawned_a = execute_manager_tool(
+            "spawn_agent",
+            &serde_json::json!({
+                "task": "wait",
+                "tools": ["read_file"],
+                "group_label": "acceptance"
+            }),
+            &manager,
+            &work,
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert!(spawned_a.is_success(), "{spawned_a:?}");
+        let agent_a = spawned_agent_id(&spawned_a);
+        let group_id = manager.snapshot(agent_a).await.unwrap().group_id.unwrap();
+        let spawned_b = execute_manager_tool(
+            "spawn_agent",
+            &serde_json::json!({
+                "task": "wait",
+                "tools": ["read_file"],
+                "group_id": group_id.to_string()
+            }),
+            &manager,
+            &work,
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert!(spawned_b.is_success(), "{spawned_b:?}");
+        let agent_b = spawned_agent_id(&spawned_b);
+        manager
+            .post_group_entry(
+                agent_a,
+                crate::agent::group::GroupEntryKind::Claim,
+                "the first claim stands on its own".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let finding = manager
+            .post_group_entry(
+                agent_a,
+                crate::agent::group::GroupEntryKind::Finding,
+                "a later finding adds a measured detail".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let decision = manager
+            .post_group_entry(
+                agent_b,
+                crate::agent::group::GroupEntryKind::Decision,
+                "a later decision contradicts the claim".into(),
+                Some(finding.id),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(decision.seq > finding.seq);
+        manager
+            .send_peer_message(
+                agent_a,
+                agent_b,
+                "please read the decision".into(),
+                Some(decision.id),
+            )
+            .await
+            .unwrap();
+        let received = manager
+            .await_agent(agent_b)
+            .await
+            .unwrap()
+            .result_summary
+            .unwrap();
+        assert!(received.starts_with("[peer · Worker · "), "{received}");
+        assert!(
+            received.contains("\nplease read the decision"),
+            "{received}"
+        );
+        let page = manager.read_group_log(agent_a, None, 64).await.unwrap();
+        assert!(page.len() >= 4);
+        assert!(page.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+        assert!(page
+            .iter()
+            .any(|entry| entry.kind == crate::agent::group::GroupEntryKind::Claim));
+        assert!(page.iter().any(|entry| {
+            entry.kind == crate::agent::group::GroupEntryKind::Message
+                && entry.audience == Some(agent_b)
+        }));
+        let feed = manager.subscribe_group_feed().borrow().clone();
+        let logged = feed.iter().find(|group| group.id == group_id).unwrap();
+        assert_eq!(logged.entries.len(), page.len());
+        assert!(!logged.integrity_mismatch);
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(temp.path());
+        let mut session =
+            crate::session::SessionV2::new("group", "/tmp", "local", "fake", Vec::new());
+        session.agent_groups = feed.clone();
+        store.save(&mut session).unwrap();
+        let loaded = store.load(&session.id.to_string()).unwrap();
+        assert_eq!(loaded.agent_groups, feed);
+        assert!(loaded
+            .agent_groups
+            .iter()
+            .all(|group| !group.integrity_mismatch));
+        manager.cancel(agent_a).await.unwrap();
     }
 }
