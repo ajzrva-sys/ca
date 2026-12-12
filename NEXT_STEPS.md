@@ -66,6 +66,13 @@ cross-group gate, bounded append-only log, session roundtrip with integrity
 flag, reader-contract injection, tool classification alignment, feed card
 snapshot, agent_graph byte-identical + pyramid clean).
 
+## AGT-274: Opt-in cheap or local subtask route
+
+Status: Active
+Priority: High
+
+The plan is [AGT-274-cheap-local-subtask-route.md](docs/exec-plans/active/AGT-274-cheap-local-subtask-route.md). Focused selection, activity, and usage tests passed. The full `./scripts/verify.sh` gate is blocked on pre-existing Linux Clippy failures outside this diff. AGT-271 stays closed. This does not add a second executor and does not claim live cheaper-model quality.
+
 ## AGT-271: Task-first economic delegation
 
 Status: Done

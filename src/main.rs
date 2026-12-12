@@ -247,6 +247,7 @@ mod skill_proximity;
 mod skills;
 #[allow(dead_code)]
 mod steer;
+mod subtask_route;
 mod support_bundle;
 mod task_filter;
 mod task_scope;
@@ -3872,6 +3873,13 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         model: model_id.clone(),
     }));
     configure_agent_delegation(&headless_agent_manager, &config);
+    if let Some(server) = local_server.as_ref() {
+        let info = server.info();
+        headless_agent_manager.replace_running_local_server(Some(agent::subagent::AgentRoute {
+            provider: info.provider_id,
+            model: info.model_id,
+        }));
+    }
     let headless_work_state =
         std::sync::Arc::new(std::sync::Mutex::new(work::WorkState::default()));
     let (headless_skill_activation_ids, headless_skill_view_ids) =
@@ -5529,6 +5537,15 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     state.agent_activity_rx = Some(agent_manager.subscribe_activity());
     state.agents = Some(agent_manager);
     refresh_agent_routing(&state, &config, &base_runtime_paths, &cli.active_profile);
+    if let Some(server) = local_server.as_ref() {
+        if let Some(manager) = state.agents.as_ref() {
+            let info = server.info();
+            manager.replace_running_local_server(Some(agent::subagent::AgentRoute {
+                provider: info.provider_id,
+                model: info.model_id,
+            }));
+        }
+    }
     let hook_runner = hooks::HookRunner::new_with_runtime(
         config.hooks.clone(),
         state.effective_sandbox_mode,
@@ -16597,6 +16614,7 @@ fn configured_delegation_route(config: &CaConfig) -> Option<agent::subagent::Age
 
 fn configure_agent_delegation(manager: &agent::subagent::AgentManager, config: &CaConfig) {
     manager.replace_default_delegation_route(configured_delegation_route(config));
+    manager.replace_cheap_subtask_route(config.agent.cheap_subtask_route.clone());
     let allowed = config
         .delegation
         .allowed_routes

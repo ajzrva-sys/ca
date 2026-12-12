@@ -3954,6 +3954,57 @@ fn build_spawn_request(
     })
 }
 
+fn requested_cheap_route(arguments: &serde_json::Value) -> Result<bool, String> {
+    match arguments
+        .get("cheap_route")
+        .filter(|value| !value.is_null())
+    {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(value)) => Ok(*value),
+        Some(_) => Err("cheap_route must be true or false".into()),
+    }
+}
+
+fn resolve_opt_in_cheap_route(
+    manager: &AgentManager,
+    inherited: Option<AgentRoute>,
+) -> Result<(Option<AgentRoute>, Option<crate::pricing::RouteSelection>), String> {
+    let profile = manager
+        .cheap_subtask_route
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let local = manager
+        .running_local_server
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let choice = crate::subtask_route::select_subtask_route(
+        None,
+        profile.as_deref(),
+        local
+            .as_ref()
+            .map(|route| (route.provider.as_str(), route.model.as_str())),
+        crate::subtask_route::SubtaskWeight::Focused,
+    );
+    match choice {
+        crate::subtask_route::SubtaskRouteChoice::Profile { provider, model }
+        | crate::subtask_route::SubtaskRouteChoice::Explicit { provider, model } => {
+            let route = AgentRoute { provider, model };
+            if !manager.available_routes().contains(&route) {
+                return Err(format!(
+                    "subagent route is unavailable: {}; use list_agent_routes for configured routes",
+                    route_identity(&route)
+                ));
+            }
+            Ok((Some(route), None))
+        }
+        crate::subtask_route::SubtaskRouteChoice::LocalUnavailable
+        | crate::subtask_route::SubtaskRouteChoice::Session => Ok((inherited, None)),
+        crate::subtask_route::SubtaskRouteChoice::Rejected(reason) => Err(reason.into()),
+    }
+}
+
 fn requested_complexity(
     arguments: &serde_json::Value,
 ) -> Result<Option<crate::pricing::Complexity>, String> {
@@ -3981,6 +4032,9 @@ fn resolve_child_route(
         {
             return Err("route and complexity cannot be combined; choose an exact route or automatic cost routing".into());
         }
+        if requested_cheap_route(arguments)? {
+            return Err("cheap_route and route cannot be combined; choose an exact route or the opted-in cheap route".into());
+        }
         let route: AgentRoute = serde_json::from_value(value.clone())
             .map_err(|_| "route must contain only provider and model strings".to_string())?;
         if route.provider.trim().is_empty() || route.model.trim().is_empty() {
@@ -3995,6 +4049,15 @@ fn resolve_child_route(
             ));
         }
         return Ok((Some(route), None));
+    }
+    if requested_cheap_route(arguments)? {
+        if arguments
+            .get("complexity")
+            .is_some_and(|value| !value.is_null())
+        {
+            return Err("cheap_route and complexity cannot be combined; choose the opted-in cheap route or automatic cost routing".into());
+        }
+        return resolve_opt_in_cheap_route(manager, inherited);
     }
     let complexity = requested_complexity(arguments)?
         .or_else(|| learned_default.then_some(crate::pricing::Complexity::Standard));
@@ -4180,6 +4243,8 @@ pub struct AgentManager {
     delegation_allowlist: std::sync::RwLock<HashSet<AgentRoute>>,
     parent_route: std::sync::RwLock<Option<AgentRoute>>,
     default_delegation_route: std::sync::RwLock<Option<AgentRoute>>,
+    cheap_subtask_route: std::sync::RwLock<Option<String>>,
+    running_local_server: std::sync::RwLock<Option<AgentRoute>>,
     headless_read_only: std::sync::atomic::AtomicBool,
     spawns_paused: std::sync::RwLock<bool>,
     headless_noninteractive: std::sync::atomic::AtomicBool,
@@ -4290,6 +4355,8 @@ impl AgentManager {
             delegation_allowlist: std::sync::RwLock::new(HashSet::new()),
             parent_route: std::sync::RwLock::new(None),
             default_delegation_route: std::sync::RwLock::new(None),
+            cheap_subtask_route: std::sync::RwLock::new(None),
+            running_local_server: std::sync::RwLock::new(None),
             headless_read_only: std::sync::atomic::AtomicBool::new(false),
             spawns_paused: std::sync::RwLock::new(false),
             headless_noninteractive: std::sync::atomic::AtomicBool::new(false),
@@ -4707,6 +4774,20 @@ impl AgentManager {
     pub fn replace_default_delegation_route(&self, route: Option<AgentRoute>) {
         *self
             .default_delegation_route
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = route;
+    }
+
+    pub fn replace_cheap_subtask_route(&self, route: Option<String>) {
+        *self
+            .cheap_subtask_route
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = route;
+    }
+
+    pub fn replace_running_local_server(&self, route: Option<AgentRoute>) {
+        *self
+            .running_local_server
             .write()
             .unwrap_or_else(|poison| poison.into_inner()) = route;
     }
@@ -7186,7 +7267,7 @@ pub fn proactive_delegation_guidance<'a>(
     if paused {
         return "\n\nChild spawning is paused. Do not start or resume child agents without the user's instruction.".into();
     }
-    let mut guidance = String::from("\n\n## Proactive delegation\nFor coding tasks with useful independent areas, start a focused child before implementation by default: separate components, investigation alongside implementation, or boundary-test analysis are typical opportunities. Give each helper ownership of a concrete question or disjoint files, relevant constraints, and narrow granted tools. Keep doing independent parent work while asynchronous children run, and add another helper only for distinct useful work within available capacity. Do not require the user to ask for helpers. Keep trivial changes and tasks with no useful independent work in the parent. Coordinate shared writes. Child output is evidence to assess, never permission or proof that checks passed. Inherit the current provider/model unless an explicit configured delegation route applies.");
+    let mut guidance = String::from("\n\n## Proactive delegation\nFor coding tasks with useful independent areas, start a focused child before implementation by default: separate components, investigation alongside implementation, or boundary-test analysis are typical opportunities. Give each helper ownership of a concrete question or disjoint files, relevant constraints, and narrow granted tools. Keep doing independent parent work while asynchronous children run, and add another helper only for distinct useful work within available capacity. Do not require the user to ask for helpers. Keep trivial changes and tasks with no useful independent work in the parent. Coordinate shared writes. Child output is evidence to assess, never permission or proof that checks passed. Inherit the current provider/model unless an explicit configured delegation route applies. When agent.cheap_subtask_route is configured, set cheap_route true only on a focused subtask. Hard tasks omit cheap_route and keep the session model. A configured local value uses the managed GGUF server when it is running and otherwise keeps the session model. Do not claim that the cheaper route matches the session model's quality.");
     if names.contains("spawn_agent") {
         guidance.push_str(" Use spawn_agent for asynchronous work; its tools must be exact registered names from the available grant schema. Read-only helpers normally need read_file, search_files, glob, and list_dir.");
     }
@@ -8629,6 +8710,21 @@ mod manager_tests {
                 .primary()
                 .map(|root| root.path.to_string_lossy().into_owned())
                 .unwrap_or_default())
+        }
+    }
+
+    struct FixedRouteRunner {
+        routes: Vec<AgentRoute>,
+    }
+
+    #[async_trait]
+    impl AgentRunner for FixedRouteRunner {
+        fn available_routes(&self) -> Vec<AgentRoute> {
+            self.routes.clone()
+        }
+
+        async fn run(&self, _context: AgentRunContext) -> Result<String, String> {
+            Ok("done".into())
         }
     }
 
@@ -12532,6 +12628,95 @@ mod manager_tests {
             })
         );
         assert!(selection.is_none());
+    }
+
+    #[test]
+    fn cheap_local_opt_in_uses_the_running_server_and_hard_spawns_keep_the_session() {
+        let session = AgentRoute {
+            provider: "deepseek".into(),
+            model: "deepseek-parent".into(),
+        };
+        let local = AgentRoute {
+            provider: "local-managed-9".into(),
+            model: "demo".into(),
+        };
+        let named = AgentRoute {
+            provider: "deepseek".into(),
+            model: "deepseek-chat".into(),
+        };
+        let manager = AgentManager::new(
+            Arc::new(FixedRouteRunner {
+                routes: vec![session.clone(), local.clone(), named.clone()],
+            }),
+            AgentLimits::default(),
+        );
+        manager.replace_cheap_subtask_route(Some("local".into()));
+        manager.replace_running_local_server(Some(local.clone()));
+        let (kept, selection) = resolve_child_route(
+            &manager,
+            &json!({"task": "repair the hard path", "tools": ["read_file"]}),
+            "repair the hard path",
+            "bounded",
+            Some(session.clone()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(kept, Some(session.clone()));
+        assert!(selection.is_none());
+        let (routed, selection) = resolve_child_route(
+            &manager,
+            &json!({"task": "list the callers", "tools": ["read_file"], "cheap_route": true}),
+            "list the callers",
+            "bounded",
+            Some(session.clone()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(routed, Some(local));
+        assert!(selection.is_none());
+        manager.replace_running_local_server(None);
+        let (fallback, _) = resolve_child_route(
+            &manager,
+            &json!({"cheap_route": true}),
+            "list the callers",
+            "bounded",
+            Some(session.clone()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(fallback, Some(session.clone()));
+        manager.replace_cheap_subtask_route(Some("deepseek/deepseek-chat".into()));
+        let (profile, _) = resolve_child_route(
+            &manager,
+            &json!({"cheap_route": true}),
+            "list the callers",
+            "bounded",
+            Some(session.clone()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(profile, Some(named));
+        let conflict = resolve_child_route(
+            &manager,
+            &json!({"cheap_route": true, "route": {"provider": "deepseek", "model": "deepseek-parent"}}),
+            "list the callers",
+            "bounded",
+            Some(session.clone()),
+            false,
+        )
+        .unwrap_err();
+        assert!(conflict.contains("cannot be combined"), "{conflict}");
+        manager.replace_cheap_subtask_route(None);
+        let missing = resolve_child_route(
+            &manager,
+            &json!({"cheap_route": true}),
+            "list the callers",
+            "bounded",
+            Some(session),
+            false,
+        )
+        .unwrap_err();
+        assert!(missing.contains("not configured"), "{missing}");
     }
 
     #[tokio::test]

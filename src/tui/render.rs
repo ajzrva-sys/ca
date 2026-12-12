@@ -8122,6 +8122,7 @@ struct ActivityDisplayRow {
     status: crate::agent::subagent::AgentStatus,
     task: String,
     role: Option<String>,
+    provider: Option<String>,
     model: Option<String>,
     phase: crate::agent::subagent::AgentExecutionPhase,
     created_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -8149,6 +8150,7 @@ fn agent_activity_rows(state: &AppState, turn_id: uuid::Uuid) -> Vec<ActivityDis
             status: agent.status.clone(),
             task: crate::proactive_delegation::visible_task(&agent.task).to_string(),
             role: agent.role.clone(),
+            provider: agent.provider.clone(),
             model: agent.model.clone(),
             phase: agent.phase,
             created_at: Some(agent.created_at),
@@ -8174,6 +8176,7 @@ fn agent_activity_rows(state: &AppState, turn_id: uuid::Uuid) -> Vec<ActivityDis
                 status: summary.status.clone(),
                 task: crate::proactive_delegation::visible_task(&summary.task).to_string(),
                 role: summary.role.clone(),
+                provider: summary.provider.clone(),
                 model: summary.model.clone(),
                 phase: crate::agent::subagent::AgentExecutionPhase::Finished,
                 created_at: summary.created_at,
@@ -8322,11 +8325,7 @@ fn render_agent_activity_group<'a>(
                 format_agent_elapsed(seconds)
             })
             .unwrap_or_default();
-        let model = row
-            .model
-            .as_deref()
-            .map(crate::terminal_text::sanitize_terminal_text)
-            .unwrap_or_default();
+        let model = activity_route_label(row.provider.as_deref(), row.model.as_deref());
         let model_budget = (width as usize / 3)
             .saturating_sub(elapsed.len() + 1)
             .min(if width < 80 { 10 } else { usize::MAX });
@@ -8437,6 +8436,16 @@ fn render_agent_activity_detail<'a>(
         ),
         Style::default().fg(theme.text),
     )));
+    let route = activity_route_label(row.provider.as_deref(), row.model.as_deref());
+    if !route.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "      route: {}",
+                crate::tui::selection::truncate_cells(&route, body_width)
+            ),
+            Style::default().fg(theme.text),
+        )));
+    }
     let mut detail = row
         .events
         .iter()
@@ -8830,10 +8839,33 @@ fn live_child_dock_line(
     let marker = if selected { "›" } else { " " };
     let task = dock_task_label(agent);
     let activity = crate::terminal_text::sanitize_terminal_text(activity);
+    let route = activity_route_label(agent.provider.as_deref(), agent.model.as_deref());
+    let route = if route.is_empty() {
+        String::new()
+    } else {
+        format!(" · {route}")
+    };
     format!(
-        " {marker}{task} · {} · {activity}",
+        " {marker}{task} · {} · {activity}{route}",
         format_agent_elapsed(seconds)
     )
+}
+
+fn activity_route_label(provider: Option<&str>, model: Option<&str>) -> String {
+    let provider = provider
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(crate::terminal_text::sanitize_terminal_text);
+    let model = model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(crate::terminal_text::sanitize_terminal_text);
+    match (provider, model) {
+        (Some(provider), Some(model)) => format!("{provider}/{model}"),
+        (None, Some(model)) => model,
+        (Some(provider), None) => provider,
+        (None, None) => String::new(),
+    }
 }
 
 fn dock_task_label(agent: &crate::agent::subagent::AgentActivitySnapshot) -> String {
