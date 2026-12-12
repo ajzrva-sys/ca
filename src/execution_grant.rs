@@ -4,7 +4,7 @@
 //! arguments, restored sessions, and worker messages do not create one.
 //! Release 1 enforces path, command, and tool limits inside the host process.
 //! On macOS, an absent `child_execution` resolves to Isolated. Linux and
-//! FreeBSD stay in-process. An explicit Isolated request fails closed off macOS.
+//! FreeBSD stay in-process. Explicit Isolated uses that platform backend.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,12 +54,31 @@ pub fn resolve_child_execution_qualified(
             }
         }
         Some(ChildExecutionMode::Isolated) => {
-            if cfg!(target_os = "macos") {
+            if explicit_isolation_available() {
                 Ok(ResolvedChildExecution::Isolated)
             } else {
                 Err("isolated child execution is unavailable on this platform")
             }
         }
+    }
+}
+
+fn explicit_isolation_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_sandbox::confinement_available()
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        ca_automation::freebsd_sandbox::available()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
+    {
+        false
     }
 }
 
@@ -663,7 +682,29 @@ mod tests {
             resolve_child_execution(Some(ChildExecutionMode::Isolated)).unwrap(),
             ResolvedChildExecution::Isolated
         );
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            if crate::linux_sandbox::confinement_available() {
+                assert_eq!(
+                    resolve_child_execution(Some(ChildExecutionMode::Isolated)).unwrap(),
+                    ResolvedChildExecution::Isolated
+                );
+            } else {
+                assert!(resolve_child_execution(Some(ChildExecutionMode::Isolated)).is_err());
+            }
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            if ca_automation::freebsd_sandbox::available() {
+                assert_eq!(
+                    resolve_child_execution(Some(ChildExecutionMode::Isolated)).unwrap(),
+                    ResolvedChildExecution::Isolated
+                );
+            } else {
+                assert!(resolve_child_execution(Some(ChildExecutionMode::Isolated)).is_err());
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
         assert!(resolve_child_execution(Some(ChildExecutionMode::Isolated)).is_err());
         assert_eq!(
             resolve_child_execution_qualified(None, false).unwrap(),

@@ -55,6 +55,7 @@ pub const HARNESS_PROTECTED_SOURCE: &[&str] = &[
     "src/reasoning_experiment_ledger.rs",
     "src/reasoning_experiment_worker.rs",
     "src/sandbox.rs",
+    "src/linux_sandbox.rs",
     "src/self_update.rs",
     "tests/reasoning_pilot_hidden",
     "tests/fixtures/reasoning_pilot",

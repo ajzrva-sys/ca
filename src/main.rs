@@ -124,6 +124,8 @@ mod knowledge_assets;
 mod learning;
 mod learning_automation;
 mod learning_journey;
+#[cfg(target_os = "linux")]
+mod linux_sandbox;
 mod local_automation;
 mod local_copy_span;
 mod local_finish;
@@ -296,6 +298,10 @@ use std::io::Read;
 use tokio::sync::mpsc;
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if linux_sandbox::claims_confine_launch(std::env::args_os()) {
+        std::process::exit(linux_sandbox::run_confine_wrapper());
+    }
     if let Some(note) = crash_report::announce_if_previous() {
         eprintln!("{note}");
     }

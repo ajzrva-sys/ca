@@ -518,7 +518,8 @@ fn approval_check(value: &str) -> DoctorCheck {
 fn sandbox_check(value: &str) -> DoctorCheck {
     match crate::sandbox::SandboxMode::parse(value) {
         crate::sandbox::SandboxMode::Required => {
-            if cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").is_file()
+            if crate::sandbox::SandboxBackend::new(crate::sandbox::SandboxMode::Required)
+                .is_available()
             {
                 pass("Process sandbox", "required backend is available")
             } else {

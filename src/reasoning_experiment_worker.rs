@@ -1747,10 +1747,23 @@ mod tests {
     }
 
     fn required_test_sandbox_is_configured() -> bool {
-        (cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file())
-            || (cfg!(target_os = "freebsd")
-                && Path::new("/usr/local/libexec/codex-freebsd-sandbox-client").is_file()
-                && Path::new("/var/run/codex-freebsd-sandbox/control.sock").exists())
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux_sandbox::confinement_available()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Path::new("/usr/bin/sandbox-exec").is_file()
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            Path::new("/usr/local/libexec/codex-freebsd-sandbox-client").is_file()
+                && Path::new("/var/run/codex-freebsd-sandbox/control.sock").exists()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+        {
+            false
+        }
     }
 
     #[tokio::test]
