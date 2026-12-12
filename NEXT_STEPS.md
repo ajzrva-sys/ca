@@ -1,5 +1,10 @@
 # Next steps
 
+## SES-292: In-flight turn journal
+
+Status: ACTIVE
+The plan is [SES-292-inflight-turn-journal.md](docs/exec-plans/active/SES-292-inflight-turn-journal.md). It is the named task for an fsynced interactive tool-batch journal and crash resume. It does not replace the held queue.
+
 ## Queue rules
 
 Small local work uses the task template in this file. Risky, multi-file, protocol, event-loop, approval, or session-format work gets an ExecPlan under `docs/exec-plans/active/` that follows `.agent/PLANS.md`. Link the plan here. The plan holds the steps.

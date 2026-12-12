@@ -1850,6 +1850,7 @@ impl SessionStore {
     fn purge_side_state(&self, expected_uuid: Uuid) {
         let scope = self.access.scope();
         let _ = std::fs::remove_dir_all(scope.join("recovery").join(expected_uuid.to_string()));
+        crate::turn_journal::remove_session(scope, expected_uuid);
         let _ = crate::privacy::store::AliasRegistry::delete(scope, expected_uuid);
         let _ = crate::inference_artifacts::purge_session(expected_uuid);
     }

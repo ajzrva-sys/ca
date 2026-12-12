@@ -233,6 +233,52 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
         }
         return !matches!(event, Event::Tick | Event::Redraw);
     }
+    if state.input.is_empty()
+        && state
+            .inflight_resume
+            .as_ref()
+            .is_some_and(|plan| plan.needs_confirmation())
+    {
+        if let Event::Key(key, KeyModifiers::NONE) = event {
+            let session_id = state.current_session.as_ref().map(|session| session.id);
+            match key {
+                KeyCode::Char('y') => {
+                    if let Some(session_id) = session_id {
+                        match crate::turn_journal::confirm_repeat(session_id) {
+                            crate::turn_journal::ConfirmRepeat::QuarantineRetired => {
+                                state.inflight_resume = None;
+                                state.status_message = Some(
+                                    "Unreadable in-flight journal retired. The next provider request is prepared from the saved session."
+                                        .into(),
+                                );
+                            }
+                            crate::turn_journal::ConfirmRepeat::Allowed => {
+                                if let Some(plan) = state.inflight_resume.as_mut() {
+                                    plan.repeat_confirmed = true;
+                                }
+                                state.status_message = Some(
+                                    "Non-idempotent commands may repeat. The next provider request is prepared from the saved session."
+                                        .into(),
+                                );
+                            }
+                            crate::turn_journal::ConfirmRepeat::Absent => {
+                                state.inflight_resume = None;
+                            }
+                        }
+                    }
+                    return true;
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    state.status_message = Some(
+                        "Non-idempotent commands stay held. The next provider request is prepared from the saved session."
+                            .into(),
+                    );
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
     if let Event::MouseSelection(selection) = event {
         return handle_mouse_selection(state, *selection, copy_text_to_clipboard_or_osc52);
     }

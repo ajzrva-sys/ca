@@ -8,6 +8,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Area | Owner |
 |---|---|
 | CLI and turn loop | `src/main.rs` |
+| In-flight tool batch | `src/turn_journal.rs` beside the session store. `src/turn_recovery.rs` stays process-local. |
 | Conversation and UI state | `src/app.rs`, `src/tui/` |
 | Provider preparation | `src/agent/client.rs`, `src/agent/provider.rs`, `src/request.rs` |
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
