@@ -1028,6 +1028,9 @@ fn render_report_with_routes(
             lines.push(format!("  {}: {count}", kind.label()));
         }
     }
+    append_route_split(
+        &mut lines, snapshot, pricing, official, billing, providers, now,
+    );
     lines.push(String::new());
     lines.push("Newest requests".into());
     if snapshot.records.is_empty() {
@@ -1082,6 +1085,142 @@ fn render_report_with_routes(
             .into(),
     );
     lines.join("\n")
+}
+
+fn append_route_split(
+    lines: &mut Vec<String>,
+    snapshot: &UsageSnapshot,
+    pricing: &HashMap<String, UsagePricing>,
+    official: Option<&crate::pricing::OfficialPriceCatalog>,
+    billing: &HashMap<String, crate::pricing::ProviderBillingConfig>,
+    providers: Option<&HashMap<String, crate::config::ProviderConfig>>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    lines.push(String::new());
+    lines.push("Routes".into());
+    if snapshot.records.is_empty() {
+        lines.push("  No routed requests".into());
+        return;
+    }
+    let mut keys = Vec::new();
+    for record in &snapshot.records {
+        let key = (record.provider.clone(), record.model.clone());
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys.sort();
+    for (provider, model) in keys {
+        let matched = snapshot
+            .records
+            .iter()
+            .filter(|record| record.provider == provider && record.model == model)
+            .collect::<Vec<_>>();
+        let mut prompt = 0_u64;
+        let mut completion = 0_u64;
+        let mut known = 0_usize;
+        let mut unknown_tokens = 0_usize;
+        let mut incremental = crate::pricing::ExactRational::new(0, 1).unwrap();
+        let mut priced_incremental = 0_usize;
+        let mut upper_bound = 0_usize;
+        let mut credits = crate::pricing::ExactRational::new(0, 1).unwrap();
+        let mut allocated = crate::pricing::ExactRational::new(0, 1).unwrap();
+        let mut allocation_requests = 0_usize;
+        let mut unknown_cost = 0_usize;
+        let mut overflow = false;
+        for record in &matched {
+            let Some(usage) = &record.usage else {
+                unknown_tokens += 1;
+                continue;
+            };
+            known += 1;
+            prompt = prompt.saturating_add(u64::from(usage.prompt_tokens));
+            completion = completion.saturating_add(u64::from(usage.completion_tokens));
+            match reported_cost(record, pricing, official, billing, providers, now) {
+                Some(crate::pricing::ActualCost::IncrementalUsd(value)) => {
+                    match incremental.checked_add(value) {
+                        Some(total) => {
+                            incremental = total;
+                            priced_incremental += 1;
+                        }
+                        None => overflow = true,
+                    }
+                }
+                Some(crate::pricing::ActualCost::UpperBoundIncrementalUsd(value)) => {
+                    match incremental.checked_add(value) {
+                        Some(total) => {
+                            incremental = total;
+                            priced_incremental += 1;
+                            upper_bound += 1;
+                        }
+                        None => overflow = true,
+                    }
+                }
+                Some(crate::pricing::ActualCost::SubscriptionAllocation {
+                    credits: route_credits,
+                    allocated_usd,
+                    ..
+                }) => {
+                    match credits
+                        .checked_add(route_credits)
+                        .zip(allocated.checked_add(allocated_usd))
+                    {
+                        Some((credit_total, usd_total)) => {
+                            credits = credit_total;
+                            allocated = usd_total;
+                            allocation_requests += 1;
+                        }
+                        None => overflow = true,
+                    }
+                }
+                None => unknown_cost += 1,
+            }
+        }
+        let requests = matched.len();
+        let mut line = format!(
+            "  {provider}/{model} · {requests} {}",
+            if requests == 1 { "request" } else { "requests" }
+        );
+        if known == 0 {
+            line.push_str(" · tokens unknown");
+        } else {
+            line.push_str(&format!(" · {prompt} in · {completion} out"));
+            if unknown_tokens > 0 {
+                line.push_str(&format!(" · tokens unknown for {unknown_tokens}"));
+            }
+        }
+        if overflow || (priced_incremental == 0 && allocation_requests == 0) {
+            line.push_str(" · cost unknown");
+        } else {
+            if priced_incremental > 0 {
+                let amount = if upper_bound > 0 {
+                    incremental.ceiling_decimal(6)
+                } else {
+                    incremental.rounded_decimal(6)
+                }
+                .unwrap_or(DecimalUsd::ZERO);
+                line.push_str(&format!(
+                    " · {}{amount} incremental{}",
+                    if upper_bound > 0 { "≤$" } else { "$" },
+                    if upper_bound > 0 {
+                        " · peak-rate upper bound"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            if allocation_requests > 0 {
+                line.push_str(&format!(
+                    " · {credits} credits · ~${} subscription allocation",
+                    allocated.rounded_decimal(6).unwrap_or(DecimalUsd::ZERO)
+                ));
+            }
+            if unknown_cost > 0 {
+                line.push_str(&format!(" · cost unknown for {unknown_cost}"));
+            }
+        }
+        lines.push(line);
+    }
 }
 
 pub fn format_latency(duration: Duration) -> String {
@@ -2030,6 +2169,83 @@ mod tests {
         assert!(report.contains("Cost: unknown"));
         assert!(report.contains("provider probe"));
         assert!(report.contains("tokens unknown"));
+        assert!(report.contains("Routes"));
+        assert!(report.contains("local/model · 1 request · tokens unknown · cost unknown"));
+    }
+
+    #[test]
+    fn usage_report_splits_tokens_and_cost_by_route() {
+        let mut ledger = UsageLedger::default();
+        ledger.push_test_record(
+            UsageKind::MainTurn,
+            "deepseek",
+            "deepseek-chat",
+            Duration::from_millis(10),
+            Some(UsageInfo {
+                prompt_tokens: 1_000_000,
+                completion_tokens: 0,
+                total_tokens: 1_000_000,
+                cached_prompt_tokens: Some(0),
+                cache_write_tokens: Some(0),
+                reasoning_tokens: Some(0),
+                response_metadata: None,
+                cache_usage_override: None,
+            }),
+            UsageOutcome::Completed,
+        );
+        ledger.push_test_record(
+            UsageKind::Subagent,
+            "local-managed-9",
+            "demo",
+            Duration::from_millis(10),
+            Some(UsageInfo {
+                prompt_tokens: 40,
+                completion_tokens: 10,
+                total_tokens: 50,
+                cached_prompt_tokens: Some(0),
+                cache_write_tokens: Some(0),
+                reasoning_tokens: Some(0),
+                response_metadata: None,
+                cache_usage_override: None,
+            }),
+            UsageOutcome::Completed,
+        );
+        ledger.push_test_record(
+            UsageKind::Subagent,
+            "local-managed-9",
+            "demo",
+            Duration::from_millis(10),
+            None,
+            UsageOutcome::Failed,
+        );
+        let mut pricing = HashMap::new();
+        pricing.insert(
+            "deepseek/deepseek-chat".into(),
+            UsagePricing {
+                input_per_million_usd: DecimalUsd::from_str("1").unwrap(),
+                output_per_million_usd: DecimalUsd::ZERO,
+                cached_input_per_million_usd: None,
+                cache_write_input_per_million_usd: None,
+                reasoning_output_per_million_usd: None,
+            },
+        );
+        let report = render_report(&ledger.snapshot(), &pricing);
+        assert!(
+            report.contains("deepseek/deepseek-chat · 1 request · 1000000 in · 0 out · $1"),
+            "{report}"
+        );
+        assert!(report.contains("incremental"), "{report}");
+        assert!(
+            report.contains(
+                "local-managed-9/demo · 2 requests · 40 in · 10 out · tokens unknown for 1 · cost unknown"
+            ),
+            "{report}"
+        );
+        let session = report
+            .find("deepseek/deepseek-chat")
+            .expect("session route");
+        let local = report.find("local-managed-9/demo").expect("local route");
+        assert!(session < local, "{report}");
     }
 
     #[test]

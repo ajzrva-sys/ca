@@ -685,6 +685,34 @@ impl ToolRegistry {
                         }
                     }
                 }
+                match invocation
+                    .get("cheap_route")
+                    .filter(|value| !value.is_null())
+                {
+                    None => {}
+                    Some(value) if value.is_boolean() => {
+                        if value.as_bool() == Some(true)
+                            && (invocation
+                                .get("route")
+                                .is_some_and(|route| !route.is_null())
+                                || invocation
+                                    .get("complexity")
+                                    .is_some_and(|complexity| !complexity.is_null()))
+                        {
+                            return Err(ToolRegistryError::InvalidArguments {
+                                tool: name.to_string(),
+                                detail: "cheap_route cannot be combined with route or complexity"
+                                    .into(),
+                            });
+                        }
+                    }
+                    Some(_) => {
+                        return Err(ToolRegistryError::InvalidArguments {
+                            tool: name.to_string(),
+                            detail: "cheap_route must be true or false".into(),
+                        });
+                    }
+                }
             }
         }
         if spec.handler == ToolHandler::WatchProcess {
@@ -1452,6 +1480,12 @@ pub(crate) mod arguments {
         /// Set this only when the user explicitly requests automatic
         /// inter-provider cost routing.
         complexity: Option<crate::pricing::Complexity>,
+        /// Opt in to agent.cheap_subtask_route for this focused subtask. Omit it
+        /// for hard tasks; the session model stays. Cannot be combined with route
+        /// or complexity. local uses the managed GGUF server when running and
+        /// otherwise keeps the session model.
+        #[serde(default)]
+        cheap_route: Option<bool>,
     }
     #[derive(Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
@@ -1475,6 +1509,12 @@ pub(crate) mod arguments {
         /// Set this only when the user explicitly requests automatic
         /// inter-provider cost routing.
         complexity: Option<crate::pricing::Complexity>,
+        /// Opt in to agent.cheap_subtask_route for this focused subtask. Omit it
+        /// for hard tasks; the session model stays. Cannot be combined with route
+        /// or complexity. local uses the managed GGUF server when running and
+        /// otherwise keeps the session model.
+        #[serde(default)]
+        cheap_route: Option<bool>,
         /// Optional bounded object-root JSON Schema for the final child value.
         output_schema: Option<Value>,
         /// Optional dedicated Git worktree. Shared preserves existing behavior.
@@ -2360,7 +2400,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             Task,
             TaskArgs,
             "task",
-            "For a known-target repair with fixed checks, use spawn_agent with repair_contract and explicit grants. Use explore or plan for an independent bounded read-only investigation, or general for granted coding work. Use exactly an available name: explore, plan, or general. Use list_agent_routes to discover configured provider/model identities, then set route to select an exact child provider/model independently of the parent; this bypasses automatic cost routing. Otherwise omit complexity to inherit the current provider/model or configured delegation default. Set complexity only when the user explicitly requests automatic inter-provider cost routing; route and complexity cannot be combined",
+            "For a known-target repair with fixed checks, use spawn_agent with repair_contract and explicit grants. Use explore or plan for an independent bounded read-only investigation, or general for granted coding work. Use exactly an available name: explore, plan, or general. Use list_agent_routes to discover configured provider/model identities, then set route to select an exact child provider/model independently of the parent; this bypasses automatic cost routing. Otherwise omit complexity to inherit the current provider/model or configured delegation default. Set complexity only when the user explicitly requests automatic inter-provider cost routing; route and complexity cannot be combined. Set cheap_route true only for a focused subtask when agent.cheap_subtask_route is configured; hard tasks omit it and keep the session model. cheap_route cannot be combined with route or complexity. local uses the managed GGUF server when it is running and otherwise keeps the session model",
             Mutating,
             [Subagent],
             [],
@@ -2370,7 +2410,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             SpawnAgent,
             SpawnAgentArgs,
             "spawn_agent",
-            "For a localized repair with a known target and pinned checks, prefer repair_contract: the host applies the returned replacement, runs checks and stops on verified success. Otherwise proactively spawn a useful independent exploration, implementation, or review task and keep working concurrently. Supply exact registered tools, for example [read_file, search_files, glob, list_dir] for read-only exploration; await and integrate its evidence before finishing. Use list_agent_routes to discover configured provider/model identities, then set route to select an exact child provider/model independently of the parent; this bypasses automatic cost routing. Otherwise omit complexity to inherit the current provider/model or configured delegation default. Set complexity only when the user explicitly requests automatic inter-provider cost routing; route and complexity cannot be combined",
+            "For a localized repair with a known target and pinned checks, prefer repair_contract: the host applies the returned replacement, runs checks and stops on verified success. Otherwise proactively spawn a useful independent exploration, implementation, or review task and keep working concurrently. Supply exact registered tools, for example [read_file, search_files, glob, list_dir] for read-only exploration; await and integrate its evidence before finishing. Use list_agent_routes to discover configured provider/model identities, then set route to select an exact child provider/model independently of the parent; this bypasses automatic cost routing. Otherwise omit complexity to inherit the current provider/model or configured delegation default. Set complexity only when the user explicitly requests automatic inter-provider cost routing; route and complexity cannot be combined. Set cheap_route true only for a focused subtask when agent.cheap_subtask_route is configured; hard tasks omit it and keep the session model. cheap_route cannot be combined with route or complexity. local uses the managed GGUF server when it is running and otherwise keeps the session model",
             Mutating,
             [Subagent],
             [],
@@ -2380,7 +2420,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             SpawnAgentBatch,
             SpawnAgentBatchArgs,
             "spawn_agent_batch",
-            "Atomically admit two or more asynchronous child tasks and return one ordered batch identity. Each task may choose an exact configured route from list_agent_routes; route bypasses automatic cost routing and cannot be combined with complexity",
+            "Atomically admit two or more asynchronous child tasks and return one ordered batch identity. Each task may choose an exact configured route from list_agent_routes; route bypasses automatic cost routing and cannot be combined with complexity. Set cheap_route true only for a focused subtask when agent.cheap_subtask_route is configured; hard tasks omit it and keep the session model. cheap_route cannot be combined with route or complexity. local uses the managed GGUF server when it is running and otherwise keeps the session model",
             Mutating,
             [Subagent],
             [],
@@ -4024,6 +4064,12 @@ mod tests {
         ]});
         registry.validate("spawn_agent_batch", &batch).unwrap();
         batch["tasks"][0]["complexity"] = json!("complex");
+        assert!(registry.validate("spawn_agent_batch", &batch).is_err());
+        batch["tasks"][0]["complexity"] = Value::Null;
+        batch["tasks"][0]["route"] = Value::Null;
+        batch["tasks"][0]["cheap_route"] = json!(true);
+        registry.validate("spawn_agent_batch", &batch).unwrap();
+        batch["tasks"][0]["route"] = route;
         assert!(registry.validate("spawn_agent_batch", &batch).is_err());
     }
 

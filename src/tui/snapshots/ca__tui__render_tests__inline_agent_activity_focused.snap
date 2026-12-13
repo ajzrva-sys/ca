@@ -6,9 +6,10 @@ I launched two focused explorations.
 
 
   ▾ Subagents 2
-  ✿ Explorer Audit learning hooks and tools · Running read_file                    fixture-model 0s
- ›◆ Reviewer Audit session structure · Waiting for approval                         review-model 0s
+  ✿ Explorer Audit learning hooks and tools · Running read_file            fixture/fixture-model 0s
+ ›◆ Reviewer Audit session structure · Waiting for approval                 fixture/review-model 0s
       status: Waiting for approval · id: bbbbbbbb
+      route: fixture/review-model
       │ 00:00:00  approval required for run_command
   ↑/↓ select · Enter details · m message · y/n approval · c cancel · X subtree · Esc close
 
@@ -24,9 +25,8 @@ I launched two focused explorations.
 
 
 
-
-  Audit learning hooks and tools · 0s · read_file
- ›Audit session structure · 0s · run_command
+  Audit learning hooks and tools · 0s · read_file · fixture/fixture-model
+ ›Audit session structure · 0s · run_command · fixture/review-model
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │› Ask anything…                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
@@ -37,9 +37,10 @@ I launched two focused explorations.
 
 
   ▾ Subagents 2
-  ✿ Explorer Audit learn… · Running read_file fixture-m… 0s
- ›◆ Reviewer Audit se… · Waiting for approval review-mo… 0s
+  ✿ Explorer Audit learn… · Running read_file fixture/f… 0s
+ ›◆ Reviewer Audit se… · Waiting for approval fixture/r… 0s
       status: Waiting for approval · id: bbbbbbbb
+      route: fixture/review-model
       │ 00:00:00  approval required for run_command
   ↑/↓ select · Enter · m · y/n · c · X subtree · Esc
 
@@ -49,9 +50,8 @@ I launched two focused explorations.
 
 
 
-
-  Audit learning hooks and tools · 0s · read_file
- ›Audit session structure · 0s · run_command
+  Audit learning hooks and tools · 0s · read_file · fixture…
+ ›Audit session structure · 0s · run_command · fixture/revi…
 ╭──────────────────────────────────────────────────────────╮
 │› Ask anything…                                           │
 ╰──────────────────────────────────────────────────────────╯

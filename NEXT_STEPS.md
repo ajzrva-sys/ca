@@ -45,6 +45,13 @@ The provider filter and project-privacy rewriter are removed in ca 0.1.181. The 
 
 The latest local fix is ca 0.1.167. Shift+Tab cycles Normal, Plan, Auto-review, and Always-approve. The installed file matches candidate `41c41bf9d7ec5218887df025b5df548114b26de8c78725f626aabc16408825eb`. Focused check `scratch/check-change/runs/20261117T032757Z-88374/report.json` passed. A batch that completes the goal and then waits for approval keeps that goal completed. Tool dispatch publishes the active `/goal` goal before `update_goal` and copies it back after. `scheduler_create` enables a `ScheduleStoreV2` record that `claim_due` can run and honors `fire_immediately`. The built-in spec count is 126. ca 0.1.162 added `search_replace`, `todo_write`, `update_goal`, `enter_plan_mode`, `exit_plan_mode`, `lsp`, `scheduler_create`, `scheduler_list`, `scheduler_delete`, and `monitor`. ca 0.1.163 added `image_gen`, `image_edit`, `image_to_video`, and `reference_to_video`. Focused check `scratch/check-change/runs/20261117T030121Z-87653/report.json` passed. Those receipts are not a full gate. A new process is required. `workflow` stays unspecified and is not added. verify-drive is the named plan; do not start a different file in `docs/exec-plans/active/`.
 
+## AGT-274: Opt-in cheap or local subtask route
+
+Status: Active
+Priority: High
+
+The plan is [AGT-274-cheap-local-subtask-route.md](docs/exec-plans/active/AGT-274-cheap-local-subtask-route.md). Focused selection, activity, and usage tests passed. The full `./scripts/verify.sh` gate is blocked on pre-existing Linux Clippy failures outside this diff. AGT-271 stays closed. This does not add a second executor and does not claim live cheaper-model quality.
+
 ## AGT-271: Task-first economic delegation
 
 Status: Done

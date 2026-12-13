@@ -1786,6 +1786,34 @@ fn validate_delegation(config: &CaConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_cheap_subtask_route(config: &CaConfig) -> anyhow::Result<()> {
+    let Some(route) = config.agent.cheap_subtask_route.as_deref() else {
+        return Ok(());
+    };
+    let route = route.trim();
+    if route == "local" {
+        return Ok(());
+    }
+    let (provider, model) = route.split_once('/').ok_or_else(|| {
+        anyhow::anyhow!("agent.cheap_subtask_route must be local or provider/model")
+    })?;
+    let provider = provider.trim();
+    let model = model.trim();
+    validate_provider_id(provider)?;
+    validate_model_id(model)?;
+    if provider.starts_with("local-managed-") {
+        return Ok(());
+    }
+    let configured = config
+        .providers
+        .get(provider)
+        .ok_or_else(|| anyhow::anyhow!("cheap subtask provider {provider} is not configured"))?;
+    if !configured.models.iter().any(|item| item == model) {
+        anyhow::bail!("cheap subtask model {provider}/{model} is not configured");
+    }
+    Ok(())
+}
+
 pub fn validate_route_preset_name(name: &str) -> anyhow::Result<()> {
     if name.is_empty()
         || name.len() > 64
@@ -1883,6 +1911,10 @@ pub struct AgentConfig {
     /// Cheaper model for compaction. Unset uses the session model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_model: Option<String>,
+    /// Opt-in route for a focused subtask. `local` uses the managed GGUF server
+    /// when it is running. Unset keeps the session model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cheap_subtask_route: Option<String>,
     /// Continue a rate-limited child, at most twice. Off unless the user turns it on.
     #[serde(default)]
     pub resume_rate_limited_children: bool,
@@ -2035,6 +2067,7 @@ impl Default for AgentConfig {
             modes: HashMap::new(),
             child_execution: None,
             compaction_model: None,
+            cheap_subtask_route: None,
             resume_rate_limited_children: false,
             loop_refine: false,
             runbooks: false,
@@ -2900,6 +2933,7 @@ impl ConfigStore {
             validate_route_preset_shape(name, preset)?;
         }
         validate_delegation(&config)?;
+        validate_cheap_subtask_route(&config)?;
         validate_hooks(&config.hooks)?;
         config.mcp.mechanistic.validate(&config.mcp.servers)?;
         config.goals.validate()?;
@@ -9205,6 +9239,36 @@ open_editor = "ctrl+k"
         let bare = ConfigStore::for_profile(&path, crate::runtime::ActiveProfile::Bare);
         assert!(bare.update_route_preset("nope", &preset).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn cheap_subtask_route_defaults_off_and_accepts_local_or_a_configured_pair() {
+        let decoded: CaConfig = toml::from_str("# route absent\n").unwrap();
+        assert!(decoded.agent.cheap_subtask_route.is_none());
+        let mut config = CaConfig::default();
+        config.agent.cheap_subtask_route = Some(" local ".into());
+        validate_cheap_subtask_route(&config).unwrap();
+        config.agent.cheap_subtask_route = Some("not-a-route".into());
+        assert!(validate_cheap_subtask_route(&config).is_err());
+        config.agent.cheap_subtask_route = Some("missing/small".into());
+        assert!(validate_cheap_subtask_route(&config).is_err());
+        config.providers.insert(
+            "deepseek".into(),
+            ProviderConfig {
+                google: None,
+                tool_schema_policy: Default::default(),
+                base_url: "https://api.deepseek.com/v1".into(),
+                api_key: String::new(),
+                protocol: crate::agent::ProviderProtocol::default(),
+                prompt_cache_mode: PromptCacheMode::Implicit,
+                models: vec!["deepseek-chat".into()],
+                timeout: ProviderTimeoutConfig::default(),
+            },
+        );
+        config.agent.cheap_subtask_route = Some("deepseek/deepseek-chat".into());
+        validate_cheap_subtask_route(&config).unwrap();
+        config.agent.cheap_subtask_route = Some("local-managed-9/demo".into());
+        validate_cheap_subtask_route(&config).unwrap();
     }
 
     #[test]

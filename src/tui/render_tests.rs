@@ -2799,6 +2799,69 @@ fn composer_colors_slash_and_at_tokens_without_rewriting_atoms() {
 }
 
 #[test]
+fn child_activity_row_shows_the_chosen_provider_and_model() {
+    let mut state = test_state();
+    let turn_id = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+    state.agent_activity_now = now;
+    let id = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+    );
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "I started a focused local subtask.".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: now,
+        response_items: Vec::new(),
+    });
+    state.transcript_annotations = vec![crate::app::TranscriptMessageAnnotation {
+        message_timestamp: now,
+        turn_id,
+        reasoning_duration_ms: None,
+        provider: Some("deepseek".into()),
+        model: Some("deepseek-parent".into()),
+        total_turn_duration_ms: None,
+        terminal_outcome: None,
+    }];
+    state.live_agent_activity = vec![std::sync::Arc::new(
+        crate::agent::subagent::AgentActivitySnapshot {
+            id,
+            parent_turn: turn_id,
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status: crate::agent::subagent::AgentStatus::Running,
+            task: "list the callers".into(),
+            role: Some("Explorer".into()),
+            model: Some("demo".into()),
+            provider: Some("local-managed-9".into()),
+            phase: crate::agent::subagent::AgentExecutionPhase::Tool,
+            current_action: Some("read_file".into()),
+            created_at: now,
+            updated_at: now,
+            result_summary: None,
+            recent_output: String::new(),
+            events: Vec::new(),
+        },
+    )];
+    state.agent_activity_focus = Some(crate::app::AgentActivityFocusState {
+        turn_id,
+        selected_agent: Some(id),
+        detail_open: true,
+        ..crate::app::AgentActivityFocusState::default()
+    });
+    let text = render_to_text(&state, 120, 32);
+    assert!(text.contains("local-managed-9/demo"), "{text}");
+    assert!(text.contains("route: local-managed-9/demo"), "{text}");
+    assert!(
+        text.contains("list the callers · 0s · read_file · local-managed-9/demo"),
+        "{text}"
+    );
+}
+
+#[test]
 fn live_child_dock_pins_running_children_above_the_composer() {
     let mut state = test_state();
     let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
