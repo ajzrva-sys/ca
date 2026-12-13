@@ -1,5 +1,10 @@
 # Next steps
 
+## SES-292: In-flight turn journal
+
+Status: ACTIVE
+The plan is [SES-292-inflight-turn-journal.md](docs/exec-plans/active/SES-292-inflight-turn-journal.md). It is the named task for an fsynced interactive tool-batch journal and crash resume. It does not replace the held queue.
+
 Linux and FreeBSD confinement is [ISO-338](docs/exec-plans/completed/ISO-338-linux-freebsd-confinement.md). Absent `child_execution` stays in-process. The full `./scripts/verify.sh` gate was not run for that change.
 
 ## Queue rules

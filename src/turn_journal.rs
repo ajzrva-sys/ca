@@ -1,0 +1,1042 @@
+//! Fsynced journal for one interactive tool batch. It sits beside the session
+//! store and records only identities, digests, approval decisions, and undo
+//! receipt metadata. Provider bodies and credentials are not written.
+
+use crate::agent::registry::{ToolMutation, ToolRegistry};
+use crate::undo::FileMutationBatchReceipt;
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
+
+const VERSION: u32 = 1;
+const MAX_TOOLS: usize = 64;
+const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
+const MAX_NAME_CHARS: usize = 128;
+const MAX_PATHS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ApprovalDecision {
+    AllowedByRule,
+    DeniedByRule,
+    UserApproved,
+    ModeAllowed,
+    Executing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RepeatClass {
+    Idempotent,
+    Ask,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolPhase {
+    Started,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MutationReceiptRecord {
+    pub batch_id: Uuid,
+    pub digest: String,
+    pub action: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ToolRecord {
+    tool_call_id: String,
+    name: String,
+    arguments_digest: String,
+    approval: ApprovalDecision,
+    repeat: RepeatClass,
+    phase: ToolPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mutation: Option<MutationReceiptRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Document {
+    version: u32,
+    session_id: Uuid,
+    user_message_id: String,
+    open: bool,
+    tools: Vec<ToolRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolFact {
+    pub tool_call_id: String,
+    pub name: String,
+    pub arguments_digest: String,
+    pub approval: ApprovalDecision,
+    pub mutation: Option<MutationReceiptRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResumePlan {
+    pub session_id: Uuid,
+    pub user_message_id: String,
+    pub notice: String,
+    pub provider_preface: String,
+    pub reconciled: Vec<ToolFact>,
+    pub ask: Vec<ToolFact>,
+    pub idempotent_unfinished: Vec<ToolFact>,
+    pub repeat_confirmed: bool,
+    pub reprepare_provider: bool,
+    pub quarantined: bool,
+}
+
+impl ResumePlan {
+    pub(crate) fn needs_confirmation(&self) -> bool {
+        !self.repeat_confirmed && (self.quarantined || !self.ask.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolGate {
+    Run,
+    Skip { output: String },
+    Hold { output: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmRepeat {
+    Allowed,
+    QuarantineRetired,
+    Absent,
+}
+
+struct OpenJournal {
+    _lock: File,
+    path: PathBuf,
+    document: Document,
+    repeat_confirmed: bool,
+    quarantined: bool,
+    recovered: bool,
+}
+
+fn journals() -> &'static Mutex<HashMap<Uuid, OpenJournal>> {
+    static JOURNALS: OnceLock<Mutex<HashMap<Uuid, OpenJournal>>> = OnceLock::new();
+    JOURNALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn user_message_id(index: usize, timestamp: DateTime<Utc>) -> String {
+    let stamp = timestamp.to_rfc3339_opts(SecondsFormat::Nanos, true);
+    format!("{index}:{stamp}")
+}
+
+pub(crate) fn arguments_digest(arguments: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ca-inflight-turn-args-v1\0");
+    hasher.update(arguments.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn journal_dir(scope: &Path) -> PathBuf {
+    scope.join("turn-journal")
+}
+
+fn journal_path(scope: &Path, session_id: Uuid) -> PathBuf {
+    journal_dir(scope).join(format!("{session_id}.json"))
+}
+
+fn lock_path(scope: &Path, session_id: Uuid) -> PathBuf {
+    journal_dir(scope).join(format!("{session_id}.lock"))
+}
+
+fn quarantine_path(scope: &Path, session_id: Uuid) -> PathBuf {
+    journal_dir(scope).join(format!("{session_id}.json.quarantine"))
+}
+
+pub(crate) fn remove_session(scope: &Path, session_id: Uuid) {
+    if let Ok(mut open) = journals().lock() {
+        open.remove(&session_id);
+    }
+    let _ = fs::remove_file(journal_path(scope, session_id));
+    let _ = fs::remove_file(quarantine_path(scope, session_id));
+    let _ = fs::remove_file(lock_path(scope, session_id));
+}
+
+fn classify(name: &str) -> RepeatClass {
+    if name == "run_command" || name == "run_privileged" || name.starts_with("email_") {
+        return RepeatClass::Ask;
+    }
+    match ToolRegistry::builtins().get(name).map(|spec| spec.mutation) {
+        Some(ToolMutation::ReadOnly) => RepeatClass::Idempotent,
+        _ => RepeatClass::Ask,
+    }
+}
+
+fn bounded_name(name: &str) -> String {
+    name.chars().take(MAX_NAME_CHARS).collect()
+}
+
+fn mutation_record(batch: &FileMutationBatchReceipt) -> MutationReceiptRecord {
+    MutationReceiptRecord {
+        batch_id: batch.persisted_id(),
+        digest: batch.digest.clone(),
+        action: batch.action.chars().take(MAX_NAME_CHARS).collect(),
+        paths: batch
+            .receipts()
+            .iter()
+            .take(MAX_PATHS)
+            .map(|receipt| receipt.safe_path())
+            .collect(),
+    }
+}
+
+fn fact(record: &ToolRecord) -> ToolFact {
+    ToolFact {
+        tool_call_id: record.tool_call_id.clone(),
+        name: record.name.clone(),
+        arguments_digest: record.arguments_digest.clone(),
+        approval: record.approval,
+        mutation: record.mutation.clone(),
+    }
+}
+
+fn plan_from(journal: &OpenJournal) -> ResumePlan {
+    let mut reconciled = Vec::new();
+    let mut ask = Vec::new();
+    let mut idempotent_unfinished = Vec::new();
+    if !journal.quarantined {
+        for tool in &journal.document.tools {
+            match tool.phase {
+                ToolPhase::Finished => reconciled.push(fact(tool)),
+                ToolPhase::Started if tool.repeat == RepeatClass::Ask => ask.push(fact(tool)),
+                ToolPhase::Started => idempotent_unfinished.push(fact(tool)),
+            }
+        }
+    }
+    let user_message_id = if journal.quarantined {
+        "unreadable".to_string()
+    } else {
+        journal.document.user_message_id.clone()
+    };
+    let notice = notice_text(
+        &user_message_id,
+        journal.quarantined,
+        &reconciled,
+        &ask,
+        &idempotent_unfinished,
+    );
+    let provider_preface = preface_text(&user_message_id, &reconciled, &ask);
+    ResumePlan {
+        session_id: journal.document.session_id,
+        user_message_id,
+        notice,
+        provider_preface,
+        reconciled,
+        ask,
+        idempotent_unfinished,
+        repeat_confirmed: journal.repeat_confirmed,
+        reprepare_provider: true,
+        quarantined: journal.quarantined,
+    }
+}
+
+fn notice_text(
+    user_message_id: &str,
+    quarantined: bool,
+    reconciled: &[ToolFact],
+    ask: &[ToolFact],
+    idempotent: &[ToolFact],
+) -> String {
+    if quarantined {
+        return format!(
+            "In-flight turn journal for {user_message_id} could not be read. No command was repeated. Press y to retire that journal, or n to keep every tool held. The next provider request is prepared from the saved session."
+        );
+    }
+    let mut text = format!(
+        "Recovered in-flight turn {user_message_id}. Reconciled {} side effect(s).",
+        reconciled.len()
+    );
+    for tool in reconciled.iter().take(8) {
+        text.push_str(&format!(
+            " {} approval {:?} arguments {}.",
+            tool.name, tool.approval, tool.arguments_digest
+        ));
+        if let Some(mutation) = &tool.mutation {
+            text.push_str(&format!(" undo {} {}.", mutation.action, mutation.digest));
+        }
+    }
+    if ask.is_empty() {
+        text.push_str(" No non-idempotent command is waiting to repeat.");
+    } else {
+        text.push_str(&format!(
+            " {} non-idempotent command(s) may have started and will not repeat until you press y.",
+            ask.len()
+        ));
+        for tool in ask.iter().take(8) {
+            text.push_str(&format!(
+                " {} approval {:?} arguments {}.",
+                tool.name, tool.approval, tool.arguments_digest
+            ));
+        }
+        text.push_str(" n holds them.");
+    }
+    if !idempotent.is_empty() {
+        text.push_str(&format!(
+            " {} idempotent read(s) may run again.",
+            idempotent.len()
+        ));
+    }
+    text.push_str(" The next provider request is prepared from the saved session.");
+    text
+}
+
+fn preface_text(user_message_id: &str, reconciled: &[ToolFact], ask: &[ToolFact]) -> String {
+    let mut text = format!(
+        "In-flight turn {user_message_id} was interrupted. This provider request is prepared from the saved session. No stored provider request or response is replayed."
+    );
+    if !reconciled.is_empty() {
+        text.push_str(" Reconciled side effects:");
+        for tool in reconciled.iter().take(8) {
+            text.push_str(&format!(
+                " {} arguments {} approval {:?};",
+                tool.name, tool.arguments_digest, tool.approval
+            ));
+            if let Some(mutation) = &tool.mutation {
+                text.push_str(&format!(" undo receipt {};", mutation.digest));
+            }
+        }
+    }
+    if !ask.is_empty() {
+        text.push_str(
+            " Unfinished non-idempotent commands stay held until the user confirms a repeat:",
+        );
+        for tool in ask.iter().take(8) {
+            text.push_str(&format!(
+                " {} arguments {} approval {:?};",
+                tool.name, tool.arguments_digest, tool.approval
+            ));
+        }
+    }
+    text
+}
+
+fn lock_exclusive(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "in-flight turn journal is owned by a live process",
+            ));
+        }
+        Err(error)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
+fn store_document(path: &Path, document: &Document) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "turn journal path has no parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("journal.json"),
+        Uuid::new_v4()
+    ));
+    let bytes =
+        serde_json::to_vec(document).map_err(|error| io::Error::other(error.to_string()))?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "in-flight turn journal exceeds its bound",
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    let wrote = file.write_all(&bytes).and_then(|_| file.sync_all());
+    if let Err(error) = wrote {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn read_document(path: &Path, session_id: Uuid) -> Result<Document, ()> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| ())?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() == 0
+        || metadata.len() > MAX_JOURNAL_BYTES
+    {
+        return Err(());
+    }
+    let bytes = fs::read(path).map_err(|_| ())?;
+    let document: Document = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    if document.version != VERSION
+        || document.session_id != session_id
+        || document.user_message_id.is_empty()
+        || document.user_message_id.len() > 512
+        || document.tools.len() > MAX_TOOLS
+    {
+        return Err(());
+    }
+    for tool in &document.tools {
+        if tool.tool_call_id.is_empty()
+            || tool.tool_call_id.len() > 256
+            || tool.name.is_empty()
+            || tool.name.len() > MAX_NAME_CHARS
+            || tool.arguments_digest.len() != 64
+            || !tool
+                .arguments_digest
+                .chars()
+                .all(|char| char.is_ascii_hexdigit())
+        {
+            return Err(());
+        }
+        if let Some(mutation) = &tool.mutation {
+            if mutation.digest.len() != 64
+                || mutation.action.is_empty()
+                || mutation.paths.len() > MAX_PATHS
+            {
+                return Err(());
+            }
+        }
+    }
+    Ok(document)
+}
+
+fn fresh_document(session_id: Uuid, user_message_id: &str) -> Document {
+    Document {
+        version: VERSION,
+        session_id,
+        user_message_id: user_message_id.chars().take(512).collect(),
+        open: true,
+        tools: Vec::new(),
+    }
+}
+
+fn install_lock(scope: &Path, session_id: Uuid) -> io::Result<(File, PathBuf)> {
+    let directory = journal_dir(scope);
+    fs::create_dir_all(&directory)?;
+    let path = journal_path(scope, session_id);
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path(scope, session_id))?;
+    lock_exclusive(&lock)?;
+    Ok((lock, path))
+}
+
+pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io::Result<()> {
+    let mut open = journals()
+        .lock()
+        .map_err(|_| io::Error::other("in-flight turn journal coordinator is unavailable"))?;
+    if let Some(existing) = open.get(&session_id) {
+        if existing.quarantined && !existing.repeat_confirmed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unreadable in-flight turn journal is still held",
+            ));
+        }
+        if !existing.quarantined {
+            return Ok(());
+        }
+    }
+    if open.contains_key(&session_id) {
+        open.remove(&session_id);
+    }
+    let (lock, path) = install_lock(scope, session_id)?;
+    if path.is_file() {
+        match read_document(&path, session_id) {
+            Ok(document) if document.open && !document.tools.is_empty() => {
+                open.insert(
+                    session_id,
+                    OpenJournal {
+                        _lock: lock,
+                        path,
+                        document,
+                        repeat_confirmed: false,
+                        quarantined: false,
+                        recovered: true,
+                    },
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "unreconciled in-flight turn",
+                ));
+            }
+            Ok(document) if document.open => {
+                open.insert(
+                    session_id,
+                    OpenJournal {
+                        _lock: lock,
+                        path,
+                        document,
+                        repeat_confirmed: false,
+                        quarantined: false,
+                        recovered: false,
+                    },
+                );
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(()) => {
+                open.insert(
+                    session_id,
+                    OpenJournal {
+                        _lock: lock,
+                        path,
+                        document: fresh_document(session_id, "unreadable"),
+                        repeat_confirmed: false,
+                        quarantined: true,
+                        recovered: true,
+                    },
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "in-flight turn journal could not be read",
+                ));
+            }
+        }
+    }
+    let document = fresh_document(session_id, user_message_id);
+    store_document(&path, &document)?;
+    open.insert(
+        session_id,
+        OpenJournal {
+            _lock: lock,
+            path,
+            document,
+            repeat_confirmed: false,
+            quarantined: false,
+            recovered: false,
+        },
+    );
+    Ok(())
+}
+
+pub(crate) fn resume(scope: &Path, session_id: Uuid) -> io::Result<Option<ResumePlan>> {
+    let mut open = journals()
+        .lock()
+        .map_err(|_| io::Error::other("in-flight turn journal coordinator is unavailable"))?;
+    if let Some(existing) = open.get(&session_id) {
+        if existing.recovered {
+            return Ok(Some(plan_from(existing)));
+        }
+        return Ok(None);
+    }
+    let path = journal_path(scope, session_id);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let (lock, _) = match install_lock(scope, session_id) {
+        Ok(locked) => locked,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match read_document(&path, session_id) {
+        Ok(document) if !document.open || document.tools.is_empty() => {
+            let _ = fs::remove_file(&path);
+            Ok(None)
+        }
+        Ok(document) => {
+            let journal = OpenJournal {
+                _lock: lock,
+                path,
+                document,
+                repeat_confirmed: false,
+                quarantined: false,
+                recovered: true,
+            };
+            let plan = plan_from(&journal);
+            open.insert(session_id, journal);
+            Ok(Some(plan))
+        }
+        Err(()) => {
+            let journal = OpenJournal {
+                _lock: lock,
+                path,
+                document: fresh_document(session_id, "unreadable"),
+                repeat_confirmed: false,
+                quarantined: true,
+                recovered: true,
+            };
+            let plan = plan_from(&journal);
+            open.insert(session_id, journal);
+            Ok(Some(plan))
+        }
+    }
+}
+
+pub(crate) fn confirm_repeat(session_id: Uuid) -> ConfirmRepeat {
+    let Ok(mut open) = journals().lock() else {
+        return ConfirmRepeat::Absent;
+    };
+    let Some(journal) = open.get(&session_id) else {
+        return ConfirmRepeat::Absent;
+    };
+    if journal.quarantined {
+        let mut retired = journal.path.clone();
+        retired.set_file_name(format!("{session_id}.json.quarantine"));
+        let path = journal.path.clone();
+        open.remove(&session_id);
+        let _ = fs::rename(path, retired);
+        return ConfirmRepeat::QuarantineRetired;
+    }
+    open.get_mut(&session_id)
+        .expect("journal present")
+        .repeat_confirmed = true;
+    ConfirmRepeat::Allowed
+}
+
+pub(crate) fn execution_blocked(session_id: Uuid, calls: &[(&str, &str)]) -> bool {
+    let Ok(open) = journals().lock() else {
+        return true;
+    };
+    let Some(journal) = open.get(&session_id) else {
+        return false;
+    };
+    if journal.quarantined && !journal.repeat_confirmed {
+        return true;
+    }
+    if journal.repeat_confirmed {
+        return false;
+    }
+    calls.iter().any(|(id, _)| {
+        journal.document.tools.iter().any(|tool| {
+            tool.tool_call_id == *id
+                && tool.phase == ToolPhase::Started
+                && tool.repeat == RepeatClass::Ask
+        })
+    })
+}
+
+pub(crate) fn before_tool(
+    session_id: Option<&str>,
+    tool_call_id: &str,
+    name: &str,
+    arguments: &str,
+    approval: ApprovalDecision,
+) -> Result<ToolGate, String> {
+    let Some(session_id) = session_id.and_then(|value| Uuid::parse_str(value).ok()) else {
+        return Ok(ToolGate::Run);
+    };
+    let mut open = journals()
+        .lock()
+        .map_err(|_| "in-flight turn journal coordinator is unavailable".to_string())?;
+    let Some(journal) = open.get_mut(&session_id) else {
+        return Ok(ToolGate::Run);
+    };
+    if journal.quarantined {
+        return Ok(ToolGate::Hold {
+            output: "In-flight turn journal could not be read; no command was repeated".into(),
+        });
+    }
+    if let Some(existing) = journal
+        .document
+        .tools
+        .iter()
+        .find(|tool| tool.tool_call_id == tool_call_id)
+    {
+        return Ok(match existing.phase {
+            ToolPhase::Finished => ToolGate::Skip {
+                output: format!(
+                    "Reconciled {name}; the in-flight journal already finished this call"
+                ),
+            },
+            ToolPhase::Started
+                if existing.repeat == RepeatClass::Ask && !journal.repeat_confirmed =>
+            {
+                ToolGate::Hold {
+                    output: format!(
+                        "Held {name}; confirm before repeating this non-idempotent command"
+                    ),
+                }
+            }
+            ToolPhase::Started => ToolGate::Run,
+        });
+    }
+    if journal.document.tools.len() == MAX_TOOLS {
+        return Err("in-flight turn journal is full".into());
+    }
+    let record = ToolRecord {
+        tool_call_id: tool_call_id.chars().take(256).collect(),
+        name: bounded_name(name),
+        arguments_digest: arguments_digest(arguments),
+        approval,
+        repeat: classify(name),
+        phase: ToolPhase::Started,
+        mutation: None,
+    };
+    if record.tool_call_id.is_empty() || record.name.is_empty() {
+        return Err("in-flight turn journal refused an empty tool identity".into());
+    }
+    journal.document.tools.push(record);
+    journal.document.open = true;
+    store_document(&journal.path, &journal.document).map_err(|error| error.to_string())?;
+    Ok(ToolGate::Run)
+}
+
+pub(crate) fn after_tool(
+    session_id: Option<&str>,
+    tool_call_id: &str,
+    mutation: Option<&FileMutationBatchReceipt>,
+) -> Result<(), String> {
+    let Some(session_id) = session_id.and_then(|value| Uuid::parse_str(value).ok()) else {
+        return Ok(());
+    };
+    let mut open = journals()
+        .lock()
+        .map_err(|_| "in-flight turn journal coordinator is unavailable".to_string())?;
+    let Some(journal) = open.get_mut(&session_id) else {
+        return Ok(());
+    };
+    if journal.quarantined {
+        return Ok(());
+    }
+    let Some(record) = journal
+        .document
+        .tools
+        .iter_mut()
+        .find(|tool| tool.tool_call_id == tool_call_id)
+    else {
+        return Ok(());
+    };
+    record.phase = ToolPhase::Finished;
+    record.mutation = mutation.map(mutation_record);
+    journal.document.open = true;
+    store_document(&journal.path, &journal.document).map_err(|error| error.to_string())
+}
+
+pub(crate) fn close(session_id: Uuid) {
+    let Ok(mut open) = journals().lock() else {
+        return;
+    };
+    let Some(journal) = open.remove(&session_id) else {
+        return;
+    };
+    if journal.quarantined {
+        return;
+    }
+    let mut document = journal.document;
+    document.open = false;
+    document.tools.clear();
+    if store_document(&journal.path, &document).is_ok() {
+        let _ = fs::remove_file(&journal.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::undo::{FileMutationReceipt, FileState};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn scope() -> (tempfile::TempDir, Uuid) {
+        (tempfile::TempDir::new().unwrap(), Uuid::new_v4())
+    }
+
+    fn stamp() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    #[test]
+    fn arguments_digest_hides_the_secret_and_stays_stable() {
+        let secret = r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#;
+        let digest = arguments_digest(secret);
+        assert_eq!(digest.len(), 64);
+        assert!(!digest.contains("sk-live"));
+        assert_eq!(digest, arguments_digest(secret));
+        assert_ne!(digest, arguments_digest("{}"));
+    }
+
+    #[test]
+    fn a_live_journal_is_not_resumed_and_a_clean_close_leaves_nothing() {
+        let (dir, session) = scope();
+        let user = user_message_id(0, stamp());
+        begin(dir.path(), session, &user).unwrap();
+        assert!(resume(dir.path(), session).unwrap().is_none());
+        before_tool(
+            Some(&session.to_string()),
+            "read-1",
+            "read_file",
+            r#"{"path":"a.txt"}"#,
+            ApprovalDecision::AllowedByRule,
+        )
+        .unwrap();
+        after_tool(Some(&session.to_string()), "read-1", None).unwrap();
+        close(session);
+        assert!(resume(dir.path(), session).unwrap().is_none());
+        assert!(!journal_path(dir.path(), session).exists());
+    }
+
+    #[test]
+    fn an_unreadable_journal_is_quarantined_until_y_retires_it() {
+        let (dir, session) = scope();
+        fs::create_dir_all(journal_dir(dir.path())).unwrap();
+        fs::write(journal_path(dir.path(), session), b"{not-json").unwrap();
+        let plan = resume(dir.path(), session).unwrap().unwrap();
+        assert!(plan.quarantined);
+        assert!(plan.reprepare_provider);
+        assert!(plan.needs_confirmation());
+        assert!(execution_blocked(session, &[("any", "run_command")]));
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                "cmd",
+                "run_command",
+                "secret",
+                ApprovalDecision::Executing
+            )
+            .unwrap(),
+            ToolGate::Hold { .. }
+        ));
+        assert_eq!(confirm_repeat(session), ConfirmRepeat::QuarantineRetired);
+        assert!(quarantine_path(dir.path(), session).is_file());
+        assert!(resume(dir.path(), session).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_live_owner_is_not_treated_as_a_crash() {
+        if std::env::var_os("CA_TURN_JOURNAL_LIVE_CHILD").is_some() {
+            live_child();
+            return;
+        }
+        let (dir, session) = scope();
+        let ready = dir.path().join("ready");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .arg("--exact")
+            .arg("turn_journal::tests::a_live_owner_is_not_treated_as_a_crash")
+            .env("CA_TURN_JOURNAL_LIVE_CHILD", "1")
+            .env("CA_TURN_JOURNAL_DIR", dir.path())
+            .env("CA_TURN_JOURNAL_SESSION", session.to_string())
+            .env("CA_TURN_JOURNAL_READY", &ready)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = child.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.is_file() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("live journal child did not become ready");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(resume(dir.path(), session).unwrap().is_none());
+        let _ = child.kill();
+        let _ = child.wait();
+        let plan = resume(dir.path(), session).unwrap().unwrap();
+        assert_eq!(plan.ask.len(), 1);
+        assert_eq!(plan.ask[0].name, "run_command");
+        assert!(plan.reprepare_provider);
+        assert!(!plan.provider_preface.contains("sk-live"));
+    }
+
+    fn live_child() {
+        let dir = PathBuf::from(std::env::var("CA_TURN_JOURNAL_DIR").unwrap());
+        let session = Uuid::parse_str(&std::env::var("CA_TURN_JOURNAL_SESSION").unwrap()).unwrap();
+        let ready = PathBuf::from(std::env::var("CA_TURN_JOURNAL_READY").unwrap());
+        begin(&dir, session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "cmd-1",
+            "run_command",
+            r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(ready)
+            .unwrap();
+        file.write_all(b"ready").unwrap();
+        file.sync_all().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn crash_between_tool_start_and_completion_is_reconciled_on_resume() {
+        if std::env::var_os("CA_TURN_JOURNAL_CRASH_CHILD").is_some() {
+            crash_child();
+        }
+        let (dir, session) = scope();
+        let effect = dir.path().join("side-effect.txt");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .arg("--exact")
+            .arg(
+                "turn_journal::tests::crash_between_tool_start_and_completion_is_reconciled_on_resume",
+            )
+            .env("CA_TURN_JOURNAL_CRASH_CHILD", "1")
+            .env("CA_TURN_JOURNAL_DIR", dir.path())
+            .env("CA_TURN_JOURNAL_SESSION", session.to_string())
+            .env("CA_TURN_JOURNAL_EFFECT", &effect)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = child.status().unwrap();
+        assert!(
+            !status.success(),
+            "child must terminate between tool start and completion"
+        );
+        assert_eq!(fs::read(&effect).unwrap(), b"started");
+        let bytes = fs::read(journal_path(dir.path(), session)).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
+        assert!(!text.contains("provider"));
+        assert!(!text.contains("authorization"));
+        let plan = resume(dir.path(), session).unwrap().unwrap();
+        assert_eq!(plan.user_message_id, user_message_id(0, stamp()));
+        assert!(plan.reprepare_provider);
+        assert!(plan.needs_confirmation());
+        assert_eq!(plan.reconciled.len(), 1);
+        assert_eq!(plan.reconciled[0].name, "write_file");
+        assert!(plan.reconciled[0].mutation.is_some());
+        assert_eq!(plan.idempotent_unfinished.len(), 1);
+        assert_eq!(plan.idempotent_unfinished[0].name, "read_file");
+        assert_eq!(plan.ask.len(), 1);
+        assert_eq!(plan.ask[0].name, "run_command");
+        assert_eq!(plan.ask[0].approval, ApprovalDecision::UserApproved);
+        assert!(!plan.notice.contains("sk-live"));
+        assert!(!plan.provider_preface.contains("sk-live"));
+        assert!(plan
+            .provider_preface
+            .contains("prepared from the saved session"));
+        assert!(execution_blocked(
+            session,
+            &[("cmd-1", "run_command"), ("read-1", "read_file")]
+        ));
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                "cmd-1",
+                "run_command",
+                r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#,
+                ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            ToolGate::Hold { .. }
+        ));
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                "write-1",
+                "write_file",
+                r#"{"path":"note.txt"}"#,
+                ApprovalDecision::AllowedByRule,
+            )
+            .unwrap(),
+            ToolGate::Skip { .. }
+        ));
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                "read-1",
+                "read_file",
+                r#"{"path":"note.txt"}"#,
+                ApprovalDecision::ModeAllowed,
+            )
+            .unwrap(),
+            ToolGate::Run
+        ));
+        assert_eq!(confirm_repeat(session), ConfirmRepeat::Allowed);
+        assert!(!execution_blocked(session, &[("cmd-1", "run_command")]));
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                "cmd-1",
+                "run_command",
+                r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#,
+                ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            ToolGate::Run
+        ));
+        let bytes = fs::read(journal_path(dir.path(), session)).unwrap();
+        assert!(!String::from_utf8(bytes)
+            .unwrap()
+            .contains("sk-live-SHOULD-NOT-PERSIST"));
+    }
+
+    fn crash_child() -> ! {
+        let dir = PathBuf::from(std::env::var("CA_TURN_JOURNAL_DIR").unwrap());
+        let session = Uuid::parse_str(&std::env::var("CA_TURN_JOURNAL_SESSION").unwrap()).unwrap();
+        let effect = PathBuf::from(std::env::var("CA_TURN_JOURNAL_EFFECT").unwrap());
+        begin(&dir, session, &user_message_id(0, stamp())).unwrap();
+        let session_text = session.to_string();
+        before_tool(
+            Some(&session_text),
+            "write-1",
+            "write_file",
+            r#"{"path":"note.txt"}"#,
+            ApprovalDecision::AllowedByRule,
+        )
+        .unwrap();
+        let batch = FileMutationBatchReceipt::single(FileMutationReceipt::new(
+            PathBuf::from("note.txt"),
+            "write_file",
+            FileState::Missing,
+            FileState::utf8("kept".into()).unwrap(),
+        ));
+        after_tool(Some(&session_text), "write-1", Some(&batch)).unwrap();
+        before_tool(
+            Some(&session_text),
+            "read-1",
+            "read_file",
+            r#"{"path":"note.txt"}"#,
+            ApprovalDecision::ModeAllowed,
+        )
+        .unwrap();
+        before_tool(
+            Some(&session_text),
+            "cmd-1",
+            "run_command",
+            r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(effect)
+            .unwrap();
+        file.write_all(b"started").unwrap();
+        file.sync_all().unwrap();
+        std::process::abort();
+    }
+}

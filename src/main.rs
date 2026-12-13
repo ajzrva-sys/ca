@@ -266,6 +266,7 @@ mod tool_schema;
 mod tool_selection;
 mod tui;
 mod turn_choice;
+mod turn_journal;
 mod turn_ledger;
 mod turn_recovery;
 mod ui_settings;
@@ -7388,6 +7389,35 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                             let timeout = config.agent.command_timeout_secs;
                                                             let job_owner = state.job_owner;
                                                             approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
+                                                                let arguments = serde_json::from_str(&pa.tool_args)
+                                                                    .unwrap_or(serde_json::json!({}));
+                                                                let gate = journal_before(
+                                                                    session_id.as_deref(),
+                                                                    &pa.tool_id,
+                                                                    &pa.tool_name,
+                                                                    &arguments,
+                                                                    turn_journal::ApprovalDecision::UserApproved,
+                                                                )
+                                                                .await;
+                                                                match gate {
+                                                                    Ok(turn_journal::ToolGate::Run) => {}
+                                                                    Ok(turn_journal::ToolGate::Skip { output }) => {
+                                                                        let _ = tx.send(StreamMsg::ToolApproved(
+                                                                            pa.tool_id,
+                                                                            crate::agent::registry::ToolExecutionResult::Success(output),
+                                                                            gen,
+                                                                        ));
+                                                                        return;
+                                                                    }
+                                                                    Ok(turn_journal::ToolGate::Hold { output }) | Err(output) => {
+                                                                        let _ = tx.send(StreamMsg::ToolApproved(
+                                                                            pa.tool_id,
+                                                                            crate::agent::registry::ToolExecutionResult::Failure(output),
+                                                                            gen,
+                                                                        ));
+                                                                        return;
+                                                                    }
+                                                                }
                                                                 match begin_privilege_execution(
                                                                     privilege.invocation,
                                                                     job_owner,
@@ -7398,6 +7428,12 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                 .await
                                                                 {
                                                                     Ok(output) => {
+                                                                        let _ = journal_after(
+                                                                            session_id.as_deref(),
+                                                                            &pa.tool_id,
+                                                                            output.mutation_batch(),
+                                                                        )
+                                                                        .await;
                                                                         let _ = tx.send(StreamMsg::ToolApproved(
                                                                             pa.tool_id,
                                                                             output,
@@ -7405,6 +7441,12 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                         ));
                                                                     }
                                                                     Err(invocation) => {
+                                                                        let _ = journal_after(
+                                                                            session_id.as_deref(),
+                                                                            &pa.tool_id,
+                                                                            None,
+                                                                        )
+                                                                        .await;
                                                                         let _ = tx.send(
                                                                             StreamMsg::PrivilegePasswordRequired(
                                                                                 pa.tool_id,
@@ -7445,22 +7487,37 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         let timeout = config.agent.command_timeout_secs;
                                                         let source_call = canonical_tool_call(&state.messages, &pa.tool_id);
                                                         approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
+                                                            let args: serde_json::Value = serde_json::from_str(&pa.tool_args)
+                                                                .unwrap_or(serde_json::json!({}));
                                                             let output = if let Some(draft_ref) = pa.email_draft_ref.as_deref() {
-                                                                execute_approved_email_dispatch(
-                                                                    email_manager.as_ref(),
-                                                                    &pa.tool_name,
-                                                                    draft_ref,
-                                                                    pa.email_preview.as_deref(),
+                                                                journaled_tool(
+                                                                    Some(&session_id),
                                                                     &pa.tool_id,
-                                                                    &session_id,
-                                                                    &workspace,
-                                                                    &hook_runner,
+                                                                    &pa.tool_name,
+                                                                    &args,
+                                                                    turn_journal::ApprovalDecision::UserApproved,
+                                                                    execute_approved_email_dispatch(
+                                                                        email_manager.as_ref(),
+                                                                        &pa.tool_name,
+                                                                        draft_ref,
+                                                                        pa.email_preview.as_deref(),
+                                                                        &pa.tool_id,
+                                                                        &session_id,
+                                                                        &workspace,
+                                                                        &hook_runner,
+                                                                    ),
                                                                 )
                                                                 .await
                                                             } else {
-                                                                let args: serde_json::Value = serde_json::from_str(&pa.tool_args)
-                                                                    .unwrap_or(serde_json::json!({}));
-                                                                execute_tool_dispatch_with_email(&pa.tool_name, &args, source_call.as_ref(), &workspace, timeout, sandbox_mode, network_allowed, job_owner, &skills, &work_state, agents.as_ref(), mcp_manager.as_ref(), lsp_manager.as_ref(), email_manager.as_ref(), &hook_runner, Some(&session_id), incoming_goal).await
+                                                                journaled_tool(
+                                                                    Some(&session_id),
+                                                                    &pa.tool_id,
+                                                                    &pa.tool_name,
+                                                                    &args,
+                                                                    turn_journal::ApprovalDecision::UserApproved,
+                                                                    execute_tool_dispatch_with_email(&pa.tool_name, &args, source_call.as_ref(), &workspace, timeout, sandbox_mode, network_allowed, job_owner, &skills, &work_state, agents.as_ref(), mcp_manager.as_ref(), lsp_manager.as_ref(), email_manager.as_ref(), &hook_runner, Some(&session_id), incoming_goal),
+                                                                )
+                                                                .await
                                                             };
                                                             let _ = tx.send(StreamMsg::ToolApproved(pa.tool_id, output, gen));
                                                         }));
@@ -7539,24 +7596,31 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                 let timeout = config.agent.command_timeout_secs;
                                                                 let source_call = canonical_tool_call(&state.messages, &pa.tool_id);
                                                                 approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
-                                                                    let output = execute_tool_dispatch_with_email(
+                                                                    let output = journaled_tool(
+                                                                        session_id.as_deref(),
+                                                                        &pa.tool_id,
                                                                         &pa.tool_name,
                                                                         &args,
-                                                                        source_call.as_ref(),
-                                                                        &workspace,
-                                                                        timeout,
-                                                                        sandbox_mode,
-                                                                        network_allowed,
-                                                                        job_owner,
-                                                                        &skills,
-                                                                        &work_state,
-                                                                        agents.as_ref(),
-                                                                        mcp_manager.as_ref(),
-                                                                        lsp_manager.as_ref(),
-                                                                        email_manager.as_ref(),
-                                                                        &hook_runner,
-                                                                        session_id.as_deref(),
-                                                                        incoming_goal,
+                                                                        turn_journal::ApprovalDecision::UserApproved,
+                                                                        execute_tool_dispatch_with_email(
+                                                                            &pa.tool_name,
+                                                                            &args,
+                                                                            source_call.as_ref(),
+                                                                            &workspace,
+                                                                            timeout,
+                                                                            sandbox_mode,
+                                                                            network_allowed,
+                                                                            job_owner,
+                                                                            &skills,
+                                                                            &work_state,
+                                                                            agents.as_ref(),
+                                                                            mcp_manager.as_ref(),
+                                                                            lsp_manager.as_ref(),
+                                                                            email_manager.as_ref(),
+                                                                            &hook_runner,
+                                                                            session_id.as_deref(),
+                                                                            incoming_goal,
+                                                                        ),
                                                                     )
                                                                     .await;
                                                                     let _ = tx.send(StreamMsg::ToolApproved(
@@ -7606,7 +7670,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
                                                             let args: serde_json::Value = serde_json::from_str(&pa.tool_args)
                                                                 .unwrap_or(serde_json::json!({}));
-                                                            let output = execute_tool_dispatch_with_email(&pa.tool_name, &args, source_call.as_ref(), &workspace, timeout, sandbox_mode, network_allowed, job_owner, &skills, &work_state, agents.as_ref(), mcp_manager.as_ref(), lsp_manager.as_ref(), email_manager.as_ref(), &hook_runner, session_id.as_deref(), incoming_goal).await;
+                                                            let output = journaled_tool(session_id.as_deref(), &pa.tool_id, &pa.tool_name, &args, turn_journal::ApprovalDecision::UserApproved, execute_tool_dispatch_with_email(&pa.tool_name, &args, source_call.as_ref(), &workspace, timeout, sandbox_mode, network_allowed, job_owner, &skills, &work_state, agents.as_ref(), mcp_manager.as_ref(), lsp_manager.as_ref(), email_manager.as_ref(), &hook_runner, session_id.as_deref(), incoming_goal)).await;
                                                             let _ = tx.send(StreamMsg::ToolApproved(pa.tool_id, output, gen));
                                                         }));
                                                     }
@@ -13239,24 +13303,31 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         tool_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
                                             let arguments = serde_json::from_str(&execution.tool_args)
                                                 .unwrap_or_else(|_| serde_json::json!({}));
-                                            let result = execute_tool_dispatch_with_email(
+                                            let result = journaled_tool(
+                                                session_id.as_deref(),
+                                                &execution.tool_id,
                                                 &execution.tool_name,
                                                 &arguments,
-                                                source_call.as_ref(),
-                                                &workspace,
-                                                timeout,
-                                                sandbox_mode,
-                                                execution.network_allowed,
-                                                job_owner,
-                                                &skills,
-                                                &work_state,
-                                                agents.as_ref(),
-                                                mcp_manager.as_ref(),
-                                                lsp_manager.as_ref(),
-                                                email_manager.as_ref(),
-                                                &hook_runner,
-                                                session_id.as_deref(),
-                                                incoming_goal,
+                                                turn_journal::ApprovalDecision::UserApproved,
+                                                execute_tool_dispatch_with_email(
+                                                    &execution.tool_name,
+                                                    &arguments,
+                                                    source_call.as_ref(),
+                                                    &workspace,
+                                                    timeout,
+                                                    sandbox_mode,
+                                                    execution.network_allowed,
+                                                    job_owner,
+                                                    &skills,
+                                                    &work_state,
+                                                    agents.as_ref(),
+                                                    mcp_manager.as_ref(),
+                                                    lsp_manager.as_ref(),
+                                                    email_manager.as_ref(),
+                                                    &hook_runner,
+                                                    session_id.as_deref(),
+                                                    incoming_goal,
+                                                ),
                                             )
                                             .await;
                                             let _ = tx.send(StreamMsg::OrderedToolFinished(
@@ -31088,6 +31159,24 @@ fn apply_session_state(
     state.current_context_tokens = context::estimate_message_tokens(
         &context::messages_for_request(&loaded.messages, loaded.context_checkpoint.as_ref()),
     );
+    state.inflight_resume = None;
+    if let Some(store) = state.session_store.clone() {
+        match turn_journal::resume(store.access_coordinator().scope(), loaded.id) {
+            Ok(Some(plan)) => {
+                state.active_turn_prompt = None;
+                state.turn_recovery.continuation = None;
+                if let Some(context) = state.turn_recovery.context.as_mut() {
+                    context.frozen = None;
+                }
+                state.status_message = Some(plan.notice.clone());
+                state.inflight_resume = Some(plan);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                state.status_message = Some(format!("In-flight turn journal: {error}"));
+            }
+        }
+    }
     let attachment = loaded.attached_worktree.clone();
     state.current_session = Some(loaded);
     if let Some(hub) = &state.provider_trace {
@@ -32579,6 +32668,17 @@ fn reserve_continuation_retry(
     state: &mut AppState,
     error: &agent::stream::ProviderError,
 ) -> Option<turn_recovery::ContinuationRequest> {
+    if state
+        .inflight_resume
+        .as_ref()
+        .is_some_and(|plan| plan.reprepare_provider)
+    {
+        state.turn_recovery.continuation = None;
+        if let Some(context) = state.turn_recovery.context.as_mut() {
+            context.frozen = None;
+        }
+        return None;
+    }
     if !turn_recovery::Category::of(error).retryable()
         || state.turn_recovery.continuation_retry_used
         || state.workflow_execution.is_some()
@@ -37131,6 +37231,20 @@ fn start_llm_turn(
                 }
                 state.hook_context.clear();
             }
+            let inflight_preface = state.inflight_resume.as_ref().and_then(|plan| {
+                plan.reprepare_provider
+                    .then(|| plan.provider_preface.clone())
+            });
+            if inflight_preface.is_some() {
+                state.turn_recovery.continuation = None;
+                state.turn_recovery.continuation_retry_used = false;
+                if let Some(context) = state.turn_recovery.context.as_mut() {
+                    context.frozen = None;
+                }
+                if let Some(plan) = state.inflight_resume.as_mut() {
+                    plan.reprepare_provider = false;
+                }
+            }
             let prompt = crate::app::ActiveTurnPromptState {
                 stable_system: system_parts.render_session_epoch(),
                 logical_turn_system,
@@ -37140,6 +37254,7 @@ fn start_llm_turn(
                     goal_continuation.clone(),
                     workflow_control.clone(),
                     loop_guard_replan.clone(),
+                    inflight_preface,
                 ]
                 .into_iter()
                 .flatten()
@@ -38108,6 +38223,50 @@ fn start_completed_tool_batch(
     if last_msg.tool_calls.as_ref().is_none_or(Vec::is_empty) {
         return None;
     }
+    if let Some(session_id) = state.current_session.as_ref().map(|session| session.id) {
+        let pairs = tool_calls
+            .iter()
+            .map(|call| (call.id.as_str(), call.name.as_str()))
+            .collect::<Vec<_>>();
+        if turn_journal::execution_blocked(session_id, &pairs) {
+            state.status_message = Some(
+                state
+                    .inflight_resume
+                    .as_ref()
+                    .map(|plan| plan.notice.clone())
+                    .unwrap_or_else(|| {
+                        "Non-idempotent commands stay held until you confirm a repeat.".into()
+                    }),
+            );
+            return None;
+        }
+        if let Some(store) = state.session_store.clone() {
+            let user_message_id = state
+                .messages
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, message)| message.role == Role::User)
+                .map(|(index, message)| turn_journal::user_message_id(index, message.timestamp))
+                .unwrap_or_else(|| "none".into());
+            if let Err(error) = turn_journal::begin(
+                store.access_coordinator().scope(),
+                session_id,
+                &user_message_id,
+            ) {
+                if let Ok(Some(plan)) =
+                    turn_journal::resume(store.access_coordinator().scope(), session_id)
+                {
+                    state.active_turn_prompt = None;
+                    state.status_message = Some(plan.notice.clone());
+                    state.inflight_resume = Some(plan);
+                } else {
+                    state.status_message = Some(format!("In-flight turn journal: {error}"));
+                }
+                return None;
+            }
+        }
+    }
     state
         .turn_lifecycle
         .set_phase(activity::ActivityPhase::Tool);
@@ -38315,24 +38474,31 @@ fn start_permission_rule_save(
                 let args =
                     serde_json::from_str(&pa.tool_args).unwrap_or_else(|_| serde_json::json!({}));
                 Ok(Some(
-                    execute_tool_dispatch_with_email(
+                    journaled_tool(
+                        session_id.as_deref(),
+                        &pa.tool_id,
                         &pa.tool_name,
                         &args,
-                        source_call.as_ref(),
-                        &workspace,
-                        timeout,
-                        sandbox_mode,
-                        network_allowed,
-                        job_owner,
-                        &skills,
-                        &work_state,
-                        agents.as_ref(),
-                        mcp_manager.as_ref(),
-                        lsp_manager.as_ref(),
-                        email_manager.as_ref(),
-                        &hook_runner,
-                        session_id.as_deref(),
-                        incoming_goal,
+                        turn_journal::ApprovalDecision::UserApproved,
+                        execute_tool_dispatch_with_email(
+                            &pa.tool_name,
+                            &args,
+                            source_call.as_ref(),
+                            &workspace,
+                            timeout,
+                            sandbox_mode,
+                            network_allowed,
+                            job_owner,
+                            &skills,
+                            &work_state,
+                            agents.as_ref(),
+                            mcp_manager.as_ref(),
+                            lsp_manager.as_ref(),
+                            email_manager.as_ref(),
+                            &hook_runner,
+                            session_id.as_deref(),
+                            incoming_goal,
+                        ),
                     )
                     .await,
                 ))
@@ -39782,11 +39948,81 @@ fn finalize_completed_plain_response(
     });
     if let Err(error) = save_current_session(state, session_store) {
         state.status_message = Some(format!("Session save failed: {error}"));
+    } else if let Some(session_id) = state.current_session.as_ref().map(|session| session.id) {
+        turn_journal::close(session_id);
+        state.inflight_resume = None;
     }
     if !state.checkpoint_in_flight {
         *checkpoint_task_handle = start_context_checkpoint(state, config, stream_tx, None);
     }
     let _ = drain_next_queued_input(state, config, session_store, stream_tx, cancel_handle);
+}
+
+async fn journal_before(
+    session_id: Option<&str>,
+    tool_call_id: &str,
+    name: &str,
+    arguments: &serde_json::Value,
+    approval: turn_journal::ApprovalDecision,
+) -> Result<turn_journal::ToolGate, String> {
+    let session_id = session_id.map(str::to_string);
+    let tool_call_id = tool_call_id.to_string();
+    let name = name.to_string();
+    let arguments = arguments.to_string();
+    tokio::task::spawn_blocking(move || {
+        turn_journal::before_tool(
+            session_id.as_deref(),
+            &tool_call_id,
+            &name,
+            &arguments,
+            approval,
+        )
+    })
+    .await
+    .map_err(|_| "In-flight turn journal worker stopped".to_string())?
+}
+
+async fn journal_after(
+    session_id: Option<&str>,
+    tool_call_id: &str,
+    mutation: Option<&crate::undo::FileMutationBatchReceipt>,
+) -> Result<(), String> {
+    let session_id = session_id.map(str::to_string);
+    let tool_call_id = tool_call_id.to_string();
+    let mutation = mutation.cloned();
+    tokio::task::spawn_blocking(move || {
+        turn_journal::after_tool(session_id.as_deref(), &tool_call_id, mutation.as_ref())
+    })
+    .await
+    .map_err(|_| "In-flight turn journal worker stopped".to_string())?
+}
+
+async fn journaled_tool<F>(
+    session_id: Option<&str>,
+    tool_call_id: &str,
+    name: &str,
+    arguments: &serde_json::Value,
+    approval: turn_journal::ApprovalDecision,
+    run: F,
+) -> crate::agent::registry::ToolExecutionResult
+where
+    F: std::future::Future<Output = crate::agent::registry::ToolExecutionResult>,
+{
+    match journal_before(session_id, tool_call_id, name, arguments, approval).await {
+        Ok(turn_journal::ToolGate::Run) => {}
+        Ok(turn_journal::ToolGate::Skip { output }) => {
+            return crate::agent::registry::ToolExecutionResult::Success(output);
+        }
+        Ok(turn_journal::ToolGate::Hold { output }) => {
+            return crate::agent::registry::ToolExecutionResult::Failure(output);
+        }
+        Err(error) => return crate::agent::registry::ToolExecutionResult::Failure(error),
+    }
+    let result = run.await;
+    if let Err(error) = journal_after(session_id, tool_call_id, result.mutation_batch()).await {
+        return crate::agent::registry::ToolExecutionResult::Failure(error);
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -40291,35 +40527,72 @@ async fn execute_pending_tools_in_privacy_context(
                 });
             }
             if reads.len() > 1 {
-                let context = agent::registry::ToolContext::native_read(
-                    workspace,
-                    timeout_secs,
-                    agent::registry::ToolProfile::Main,
-                    sandbox_mode,
-                    job_owner,
-                );
-                let outputs = agent::tools::execute_native_read_run(&reads, &context).await;
-                native_through = call_index + reads.len();
-                for (call, execution) in tcs[call_index..native_through].iter().zip(outputs) {
-                    results.push(ResolvedToolResult {
-                        output_source: execution.source_for(execution.model_text()),
-                        tool_id: call.id.clone(),
-                        output: command_output::model_text_for_policy(
-                            &execution,
-                            command_output_policy,
-                        ),
-                        status: if execution.is_success() {
-                            ResolvedToolStatus::Done
-                        } else {
-                            ResolvedToolStatus::Error
-                        },
-                        image: None,
-                        memory_proposal: None,
-                        mutation: None,
-                        command_observation: None,
-                    });
+                let mut journal_ok = true;
+                for call in &tcs[call_index..call_index + reads.len()] {
+                    let arguments = serde_json::from_str(&call.arguments)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    match journal_before(
+                        session_id,
+                        &call.id,
+                        &call.name,
+                        &arguments,
+                        turn_journal::ApprovalDecision::AllowedByRule,
+                    )
+                    .await
+                    {
+                        Ok(turn_journal::ToolGate::Run) => {}
+                        Ok(_) | Err(_) => {
+                            journal_ok = false;
+                            break;
+                        }
+                    }
                 }
-                continue;
+                if journal_ok {
+                    let context = agent::registry::ToolContext::native_read(
+                        workspace,
+                        timeout_secs,
+                        agent::registry::ToolProfile::Main,
+                        sandbox_mode,
+                        job_owner,
+                    );
+                    let outputs = agent::tools::execute_native_read_run(&reads, &context).await;
+                    native_through = call_index + reads.len();
+                    for (call, execution) in tcs[call_index..native_through].iter().zip(outputs) {
+                        if let Err(error) =
+                            journal_after(session_id, &call.id, execution.mutation_batch()).await
+                        {
+                            results.push(ResolvedToolResult {
+                                output_source: None,
+                                tool_id: call.id.clone(),
+                                output: error,
+                                status: ResolvedToolStatus::Error,
+                                image: None,
+                                memory_proposal: None,
+                                mutation: None,
+                                command_observation: None,
+                            });
+                            continue;
+                        }
+                        results.push(ResolvedToolResult {
+                            output_source: execution.source_for(execution.model_text()),
+                            tool_id: call.id.clone(),
+                            output: command_output::model_text_for_policy(
+                                &execution,
+                                command_output_policy,
+                            ),
+                            status: if execution.is_success() {
+                                ResolvedToolStatus::Done
+                            } else {
+                                ResolvedToolStatus::Error
+                            },
+                            image: None,
+                            memory_proposal: None,
+                            mutation: None,
+                            command_observation: None,
+                        });
+                    }
+                    continue;
+                }
             }
         }
         // These host interaction/privilege paths return before the ordinary
@@ -40814,24 +41087,31 @@ async fn execute_pending_tools_in_privacy_context(
                     }));
                     continue;
                 }
-                let execution = execute_tool_dispatch_with_email(
+                let execution = journaled_tool(
+                    session_id,
+                    &tc.id,
                     &tc.name,
                     &args,
-                    Some(tc),
-                    workspace,
-                    timeout_secs,
-                    sandbox_mode,
-                    network_authorized,
-                    job_owner,
-                    skills,
-                    work_state,
-                    agents,
-                    mcp_manager,
-                    lsp_manager,
-                    email_manager,
-                    hook_runner,
-                    session_id,
-                    None,
+                    turn_journal::ApprovalDecision::AllowedByRule,
+                    execute_tool_dispatch_with_email(
+                        &tc.name,
+                        &args,
+                        Some(tc),
+                        workspace,
+                        timeout_secs,
+                        sandbox_mode,
+                        network_authorized,
+                        job_owner,
+                        skills,
+                        work_state,
+                        agents,
+                        mcp_manager,
+                        lsp_manager,
+                        email_manager,
+                        hook_runner,
+                        session_id,
+                        None,
+                    ),
                 )
                 .await;
                 results.push(ResolvedToolResult {
@@ -40926,24 +41206,31 @@ async fn execute_pending_tools_in_privacy_context(
             continue;
         }
 
-        let execution = execute_tool_dispatch_with_email(
+        let execution = journaled_tool(
+            session_id,
+            &tc.id,
             &tc.name,
             &args,
-            Some(tc),
-            workspace,
-            timeout_secs,
-            sandbox_mode,
-            network_authorized,
-            job_owner,
-            skills,
-            work_state,
-            agents,
-            mcp_manager,
-            lsp_manager,
-            email_manager,
-            hook_runner,
-            session_id,
-            None,
+            turn_journal::ApprovalDecision::ModeAllowed,
+            execute_tool_dispatch_with_email(
+                &tc.name,
+                &args,
+                Some(tc),
+                workspace,
+                timeout_secs,
+                sandbox_mode,
+                network_authorized,
+                job_owner,
+                skills,
+                work_state,
+                agents,
+                mcp_manager,
+                lsp_manager,
+                email_manager,
+                hook_runner,
+                session_id,
+                None,
+            ),
         )
         .await;
         results.push(ResolvedToolResult {

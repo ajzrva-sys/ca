@@ -2908,6 +2908,7 @@ pub struct AppState {
     pub active_turn_start_message_count: Option<usize>,
     pub retry_boundary: Option<RetryBoundary>,
     pub(crate) turn_recovery: crate::turn_recovery::State,
+    pub(crate) inflight_resume: Option<crate::turn_journal::ResumePlan>,
     pub retry_requested: bool,
     pub(crate) privacy_retry_pending: bool,
     /// Plan-stage alias commit is waiting for `SessionTurnReady`. Do not start a
@@ -3677,6 +3678,7 @@ impl AppState {
             active_turn_start_message_count: None,
             retry_boundary: None,
             turn_recovery: crate::turn_recovery::State::default(),
+            inflight_resume: None,
             retry_requested: false,
             privacy_retry_pending: false,
             plan_privacy_owner_wait: false,
