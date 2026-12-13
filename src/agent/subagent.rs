@@ -14291,11 +14291,11 @@ mod manager_tests {
     #[tokio::test]
     async fn isolated_child_command_runs_only_through_the_confined_worker() {
         let _mediation = crate::child_mediation::MediationTestPermit::acquire();
-        let executable = std::env::var("CA_WORKER_TEST_BIN")
-            .unwrap_or_else(|_| format!("{}/target/release/ca", env!("CARGO_MANIFEST_DIR")));
+        let executable = crate::isolated_worker::test_worker_binary();
         assert!(
-            std::path::Path::new(&executable).is_file(),
-            "worker test binary is missing: {executable}"
+            executable.is_file(),
+            "worker test binary is missing: {}",
+            executable.display()
         );
         let previous = std::env::var("CA_WORKER_TEST_BIN").ok();
         std::env::set_var("CA_WORKER_TEST_BIN", &executable);

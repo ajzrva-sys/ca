@@ -94,13 +94,22 @@ pub enum SandboxError {
     #[cfg(target_os = "freebsd")]
     #[error("native FreeBSD sandbox policy could not be prepared: {0}")]
     NativePolicy(String),
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[error("sandbox cannot mediate this network destination and will not open the network")]
+    NetworkUnmediated,
+    #[cfg(target_os = "linux")]
+    #[error("linux confinement could not be prepared: {0}")]
+    LinuxPolicy(String),
+    #[cfg(target_os = "linux")]
+    #[error("sandbox cannot exclude {0} from a broader filesystem grant")]
+    UnenforceablePath(String),
 }
 
 #[derive(Debug, Clone)]
 pub struct SandboxBackend {
     mode: SandboxMode,
     executable: PathBuf,
-    #[cfg(all(test, target_os = "freebsd"))]
+    #[cfg(all(test, any(target_os = "freebsd", target_os = "linux")))]
     test_executor: bool,
 }
 
@@ -109,7 +118,7 @@ impl SandboxBackend {
         Self {
             mode,
             executable: PathBuf::from("/usr/bin/sandbox-exec"),
-            #[cfg(all(test, target_os = "freebsd"))]
+            #[cfg(all(test, any(target_os = "freebsd", target_os = "linux")))]
             test_executor: false,
         }
     }
@@ -119,7 +128,7 @@ impl SandboxBackend {
         Self {
             mode,
             executable,
-            #[cfg(target_os = "freebsd")]
+            #[cfg(any(target_os = "freebsd", target_os = "linux"))]
             test_executor: true,
         }
     }
@@ -133,18 +142,38 @@ impl SandboxBackend {
                 self.seatbelt_available()
             }
         }
-        #[cfg(not(target_os = "freebsd"))]
+        #[cfg(target_os = "linux")]
+        {
+            if self.use_native_linux() {
+                crate::linux_sandbox::confinement_available()
+            } else {
+                self.seatbelt_available()
+            }
+        }
+        #[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
         {
             self.seatbelt_available()
         }
     }
 
     fn seatbelt_available(&self) -> bool {
-        #[cfg(all(test, target_os = "freebsd"))]
+        #[cfg(all(test, any(target_os = "freebsd", target_os = "linux")))]
         if self.test_executor {
             return self.executable.is_file();
         }
         cfg!(target_os = "macos") && self.executable.is_file()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn use_native_linux(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.test_executor
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 
     #[cfg(target_os = "freebsd")]
@@ -176,6 +205,16 @@ impl SandboxBackend {
                 Path::new("/bin/sh"),
                 &["-c".into(), command.into()],
                 policy,
+                &[],
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if self.use_native_linux() {
+            return crate::linux_sandbox::prepare(
+                Path::new("/bin/sh"),
+                &["-c".into(), command.into()],
+                policy,
+                &[],
                 &[],
             );
         }
@@ -227,6 +266,10 @@ impl SandboxBackend {
         #[cfg(target_os = "freebsd")]
         if self.use_native_freebsd() {
             return self.prepare_freebsd(program, arguments, policy, denied_paths);
+        }
+        #[cfg(target_os = "linux")]
+        if self.use_native_linux() {
+            return crate::linux_sandbox::prepare(program, arguments, policy, denied_paths, &[]);
         }
         if !self.seatbelt_available() {
             return Err(SandboxError::Unavailable);
@@ -283,6 +326,16 @@ impl SandboxBackend {
         denied_paths: &[PathBuf],
         protected_paths: &[PathBuf],
     ) -> Result<PreparedProcess, SandboxError> {
+        #[cfg(target_os = "linux")]
+        if self.mode == SandboxMode::Required && self.use_native_linux() {
+            return crate::linux_sandbox::prepare(
+                program,
+                arguments,
+                policy,
+                denied_paths,
+                protected_paths,
+            );
+        }
         let mut prepared =
             self.prepare_process_with_denied_paths(program, arguments, policy, denied_paths)?;
         if self.mode == SandboxMode::Required
@@ -302,6 +355,9 @@ impl SandboxBackend {
         policy: &SandboxPolicy,
         denied_paths: &[PathBuf],
     ) -> Result<PreparedProcess, SandboxError> {
+        if policy.proxy_port.is_some() {
+            return Err(SandboxError::NetworkUnmediated);
+        }
         let mut writable = policy.roots.clone();
         writable.push(policy.temporary_directory.clone());
         let mut readable = ca_automation::freebsd_sandbox::system_reads();

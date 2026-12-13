@@ -105,7 +105,11 @@ data is separate from those schemas. Provider authentication stays in the host.
 ## Known gaps
 
 See [CONTINUITY.md](CONTINUITY.md). macOS absent child execution uses the
-Seatbelt worker. Linux and FreeBSD do not. A restricted read holds the
+Seatbelt worker. Linux and FreeBSD absent settings stay in-process. Explicit
+isolated uses Landlock plus a static network block on Linux, and the FreeBSD
+jail helper when that helper is present. A proxy port or a path denial under
+a broader grant fails closed instead of opening the network or the path. A
+restricted read holds the
 admission lock until it finishes, so a concurrent unapproved send fails.
 `RunStore::perform_once` does not replay an uncertain effect. A policy
 generation change closes the live proxy and cancels owned jobs and workers.

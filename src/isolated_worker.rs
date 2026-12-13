@@ -270,7 +270,7 @@ pub fn spec_for_grant(
         policy_generation,
         executable_digest: "0".repeat(64),
         grant_digest: grant_digest.to_string(),
-        backend: "seatbelt".into(),
+        backend: worker_backend().into(),
         required_capabilities: vec!["filesystem".into(), "process-protection".into()],
         private_directory: ".".into(),
         channel: ".".into(),
@@ -282,7 +282,131 @@ pub fn spec_for_grant(
     }
 }
 
-/// Start `sandbox-exec` around the worker before any model-selected command.
+pub fn worker_backend() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "seatbelt"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        "freebsd"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
+    {
+        "unavailable"
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_worker_binary() -> std::path::PathBuf {
+    if let Ok(path) = std::env::var("CA_WORKER_TEST_BIN") {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return path;
+        }
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let release = root.join("target/release/ca");
+    if release.is_file() {
+        return release;
+    }
+    root.join("target/debug/ca")
+}
+
+fn confinement_is_isolated(policy: &crate::sandbox::SandboxPolicy) -> bool {
+    !policy.network_allowed && policy.proxy_port.is_none()
+}
+
+fn prepare_worker_process(
+    executable: &std::path::Path,
+    policy: &crate::sandbox::SandboxPolicy,
+) -> Result<crate::sandbox::PreparedProcess, String> {
+    if !confinement_is_isolated(policy) {
+        return Err(
+            "isolated worker refused: a path-only or unmediated network jail is not isolated"
+                .into(),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let profile = crate::sandbox::sandbox_profile(policy)
+            .map_err(|error| format!("isolated worker refused: {error}"))?;
+        if !profile.contains("(deny network*)") || profile.contains("(allow network*)") {
+            return Err(
+                "isolated worker refused: seatbelt profile does not confine the network".into(),
+            );
+        }
+        let prepared = crate::sandbox::SandboxBackend::new(crate::sandbox::SandboxMode::Required)
+            .prepare_process(executable, &[WORKER_FLAG.to_string()], policy)
+            .map_err(|error| format!("isolated worker refused: {error}"))?;
+        if prepared.program != std::path::Path::new("/usr/bin/sandbox-exec") {
+            return Err(
+                "isolated worker refused: confinement was not applied before the worker".into(),
+            );
+        }
+        Ok(prepared)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let prepared = crate::sandbox::SandboxBackend::new(crate::sandbox::SandboxMode::Required)
+            .prepare_process(executable, &[WORKER_FLAG.to_string()], policy)
+            .map_err(|error| format!("isolated worker refused: {error}"))?;
+        if prepared.arguments.first().map(String::as_str)
+            != Some(crate::linux_sandbox::CONFINE_FLAG)
+        {
+            return Err(
+                "isolated worker refused: confinement was not applied before the worker".into(),
+            );
+        }
+        let request: serde_json::Value =
+            serde_json::from_str(prepared.arguments.get(1).map(String::as_str).unwrap_or(""))
+                .map_err(|_| {
+                    "isolated worker refused: confinement request is unreadable".to_string()
+                })?;
+        if request["network_allowed"] != false || !request["proxy_port"].is_null() {
+            return Err(
+                "isolated worker refused: a path-only or unmediated network jail is not isolated"
+                    .into(),
+            );
+        }
+        Ok(prepared)
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        let prepared = crate::sandbox::SandboxBackend::new(crate::sandbox::SandboxMode::Required)
+            .prepare_process(executable, &[WORKER_FLAG.to_string()], policy)
+            .map_err(|error| format!("isolated worker refused: {error}"))?;
+        if prepared.program != std::path::Path::new(ca_automation::freebsd_sandbox::HELPER_PATH) {
+            return Err(
+                "isolated worker refused: confinement was not applied before the worker".into(),
+            );
+        }
+        let request: serde_json::Value =
+            serde_json::from_str(prepared.arguments.get(2).map(String::as_str).unwrap_or(""))
+                .map_err(|_| {
+                    "isolated worker refused: confinement request is unreadable".to_string()
+                })?;
+        if request["network"] != "restricted" {
+            return Err(
+                "isolated worker refused: a path-only or unmediated network jail is not isolated"
+                    .into(),
+            );
+        }
+        Ok(prepared)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = executable;
+        let _ = policy;
+        Err("isolated worker refused: confinement was not applied before the worker".into())
+    }
+}
+
+/// Apply native confinement before any model-selected command.
 pub fn launch_confined(
     executable: &std::path::Path,
     spec: &WorkerLaunchSpec,
@@ -296,6 +420,12 @@ pub fn launch_confined(
     let _ = std::fs::remove_file(channel.join("ready.json"));
     let _ = std::fs::remove_file(channel.join("dispatch.json"));
     let _ = std::fs::remove_file(channel.join("result.json"));
+    if spec.backend != worker_backend() {
+        return Err(format!(
+            "isolated worker refused: backend {} is not the native confinement backend",
+            spec.backend
+        ));
+    }
     let executable = executable
         .canonicalize()
         .map_err(|error| format!("isolated worker refused: {error}"))?;
@@ -315,21 +445,7 @@ pub fn launch_confined(
         proxy_port: None,
         hide_other_processes: true,
     };
-    let profile = crate::sandbox::sandbox_profile(&policy)
-        .map_err(|error| format!("isolated worker refused: {error}"))?;
-    if !profile.contains("(deny network*)") || profile.contains("(allow network*)") {
-        return Err(
-            "isolated worker refused: seatbelt profile does not confine the network".into(),
-        );
-    }
-    let prepared = crate::sandbox::SandboxBackend::new(crate::sandbox::SandboxMode::Required)
-        .prepare_process(&executable, &[WORKER_FLAG.to_string()], &policy)
-        .map_err(|error| format!("isolated worker refused: {error}"))?;
-    if prepared.program != std::path::Path::new("/usr/bin/sandbox-exec") {
-        return Err(
-            "isolated worker refused: confinement was not applied before the worker".into(),
-        );
-    }
+    let prepared = prepare_worker_process(&executable, &policy)?;
     let mut child = std::process::Command::new(prepared.program)
         .args(prepared.arguments)
         .env_clear()
@@ -346,10 +462,16 @@ pub fn launch_confined(
     while !ready_path.exists() {
         if std::time::Instant::now() > deadline {
             let pid = child.id() as i32;
+            let mut detail = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut detail);
+            }
             let _ = child.kill();
             let _ = child.wait();
             crate::child_mediation::untrack_worker_pid(pid);
-            return Err("isolated worker refused: host did not observe a ready handshake".into());
+            return Err(format!(
+                "isolated worker refused: host did not observe a ready handshake {detail}"
+            ));
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -506,6 +628,7 @@ mod tests {
         assert!(!directory.path().join("command-ran").exists());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn release_worker_checks_identity_before_any_command() {
         let exe = std::env::var("CA_WORKER_TEST_BIN")
@@ -575,19 +698,48 @@ mod tests {
     }
 
     fn release_binary() -> std::path::PathBuf {
-        if let Ok(path) = std::env::var("CA_WORKER_TEST_BIN") {
-            return std::path::PathBuf::from(path);
-        }
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/ca")
+        test_worker_binary()
     }
 
     fn confined_spec(directory: &std::path::Path) -> WorkerLaunchSpec {
         let mut launch = spec();
+        launch.backend = worker_backend().into();
         launch.channel = directory.to_string_lossy().into_owned();
         launch.private_directory = launch.channel.clone();
         launch.limits.timeout_secs = 5;
         launch.required_capabilities = vec!["filesystem".into(), "process-protection".into()];
         launch
+    }
+
+    #[test]
+    fn path_only_or_proxy_network_is_not_an_isolated_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut closed = crate::sandbox::SandboxPolicy {
+            roots: vec![directory.path().to_path_buf()],
+            read_only_roots: Vec::new(),
+            temporary_directory: directory.path().to_path_buf(),
+            network_allowed: false,
+            host_credentials: false,
+            proxy_port: None,
+            hide_other_processes: true,
+        };
+        assert!(confinement_is_isolated(&closed));
+        closed.network_allowed = true;
+        assert!(!confinement_is_isolated(&closed));
+        closed.network_allowed = false;
+        closed.proxy_port = Some(9);
+        assert!(!confinement_is_isolated(&closed));
+        if worker_backend() == "seatbelt" {
+            return;
+        }
+        let mut launch = spec();
+        launch.channel = directory.path().to_string_lossy().into_owned();
+        launch.private_directory = launch.channel.clone();
+        launch.limits.timeout_secs = 1;
+        match launch_confined(std::path::Path::new("/bin/sh"), &launch) {
+            Err(error) => assert!(error.contains("backend"), "{error}"),
+            Ok(_) => panic!("non-native backend was launched"),
+        }
     }
 
     #[test]
@@ -618,7 +770,7 @@ mod tests {
                 .ready
                 .capabilities
                 .contains(&"process-protection".to_string()),
-            "seatbelt was not active before the command: {:?}",
+            "confinement was not active before the command: {:?}",
             probe.ready.capabilities
         );
         assert!(!marker.exists(), "command ran before the host accepted");

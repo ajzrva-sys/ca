@@ -1,5 +1,7 @@
 # Next steps
 
+Linux and FreeBSD confinement is [ISO-338](docs/exec-plans/completed/ISO-338-linux-freebsd-confinement.md). Absent `child_execution` stays in-process. The full `./scripts/verify.sh` gate was not run for that change.
+
 ## Queue rules
 
 Small local work uses the task template in this file. Risky, multi-file, protocol, event-loop, approval, or session-format work gets an ExecPlan under `docs/exec-plans/active/` that follows `.agent/PLANS.md`. Link the plan here. The plan holds the steps.
