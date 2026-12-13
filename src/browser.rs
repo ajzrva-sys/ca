@@ -2,11 +2,12 @@ use crate::agent::registry::arguments::{BrowserAction, BrowserArgs};
 use crate::agent::registry::{ToolContext, ToolExecutionResult};
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
+use image::GenericImageView;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex as SyncMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
@@ -69,6 +70,81 @@ pub enum BrowserError {
     InvalidDownload,
     #[error("the page did not contain a matching element")]
     MissingElement,
+    #[error("the browser debugging endpoint must be a literal loopback address")]
+    RemoteEndpoint,
+    #[error("waiting for user to release browser")]
+    UserHold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserAttachment {
+    None,
+    Ephemeral,
+    LocalProfile,
+    Configured,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenshotCard {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserCard {
+    pub attachment: BrowserAttachment,
+    pub endpoint: String,
+    pub page_url: String,
+    pub page_title: String,
+    pub paused: bool,
+    pub screenshot: Option<ScreenshotCard>,
+}
+
+impl Default for BrowserCard {
+    fn default() -> Self {
+        Self {
+            attachment: BrowserAttachment::None,
+            endpoint: String::new(),
+            page_url: String::new(),
+            page_title: String::new(),
+            paused: false,
+            screenshot: None,
+        }
+    }
+}
+
+impl BrowserCard {
+    pub fn visible(&self) -> bool {
+        self.paused || self.attachment != BrowserAttachment::None
+    }
+}
+
+struct BrowserSession {
+    name: Option<String>,
+    paused: bool,
+}
+
+fn fresh_session() -> BrowserSession {
+    BrowserSession {
+        name: None,
+        paused: false,
+    }
+}
+
+thread_local! {
+    static RENDER_CARD: std::cell::RefCell<Option<BrowserCard>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub struct RenderCardGuard;
+
+#[cfg(test)]
+impl Drop for RenderCardGuard {
+    fn drop(&mut self) {
+        RENDER_CARD.with(|slot| *slot.borrow_mut() = None);
+    }
 }
 
 struct RunningBrowser {
@@ -80,13 +156,20 @@ struct RunningBrowser {
     socket: CdpSocket,
     next_id: u64,
     started: Instant,
+    attachment: BrowserAttachment,
+    endpoint: String,
+    page_url: String,
+    page_title: String,
 }
 
 struct BrowserManagerInner {
     running: Mutex<Option<RunningBrowser>>,
     executable: Option<PathBuf>,
+    remote_endpoint: Option<String>,
+    discover_roots: Option<Vec<PathBuf>>,
     runtime_limit: Duration,
-    session: Mutex<Option<String>>,
+    session: SyncMutex<BrowserSession>,
+    card: SyncMutex<BrowserCard>,
 }
 
 #[derive(Clone)]
@@ -105,8 +188,11 @@ impl BrowserManager {
             inner: Arc::new(BrowserManagerInner {
                 running: Mutex::new(None),
                 executable: None,
+                remote_endpoint: None,
+                discover_roots: None,
                 runtime_limit: MAX_RUNTIME,
-                session: Mutex::new(None),
+                session: SyncMutex::new(fresh_session()),
+                card: SyncMutex::new(BrowserCard::default()),
             }),
         }
     }
@@ -117,13 +203,74 @@ impl BrowserManager {
             inner: Arc::new(BrowserManagerInner {
                 running: Mutex::new(None),
                 executable: Some(executable),
+                remote_endpoint: None,
+                discover_roots: None,
                 runtime_limit,
-                session: Mutex::new(None),
+                session: SyncMutex::new(fresh_session()),
+                card: SyncMutex::new(BrowserCard::default()),
             }),
         }
     }
 
+    #[cfg(test)]
+    fn with_remote_and_roots(endpoint: Option<String>, roots: Vec<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(BrowserManagerInner {
+                running: Mutex::new(None),
+                executable: None,
+                remote_endpoint: endpoint,
+                discover_roots: Some(roots),
+                runtime_limit: MAX_RUNTIME,
+                session: SyncMutex::new(fresh_session()),
+                card: SyncMutex::new(BrowserCard::default()),
+            }),
+        }
+    }
+
+    pub fn card(&self) -> BrowserCard {
+        lock_card(&self.inner.card).clone()
+    }
+
+    pub fn displayed_card() -> BrowserCard {
+        let override_card = RENDER_CARD.with(|slot| slot.borrow().clone());
+        if let Some(card) = override_card {
+            return card;
+        }
+        Self::process().card()
+    }
+
+    pub fn take_over(&self) {
+        set_paused(&self.inner.session, &self.inner.card, true);
+    }
+
+    pub fn release(&self) {
+        set_paused(&self.inner.session, &self.inner.card, false);
+    }
+
+    pub fn apply_user_browser_command(&self, argument: &str) -> &'static str {
+        match argument.trim() {
+            "take" => {
+                self.take_over();
+                "waiting for user to release browser"
+            }
+            "release" => {
+                self.release();
+                "Browser released to the model"
+            }
+            _ => "Usage: /browser take | /browser release",
+        }
+    }
+
+    #[cfg(test)]
+    pub fn show_card_for_test(card: BrowserCard) -> RenderCardGuard {
+        RENDER_CARD.with(|slot| *slot.borrow_mut() = Some(card));
+        RenderCardGuard
+    }
+
     pub async fn execute(&self, arguments: &Value, context: &ToolContext) -> ToolExecutionResult {
+        if session_paused(&self.inner.session) {
+            return ToolExecutionResult::Failure(BrowserError::UserHold.to_string());
+        }
         let args = match serde_json::from_value::<BrowserArgs>(arguments.clone()) {
             Ok(args) => args,
             Err(_) => {
@@ -151,6 +298,9 @@ impl BrowserManager {
         args: BrowserArgs,
         context: &ToolContext,
     ) -> Result<ToolExecutionResult, BrowserError> {
+        if session_paused(&self.inner.session) {
+            return Err(BrowserError::UserHold);
+        }
         if matches!(args.action, BrowserAction::Start) {
             return self.start(context.job_owner).await;
         }
@@ -162,6 +312,7 @@ impl BrowserManager {
             if let Some(mut browser) = slot.take() {
                 browser.terminate().await;
             }
+            clear_attached(&self.inner.session, &self.inner.card);
             return Err(BrowserError::Timeout);
         }
         let browser = slot.as_mut().ok_or(BrowserError::NotRunning)?;
@@ -174,6 +325,21 @@ impl BrowserManager {
                 require_network(context)?;
                 let url = validated_navigation_url(args.url.as_deref())?;
                 browser.navigate_with_network(&url).await?;
+                browser.page_url = url;
+                browser.page_title.clear();
+                let attachment = browser.attachment;
+                let endpoint = browser.endpoint.clone();
+                let page_url = browser.page_url.clone();
+                let page_title = browser.page_title.clone();
+                remember_browser(
+                    &self.inner.session,
+                    &self.inner.card,
+                    attachment,
+                    endpoint,
+                    page_url,
+                    page_title,
+                    false,
+                );
                 Ok(ToolExecutionResult::Success("Navigation completed".into()))
             }
             BrowserAction::Snapshot => browser.snapshot().await.map(ToolExecutionResult::Success),
@@ -236,7 +402,9 @@ impl BrowserManager {
                 .await
                 .map_err(|_| BrowserError::InvalidScreenshot)??;
                 let output = normalized.png_bytes().to_vec();
+                let shot = screenshot_card(&normalized);
                 persist_bytes(path.clone(), output).await?;
+                remember_screenshot(&self.inner.session, &self.inner.card, shot);
                 Ok(ToolExecutionResult::Success(format!(
                     "Screenshot saved to {} (image/png {}×{}, {} bytes)",
                     safe_path(&path),
@@ -259,7 +427,7 @@ impl BrowserManager {
             BrowserAction::Close => {
                 let mut browser = slot.take().expect("checked running browser");
                 browser.terminate().await;
-                *self.inner.session.lock().await = None;
+                clear_attached(&self.inner.session, &self.inner.card);
                 Ok(ToolExecutionResult::Success("Browser closed".into()))
             }
         }
@@ -269,48 +437,105 @@ impl BrowserManager {
         &self,
         owner: crate::jobs::JobOwner,
     ) -> Result<ToolExecutionResult, BrowserError> {
+        if session_paused(&self.inner.session) {
+            return Err(BrowserError::UserHold);
+        }
         let mut slot = self.inner.running.lock().await;
         if let Some(browser) = slot.as_ref() {
             if browser.owner == owner {
-                return Ok(ToolExecutionResult::Success(
-                    "Ephemeral browser is already running".into(),
-                ));
+                let message = match browser.attachment {
+                    BrowserAttachment::LocalProfile => "Local Chrome is already attached",
+                    BrowserAttachment::Configured => {
+                        "Configured loopback browser is already attached"
+                    }
+                    BrowserAttachment::Ephemeral | BrowserAttachment::None => {
+                        "Ephemeral browser is already running"
+                    }
+                };
+                return Ok(ToolExecutionResult::Success(message.into()));
             }
             return Err(BrowserError::WrongOwner);
         }
-        let browser = if self.inner.executable.is_none() {
-            if let Some(endpoint) = configured_cdp_endpoint() {
-                RunningBrowser::connect_remote(&endpoint, owner).await?
-            } else {
-                let executable = discover_browser_executable().ok_or(BrowserError::Unavailable)?;
-                RunningBrowser::launch(executable, owner).await?
-            }
+        let browser = if let Some(executable) = self.inner.executable.clone() {
+            RunningBrowser::launch(executable, owner).await?
+        } else if let Some(endpoint) = self.configured_endpoint() {
+            RunningBrowser::connect_remote(&endpoint, owner, BrowserAttachment::Configured).await?
+        } else if let Some(port) = discover_debug_port(&self.profile_roots()) {
+            RunningBrowser::connect_remote(
+                &format!("http://127.0.0.1:{port}"),
+                owner,
+                BrowserAttachment::LocalProfile,
+            )
+            .await?
         } else {
-            let executable = self
-                .inner
-                .executable
-                .clone()
-                .ok_or(BrowserError::Unavailable)?;
+            let executable = discover_browser_executable().ok_or(BrowserError::Unavailable)?;
             RunningBrowser::launch(executable, owner).await?
         };
+        let message = match browser.attachment {
+            BrowserAttachment::LocalProfile => {
+                "Attached to local Chrome over loopback with external network blocked"
+            }
+            BrowserAttachment::Configured => {
+                "Attached to the configured loopback browser with external network blocked"
+            }
+            BrowserAttachment::Ephemeral | BrowserAttachment::None => {
+                "Ephemeral browser started with external network blocked"
+            }
+        };
+        remember_browser(
+            &self.inner.session,
+            &self.inner.card,
+            browser.attachment,
+            browser.endpoint.clone(),
+            browser.page_url.clone(),
+            browser.page_title.clone(),
+            true,
+        );
         *slot = Some(browser);
-        Ok(ToolExecutionResult::Success(
-            "Ephemeral browser started with external network blocked".into(),
-        ))
+        Ok(ToolExecutionResult::Success(message.into()))
+    }
+
+    fn configured_endpoint(&self) -> Option<String> {
+        if let Some(endpoint) = &self.inner.remote_endpoint {
+            return Some(endpoint.clone());
+        }
+        if self.inner.discover_roots.is_some() {
+            return None;
+        }
+        configured_cdp_endpoint()
+    }
+
+    fn profile_roots(&self) -> Vec<PathBuf> {
+        self.inner
+            .discover_roots
+            .clone()
+            .unwrap_or_else(chrome_profile_roots)
     }
 
     pub async fn capture_image(
         &self,
         context: &ToolContext,
     ) -> Result<crate::image_content::ModelImage, BrowserError> {
+        if session_paused(&self.inner.session) {
+            return Err(BrowserError::UserHold);
+        }
         let mut slot = self.inner.running.lock().await;
+        if session_paused(&self.inner.session) {
+            return Err(BrowserError::UserHold);
+        }
         let browser = slot.as_mut().ok_or(BrowserError::NotRunning)?;
         if browser.owner != context.job_owner {
             return Err(BrowserError::WrongOwner);
         }
         let bytes = browser.screenshot().await?;
-        crate::image_content::normalize_encoded_image(bytes)
-            .map_err(|_| BrowserError::InvalidScreenshot)
+        let image = crate::image_content::normalize_encoded_image(bytes)
+            .map_err(|_| BrowserError::InvalidScreenshot)?;
+        remember_screenshot(
+            &self.inner.session,
+            &self.inner.card,
+            screenshot_card(&image),
+        );
+        Ok(image)
     }
 
     pub async fn fill_login(
@@ -319,12 +544,18 @@ impl BrowserManager {
         password: &str,
         context: &ToolContext,
     ) -> Result<u64, BrowserError> {
+        if session_paused(&self.inner.session) {
+            return Err(BrowserError::UserHold);
+        }
         let username = serde_json::to_string(username).map_err(|_| BrowserError::Protocol)?;
         let password = serde_json::to_string(password).map_err(|_| BrowserError::Protocol)?;
         let expression = format!(
             "(/* ca-browser-fill-login */() => {{ const username = {username}; const password = {password}; let filled = 0; for (const input of Array.from(document.querySelectorAll('input'))) {{ const type = String(input.getAttribute('type') || 'text').toLowerCase(); const hint = String((input.name || '') + ' ' + (input.id || '') + ' ' + (input.getAttribute('autocomplete') || '')).toLowerCase(); if (type === 'password') {{ input.focus(); input.value = password; input.dispatchEvent(new Event('input', {{bubbles:true}})); filled += 1; }} else if ((type === 'email' || type === 'text') && /user|email|login|identifier/.test(hint)) {{ input.focus(); input.value = username; input.dispatchEvent(new Event('input', {{bubbles:true}})); filled += 1; }} }} return String(filled); }})()"
         );
         let mut slot = self.inner.running.lock().await;
+        if session_paused(&self.inner.session) {
+            return Err(BrowserError::UserHold);
+        }
         let browser = slot.as_mut().ok_or(BrowserError::NotRunning)?;
         if browser.owner != context.job_owner {
             return Err(BrowserError::WrongOwner);
@@ -338,19 +569,22 @@ impl BrowserManager {
     }
 
     pub async fn claim_session(&self, name: Option<&str>) -> Result<(), String> {
+        if session_paused(&self.inner.session) {
+            return Err(BrowserError::UserHold.to_string());
+        }
         let name = name.unwrap_or("").trim();
         if name.chars().count() > 64 || name.chars().any(char::is_control) {
             return Err("browser session name is invalid".into());
         }
-        let mut session = self.inner.session.lock().await;
-        if let Some(current) = session.as_deref() {
+        let mut session = lock_session(&self.inner.session);
+        if let Some(current) = session.name.as_deref() {
             if current != name {
                 return Err(format!(
                     "browser session {current} is already open; reuse that name or close the browser"
                 ));
             }
         } else {
-            *session = Some(name.to_string());
+            session.name = Some(name.to_string());
         }
         Ok(())
     }
@@ -361,6 +595,8 @@ impl BrowserManager {
             .await;
         if result.is_success() {
             Ok(result.model_text().trim().to_string())
+        } else if result.model_text() == BrowserError::UserHold.to_string() {
+            Err(BrowserError::UserHold)
         } else {
             Err(BrowserError::Protocol)
         }
@@ -371,6 +607,8 @@ impl BrowserManager {
         if let Some(mut browser) = slot.take() {
             browser.terminate().await;
         }
+        drop(slot);
+        clear_attached(&self.inner.session, &self.inner.card);
     }
 
     pub async fn shutdown_owner(&self, owner: crate::jobs::JobOwner) {
@@ -379,6 +617,8 @@ impl BrowserManager {
             if let Some(mut browser) = slot.take() {
                 browser.terminate().await;
             }
+            drop(slot);
+            clear_attached(&self.inner.session, &self.inner.card);
         }
     }
 }
@@ -485,6 +725,10 @@ impl RunningBrowser {
             socket,
             next_id: 1,
             started: Instant::now(),
+            attachment: BrowserAttachment::Ephemeral,
+            endpoint: format!("127.0.0.1:{port}"),
+            page_url: "about:blank".into(),
+            page_title: String::new(),
         };
         browser.request("Page.enable", json!({})).await?;
         browser.request("Runtime.enable", json!({})).await?;
@@ -496,8 +740,9 @@ impl RunningBrowser {
     async fn connect_remote(
         endpoint: &str,
         owner: crate::jobs::JobOwner,
+        attachment: BrowserAttachment,
     ) -> Result<Self, BrowserError> {
-        let socket_url = configured_socket_url(endpoint).await?;
+        let (socket_url, endpoint_label) = configured_socket_url(endpoint).await?;
         let socket = open_socket(socket_url.as_str()).await?;
         let profile = tempfile::Builder::new()
             .prefix("ca-browser-remote-")
@@ -514,12 +759,32 @@ impl RunningBrowser {
             socket,
             next_id: 1,
             started: Instant::now(),
+            attachment,
+            endpoint: endpoint_label,
+            page_url: String::new(),
+            page_title: String::new(),
         };
         browser.request("Page.enable", json!({})).await?;
         browser.request("Runtime.enable", json!({})).await?;
         browser.request("Network.enable", json!({})).await?;
         browser.set_network_blocked(true).await?;
+        if browser.read_page_label().await.is_err() {
+            browser.page_url.clear();
+            browser.page_title.clear();
+        }
         Ok(browser)
+    }
+
+    async fn read_page_label(&mut self) -> Result<(), BrowserError> {
+        let value = self.evaluate_value(PAGE_LABEL_EXPRESSION).await?;
+        if let Some(href) = value.get("href").and_then(Value::as_str) {
+            self.page_url = bounded_utf8(&crate::terminal_text::sanitize_terminal_text(href), 300);
+        }
+        if let Some(title) = value.get("title").and_then(Value::as_str) {
+            self.page_title =
+                bounded_utf8(&crate::terminal_text::sanitize_terminal_text(title), 80);
+        }
+        Ok(())
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, BrowserError> {
@@ -1148,6 +1413,8 @@ fn bounded_controls(raw: &str) -> Result<String, BrowserError> {
     Ok(output)
 }
 
+const PAGE_LABEL_EXPRESSION: &str = "(function(){ return { href: String(location.href || \"\").slice(0, 300), title: String(document.title || \"\").slice(0, 80) }; })()";
+
 const CONTROLS_EXPRESSION: &str = r#"(/* ca-browser-controls */() => {
   const nodes = Array.from(document.querySelectorAll('a[href],button,input,select,textarea,[role="button"]'));
   const controls = [];
@@ -1213,6 +1480,150 @@ fn required_destination(value: Option<&str>) -> Result<PathBuf, BrowserError> {
         return Err(BrowserError::InvalidDestination);
     }
     Ok(path)
+}
+
+fn lock_session(session: &SyncMutex<BrowserSession>) -> std::sync::MutexGuard<'_, BrowserSession> {
+    session.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn lock_card(card: &SyncMutex<BrowserCard>) -> std::sync::MutexGuard<'_, BrowserCard> {
+    card.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn session_paused(session: &SyncMutex<BrowserSession>) -> bool {
+    lock_session(session).paused
+}
+
+fn set_paused(session: &SyncMutex<BrowserSession>, card: &SyncMutex<BrowserCard>, paused: bool) {
+    lock_session(session).paused = paused;
+    lock_card(card).paused = paused;
+}
+
+fn clear_attached(session: &SyncMutex<BrowserSession>, card: &SyncMutex<BrowserCard>) {
+    lock_session(session).name = None;
+    let paused = session_paused(session);
+    let mut card = lock_card(card);
+    card.paused = paused;
+    card.attachment = BrowserAttachment::None;
+    card.endpoint.clear();
+    card.page_url.clear();
+    card.page_title.clear();
+    if !paused {
+        card.screenshot = None;
+    }
+}
+
+fn remember_browser(
+    session: &SyncMutex<BrowserSession>,
+    card: &SyncMutex<BrowserCard>,
+    attachment: BrowserAttachment,
+    endpoint: String,
+    page_url: String,
+    page_title: String,
+    reset_shot: bool,
+) {
+    let paused = session_paused(session);
+    let mut card = lock_card(card);
+    card.paused = paused;
+    card.attachment = attachment;
+    card.endpoint = endpoint;
+    card.page_url = page_url;
+    card.page_title = page_title;
+    if reset_shot {
+        card.screenshot = None;
+    }
+}
+
+fn remember_screenshot(
+    session: &SyncMutex<BrowserSession>,
+    card: &SyncMutex<BrowserCard>,
+    shot: ScreenshotCard,
+) {
+    let paused = session_paused(session);
+    let mut card = lock_card(card);
+    card.paused = paused;
+    card.screenshot = Some(shot);
+}
+
+fn screenshot_card(image: &crate::image_content::ModelImage) -> ScreenshotCard {
+    ScreenshotCard {
+        width: image.width(),
+        height: image.height(),
+        bytes: image.encoded_len(),
+        preview: screenshot_preview(image.png_bytes()),
+    }
+}
+
+fn screenshot_preview(png: &[u8]) -> String {
+    let Ok(image) = image::load_from_memory(png) else {
+        return String::new();
+    };
+    if image.width() == 0 || image.height() == 0 {
+        return String::new();
+    }
+    const COLUMNS: u32 = 16;
+    let image = image.resize_exact(COLUMNS, 1, image::imageops::FilterType::Nearest);
+    let ramp = ["░", "▒", "▓", "█"];
+    let mut line = String::new();
+    for x in 0..COLUMNS {
+        let pixel = image.get_pixel(x, 0);
+        let luma = u32::from(pixel[0]) * 3 + u32::from(pixel[1]) * 6 + u32::from(pixel[2]);
+        let index = (luma * (ramp.len() as u32 - 1)) / (255 * 10);
+        line.push_str(ramp[usize::try_from(index).unwrap_or(0).min(ramp.len() - 1)]);
+    }
+    line
+}
+
+fn chrome_profile_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = crate::run_environment::var_os("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(home.join("Library/Application Support/Google/Chrome"));
+        roots.push(home.join("Library/Application Support/Chromium"));
+        roots.push(home.join(".config/google-chrome"));
+        roots.push(home.join(".config/chromium"));
+    }
+    if let Some(config) = crate::run_environment::var_os("XDG_CONFIG_HOME") {
+        let config = PathBuf::from(config);
+        roots.push(config.join("google-chrome"));
+        roots.push(config.join("chromium"));
+    }
+    roots
+}
+
+fn discover_debug_port(roots: &[PathBuf]) -> Option<u16> {
+    for root in roots {
+        let Ok(bytes) = std::fs::read(root.join("DevToolsActivePort")) else {
+            continue;
+        };
+        if bytes.len() > MAX_DEVTOOLS_FILE_BYTES {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let mut lines = text.lines();
+        let Some(port) = lines
+            .next()
+            .and_then(|line| line.parse::<u16>().ok())
+            .filter(|port| *port > 0)
+        else {
+            continue;
+        };
+        let Some(browser_path) = lines.next() else {
+            continue;
+        };
+        if lines.next().is_some() {
+            continue;
+        }
+        if browser_path.starts_with("/devtools/browser/")
+            && browser_path.len() <= 512
+            && !browser_path.chars().any(char::is_control)
+        {
+            return Some(port);
+        }
+    }
+    None
 }
 
 fn discover_browser_executable() -> Option<PathBuf> {
@@ -1334,15 +1745,79 @@ async fn open_socket(url: &str) -> Result<CdpSocket, BrowserError> {
     }
 }
 
-async fn configured_socket_url(endpoint: &str) -> Result<reqwest::Url, BrowserError> {
-    let parsed = reqwest::Url::parse(endpoint).map_err(|_| BrowserError::Start)?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(BrowserError::Start);
-    }
+#[derive(Debug)]
+enum CdpTarget {
+    Socket(reqwest::Url),
+    Http(reqwest::Url),
+}
+
+fn parse_loopback_cdp(endpoint: &str) -> Result<CdpTarget, BrowserError> {
+    let parsed = reqwest::Url::parse(endpoint).map_err(|_| BrowserError::RemoteEndpoint)?;
+    require_loopback_authority(&parsed)?;
     match parsed.scheme() {
-        "ws" | "wss" => Ok(parsed),
-        "http" | "https" => page_socket_from_http(&parsed).await,
-        _ => Err(BrowserError::Start),
+        "ws" | "wss" => {
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err(BrowserError::RemoteEndpoint);
+            }
+            Ok(CdpTarget::Socket(parsed))
+        }
+        "http" | "https" => Ok(CdpTarget::Http(parsed)),
+        _ => Err(BrowserError::RemoteEndpoint),
+    }
+}
+
+fn require_loopback_authority(parsed: &reqwest::Url) -> Result<(), BrowserError> {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BrowserError::RemoteEndpoint);
+    }
+    let host = parsed.host_str().ok_or(BrowserError::RemoteEndpoint)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let address: std::net::IpAddr = host.parse().map_err(|_| BrowserError::RemoteEndpoint)?;
+    if address.is_loopback() {
+        Ok(())
+    } else {
+        Err(BrowserError::RemoteEndpoint)
+    }
+}
+
+fn require_loopback_socket(socket: &reqwest::Url, port: u16) -> Result<(), BrowserError> {
+    require_loopback_authority(socket)?;
+    if !matches!(socket.scheme(), "ws" | "wss")
+        || socket.port_or_known_default() != Some(port)
+        || socket.query().is_some()
+        || socket.fragment().is_some()
+    {
+        return Err(BrowserError::RemoteEndpoint);
+    }
+    Ok(())
+}
+
+fn endpoint_label(url: &reqwest::Url) -> String {
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        _ => "loopback".into(),
+    }
+}
+
+async fn configured_socket_url(endpoint: &str) -> Result<(reqwest::Url, String), BrowserError> {
+    match parse_loopback_cdp(endpoint)? {
+        CdpTarget::Socket(url) => {
+            let label = endpoint_label(&url);
+            Ok((url, label))
+        }
+        CdpTarget::Http(base) => {
+            let port = base
+                .port_or_known_default()
+                .ok_or(BrowserError::RemoteEndpoint)?;
+            let socket = page_socket_from_http(&base).await?;
+            require_loopback_socket(&socket, port)?;
+            let label = endpoint_label(&base);
+            Ok((socket, label))
+        }
     }
 }
 
@@ -1352,6 +1827,7 @@ async fn page_socket_from_http(base: &reqwest::Url) -> Result<reqwest::Url, Brow
     list.set_query(None);
     list.set_fragment(None);
     let client = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(START_TIMEOUT)
         .build()
@@ -1643,6 +2119,8 @@ mod tests {
                             json!({"result":{"value":"ready"}})
                         } else if expression.contains("ca-browser-html") {
                             json!({"result":{"value":{"html":"<button id=\"accept\">Accept</button>","truncated":false}}})
+                        } else if expression.contains("location.href") {
+                            json!({"result":{"value":{"href":"https://mail.example/inbox","title":"Inbox"}}})
                         } else {
                             if expression.contains("new Promise") && !navigation_delay.is_zero() {
                                 tokio::time::sleep(navigation_delay).await;
@@ -2182,6 +2660,241 @@ mod tests {
             .execute(&json!({"action":"close"}), &offline)
             .await
             .is_success());
+    }
+
+    #[test]
+    fn cdp_endpoints_reject_non_loopback_authorities() {
+        for endpoint in [
+            "http://example.com:9222",
+            "https://1.1.1.1:9222",
+            "ws://chrome.example/devtools/page/1",
+            "http://localhost:9222",
+            "http://0.0.0.0:9222",
+            "http://[::2]:9222",
+            "http://user:pass@127.0.0.1:9222",
+            "file:///tmp/chrome",
+            "ws://127.0.0.1:9222/devtools/page/1?token=secret",
+        ] {
+            assert_eq!(
+                parse_loopback_cdp(endpoint).unwrap_err(),
+                BrowserError::RemoteEndpoint,
+                "{endpoint}"
+            );
+        }
+        assert!(matches!(
+            parse_loopback_cdp("http://127.0.0.1:9222").unwrap(),
+            CdpTarget::Http(_)
+        ));
+        assert!(matches!(
+            parse_loopback_cdp("ws://[::1]:9222/devtools/page/a").unwrap(),
+            CdpTarget::Socket(_)
+        ));
+    }
+
+    #[test]
+    fn devtools_port_files_skip_malformed_profiles_and_keep_the_port() {
+        let root = tempfile::tempdir().unwrap();
+        let broken = root.path().join("broken");
+        let good = root.path().join("good");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::create_dir(&good).unwrap();
+        std::fs::write(broken.join("DevToolsActivePort"), "not-a-port\n").unwrap();
+        std::fs::write(
+            good.join("DevToolsActivePort"),
+            "9333\n/devtools/browser/local\n",
+        )
+        .unwrap();
+        assert_eq!(discover_debug_port(&[broken, good.clone()]).unwrap(), 9333);
+        std::fs::write(
+            good.join("DevToolsActivePort"),
+            "9333\nhttp://example.com/devtools/browser/local\n",
+        )
+        .unwrap();
+        assert!(discover_debug_port(&[good]).is_none());
+    }
+
+    #[tokio::test]
+    async fn http_target_list_cannot_escape_the_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut input = [0u8; 4096];
+            let _ = stream.read(&mut input).await.unwrap();
+            let body = r#"[{"type":"page","webSocketDebuggerUrl":"ws://example.com/devtools/page/unsafe"}]"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            configured_socket_url(&format!("http://127.0.0.1:{port}"))
+                .await
+                .unwrap_err(),
+            BrowserError::RemoteEndpoint
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_remote_endpoint_does_not_fall_through_to_discovery() {
+        let (port, requests, server) = fake_cdp_server(Duration::ZERO).await;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/local\n"),
+        )
+        .unwrap();
+        let manager = BrowserManager::with_remote_and_roots(
+            Some("http://8.8.8.8:9222".into()),
+            vec![root.path().to_path_buf()],
+        );
+        let owner = crate::jobs::JobOwner::new(None);
+        let started = manager
+            .execute(&json!({"action":"start"}), &tool_context(owner, false))
+            .await;
+        assert_eq!(
+            started.model_text(),
+            BrowserError::RemoteEndpoint.to_string()
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(requests.lock().await.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovered_devtools_port_attaches_over_loopback() {
+        let (port, requests, server) = fake_cdp_server(Duration::ZERO).await;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/local\n"),
+        )
+        .unwrap();
+        let manager = BrowserManager::with_remote_and_roots(None, vec![root.path().to_path_buf()]);
+        let owner = crate::jobs::JobOwner::new(None);
+        let context = tool_context(owner, false);
+        let started = manager.execute(&json!({"action":"start"}), &context).await;
+        assert_eq!(
+            started.model_text(),
+            "Attached to local Chrome over loopback with external network blocked"
+        );
+        let card = manager.card();
+        assert_eq!(card.attachment, BrowserAttachment::LocalProfile);
+        assert_eq!(card.endpoint, format!("127.0.0.1:{port}"));
+        assert_eq!(card.page_url, "https://mail.example/inbox");
+        assert_eq!(card.page_title, "Inbox");
+        assert!(!card.paused);
+        let other = tool_context(crate::jobs::JobOwner::new(None), false);
+        assert_eq!(
+            manager
+                .execute(&json!({"action":"snapshot"}), &other)
+                .await
+                .model_text(),
+            BrowserError::WrongOwner.to_string()
+        );
+        assert!(manager
+            .execute(&json!({"action":"close"}), &context)
+            .await
+            .is_success());
+        let _ = requests;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn user_takeover_blocks_model_actions_until_release() {
+        let (port, requests, server) = fake_cdp_server(Duration::ZERO).await;
+        let root = tempfile::tempdir().unwrap();
+        let manager = BrowserManager::with_executable(
+            fake_browser_executable(root.path(), port),
+            MAX_RUNTIME,
+        );
+        let owner = crate::jobs::JobOwner::new(None);
+        let context = tool_context(owner, true);
+        assert_eq!(
+            manager.apply_user_browser_command("take"),
+            "waiting for user to release browser"
+        );
+        assert_eq!(
+            manager
+                .execute(&json!({"action":"start"}), &context)
+                .await
+                .model_text(),
+            BrowserError::UserHold.to_string()
+        );
+        assert_eq!(
+            manager.claim_session(Some("portal")).await.unwrap_err(),
+            BrowserError::UserHold.to_string()
+        );
+        assert_eq!(
+            manager.apply_user_browser_command("release"),
+            "Browser released to the model"
+        );
+        assert!(manager
+            .execute(&json!({"action":"start"}), &context)
+            .await
+            .is_success());
+        let shot = root.path().join("held.png");
+        assert!(manager
+            .execute(&json!({"action":"screenshot","path":shot}), &context)
+            .await
+            .is_success());
+        let card = manager.card();
+        assert_eq!(card.attachment, BrowserAttachment::Ephemeral);
+        assert!(card.endpoint.starts_with("127.0.0.1:"));
+        let shot_card = card.screenshot.expect("screenshot card");
+        assert_eq!((shot_card.width, shot_card.height), (2, 2));
+        assert!(shot_card.bytes > 0);
+        assert_eq!(shot_card.preview.chars().count(), 16);
+        manager.take_over();
+        for action in [
+            json!({"action":"snapshot"}),
+            json!({"action":"navigate","url":"https://example.com"}),
+            json!({"action":"screenshot","path":root.path().join("again.png")}),
+            json!({"action":"close"}),
+        ] {
+            assert_eq!(
+                manager.execute(&action, &context).await.model_text(),
+                "waiting for user to release browser",
+                "{action}"
+            );
+        }
+        assert_eq!(
+            manager.capture_image(&context).await.unwrap_err(),
+            BrowserError::UserHold
+        );
+        assert_eq!(
+            manager
+                .fill_login("ada", "secret", &context)
+                .await
+                .unwrap_err(),
+            BrowserError::UserHold
+        );
+        let navigations_while_held = requests
+            .lock()
+            .await
+            .iter()
+            .filter(|request| request["method"] == "Page.navigate")
+            .count();
+        assert_eq!(navigations_while_held, 0);
+        manager.release();
+        assert!(manager
+            .execute(&json!({"action":"snapshot"}), &context)
+            .await
+            .is_success());
+        assert!(manager
+            .execute(&json!({"action":"close"}), &context)
+            .await
+            .is_success());
+        assert!(!manager.card().visible());
+        server.abort();
     }
 
     #[test]

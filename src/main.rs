@@ -23599,6 +23599,13 @@ fn execute_command_action(
             state.pending_input_action = Some(tui::commands::InputAction::RevokeCodexAuth);
             state.status_message = Some("Revoking Codex tokens…".into());
         }
+        CommandId::Browser => {
+            state.status_message = Some(
+                browser::BrowserManager::process()
+                    .apply_user_browser_command(&action.args)
+                    .to_string(),
+            );
+        }
         CommandId::Personality => match runtime::RuntimePaths::discover() {
             Ok(paths) => {
                 match personality_questionnaire::perform(

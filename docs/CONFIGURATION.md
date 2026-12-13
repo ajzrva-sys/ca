@@ -272,3 +272,7 @@ is known, cached tokens, elapsed time, and cost when the price is known. The
 model cannot edit that line. It is not part of the cached system prefix.
 Compaction may summarize older lines with the rest of the history. The newest
 line is appended again after the next finished reply.
+
+## Local browser
+
+`~/.config/ca/browser.toml` may set `cdp_url` to a literal loopback address such as `http://127.0.0.1:9222` or `ws://127.0.0.1:9222/devtools/page/...`. `CA_BROWSER_CDP_URL` overrides that file. Hostnames, including `localhost`, and any non-loopback address are refused. When no endpoint is configured, `ca` attaches to a user-started Chrome debugging port recorded in `DevToolsActivePort` under the Chrome or Chromium profile, still on `127.0.0.1` only. Otherwise it launches an ephemeral Chromium. `/browser take` pauses model browser actions until `/browser release`. Saved logins stay in `browser_vault`.

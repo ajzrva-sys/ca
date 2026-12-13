@@ -992,59 +992,100 @@ fn render_pane(
     let compact = state.ui_compact_mode;
     let key_rows: u16 = 1;
     let mut identity_rows: u16 = u16::from(!compact);
+    let browser_card = if focused {
+        crate::browser::BrowserManager::displayed_card()
+    } else {
+        crate::browser::BrowserCard::default()
+    };
+    let mut browser_rows = if browser_card.visible() { 6 } else { 0 };
     let approval_card = pin_card_height(state, area.width) > 0;
     let mut card_rows = if approval_card {
         pin_card_height(state, area.width)
     } else {
         group_feed_card_height(state, area.width)
     };
-    let chrome = |input, identity, card| input + key_rows + identity + card + 1;
-    if area.height < chrome(input_height, identity_rows, card_rows) {
+    let chrome = |input, identity, card, browser| input + key_rows + identity + card + browser + 1;
+    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
         identity_rows = 0;
     }
-    if area.height < chrome(input_height, identity_rows, card_rows) {
-        let overflow = chrome(input_height, identity_rows, card_rows) - area.height;
+    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
+        let overflow = chrome(input_height, identity_rows, card_rows, browser_rows) - area.height;
         card_rows = card_rows.saturating_sub(overflow);
     }
-    if area.height < chrome(input_height, identity_rows, card_rows) {
+    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
+        let overflow = chrome(input_height, identity_rows, card_rows, browser_rows) - area.height;
+        browser_rows = browser_rows.saturating_sub(overflow);
+    }
+    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
         input_height = area
             .height
-            .saturating_sub(key_rows + identity_rows + card_rows + 1);
+            .saturating_sub(key_rows + identity_rows + card_rows + browser_rows + 1);
     }
     let notice_rows = status_notice_rows(state, area.width);
     let activity_rows = background_activity_rows(
         state,
-        area.height
-            .saturating_sub(input_height + key_rows + identity_rows + card_rows + notice_rows + 1),
+        area.height.saturating_sub(
+            input_height + key_rows + identity_rows + card_rows + browser_rows + notice_rows + 1,
+        ),
     );
 
+    let mut constraints = vec![
+        Constraint::Min(1),                // conversation
+        Constraint::Length(notice_rows),   // status notice, above the composer
+        Constraint::Length(activity_rows), // activity strip
+    ];
+    if browser_rows > 0 {
+        constraints.push(Constraint::Length(browser_rows));
+    }
+    constraints.extend([
+        Constraint::Length(card_rows),     // pinned question or approval
+        Constraint::Length(input_height),  // input box (dynamic)
+        Constraint::Length(identity_rows), // session identity
+        Constraint::Length(key_rows),      // keys for the current focus
+    ]);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),                // conversation
-            Constraint::Length(notice_rows),   // status notice, above the composer
-            Constraint::Length(activity_rows), // activity strip
-            Constraint::Length(card_rows),     // pinned question or approval
-            Constraint::Length(input_height),  // input box (dynamic)
-            Constraint::Length(identity_rows), // session identity
-            Constraint::Length(key_rows),      // keys for the current focus
-        ])
+        .constraints(constraints)
         .split(area);
-
-    let transcript_top = render_conversation(frame, chunks[0], state, focused);
-    render_toast(frame, chunks[1], state);
-    render_background_activity(frame, chunks[2], state);
-    if approval_card {
-        render_pin_card(frame, chunks[3], state);
+    let mut next = 0;
+    let conversation = chunks[next];
+    next += 1;
+    let notice = chunks[next];
+    next += 1;
+    let activity = chunks[next];
+    next += 1;
+    let browser_area = if browser_rows > 0 {
+        let area = chunks[next];
+        next += 1;
+        Some(area)
     } else {
-        render_group_feed_card(frame, chunks[3], state);
+        None
+    };
+    let pinned = chunks[next];
+    next += 1;
+    let input = chunks[next];
+    next += 1;
+    let identity = chunks[next];
+    next += 1;
+    let keys = chunks[next];
+
+    let transcript_top = render_conversation(frame, conversation, state, focused);
+    render_toast(frame, notice, state);
+    render_background_activity(frame, activity, state);
+    if let Some(area) = browser_area {
+        render_browser_card(frame, area, state, &browser_card);
     }
-    render_input(frame, chunks[4], state, focused);
-    render_identity(frame, chunks[5], state);
-    render_key_row(frame, chunks[6], state);
+    if approval_card {
+        render_pin_card(frame, pinned, state);
+    } else {
+        render_group_feed_card(frame, pinned, state);
+    }
+    render_input(frame, input, state, focused);
+    render_identity(frame, identity, state);
+    render_key_row(frame, keys, state);
     state.transcript_scroll.capture_selectable_frame_at(
         frame.buffer_mut(),
-        chunks[0],
+        conversation,
         u32::from(transcript_top),
     );
     state.transcript_scroll.render_selection(frame.buffer_mut());
@@ -13409,6 +13450,85 @@ fn pin_card_title(state: &AppState) -> &'static str {
     } else {
         " Approval "
     }
+}
+
+fn render_browser_card(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &AppState,
+    card: &crate::browser::BrowserCard,
+) {
+    if area.height == 0 || area.width == 0 || !card.visible() {
+        return;
+    }
+    let theme = palette(state);
+    let kind = match card.attachment {
+        crate::browser::BrowserAttachment::LocalProfile => "local Chrome",
+        crate::browser::BrowserAttachment::Configured => "loopback CDP",
+        crate::browser::BrowserAttachment::Ephemeral => "ephemeral Chromium",
+        crate::browser::BrowserAttachment::None => "browser",
+    };
+    let endpoint = if card.endpoint.is_empty() {
+        "not attached"
+    } else {
+        card.endpoint.as_str()
+    };
+    let control = if card.paused {
+        "waiting for user to release browser · /browser release"
+    } else {
+        "model · /browser take"
+    };
+    let page = match (card.page_title.is_empty(), card.page_url.is_empty()) {
+        (false, false) => format!("{} · {}", card.page_title, card.page_url),
+        (false, true) => card.page_title.clone(),
+        (true, false) => card.page_url.clone(),
+        (true, true) => "page unavailable".to_string(),
+    };
+    let shot = if let Some(shot) = &card.screenshot {
+        format!(
+            "shot {}×{} · {} bytes · {}",
+            shot.width, shot.height, shot.bytes, shot.preview
+        )
+    } else {
+        "no screenshot".to_string()
+    };
+    let width = usize::from(area.width.saturating_sub(2));
+    let control_style = Style::default().fg(if card.paused {
+        theme.warning
+    } else {
+        theme.muted
+    });
+    let lines = vec![
+        Line::from(Span::styled(
+            truncate(&format!("{kind} · {endpoint}"), width),
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled(truncate(control, width), control_style)),
+        Line::from(Span::styled(
+            truncate(&page, width),
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(Span::styled(
+            truncate(&shot, width),
+            Style::default().fg(theme.muted),
+        )),
+    ];
+    let accent = if card.paused {
+        theme.warning
+    } else {
+        theme.accent
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" Browser ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(accent)),
+            )
+            .style(painted(theme.text, theme.surface)),
+        area,
+    );
 }
 
 fn render_pin_card(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {

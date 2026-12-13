@@ -119,3 +119,4 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /name	Name the current session	<title>	Always
 /connect	Sign in to OpenAI Codex via browser OAuth		IdleOnly
 /disconnect	Sign out of OpenAI Codex and revoke tokens		IdleOnly
+/browser	Take or release the attached local browser	take|release	Always

@@ -117,6 +117,7 @@ pub enum CommandId {
     Connect,
     Disconnect,
     Tools,
+    Browser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1624,6 +1625,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         "",
         General,
         IdleOnly,
+        State,
+        true
+    ),
+    command!(
+        Browser,
+        "browser",
+        [],
+        "Take or release the attached local browser",
+        "take|release",
+        General,
+        Always,
         State,
         true
     ),
@@ -3183,7 +3195,8 @@ mod tests {
         Name => 113,
         Connect => 114,
         Disconnect => 115,
-        Tools => 116
+        Tools => 116,
+        Browser => 117
     }
 
     #[test]
