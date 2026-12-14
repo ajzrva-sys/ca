@@ -9,7 +9,7 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
         │ Keyboard shortcuts                                                               │
         │ > type to filter…                                                                │
         │                                                                                  │
-        │ ▸ Switch model              Ctrl+K / Ctrl+L           custom                     │
+        │ ▸ Switch model              Ctrl+L                    custom                     │
         │   Open external editor      Ctrl+G                                               │
         │   Cycle model               Ctrl+P                                               │
         │   Cycle recent model        Ctrl+X R                                             │
@@ -38,7 +38,7 @@ ca · model auto
  │ Keyboard shortcuts                                     │
  │ > type to filter…                                      │
  │                                                        │
- │ ▸ Switch model · Ctrl+K / Ctrl+L  custom               │
+ │ ▸ Switch model · Ctrl+L  custom                        │
  │   Open external editor · Ctrl+G                        │
  │   Cycle model · Ctrl+P                                 │
  │   Cycle recent model · Ctrl+X R                        │

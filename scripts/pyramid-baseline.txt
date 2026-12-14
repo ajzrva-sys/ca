@@ -229,7 +229,7 @@ comment src/tui/commands.rs 7
 comment src/tui/composer.rs 2
 comment src/tui/composer_history.rs 1
 comment src/tui/event.rs 4
-comment src/tui/input.rs 43
+comment src/tui/input.rs 38
 comment src/tui/input_tests.rs 54
 comment src/tui/modifiers.rs 1
 comment src/tui/personality.rs 5
