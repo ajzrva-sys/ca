@@ -12837,7 +12837,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         state.outcome_tracker.set_runtime_harness(snapshot);
                                     }
                                     StreamMsg::ContextPrepared(breakdown, tool_names, _) => {
-                                        state.current_context_tokens = breakdown.total;
+                                        publish_context_occupancy(
+                                            &mut state,
+                                            &config,
+                                            breakdown.total,
+                                        );
                                         state.context_breakdown = Some(breakdown);
                                         state.active_tool_names = tool_names.into_iter().collect();
                                     }
@@ -14003,7 +14007,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         state.context_checkpoint = Some(checkpoint);
                                                     }
                                                     let breakdown = current_context_breakdown(&state, &config);
-                                                    state.current_context_tokens = breakdown.total;
+                                                    publish_context_occupancy(
+                                                        &mut state,
+                                                        &config,
+                                                        breakdown.total,
+                                                    );
                                                     state.context_breakdown = Some(breakdown);
                                                     state.status_message =
                                                         Some("Context checkpoint created".into());
@@ -14047,7 +14055,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     );
                                                 } else {
                                                     let breakdown = current_context_breakdown(&state, &config);
-                                                    state.current_context_tokens = breakdown.total;
+                                                    publish_context_occupancy(
+                                                        &mut state,
+                                                        &config,
+                                                        breakdown.total,
+                                                    );
                                                     state.context_breakdown = Some(breakdown);
                                                     state.status_message =
                                                         Some("Context checkpoint created".into());
@@ -22245,6 +22257,7 @@ fn continue_with_private_history(state: &mut AppState) {
     state.turn_recovery.cancel();
     state.transcript_cache.invalidate();
     state.current_context_tokens = context::estimate_message_tokens(&state.messages);
+    state.current_context_window_tokens = None;
     state.status_message = Some("Privacy continuation ready. Transcript and tool receipts retained; the next request uses fresh filtered history.".into());
 }
 
@@ -31159,6 +31172,7 @@ fn apply_session_state(
     state.current_context_tokens = context::estimate_message_tokens(
         &context::messages_for_request(&loaded.messages, loaded.context_checkpoint.as_ref()),
     );
+    state.current_context_window_tokens = None;
     state.inflight_resume = None;
     if let Some(store) = state.session_store.clone() {
         match turn_journal::resume(store.access_coordinator().scope(), loaded.id) {
@@ -33812,6 +33826,11 @@ fn drain_queued_input(
     true
 }
 
+fn publish_context_occupancy(state: &mut AppState, config: &CaConfig, used: u64) {
+    state.current_context_tokens = used;
+    state.current_context_window_tokens = context_limits(state, config).0;
+}
+
 fn context_limits(state: &AppState, config: &CaConfig) -> (Option<u64>, Option<u64>) {
     let Some((provider, model)) = state
         .active_turn_route
@@ -33940,6 +33959,42 @@ pub(crate) fn effective_route_cache_cases_hold() {
         state.checkpoint_owner
     ));
     assert_eq!(state.context_checkpoint, previous);
+}
+
+#[test]
+fn published_context_occupancy_uses_the_dashboard_percent() {
+    let mut config = CaConfig::default_config();
+    config.model_context.insert(
+        "local/small".into(),
+        config::ModelContextConfig {
+            context_window_tokens: Some(100),
+            compact_at_tokens: None,
+        },
+    );
+    let mut state = AppState::new(context::ShellHistory::in_memory());
+    state.current_model = Some(ModelInfo {
+        provider: "local".into(),
+        id: "small".into(),
+        display_name: "small".into(),
+    });
+    publish_context_occupancy(&mut state, &config, 95);
+    assert_eq!(state.current_context_tokens, 95);
+    assert_eq!(state.current_context_window_tokens, Some(100));
+    assert_eq!(
+        tui::dashboard::context_window_percent(
+            state.current_context_tokens,
+            state.current_context_window_tokens
+        ),
+        Some(95)
+    );
+    state.current_model = Some(ModelInfo {
+        provider: "local".into(),
+        id: "unknown".into(),
+        display_name: "unknown".into(),
+    });
+    publish_context_occupancy(&mut state, &config, 10);
+    assert_eq!(state.current_context_tokens, 10);
+    assert_eq!(state.current_context_window_tokens, None);
 }
 
 fn prepare_task_skills(state: &mut AppState, input: &str) -> Result<(), String> {
@@ -34594,16 +34649,7 @@ fn open_usage_modal(state: &mut AppState, config: &CaConfig, tab: tui::dashboard
     }
     let (window, _) = context_limits(state, config);
     let used = current_context_breakdown(state, config).total;
-    let context_percent = window.and_then(|limit| {
-        if limit == 0 {
-            None
-        } else {
-            Some(
-                u16::try_from(used.saturating_mul(100).checked_div(limit).unwrap_or(0))
-                    .unwrap_or(u16::MAX),
-            )
-        }
-    });
+    let context_percent = tui::dashboard::context_window_percent(used, window);
     let current_provider = state
         .current_model
         .as_ref()
@@ -36177,6 +36223,7 @@ fn activate_pending_checkpoint_between_turns(state: &mut AppState) -> bool {
     notify_checkpoint_activated(state);
     state.context_breakdown = None;
     state.current_context_tokens = 0;
+    state.current_context_window_tokens = None;
     true
 }
 
@@ -37344,7 +37391,8 @@ fn start_llm_turn(
         transient_instruction_text.push_str(prompt);
         transient_instruction_text.push('\n');
     }
-    state.current_context_tokens = current_context_breakdown(state, config).total;
+    let used = current_context_breakdown(state, config).total;
+    publish_context_occupancy(state, config, used);
     if workflow_execution.is_none() && !logical_turn_images.is_empty() && !images_supported {
         finish_active_usage(state, usage::UsageOutcome::Failed);
         preserve_failed_assistant(state);
@@ -46907,6 +46955,7 @@ fn apply_worktree_attachment(
     state.workspace_trust_prompt = false;
     state.context_breakdown = None;
     state.current_context_tokens = 0;
+    state.current_context_window_tokens = None;
     state.active_tool_names.clear();
     state.change_review = changes::ChangeReviewState::default();
     state.change_walkthrough = None;
