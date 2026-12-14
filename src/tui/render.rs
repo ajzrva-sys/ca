@@ -6095,13 +6095,17 @@ fn render_exploration_group(
     width: u16,
     expanded: bool,
     theme: &ThemePalette,
-    now: chrono::DateTime<chrono::Utc>,
+    clock: MotionClock,
     screen_reader: bool,
 ) {
     let (label, icon, style) = if group.calls.iter().any(|call| call.is_active()) {
         (
             "Exploring…",
-            if screen_reader { "running" } else { "⟳" },
+            if screen_reader {
+                "running"
+            } else {
+                working_mark(clock.reduced_motion)
+            },
             Style::default().fg(theme.state_working),
         )
     } else if group.calls.iter().any(|call| call.is_error()) {
@@ -6128,11 +6132,15 @@ fn render_exploration_group(
         for call in &group.calls {
             match call {
                 ExplorationCallRef::Complete(call) => {
-                    render_tool_call(lines, call, width, true, None, theme, now, screen_reader)
+                    render_tool_call(lines, call, width, true, None, theme, clock, screen_reader)
                 }
-                ExplorationCallRef::Partial(call) => {
-                    render_partial_tool_call(lines, call, theme, screen_reader)
-                }
+                ExplorationCallRef::Partial(call) => render_partial_tool_call(
+                    lines,
+                    call,
+                    theme,
+                    screen_reader,
+                    clock.reduced_motion,
+                ),
             }
         }
     } else {
@@ -6456,7 +6464,7 @@ fn render_activity_group(
         if state.screen_reader {
             "running"
         } else {
-            "⟳"
+            working_mark(state.reduced_motion)
         }
     } else if group
         .calls
@@ -6520,11 +6528,16 @@ fn render_partial_tool_call(
     call: &PartialToolCall,
     theme: &ThemePalette,
     screen_reader: bool,
+    reduced_motion: bool,
 ) {
     let Some(name) = call.name.as_deref() else {
         return;
     };
-    let mark = if screen_reader { "running" } else { "⟳" };
+    let mark = if screen_reader {
+        "running"
+    } else {
+        working_mark(reduced_motion)
+    };
     lines.push(Line::from(vec![
         Span::raw("  "),
         Span::styled(format!("{mark} "), Style::default().fg(theme.state_working)),
@@ -6604,10 +6617,37 @@ fn approval_choice_word(action: crate::app::ApprovalAction) -> &'static str {
     }
 }
 
-fn running_spinner_glyph(now: chrono::DateTime<chrono::Utc>) -> char {
-    const FRAMES: [char; 4] = ['⠋', '⠙', '⠹', '⠸'];
-    let index = ((now.timestamp_subsec_millis() / 180) % FRAMES.len() as u32) as usize;
-    FRAMES[index]
+const STILL_WORKING: char = '●';
+
+#[derive(Clone, Copy)]
+struct MotionClock {
+    now: chrono::DateTime<chrono::Utc>,
+    reduced_motion: bool,
+}
+
+fn motion_clock(state: &AppState) -> MotionClock {
+    MotionClock {
+        now: state.agent_activity_now,
+        reduced_motion: state.reduced_motion,
+    }
+}
+
+fn working_mark(reduced_motion: bool) -> &'static str {
+    if reduced_motion {
+        "●"
+    } else {
+        "⟳"
+    }
+}
+
+fn running_spinner_glyph(now: chrono::DateTime<chrono::Utc>, reduced_motion: bool) -> char {
+    if reduced_motion {
+        STILL_WORKING
+    } else {
+        const FRAMES: [char; 4] = ['⠋', '⠙', '⠹', '⠸'];
+        let index = ((now.timestamp_subsec_millis() / 180) % FRAMES.len() as u32) as usize;
+        FRAMES[index]
+    }
 }
 
 fn tool_elapsed_label(call: &ToolCall, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
@@ -6626,7 +6666,7 @@ fn render_tool_call(
     expanded: bool,
     semantic: Option<&crate::command_output::SemanticPresentation>,
     theme: &ThemePalette,
-    now: chrono::DateTime<chrono::Utc>,
+    clock: MotionClock,
     screen_reader: bool,
 ) {
     if matches!(
@@ -6662,7 +6702,7 @@ fn render_tool_call(
             ToolStatus::Done => ("✓".to_string(), Style::default().fg(theme.success)),
             ToolStatus::Error => ("✗".to_string(), Style::default().fg(theme.error)),
             ToolStatus::Running => (
-                running_spinner_glyph(now).to_string(),
+                running_spinner_glyph(clock.now, clock.reduced_motion).to_string(),
                 Style::default().fg(theme.state_working),
             ),
             ToolStatus::Pending => ("⋯".to_string(), Style::default().fg(theme.muted)),
@@ -6685,7 +6725,7 @@ fn render_tool_call(
             Style::default().fg(theme.muted),
         ),
     ];
-    if let Some(elapsed) = tool_elapsed_label(call, now) {
+    if let Some(elapsed) = tool_elapsed_label(call, clock.now) {
         spans.push(Span::styled(
             format!(" · {elapsed}"),
             Style::default().fg(theme.state_working),
@@ -7301,7 +7341,7 @@ fn conversation_content(
                                     width,
                                     expanded,
                                     &palette(state),
-                                    state.agent_activity_now,
+                                    motion_clock(state),
                                     state.screen_reader,
                                 );
                                 remember_block(
@@ -7319,7 +7359,7 @@ fn conversation_content(
                                     false,
                                     None,
                                     &palette(state),
-                                    state.agent_activity_now,
+                                    motion_clock(state),
                                     state.screen_reader,
                                 );
                                 remember_block(
@@ -7340,7 +7380,7 @@ fn conversation_content(
                                 expanded,
                                 state.command_presentations.get(&tc.id),
                                 &palette(state),
-                                state.agent_activity_now,
+                                motion_clock(state),
                                 state.screen_reader,
                             );
                             remember_block(
@@ -7453,9 +7493,9 @@ fn conversation_content(
         } else if streaming.tool_calls.is_empty() {
             lines.push(Line::from(Span::styled(
                 if state.screen_reader {
-                    "Thinking…"
+                    "Thinking…".to_string()
                 } else {
-                    "⟳ Thinking…"
+                    format!("{} Thinking…", working_mark(state.reduced_motion))
                 },
                 Style::default().fg(palette(state).muted),
             )));
@@ -7483,14 +7523,26 @@ fn conversation_content(
                         width,
                         expanded,
                         &palette(state),
-                        state.agent_activity_now,
+                        motion_clock(state),
                         state.screen_reader,
                     );
                 } else if !exploration_members.contains(id) {
-                    render_partial_tool_call(&mut lines, ptc, &palette(state), state.screen_reader);
+                    render_partial_tool_call(
+                        &mut lines,
+                        ptc,
+                        &palette(state),
+                        state.screen_reader,
+                        state.reduced_motion,
+                    );
                 }
             } else {
-                render_partial_tool_call(&mut lines, ptc, &palette(state), state.screen_reader);
+                render_partial_tool_call(
+                    &mut lines,
+                    ptc,
+                    &palette(state),
+                    state.screen_reader,
+                    state.reduced_motion,
+                );
             }
         }
         if let Some(turn_id) = state.active_agent_turn_id {

@@ -358,6 +358,7 @@ fn sync_process_services(source: &AppState, target: &mut AppState) {
     target.terminal_focused = source.terminal_focused;
     target.terminal_hyperlinks_supported = source.terminal_hyperlinks_supported;
     target.status_indicators_enabled = source.status_indicators_enabled;
+    target.reduced_motion = source.reduced_motion;
     target.notification_style = source.notification_style;
     target.mouse_mode = source.mouse_mode;
     target.command_output_policy = source.command_output_policy;
