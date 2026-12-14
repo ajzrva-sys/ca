@@ -8445,6 +8445,59 @@ fn handle_queue_view(
     true
 }
 
+fn review_motion_key(modifiers: KeyModifiers) -> bool {
+    !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+fn mark_change_reviewed(state: &mut crate::app::AppState) {
+    if let Some((path, marked)) = state.change_review.toggle_review_mark() {
+        state.status_message = Some(if marked {
+            format!("Reviewed {path}")
+        } else {
+            format!("Review mark cleared for {path}")
+        });
+    }
+}
+
+fn open_adjacent_review_file(state: &mut crate::app::AppState, later: bool) {
+    let Some(index) = state
+        .change_review
+        .adjacent_tracked_index(if later { 1 } else { -1 })
+    else {
+        state.status_message = Some(
+            if later {
+                "No later changed file"
+            } else {
+                "No earlier changed file"
+            }
+            .into(),
+        );
+        return;
+    };
+    state.change_review.selected_index = index;
+    state.change_review.hunk_index = 0;
+    state.change_review.scroll = 0;
+    let file = state.change_review.files[index].clone();
+    state.pending_input_action = Some(crate::tui::commands::InputAction::OpenChangeDiff(file));
+}
+
+fn jump_review_hunk(state: &mut crate::app::AppState, later: bool) {
+    let columns = state.change_review.columns_for_layout(state.viewport_width);
+    let split = state.diff_view.split(columns);
+    let offsets = crate::changes::hunk_scroll_offsets(&state.change_review.diff_content, split);
+    if offsets.is_empty() {
+        return;
+    }
+    let current = state.change_review.hunk_index.min(offsets.len() - 1);
+    let next = if later {
+        (current + 1).min(offsets.len() - 1)
+    } else {
+        current.saturating_sub(1)
+    };
+    state.change_review.hunk_index = next;
+    state.change_review.scroll = offsets[next];
+}
+
 fn handle_change_review(
     state: &mut crate::app::AppState,
     code: KeyCode,
@@ -8480,9 +8533,29 @@ fn handle_change_review(
                     state.change_review.selected_index += 1;
                 }
             }
+            KeyCode::Char('n')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                if state.change_review.selected_index + 1 < state.change_review.files.len() {
+                    state.change_review.selected_index += 1;
+                }
+            }
+            KeyCode::Char('p')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                state.change_review.selected_index =
+                    state.change_review.selected_index.saturating_sub(1);
+            }
+            KeyCode::Char('m')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                mark_change_reviewed(state);
+            }
             KeyCode::Enter => {
                 if let Some(file) = selected_file(state) {
                     if file.is_tracked() {
+                        state.change_review.hunk_index = 0;
+                        state.change_review.scroll = 0;
                         state.pending_input_action =
                             Some(crate::tui::commands::InputAction::OpenChangeDiff(file));
                     } else {
@@ -8520,9 +8593,37 @@ fn handle_change_review(
             _ => {}
         },
         ChangeViewMode::Diff => match code {
+            KeyCode::Esc if !state.change_review.is_commit() => {
+                state.change_review.open = false;
+            }
             KeyCode::Esc | KeyCode::Char('q') => {
                 state.change_review.mode = ChangeViewMode::List;
                 state.change_review.scroll = 0;
+            }
+            KeyCode::Char('[')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                jump_review_hunk(state, false);
+            }
+            KeyCode::Char(']')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                jump_review_hunk(state, true);
+            }
+            KeyCode::Char('n')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                open_adjacent_review_file(state, true);
+            }
+            KeyCode::Char('p')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                open_adjacent_review_file(state, false);
+            }
+            KeyCode::Char('m')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                mark_change_reviewed(state);
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 state.change_review.scroll = state.change_review.scroll.saturating_sub(1);

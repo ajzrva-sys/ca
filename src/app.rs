@@ -3073,6 +3073,7 @@ pub struct AppState {
     pub notification_style: crate::ui_settings::NotificationStyle,
     pub mouse_mode: crate::ui_settings::MouseMode,
     pub ui_compact_mode: bool,
+    pub diff_view: crate::ui_settings::DiffView,
     pub command_output_policy: crate::config::CommandOutputPolicy,
     pub command_output_picker: Option<CommandOutputPickerState>,
     pub command_presentations:
@@ -3849,6 +3850,7 @@ impl AppState {
             notification_style: crate::ui_settings::NotificationStyle::Off,
             mouse_mode: crate::ui_settings::MouseMode::Scroll,
             ui_compact_mode: false,
+            diff_view: crate::ui_settings::DiffView::Auto,
             command_output_policy: crate::config::CommandOutputPolicy::Bounded,
             command_output_picker: None,
             command_presentations: std::collections::HashMap::new(),

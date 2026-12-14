@@ -16,6 +16,11 @@ Status: Done
 
 `[ui.animation] reduced_motion = true` and `fps = 0` freeze working marks and skip animation-frame redraws. The plan is [tui-14-reduced-motion](docs/exec-plans/completed/tui-14-reduced-motion.md). This is not the queue.
 
+## /diff review overlay
+
+Status: Done
+`[ui] diff_view` is `auto`, `split`, or `unified`. The plan is [tui-diff-review-overlay](docs/exec-plans/completed/tui-diff-review-overlay.md).
+
 ## SES-292: In-flight turn journal
 
 Status: ACTIVE

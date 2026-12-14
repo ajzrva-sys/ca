@@ -531,6 +531,33 @@ impl Default for ScrollbarConfig {
     }
 }
 
+/// How `/diff` lays out a review. `auto` is unified below 110 columns and
+/// side by side at 110 or wider.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffView {
+    #[default]
+    Auto,
+    Split,
+    Unified,
+}
+
+pub const DIFF_SPLIT_MIN_COLUMNS: u16 = 110;
+
+impl DiffView {
+    pub const fn split(self, columns: u16) -> bool {
+        match self {
+            Self::Split => true,
+            Self::Unified => false,
+            Self::Auto => columns >= DIFF_SPLIT_MIN_COLUMNS,
+        }
+    }
+}
+
+fn diff_view_is_auto(view: &DiffView) -> bool {
+    matches!(view, DiffView::Auto)
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UiConfig {
     #[serde(default)]
@@ -585,6 +612,9 @@ pub struct UiConfig {
     /// `auto` follows `COLORTERM` and `TERM`. An explicit value forces that depth.
     #[serde(default)]
     pub color_depth: crate::terminal_awareness::ColorDepthSetting,
+    /// Review diff layout for `/diff`: `auto`, `split`, or `unified`.
+    #[serde(default, skip_serializing_if = "diff_view_is_auto")]
+    pub diff_view: DiffView,
 }
 
 impl Default for UiConfig {
@@ -612,6 +642,7 @@ impl Default for UiConfig {
             setting_descriptions: true,
             screen_reader: false,
             color_depth: crate::terminal_awareness::ColorDepthSetting::Auto,
+            diff_view: DiffView::Auto,
         }
     }
 }
@@ -1257,5 +1288,34 @@ fields = ["generation_speed", "sitting_cost"]
             std::env::set_var(SCREEN_READER_ENV, token);
             assert!(!screen_reader_enabled(true), "{token}");
         }
+    }
+
+    #[test]
+    fn diff_view_defaults_to_auto_and_accepts_split_or_unified() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert_eq!(missing.diff_view, DiffView::Auto);
+        assert!(!DiffView::Auto.split(109));
+        assert!(DiffView::Auto.split(110));
+        assert!(DiffView::Auto.split(200));
+        assert!(DiffView::Split.split(20));
+        assert!(!DiffView::Unified.split(200));
+        let split: UiConfig = toml::from_str("diff_view = \"split\"\n").unwrap();
+        assert_eq!(split.diff_view, DiffView::Split);
+        let unified: UiConfig = toml::from_str("diff_view = \"unified\"\n").unwrap();
+        assert_eq!(unified.diff_view, DiffView::Unified);
+        assert!(toml::from_str::<UiConfig>("diff_view = \"columns\"\n").is_err());
+        let mut saved = UiConfig::default();
+        saved.theme = UiTheme::Ocean;
+        let text = toml::to_string(&saved).unwrap();
+        assert!(
+            !text.contains("diff_view"),
+            "the default auto layout stays out of saved config: {text}"
+        );
+        saved.diff_view = DiffView::Unified;
+        let text = toml::to_string(&saved).unwrap();
+        assert!(
+            text.contains("unified"),
+            "an explicit layout is saved: {text}"
+        );
     }
 }
