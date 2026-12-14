@@ -407,6 +407,15 @@ pub struct TranscriptScrollState {
     expanded_runs: RefCell<BTreeSet<String>>,
     selectable_blocks: RefCell<Vec<SelectableBlock>>,
     content_lines: std::cell::Cell<u32>,
+    viewport_rows: std::cell::Cell<u16>,
+    applied_search_epoch: std::cell::Cell<u64>,
+    search_match_count: std::cell::Cell<usize>,
+    search_match_current: std::cell::Cell<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptMatch {
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,6 +499,64 @@ impl TranscriptScrollState {
         let offset = u16::try_from(u64::from(from_bottom) * u64::from(maximum) / u64::from(total))
             .unwrap_or(maximum)
             .min(maximum);
+        self.bottom_offset.set(offset);
+    }
+
+    pub fn note_viewport(&self, rows: u16) {
+        self.viewport_rows.set(rows);
+    }
+
+    pub fn viewport_rows(&self) -> u16 {
+        self.viewport_rows.get().max(1)
+    }
+
+    pub fn applied_search_epoch(&self) -> u64 {
+        self.applied_search_epoch.get()
+    }
+
+    pub fn set_applied_search_epoch(&self, epoch: u64) {
+        self.applied_search_epoch.set(epoch);
+    }
+
+    pub fn set_search_matches(&self, count: usize, current: usize) {
+        self.search_match_count.set(count);
+        self.search_match_current.set(current);
+    }
+
+    pub fn search_match_count(&self) -> usize {
+        self.search_match_count.get()
+    }
+
+    pub fn search_match_current(&self) -> usize {
+        self.search_match_current.get()
+    }
+
+    pub fn reveal_search_line(&self, line: u32, total_lines: u32, viewport_rows: u16) {
+        if total_lines == 0 {
+            return;
+        }
+        let viewport = viewport_rows.max(1);
+        self.set_content_lines(total_lines);
+        if !self.has_measurement.get() {
+            let maximum =
+                u16::try_from(total_lines.saturating_sub(u32::from(viewport))).unwrap_or(u16::MAX);
+            self.observe_rendered_maximum(maximum);
+        }
+        self.suppress_growth_adjustment();
+        self.reveal_line(line.min(total_lines.saturating_sub(1)), viewport);
+    }
+
+    pub fn reveal_visual_row(&self, visual_row: u32, viewport_rows: u16) {
+        let maximum = self.measured_maximum.get();
+        if !self.has_measurement.get() || viewport_rows == 0 {
+            return;
+        }
+        let viewport = u32::from(viewport_rows.max(1));
+        let top = visual_row.min(u32::from(maximum).saturating_add(viewport));
+        let offset = u16::try_from(u32::from(maximum).saturating_sub(top))
+            .unwrap_or(maximum)
+            .min(maximum);
+        self.suppress_growth_adjustment();
         self.bottom_offset.set(offset);
     }
 
@@ -839,6 +906,42 @@ impl TranscriptScrollState {
     }
 }
 
+pub(crate) fn folded_chars(text: &str) -> Vec<char> {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+pub(crate) fn find_transcript_matches(
+    lines: &[impl AsRef<str>],
+    query: &str,
+) -> Vec<TranscriptMatch> {
+    let needle = folded_chars(query.trim());
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let hay = folded_chars(line.as_ref());
+        if hay.len() < needle.len() {
+            continue;
+        }
+        let mut offset = 0;
+        while offset + needle.len() <= hay.len() {
+            if hay[offset..offset + needle.len()] == needle[..] {
+                found.push(TranscriptMatch {
+                    line: u32::try_from(index).unwrap_or(u32::MAX),
+                });
+                offset += needle.len();
+                if found.len() == 10_000 {
+                    return found;
+                }
+            } else {
+                offset += 1;
+            }
+        }
+    }
+    found
+}
+
 fn edge_for_y(area: Rect, y: u16) -> Option<SelectionEdge> {
     if y <= area.top() {
         Some(SelectionEdge::Up)
@@ -1181,5 +1284,44 @@ mod tests {
         let displaced = sticky_prompt_placement(&heights, &prompts, second_top).unwrap();
         assert_eq!(displaced.prompt_row, 25);
         assert_eq!(displaced.offset, 0);
+    }
+
+    #[test]
+    fn transcript_search_is_case_insensitive_and_reports_each_line() {
+        let lines = ["alpha NEEDLE", "plain", "needle again needle"];
+        assert!(find_transcript_matches(&lines, "  ").is_empty());
+        assert!(find_transcript_matches(&lines, "").is_empty());
+        let found = find_transcript_matches(&lines, "Needle");
+        assert_eq!(
+            found,
+            vec![
+                TranscriptMatch { line: 0 },
+                TranscriptMatch { line: 2 },
+                TranscriptMatch { line: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn reveal_search_line_moves_toward_the_match() {
+        let state = TranscriptScrollState::default();
+        state.observe_rendered_maximum(80);
+        state.reveal_search_line(0, 100, 20);
+        assert_eq!(state.bottom_offset(), 64);
+        state.reveal_search_line(90, 100, 20);
+        assert_eq!(state.bottom_offset(), 0);
+        assert!(state.following());
+    }
+
+    #[test]
+    fn reveal_visual_row_uses_the_rendered_row_not_a_line_ratio() {
+        let state = TranscriptScrollState::default();
+        state.observe_rendered_maximum(80);
+        state.reveal_visual_row(0, 18);
+        assert_eq!(state.bottom_offset(), 80);
+        state.reveal_visual_row(80, 18);
+        assert_eq!(state.bottom_offset(), 0);
+        state.reveal_visual_row(30, 18);
+        assert_eq!(state.bottom_offset(), 50);
     }
 }

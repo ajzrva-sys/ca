@@ -32,20 +32,12 @@ struct Key {
     agent_clock: Option<i64>,
     window_start: usize,
     scrollback_selection: Option<usize>,
+    searching: bool,
 }
 
 impl Key {
     fn for_state(state: &AppState, width: u16, height: u16, focused: bool) -> Self {
-        let last_user = state
-            .messages
-            .iter()
-            .rposition(|message| message.role == Role::User);
-        let window = transcript_message_window(
-            state.messages.len(),
-            height,
-            state.transcript_scroll.bottom_offset(),
-            last_user,
-        );
+        let window = laid_out_message_window(state, height);
         Self {
             revision: state.transcript_cache.revision.get(),
             identity: (state.pane_id, state.current_session.as_ref().map(|s| s.id)),
@@ -107,6 +99,7 @@ impl Key {
             window_start: window.start,
             scrollback_selection: (state.composer_focus == crate::app::ComposerFocus::Scrollback)
                 .then_some(state.transcript_selection),
+            searching: state.transcript_search.is_some(),
         }
     }
 
@@ -121,7 +114,23 @@ impl Key {
             && self.expanded_runs == next.expanded_runs
             && self.window_start == next.window_start
             && self.scrollback_selection == next.scrollback_selection
+            && self.searching == next.searching
     }
+}
+
+fn laid_out_message_window(state: &AppState, height: u16) -> std::ops::Range<usize> {
+    if state.transcript_search.is_some() {
+        return 0..state.messages.len();
+    }
+    transcript_message_window(
+        state.messages.len(),
+        height,
+        state.transcript_scroll.bottom_offset(),
+        state
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::User),
+    )
 }
 
 #[derive(Debug)]
@@ -306,6 +315,23 @@ impl Layout {
             layout.bytes -= layout.blocks.remove(&id).unwrap().bytes;
         }
         layout
+    }
+
+    fn search_rows(&self) -> Option<Vec<(String, u32)>> {
+        let count = self.starts.len().saturating_sub(1);
+        let mut rows = Vec::with_capacity(count);
+        for index in 0..count {
+            let block = self.blocks.get(&(index / BLOCK_LINES))?;
+            let line = block.lines.get(index % BLOCK_LINES)?;
+            let text = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            let visual = self.starts.get(index).copied().unwrap_or(0);
+            rows.push((text, visual));
+        }
+        Some(rows)
     }
 
     fn rows(&self) -> u16 {
@@ -504,6 +530,7 @@ impl TranscriptCache {
         if area.is_empty() {
             return 0;
         }
+        state.transcript_scroll.note_viewport(area.height);
         self.maintain();
         let key = Key::for_state(state, area.width, area.height, focused);
         let mut inner = self.inner.borrow_mut();
@@ -690,6 +717,22 @@ impl TranscriptCache {
             state
                 .transcript_scroll
                 .set_content_lines(layout.content_lines);
+            let pending_search = state.transcript_search.as_ref().is_some_and(|search| {
+                search.scroll_epoch != state.transcript_scroll.applied_search_epoch()
+            });
+            if pending_search {
+                if let Some(rows) = layout.search_rows() {
+                    super::note_transcript_search(state, &rows, area.height);
+                } else {
+                    let lines = super::transcript_search_lines_at(state, area.width);
+                    let rows = lines
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, text)| (text, u32::try_from(index).unwrap_or(u32::MAX)))
+                        .collect::<Vec<_>>();
+                    super::note_transcript_search(state, &rows, area.height);
+                }
+            }
             if state.terminal_hyperlinks_supported {
                 apply_hyperlinks(frame.buffer_mut(), area, &layout.links, &state.workspace);
             }
@@ -730,15 +773,7 @@ fn snapshot(
     focused: bool,
     viewport_rows: u16,
 ) -> impl FnOnce() -> ConversationContent + Send + 'static {
-    let window = transcript_message_window(
-        state.messages.len(),
-        viewport_rows,
-        state.transcript_scroll.bottom_offset(),
-        state
-            .messages
-            .iter()
-            .rposition(|message| message.role == Role::User),
-    );
+    let window = laid_out_message_window(state, viewport_rows);
     let theme = active_theme(state);
     let auto = state.theme_manager.is_none() && state.terminal_theme_auto;
     macro_rules! capture {
