@@ -268,6 +268,7 @@ mod tui;
 mod turn_choice;
 mod turn_journal;
 mod turn_ledger;
+mod turn_receipt;
 mod turn_recovery;
 mod ui_settings;
 mod undo;
@@ -4788,10 +4789,17 @@ fn create_tui_agent_manager(
 
 /// Spinner frames advance every 180 ms. A running turn does not need a full
 /// redraw on every 50 ms tick; token events still draw immediately.
+/// Reduced motion, including `animation.fps = 0`, keeps one static indicator
+/// and does not redraw for those frames.
 const TURN_ANIMATION_FRAME: std::time::Duration = std::time::Duration::from_millis(180);
 
-fn turn_animation_due(last: std::time::Instant, now: std::time::Instant, animating: bool) -> bool {
-    animating && now.saturating_duration_since(last) >= TURN_ANIMATION_FRAME
+fn turn_animation_due(
+    last: std::time::Instant,
+    now: std::time::Instant,
+    animating: bool,
+    reduced_motion: bool,
+) -> bool {
+    animating && !reduced_motion && now.saturating_duration_since(last) >= TURN_ANIMATION_FRAME
 }
 
 fn note_animation_frame(state: &mut AppState, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -4821,17 +4829,37 @@ mod turn_animation_frame {
         assert!(!turn_animation_due(
             start,
             start + std::time::Duration::from_millis(50),
-            true
+            true,
+            false
         ));
         assert!(turn_animation_due(
             start,
             start + std::time::Duration::from_millis(180),
-            true
+            true,
+            false
         ));
         assert!(!turn_animation_due(
             start,
             start + std::time::Duration::from_millis(500),
+            false,
             false
+        ));
+    }
+
+    #[test]
+    fn reduced_motion_does_not_schedule_animation_frames() {
+        let start = std::time::Instant::now();
+        assert!(!turn_animation_due(
+            start,
+            start + std::time::Duration::from_millis(180),
+            true,
+            true
+        ));
+        assert!(!turn_animation_due(
+            start,
+            start + std::time::Duration::from_secs(5),
+            true,
+            true
         ));
     }
 
@@ -5124,8 +5152,15 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         });
     }
     state.ui_theme = config.ui.theme;
+    state.screen_reader = crate::ui_settings::screen_reader_enabled(config.ui.screen_reader);
+    state.color_depth = crate::terminal_awareness::resolve_color_depth(
+        config.ui.color_depth,
+        std::env::var("COLORTERM").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+    );
     state.terminal_theme_auto = !config_store.ui_theme_is_explicit().unwrap_or(true);
     state.status_indicators_enabled = config.ui.status_indicators;
+    state.reduced_motion = config.ui.animation.motion_reduced();
     state.terminal_hyperlinks_supported = crate::terminal_awareness::supports_osc8();
     state.notification_style = config.ui.notification;
     state.mouse_mode = config.ui.mouse;
@@ -5133,6 +5168,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     state.diff_view = config.ui.diff_view;
     state.task_filter_preview_enabled = config.ui.filter_preview;
     state.show_line_numbers = config.ui.line_numbers;
+    state.max_prose_width = config.ui.max_prose_width;
     state.show_thinking = config.ui.show_thinking;
     state.show_setting_descriptions = config.ui.setting_descriptions;
     state.vim_mode = config.ui.vim_mode;
@@ -5585,6 +5621,12 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     }
 
     let mut tui = tui::event::Tui::new(state.mouse_mode)?;
+    tui.set_terminal_progress(
+        config.ui.terminal_progress,
+        config.ui.terminal_progress_title,
+    );
+    tui.set_screen_reader(state.screen_reader);
+    debug_assert_eq!(tui.screen_reader_enabled(), state.screen_reader);
     if let Some(warning) = tui.mouse_capture_warning() {
         state.status_message = Some(warning.to_string());
     }
@@ -11773,6 +11815,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         last_turn_animation,
                                         std::time::Instant::now(),
                                         animating,
+                                        state.reduced_motion,
                                     );
                                 if !matches!(event, tui::Event::Tick)
                                     || cursor_before_tick != state.cursor_blink_visible
@@ -12839,7 +12882,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         state.outcome_tracker.set_runtime_harness(snapshot);
                                     }
                                     StreamMsg::ContextPrepared(breakdown, tool_names, _) => {
-                                        state.current_context_tokens = breakdown.total;
+                                        publish_context_occupancy(
+                                            &mut state,
+                                            &config,
+                                            breakdown.total,
+                                        );
                                         state.context_breakdown = Some(breakdown);
                                         state.active_tool_names = tool_names.into_iter().collect();
                                     }
@@ -13048,6 +13095,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 meter_usage.as_ref(),
                                                 meter_elapsed,
                                                 has_tools,
+                                            );
+                                            crate::turn_receipt::note_completed_response(
+                                                &mut state,
+                                                meter_usage.as_ref(),
                                             );
 
                                             if session_title_task_handle.is_none()
@@ -14005,7 +14056,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         state.context_checkpoint = Some(checkpoint);
                                                     }
                                                     let breakdown = current_context_breakdown(&state, &config);
-                                                    state.current_context_tokens = breakdown.total;
+                                                    publish_context_occupancy(
+                                                        &mut state,
+                                                        &config,
+                                                        breakdown.total,
+                                                    );
                                                     state.context_breakdown = Some(breakdown);
                                                     state.status_message =
                                                         Some("Context checkpoint created".into());
@@ -14049,7 +14104,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     );
                                                 } else {
                                                     let breakdown = current_context_breakdown(&state, &config);
-                                                    state.current_context_tokens = breakdown.total;
+                                                    publish_context_occupancy(
+                                                        &mut state,
+                                                        &config,
+                                                        breakdown.total,
+                                                    );
                                                     state.context_breakdown = Some(breakdown);
                                                     state.status_message =
                                                         Some("Context checkpoint created".into());
@@ -22247,6 +22306,7 @@ fn continue_with_private_history(state: &mut AppState) {
     state.turn_recovery.cancel();
     state.transcript_cache.invalidate();
     state.current_context_tokens = context::estimate_message_tokens(&state.messages);
+    state.current_context_window_tokens = None;
     state.status_message = Some("Privacy continuation ready. Transcript and tool receipts retained; the next request uses fresh filtered history.".into());
 }
 
@@ -31161,6 +31221,7 @@ fn apply_session_state(
     state.current_context_tokens = context::estimate_message_tokens(
         &context::messages_for_request(&loaded.messages, loaded.context_checkpoint.as_ref()),
     );
+    state.current_context_window_tokens = None;
     state.inflight_resume = None;
     if let Some(store) = state.session_store.clone() {
         match turn_journal::resume(store.access_coordinator().scope(), loaded.id) {
@@ -33814,6 +33875,11 @@ fn drain_queued_input(
     true
 }
 
+fn publish_context_occupancy(state: &mut AppState, config: &CaConfig, used: u64) {
+    state.current_context_tokens = used;
+    state.current_context_window_tokens = context_limits(state, config).0;
+}
+
 fn context_limits(state: &AppState, config: &CaConfig) -> (Option<u64>, Option<u64>) {
     let Some((provider, model)) = state
         .active_turn_route
@@ -33942,6 +34008,42 @@ pub(crate) fn effective_route_cache_cases_hold() {
         state.checkpoint_owner
     ));
     assert_eq!(state.context_checkpoint, previous);
+}
+
+#[test]
+fn published_context_occupancy_uses_the_dashboard_percent() {
+    let mut config = CaConfig::default_config();
+    config.model_context.insert(
+        "local/small".into(),
+        config::ModelContextConfig {
+            context_window_tokens: Some(100),
+            compact_at_tokens: None,
+        },
+    );
+    let mut state = AppState::new(context::ShellHistory::in_memory());
+    state.current_model = Some(ModelInfo {
+        provider: "local".into(),
+        id: "small".into(),
+        display_name: "small".into(),
+    });
+    publish_context_occupancy(&mut state, &config, 95);
+    assert_eq!(state.current_context_tokens, 95);
+    assert_eq!(state.current_context_window_tokens, Some(100));
+    assert_eq!(
+        tui::dashboard::context_window_percent(
+            state.current_context_tokens,
+            state.current_context_window_tokens
+        ),
+        Some(95)
+    );
+    state.current_model = Some(ModelInfo {
+        provider: "local".into(),
+        id: "unknown".into(),
+        display_name: "unknown".into(),
+    });
+    publish_context_occupancy(&mut state, &config, 10);
+    assert_eq!(state.current_context_tokens, 10);
+    assert_eq!(state.current_context_window_tokens, None);
 }
 
 fn prepare_task_skills(state: &mut AppState, input: &str) -> Result<(), String> {
@@ -34596,16 +34698,7 @@ fn open_usage_modal(state: &mut AppState, config: &CaConfig, tab: tui::dashboard
     }
     let (window, _) = context_limits(state, config);
     let used = current_context_breakdown(state, config).total;
-    let context_percent = window.and_then(|limit| {
-        if limit == 0 {
-            None
-        } else {
-            Some(
-                u16::try_from(used.saturating_mul(100).checked_div(limit).unwrap_or(0))
-                    .unwrap_or(u16::MAX),
-            )
-        }
-    });
+    let context_percent = tui::dashboard::context_window_percent(used, window);
     let current_provider = state
         .current_model
         .as_ref()
@@ -36179,6 +36272,7 @@ fn activate_pending_checkpoint_between_turns(state: &mut AppState) -> bool {
     notify_checkpoint_activated(state);
     state.context_breakdown = None;
     state.current_context_tokens = 0;
+    state.current_context_window_tokens = None;
     true
 }
 
@@ -36800,6 +36894,7 @@ fn start_llm_turn(
     if new_user_turn {
         state.empty_reply_retried = false;
         state.direct_check_asked = false;
+        crate::turn_receipt::clear(state);
         state.turn_code_edits.clear();
         state.turn_has_direct_check = false;
         state.repetition_generation = None;
@@ -37346,7 +37441,8 @@ fn start_llm_turn(
         transient_instruction_text.push_str(prompt);
         transient_instruction_text.push('\n');
     }
-    state.current_context_tokens = current_context_breakdown(state, config).total;
+    let used = current_context_breakdown(state, config).total;
+    publish_context_occupancy(state, config, used);
     if workflow_execution.is_none() && !logical_turn_images.is_empty() && !images_supported {
         finish_active_usage(state, usage::UsageOutcome::Failed);
         preserve_failed_assistant(state);
@@ -46909,6 +47005,7 @@ fn apply_worktree_attachment(
     state.workspace_trust_prompt = false;
     state.context_breakdown = None;
     state.current_context_tokens = 0;
+    state.current_context_window_tokens = None;
     state.active_tool_names.clear();
     state.change_review = changes::ChangeReviewState::default();
     state.change_walkthrough = None;
@@ -69894,6 +69991,7 @@ tools = ["read_file", "search_files", "list_dir"]
         let config = store.load_with_env(|_| None).unwrap();
         let mut state = AppState::new(context::ShellHistory::in_memory());
         state.ui_theme = config.ui.theme;
+        state.screen_reader = crate::ui_settings::screen_reader_enabled(config.ui.screen_reader);
         state.ui_compact_mode = config.ui.compact_mode;
         state.status_indicators_enabled = config.ui.status_indicators;
         state.task_filter_preview_enabled = config.ui.filter_preview;

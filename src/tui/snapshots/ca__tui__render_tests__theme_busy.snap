@@ -18,10 +18,10 @@ expression: "wide_narrow(render_to_text(&busy, 100, 30), render_to_text(&busy, 6
                   │ Mono                                                         │
                   │ Rose Pine                                                    │
                   │ Terminal                                                     │
-                  │                                                              │
-                  │                                                              │
-                  │                                                              │
-                  │                                                              │
+                  │ Dark ANSI                                                    │
+                  │ Light ANSI                                                   │
+                  │ Dark Dalton                                                  │
+                  │ Light Dalton                                                 │
                   │Saving… controls locked                                       │
                   │                                                              │
                   │                                                              │
@@ -46,10 +46,10 @@ ca · model auto
  │ Mono                                                   │
  │ Rose Pine                                              │
  │ Terminal                                               │
- │                                                        │
- │                                                        │
- │                                                        │
- │                                                        │
+ │ Dark ANSI                                              │
+ │ Light ANSI                                             │
+ │ Dark Dalton                                            │
+ │ Light Dalton                                           │
  │Saving… controls locked                                 │
  │                                                        │
 ╭│                                                        │╮

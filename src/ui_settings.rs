@@ -23,10 +23,20 @@ pub enum UiTheme {
     RosePine,
     /// No filled background. Body text and borders use the terminal default.
     Terminal,
+    /// Dark surfaces drawn with the terminal's own 16 colors.
+    DarkAnsi,
+    /// Light surfaces drawn with the terminal's own 16 colors.
+    LightAnsi,
+    /// Dark palette whose diffs and approval states stay distinct for
+    /// red-green color blindness.
+    DarkDaltonized,
+    /// Light palette whose diffs and approval states stay distinct for
+    /// red-green color blindness.
+    LightDaltonized,
 }
 
 impl UiTheme {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::Default,
         Self::Ocean,
         Self::Amber,
@@ -34,6 +44,10 @@ impl UiTheme {
         Self::Mono,
         Self::RosePine,
         Self::Terminal,
+        Self::DarkAnsi,
+        Self::LightAnsi,
+        Self::DarkDaltonized,
+        Self::LightDaltonized,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -45,6 +59,10 @@ impl UiTheme {
             Self::Mono => "Mono",
             Self::RosePine => "Rose Pine",
             Self::Terminal => "Terminal",
+            Self::DarkAnsi => "Dark ANSI",
+            Self::LightAnsi => "Light ANSI",
+            Self::DarkDaltonized => "Dark Dalton",
+            Self::LightDaltonized => "Light Dalton",
         }
     }
 
@@ -57,6 +75,10 @@ impl UiTheme {
             Self::Mono => "mono",
             Self::RosePine => "rose-pine",
             Self::Terminal => "terminal",
+            Self::DarkAnsi => "dark-ansi",
+            Self::LightAnsi => "light-ansi",
+            Self::DarkDaltonized => "dark-daltonized",
+            Self::LightDaltonized => "light-daltonized",
         }
     }
 }
@@ -88,6 +110,27 @@ impl NotificationStyle {
             Self::Osc9 => "osc9",
         }
     }
+}
+
+/// When to emit OSC 9;4 progress while a turn is running.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalProgressMode {
+    /// Emit only on ConEmu, Windows Terminal, Ghostty 1.2+, and iTerm2 3.6.6+.
+    #[default]
+    Auto,
+    /// Emit on this terminal even when it was not detected.
+    On,
+    /// Never emit progress or title markers.
+    Off,
+}
+
+fn terminal_progress_is_auto(mode: &TerminalProgressMode) -> bool {
+    *mode == TerminalProgressMode::Auto
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
@@ -143,6 +186,7 @@ pub fn notification_sequence(style: NotificationStyle, passthrough: bool) -> Opt
 pub enum StatusField {
     Messages,
     Tokens,
+    ContextPercent,
     Model,
     Profile,
     Mode,
@@ -157,9 +201,10 @@ pub enum StatusField {
 }
 
 impl StatusField {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Messages,
         Self::Tokens,
+        Self::ContextPercent,
         Self::Model,
         Self::Profile,
         Self::Mode,
@@ -177,6 +222,7 @@ impl StatusField {
         match self {
             Self::Messages => "Messages",
             Self::Tokens => "Tokens",
+            Self::ContextPercent => "Context percent",
             Self::Model => "Model",
             Self::Profile => "Profile",
             Self::Mode => "Mode",
@@ -195,6 +241,7 @@ impl StatusField {
         match self {
             Self::Messages => "messages",
             Self::Tokens => "tokens",
+            Self::ContextPercent => "context_percent",
             Self::Model => "model",
             Self::Profile => "profile",
             Self::Mode => "mode",
@@ -220,6 +267,7 @@ pub struct TranscriptConfig {
 
 fn default_status_fields() -> Vec<StatusField> {
     vec![
+        StatusField::ContextPercent,
         StatusField::Messages,
         StatusField::Tokens,
         StatusField::SendHint,
@@ -274,12 +322,23 @@ impl std::fmt::Debug for StatuslineConfig {
 pub struct AnimationConfig {
     #[serde(default = "default_animation_fps")]
     pub fps: u8,
+    /// Static working marks, and no redraw whose only purpose is an animation frame.
+    #[serde(default)]
+    pub reduced_motion: bool,
+}
+
+impl AnimationConfig {
+    /// `fps = 0` is the same switch as `reduced_motion`.
+    pub const fn motion_reduced(self) -> bool {
+        self.reduced_motion || self.fps == 0
+    }
 }
 
 impl Default for AnimationConfig {
     fn default() -> Self {
         Self {
             fps: default_animation_fps(),
+            reduced_motion: false,
         }
     }
 }
@@ -407,6 +466,28 @@ fn default_true() -> bool {
     true
 }
 
+
+pub const SCREEN_READER_ENV: &str = "CA_SCREEN_READER";
+pub const SCREEN_READER_SELECTION_OPEN: &str = "\u{27e6}";
+pub const SCREEN_READER_SELECTION_CLOSE: &str = "\u{27e7}";
+
+pub fn screen_reader_from_env() -> Option<bool> {
+    let value = std::env::var_os(SCREEN_READER_ENV)?;
+    let text = value.to_string_lossy();
+    Some(!matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    ))
+}
+
+pub fn screen_reader_enabled(config_flag: bool) -> bool {
+    screen_reader_from_env().unwrap_or(config_flag)
+}
+
+pub fn screen_reader_selection(text: &str) -> String {
+    format!("{SCREEN_READER_SELECTION_OPEN}{text}{SCREEN_READER_SELECTION_CLOSE}")
+}
+
 fn default_three() -> usize {
     3
 }
@@ -484,6 +565,12 @@ pub struct UiConfig {
     pub theme: UiTheme,
     #[serde(default)]
     pub notification: NotificationStyle,
+    /// OSC 9;4 tab progress. `auto` emits only on terminals that support it.
+    #[serde(default, skip_serializing_if = "terminal_progress_is_auto")]
+    pub terminal_progress: TerminalProgressMode,
+    /// Add working, waiting, and done to the terminal title.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal_progress_title: bool,
     #[serde(default)]
     pub status_indicators: bool,
     #[serde(default)]
@@ -501,6 +588,11 @@ pub struct UiConfig {
     pub filter_preview: bool,
     #[serde(default)]
     pub line_numbers: bool,
+    /// `[ui] max_prose_width`. Unset wraps assistant prose at the terminal width.
+    /// A column count wraps that prose on a wider terminal. Code blocks, tables,
+    /// and fenced diffs keep the full width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prose_width: Option<u16>,
     #[serde(default)]
     pub show_thinking: bool,
     #[serde(default)]
@@ -516,6 +608,11 @@ pub struct UiConfig {
     /// Notes beside each settings row. On keeps the note on that row.
     #[serde(default = "default_true")]
     pub setting_descriptions: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub screen_reader: bool,
+    /// `auto` follows `COLORTERM` and `TERM`. An explicit value forces that depth.
+    #[serde(default)]
+    pub color_depth: crate::terminal_awareness::ColorDepthSetting,
     /// Review diff layout for `/diff`: `auto`, `split`, or `unified`.
     #[serde(default, skip_serializing_if = "diff_view_is_auto")]
     pub diff_view: DiffView,
@@ -526,6 +623,8 @@ impl Default for UiConfig {
         Self {
             theme: UiTheme::default(),
             notification: NotificationStyle::default(),
+            terminal_progress: TerminalProgressMode::default(),
+            terminal_progress_title: false,
             status_indicators: false,
             mouse: MouseMode::default(),
             statusline: StatuslineConfig::default(),
@@ -534,6 +633,7 @@ impl Default for UiConfig {
             compact_mode: false,
             filter_preview: false,
             line_numbers: false,
+            max_prose_width: None,
             show_thinking: false,
             vim_mode: false,
             blocks: BlockStyleConfig::default(),
@@ -541,6 +641,8 @@ impl Default for UiConfig {
             auto_light_theme: None,
             scrollbar: ScrollbarConfig::default(),
             setting_descriptions: true,
+            screen_reader: false,
+            color_depth: crate::terminal_awareness::ColorDepthSetting::Auto,
             diff_view: DiffView::Auto,
         }
     }
@@ -558,7 +660,10 @@ impl std::fmt::Debug for UiConfig {
             .debug_struct("UiConfig")
             .field("theme", &self.theme)
             .field("notification", &self.notification)
+            .field("terminal_progress", &self.terminal_progress)
+            .field("terminal_progress_title", &self.terminal_progress_title)
             .field("status_indicators", &self.status_indicators)
+            .field("screen_reader", &self.screen_reader)
             .field("mouse", &self.mouse)
             .field("statusline", &self.statusline)
             .field("transcript", &self.transcript)
@@ -599,6 +704,9 @@ impl UiConfig {
         if self.statusline.custom_enabled && self.statusline.custom_command.is_none() {
             return Err(UiConfigError::MissingCustomCommand);
         }
+        if self.max_prose_width == Some(0) {
+            return Err(UiConfigError::InvalidProseWidth);
+        }
         Ok(())
     }
 }
@@ -613,6 +721,8 @@ pub enum UiConfigError {
     InvalidCustomCommand,
     #[error("custom status command cannot be enabled until a command is configured")]
     MissingCustomCommand,
+    #[error("max prose width must be at least 1 column")]
+    InvalidProseWidth,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -861,22 +971,80 @@ mod tests {
         let config = UiConfig::default();
         assert_eq!(config.theme, UiTheme::Default);
         assert_eq!(config.notification, NotificationStyle::Off);
+        assert_eq!(config.terminal_progress, TerminalProgressMode::Auto);
+        assert!(!config.terminal_progress_title);
         assert!(!config.status_indicators);
         assert!(!config.filter_preview);
         assert!(!config.line_numbers);
         assert!(!config.show_thinking);
         assert!(!config.vim_mode);
+        assert!(!config.screen_reader);
         assert!(config.setting_descriptions);
         let missing: UiConfig = toml::from_str("").unwrap();
         assert!(missing.setting_descriptions);
         let hidden: UiConfig = toml::from_str("setting_descriptions = false").unwrap();
         assert!(!hidden.setting_descriptions);
         assert_eq!(config.mouse, MouseMode::Scroll);
+        assert_eq!(
+            config.color_depth,
+            crate::terminal_awareness::ColorDepthSetting::Auto
+        );
         assert_eq!(config.statusline.fields, default_status_fields());
         assert!(!config.statusline.custom_enabled);
         assert!(!config.transcript.timestamps);
         assert!(!config.transcript.assistant_footers);
         assert!(config.validate().is_ok());
+        assert!(!config.animation.motion_reduced());
+        assert_eq!(config.animation.fps, 30);
+    }
+
+    #[test]
+    fn reduced_motion_defaults_off_and_fps_zero_is_equivalent() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert!(!missing.animation.reduced_motion);
+        assert_eq!(missing.animation.fps, 30);
+        assert!(!missing.animation.motion_reduced());
+
+        let flagged: UiConfig = toml::from_str("[animation]\nreduced_motion = true\n").unwrap();
+        assert!(flagged.animation.reduced_motion);
+        assert_eq!(flagged.animation.fps, 30);
+        assert!(flagged.animation.motion_reduced());
+
+        let zero_fps: UiConfig = toml::from_str("[animation]\nfps = 0\n").unwrap();
+        assert!(!zero_fps.animation.reduced_motion);
+        assert!(zero_fps.animation.motion_reduced());
+
+        let both_off: UiConfig =
+            toml::from_str("[animation]\nfps = 30\nreduced_motion = false\n").unwrap();
+        assert!(!both_off.animation.motion_reduced());
+        assert!(both_off.validate().is_ok());
+    }
+
+    #[test]
+    fn context_percent_is_on_by_default_and_parses_as_context_percent() {
+        assert_eq!(StatusField::ContextPercent.label(), "Context percent");
+        assert_eq!(
+            StatusField::ContextPercent.config_value(),
+            "context_percent"
+        );
+        assert_eq!(
+            default_status_fields().first().copied(),
+            Some(StatusField::ContextPercent)
+        );
+        let config: UiConfig = toml::from_str(
+            r#"
+[statusline]
+fields = ["context_percent"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.statusline.fields, vec![StatusField::ContextPercent]);
+        assert!(config.validate().is_ok());
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert!(missing
+            .statusline
+            .fields
+            .contains(&StatusField::ContextPercent));
     }
 
     #[test]
@@ -919,6 +1087,72 @@ fields = ["generation_speed", "sitting_cost"]
             Some(format!("\u{1b}Ptmux;\u{1b}{plain}\u{1b}\\"))
         );
         assert_eq!(notification_sequence(NotificationStyle::Off, false), None);
+    }
+
+    #[test]
+    fn max_prose_width_is_unset_until_a_column_count_is_configured() {
+        let config = UiConfig::default();
+        assert_eq!(config.max_prose_width, None);
+        assert!(config.is_default());
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert_eq!(missing.max_prose_width, None);
+        let set: UiConfig = toml::from_str("max_prose_width = 100\n").unwrap();
+        assert_eq!(set.max_prose_width, Some(100));
+        assert!(set.validate().is_ok());
+        assert!(!set.is_default());
+        let mut themed = UiConfig::default();
+        themed.compact_mode = true;
+        let stored = toml::to_string(&themed).unwrap();
+        assert!(!stored.contains("max_prose_width"));
+        let mut zero = UiConfig::default();
+        zero.max_prose_width = Some(0);
+        assert_eq!(zero.validate(), Err(UiConfigError::InvalidProseWidth));
+    }
+
+    #[test]
+    fn terminal_progress_config_accepts_auto_on_and_off() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert_eq!(missing.terminal_progress, TerminalProgressMode::Auto);
+        assert!(!missing.terminal_progress_title);
+        let enabled: UiConfig =
+            toml::from_str("terminal_progress = \"on\"\nterminal_progress_title = true\n").unwrap();
+        assert_eq!(enabled.terminal_progress, TerminalProgressMode::On);
+        assert!(enabled.terminal_progress_title);
+        let disabled: UiConfig = toml::from_str("terminal_progress = \"off\"\n").unwrap();
+        assert_eq!(disabled.terminal_progress, TerminalProgressMode::Off);
+        assert!(toml::from_str::<UiConfig>("terminal_progress = \"maybe\"\n").is_err());
+        assert!(!enabled.is_default());
+        assert!(missing.is_default());
+    }
+
+    #[test]
+    fn color_depth_and_ansi_themes_parse_from_config() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            missing.color_depth,
+            crate::terminal_awareness::ColorDepthSetting::Auto
+        );
+        let depth: UiConfig = toml::from_str("color_depth = \"ansi256\"\n").unwrap();
+        assert_eq!(
+            depth.color_depth,
+            crate::terminal_awareness::ColorDepthSetting::Ansi256
+        );
+        let forced: UiConfig = toml::from_str("color_depth = \"24bit\"\n").unwrap();
+        assert_eq!(
+            forced.color_depth,
+            crate::terminal_awareness::ColorDepthSetting::Truecolor
+        );
+        for (value, theme) in [
+            ("dark-ansi", UiTheme::DarkAnsi),
+            ("light-ansi", UiTheme::LightAnsi),
+            ("dark-daltonized", UiTheme::DarkDaltonized),
+            ("light-daltonized", UiTheme::LightDaltonized),
+        ] {
+            let parsed: UiConfig = toml::from_str(&format!("theme = \"{value}\"\n")).unwrap();
+            assert_eq!(parsed.theme, theme);
+            assert_eq!(theme.config_value(), value);
+            assert!(theme.label().len() <= 12, "{}", theme.label());
+        }
     }
 
     #[test]
@@ -1014,6 +1248,47 @@ fields = ["generation_speed", "sitting_cost"]
         let _ = task.await;
         tokio::time::sleep(Duration::from_millis(1_100)).await;
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn screen_reader_config_and_env_override() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert!(!missing.screen_reader);
+        assert!(missing.is_default());
+        let enabled: UiConfig = toml::from_str("screen_reader = true\n").unwrap();
+        assert!(enabled.screen_reader);
+        assert!(!enabled.is_default());
+        let serialized = toml::to_string(&enabled).unwrap();
+        assert!(serialized.contains("screen_reader = true"));
+        assert!(!toml::to_string(&UiConfig::default())
+            .unwrap()
+            .contains("screen_reader"));
+        assert_eq!(
+            screen_reader_selection("run once"),
+            format!("{SCREEN_READER_SELECTION_OPEN}run once{SCREEN_READER_SELECTION_CLOSE}")
+        );
+
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(SCREEN_READER_ENV, value),
+                    None => std::env::remove_var(SCREEN_READER_ENV),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os(SCREEN_READER_ENV));
+        std::env::remove_var(SCREEN_READER_ENV);
+        assert!(!screen_reader_enabled(false));
+        assert!(screen_reader_enabled(true));
+        std::env::set_var(SCREEN_READER_ENV, "1");
+        assert!(screen_reader_enabled(false));
+        std::env::set_var(SCREEN_READER_ENV, "");
+        assert_eq!(screen_reader_from_env(), Some(true));
+        for token in ["0", "false", "no", "off", "OFF"] {
+            std::env::set_var(SCREEN_READER_ENV, token);
+            assert!(!screen_reader_enabled(true), "{token}");
+        }
     }
 
     #[test]

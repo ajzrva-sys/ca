@@ -5736,3 +5736,97 @@ fn child_approval_card_yields_to_the_main_approval_queue() {
         KeyModifiers::NONE
     ));
 }
+
+fn transcript_message(role: crate::app::Role, content: &str) -> crate::app::Message {
+    crate::app::Message {
+        role,
+        content: content.into(),
+        retrieved_spans: None,
+        tool_calls: None,
+        thinking: None,
+        response_items: Vec::new(),
+        timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    }
+}
+
+fn settled_transcript(state: &AppState) -> String {
+    let _ = crate::tui::test_support::render_to_text(state, 80, 24);
+    crate::tui::test_support::render_to_text(state, 80, 24)
+}
+
+#[test]
+fn transcript_search_types_a_query_then_steps_matches_and_scrolls() {
+    let mut state = state_with_input("draft", 5);
+    state.viewport_width = 80;
+    state.viewport_height = 24;
+    state.messages.push(transcript_message(
+        crate::app::Role::Assistant,
+        "NEEDLEHEAD",
+    ));
+    for index in 0..28 {
+        state.messages.push(transcript_message(
+            crate::app::Role::User,
+            &format!("note {index}"),
+        ));
+    }
+    state.messages.push(transcript_message(
+        crate::app::Role::Assistant,
+        "NEEDLETAIL",
+    ));
+
+    press_ctrl(&mut state, 'f');
+    assert!(state.transcript_search.is_some());
+    assert_eq!(state.input, "draft");
+    press(&mut state, KeyCode::Char('x'));
+    press(&mut state, KeyCode::Backspace);
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "");
+
+    for character in ['n', 'e', 'e', 'd', 'l', 'e'] {
+        press(&mut state, KeyCode::Char(character));
+    }
+    let search = state.transcript_search.as_ref().unwrap();
+    assert_eq!(search.query, "needle");
+    assert!(!search.navigating);
+    assert_eq!(search.current, 0);
+    assert_eq!(state.input, "draft");
+    let head = settled_transcript(&state);
+    assert!(head.contains("NEEDLEHEAD"), "{head}");
+    assert!(head.contains("search needle"), "{head}");
+    assert!(head.contains("Esc close"), "{head}");
+    assert!(!head.contains("NEEDLETAIL"), "{head}");
+    let head_offset = state.transcript_scroll.bottom_offset();
+    assert!(head_offset > 0, "head offset {head_offset}");
+
+    press(&mut state, KeyCode::Enter);
+    let search = state.transcript_search.as_ref().unwrap();
+    assert!(search.navigating);
+    assert_eq!(search.current, 1);
+    let tail = settled_transcript(&state);
+    assert!(tail.contains("NEEDLETAIL"), "{tail}");
+    assert!(!tail.contains("NEEDLEHEAD"), "{tail}");
+    assert!(state.transcript_scroll.bottom_offset() < head_offset);
+
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.transcript_search.as_ref().unwrap().current, 0);
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "needle");
+    let back = settled_transcript(&state);
+    assert!(back.contains("NEEDLEHEAD"), "{back}");
+
+    press_with_modifiers(&mut state, KeyCode::Enter, KeyModifiers::SHIFT);
+    assert_eq!(state.transcript_search.as_ref().unwrap().current, 1);
+    press_with_modifiers(&mut state, KeyCode::Char('N'), KeyModifiers::SHIFT);
+    assert_eq!(state.transcript_search.as_ref().unwrap().current, 0);
+
+    press(&mut state, KeyCode::Esc);
+    assert!(state.transcript_search.is_none());
+    assert_eq!(state.input, "draft");
+}
+
+#[test]
+fn transcript_search_ctrl_c_still_quits() {
+    let mut state = state_with_input("draft", 5);
+    press_ctrl(&mut state, 'f');
+    press_ctrl(&mut state, 'c');
+    assert!(state.should_quit);
+    assert_eq!(state.input, "draft");
+}
