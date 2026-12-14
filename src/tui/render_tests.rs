@@ -5784,6 +5784,208 @@ fn approval_prompt_snapshots() {
     );
 }
 
+fn diff_tool_message() -> Message {
+    Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "call-word-diff".into(),
+            name: "edit_file".into(),
+            arguments: r#"{"path":"src/lib.rs"}"#.into(),
+            status: ToolStatus::Done,
+            output: Some(
+                "\
+@@ src/lib.rs @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@
+ context
+-let value = old_name;
++let value = new_name;
+ kept
++only added
+"
+                .into(),
+            ),
+            started_at: None,
+        }]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    }
+}
+
+fn edit_approval(tool_name: &str, tool_args: &str) -> PendingApproval {
+    PendingApproval {
+        tool_name: tool_name.into(),
+        tool_args: tool_args.into(),
+        tool_id: "call-edit-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }
+}
+
+struct NoColorGuard(Option<std::ffi::OsString>);
+
+impl NoColorGuard {
+    fn force(enabled: bool) -> Self {
+        let previous = std::env::var_os("NO_COLOR");
+        if enabled {
+            std::env::set_var("NO_COLOR", "1");
+        } else {
+            std::env::remove_var("NO_COLOR");
+        }
+        Self(previous)
+    }
+}
+
+impl Drop for NoColorGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("NO_COLOR", value),
+            None => std::env::remove_var("NO_COLOR"),
+        }
+    }
+}
+
+fn cell_on<'a>(
+    text: &str,
+    buffer: &'a Buffer,
+    row_needle: &str,
+    cell_needle: &str,
+) -> &'a ratatui::buffer::Cell {
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(row_needle))
+        .unwrap_or_else(|| panic!("missing row {row_needle}:\n{text}"));
+    let byte = line
+        .find(cell_needle)
+        .unwrap_or_else(|| panic!("missing {cell_needle} on {line}"));
+    let column = unicode_width::UnicodeWidthStr::width(&line[..byte]) as u16;
+    &buffer[(column, row as u16)]
+}
+
+#[test]
+fn diff_washes_and_word_highlights_follow_the_palette() {
+    let _color = NoColorGuard::force(false);
+    let mut state = test_state();
+    state.ui_theme = crate::ui_settings::UiTheme::Default;
+    state.messages.push(diff_tool_message());
+    let text = render_to_text(&state, 100, 30);
+    let (_, buffer) = rendered_frame(&state, 100, 30);
+    let delete_bg = Color::Rgb(61, 27, 27);
+    let insert_bg = Color::Rgb(24, 49, 24);
+    let surface = Color::Rgb(17, 17, 17);
+    let old_word = cell_on(&text, &buffer, "-let value = old_name;", "old_name");
+    let old_kept = cell_on(&text, &buffer, "-let value = old_name;", "value");
+    let new_word = cell_on(&text, &buffer, "+let value = new_name;", "new_name");
+    let added = cell_on(&text, &buffer, "+only added", "only");
+    let context = cell_on(&text, &buffer, "kept", "kept");
+    assert_eq!(old_kept.bg, delete_bg);
+    assert!(!old_kept.modifier.contains(Modifier::BOLD));
+    assert_ne!(old_word.bg, delete_bg);
+    assert!(old_word.modifier.contains(Modifier::BOLD));
+    assert_ne!(new_word.bg, insert_bg);
+    assert!(new_word.modifier.contains(Modifier::BOLD));
+    assert_eq!(added.bg, insert_bg);
+    assert!(!added.modifier.contains(Modifier::BOLD));
+    assert_eq!(context.bg, surface);
+    assert!(text.contains("-let value = old_name;"), "{text}");
+    assert!(text.contains("+only added"), "{text}");
+
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "edit_file",
+        r#"{"path":"src/lib.rs","old_string":"let value = card_old;","new_string":"let value = card_new;"}"#,
+    )]);
+    let approval = render_to_text(&state, 100, 36);
+    let (_, approval_buffer) = rendered_frame(&state, 100, 36);
+    assert!(approval.contains("@@ src/lib.rs @@"), "{approval}");
+    assert!(approval.contains("-let value = card_old;"), "{approval}");
+    assert!(!approval.contains("old_string"), "{approval}");
+    let card_word = cell_on(
+        &approval,
+        &approval_buffer,
+        "-let value = card_old;",
+        "card_old",
+    );
+    let card_kept = cell_on(
+        &approval,
+        &approval_buffer,
+        "-let value = card_old;",
+        "value",
+    );
+    assert_eq!(card_kept.bg, delete_bg);
+    assert_ne!(card_word.bg, delete_bg);
+    assert!(card_word.modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn mono_and_no_color_diffs_use_prefixes_without_backgrounds() {
+    let mut state = test_state();
+    state.ui_theme = crate::ui_settings::UiTheme::Mono;
+    state.messages.push(diff_tool_message());
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "apply_patch",
+        "{\n  \"path\": \"src/lib.rs\",\n  \"patch\": \"@@ -1 +1 @@\\n-beta\\n+gamma\"\n}",
+    )]);
+    let _mono = NoColorGuard::force(false);
+    let mono = render_to_text(&state, 100, 40);
+    let (_, mono_buffer) = rendered_frame(&state, 100, 40);
+    assert!(mono.contains("-let value = old_name;"), "{mono}");
+    assert!(mono.contains("+gamma") || mono.contains("-beta"), "{mono}");
+    let old_word = cell_on(&mono, &mono_buffer, "-let value = old_name;", "old_name");
+    let old_kept = cell_on(&mono, &mono_buffer, "-let value = old_name;", "value");
+    assert_eq!(old_word.bg, Color::Black);
+    assert_eq!(old_kept.bg, Color::Black);
+    assert!(!old_word.modifier.contains(Modifier::BOLD));
+    assert_ne!(old_word.bg, Color::DarkGray);
+    assert_ne!(old_word.bg, Color::Rgb(40, 0, 0));
+
+    drop(_mono);
+    let _no_color = NoColorGuard::force(true);
+    state.ui_theme = crate::ui_settings::UiTheme::Default;
+    let text = render_to_text(&state, 100, 40);
+    let (_, buffer) = rendered_frame(&state, 100, 40);
+    let word = cell_on(&text, &buffer, "-let value = old_name;", "old_name");
+    let kept = cell_on(&text, &buffer, "-let value = old_name;", "value");
+    assert_eq!(word.bg, Color::Black);
+    assert_eq!(kept.bg, Color::Black);
+    assert!(!word.modifier.contains(Modifier::BOLD));
+    assert!(text.contains('+') && text.contains('-'), "{text}");
+}
+
+#[test]
+fn approval_edit_diff_snapshots() {
+    let _color = NoColorGuard::force(false);
+    let mut state = test_state();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::User,
+        content: "Rename the binding".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "edit_file",
+        r#"{"path":"src/lib.rs","old_string":"let value = old_name;","new_string":"let value = new_name;"}"#,
+    )]);
+    insta::assert_snapshot!(
+        "approval_edit_diff",
+        wide_narrow(
+            render_to_text(&state, 100, 30),
+            render_to_text(&state, 60, 24)
+        )
+    );
+}
+
 fn is_achromatic(color: Color) -> bool {
     match color {
         Color::Reset | Color::Black | Color::White | Color::Gray | Color::DarkGray => true,
