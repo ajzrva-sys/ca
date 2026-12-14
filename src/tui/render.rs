@@ -549,6 +549,7 @@ fn markdown_palette(theme: ThemePalette) -> markdown::MarkdownPalette {
         muted: theme.muted,
         border: theme.border,
         code_background: theme.code_background,
+        syntax_highlighting: true,
         md_h1: theme.md_h1,
         md_h2: theme.md_h2,
         md_h3: theme.md_h3,
@@ -5988,17 +5989,26 @@ fn render_exploration_group(
     expanded: bool,
     theme: &ThemePalette,
     now: chrono::DateTime<chrono::Utc>,
+    screen_reader: bool,
 ) {
     let (label, icon, style) = if group.calls.iter().any(|call| call.is_active()) {
-        ("Exploring…", "⟳", Style::default().fg(theme.state_working))
+        (
+            "Exploring…",
+            if screen_reader { "running" } else { "⟳" },
+            Style::default().fg(theme.state_working),
+        )
     } else if group.calls.iter().any(|call| call.is_error()) {
         (
             "Explored with errors",
-            "✗",
+            if screen_reader { "failed" } else { "✗" },
             Style::default().fg(theme.error),
         )
     } else {
-        ("Explored", "✓", Style::default().fg(theme.success))
+        (
+            "Explored",
+            if screen_reader { "accepted" } else { "✓" },
+            Style::default().fg(theme.success),
+        )
     };
     lines.push(Line::from(vec![
         Span::raw("  "),
@@ -6011,9 +6021,11 @@ fn render_exploration_group(
         for call in &group.calls {
             match call {
                 ExplorationCallRef::Complete(call) => {
-                    render_tool_call(lines, call, width, true, None, theme, now)
+                    render_tool_call(lines, call, width, true, None, theme, now, screen_reader)
                 }
-                ExplorationCallRef::Partial(call) => render_partial_tool_call(lines, call, theme),
+                ExplorationCallRef::Partial(call) => {
+                    render_partial_tool_call(lines, call, theme, screen_reader)
+                }
             }
         }
     } else {
@@ -6328,9 +6340,17 @@ fn render_activity_group(
     let style_theme = palette(state);
     let style = activity_header_style(group, style_theme);
     let icon = if group.calls.iter().any(|call| call.is_error()) {
-        "✗"
+        if state.screen_reader {
+            "failed"
+        } else {
+            "✗"
+        }
     } else if group.calls.iter().any(|call| call.is_active()) {
-        "⟳"
+        if state.screen_reader {
+            "running"
+        } else {
+            "⟳"
+        }
     } else if group
         .calls
         .iter()
@@ -6392,13 +6412,15 @@ fn render_partial_tool_call(
     lines: &mut Vec<Line<'static>>,
     call: &PartialToolCall,
     theme: &ThemePalette,
+    screen_reader: bool,
 ) {
     let Some(name) = call.name.as_deref() else {
         return;
     };
+    let mark = if screen_reader { "running" } else { "⟳" };
     lines.push(Line::from(vec![
         Span::raw("  "),
-        Span::styled("⟳ ", Style::default().fg(theme.state_working)),
+        Span::styled(format!("{mark} "), Style::default().fg(theme.state_working)),
         Span::styled(
             crate::terminal_text::sanitize_terminal_text(tool_display_name(name)),
             Style::default().fg(theme.muted),
@@ -6435,6 +6457,46 @@ fn tool_display_arguments(name: &str, arguments: &str) -> String {
     crate::terminal_text::sanitize_terminal_text(arguments)
 }
 
+fn tool_output_is_denial(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("denied by user") || lower.contains("tool denied")
+}
+
+fn tool_screen_reader_word(status: &ToolStatus, output: Option<&str>) -> &'static str {
+    match status {
+        ToolStatus::Pending => "pending",
+        ToolStatus::Running => "running",
+        ToolStatus::Done => "accepted",
+        ToolStatus::Error => {
+            if output.is_some_and(tool_output_is_denial) {
+                "denied"
+            } else {
+                "failed"
+            }
+        }
+    }
+}
+
+fn screen_reader_line(state: &AppState, selected: bool, text: &str, word: &str) -> String {
+    if !state.screen_reader {
+        return text.to_string();
+    }
+    let body = if selected {
+        crate::ui_settings::screen_reader_selection(text)
+    } else {
+        text.to_string()
+    };
+    format!("{body} · {word}")
+}
+
+fn approval_choice_word(action: crate::app::ApprovalAction) -> &'static str {
+    if action.is_allow() {
+        "accepted"
+    } else {
+        "denied"
+    }
+}
+
 fn running_spinner_glyph(now: chrono::DateTime<chrono::Utc>) -> char {
     const FRAMES: [char; 4] = ['⠋', '⠙', '⠹', '⠸'];
     let index = ((now.timestamp_subsec_millis() / 180) % FRAMES.len() as u32) as usize;
@@ -6458,6 +6520,7 @@ fn render_tool_call(
     semantic: Option<&crate::command_output::SemanticPresentation>,
     theme: &ThemePalette,
     now: chrono::DateTime<chrono::Utc>,
+    screen_reader: bool,
 ) {
     if matches!(
         call.name.as_str(),
@@ -6465,24 +6528,38 @@ fn render_tool_call(
     ) && call.status == ToolStatus::Done
         && !expanded
     {
+        let mark = if screen_reader { "accepted" } else { "✓" };
         lines.push(Line::from(Span::styled(
             if call.name == "configure_agent_graph" {
-                "  ✓ Task graph configured"
+                format!("  {mark} Task graph configured")
             } else {
-                "  ✓ Plan updated"
+                format!("  {mark} Plan updated")
             },
             Style::default().fg(theme.accent),
         )));
         return;
     }
-    let (icon, style) = match call.status {
-        ToolStatus::Done => ("✓".to_string(), Style::default().fg(theme.success)),
-        ToolStatus::Error => ("✗".to_string(), Style::default().fg(theme.error)),
-        ToolStatus::Running => (
-            running_spinner_glyph(now).to_string(),
-            Style::default().fg(theme.state_working),
-        ),
-        ToolStatus::Pending => ("⋯".to_string(), Style::default().fg(theme.muted)),
+    let (icon, style) = if screen_reader {
+        let style = match &call.status {
+            ToolStatus::Done => Style::default().fg(theme.success),
+            ToolStatus::Error => Style::default().fg(theme.error),
+            ToolStatus::Running => Style::default().fg(theme.state_working),
+            ToolStatus::Pending => Style::default().fg(theme.muted),
+        };
+        (
+            tool_screen_reader_word(&call.status, call.output.as_deref()).to_string(),
+            style,
+        )
+    } else {
+        match call.status {
+            ToolStatus::Done => ("✓".to_string(), Style::default().fg(theme.success)),
+            ToolStatus::Error => ("✗".to_string(), Style::default().fg(theme.error)),
+            ToolStatus::Running => (
+                running_spinner_glyph(now).to_string(),
+                Style::default().fg(theme.state_working),
+            ),
+            ToolStatus::Pending => ("⋯".to_string(), Style::default().fg(theme.muted)),
+        }
     };
     let mut spans = vec![
         Span::raw("  "),
@@ -6522,13 +6599,15 @@ fn render_identical_spawn_failure_group(
     area_width: u16,
     expanded: bool,
     theme: &ThemePalette,
+    screen_reader: bool,
 ) {
     let Some(first) = calls.first() else {
         return;
     };
+    let mark = if screen_reader { "failed" } else { "✗" };
     lines.push(Line::from(vec![
         Span::raw("  "),
-        Span::styled("✗ ", Style::default().fg(theme.error)),
+        Span::styled(format!("{mark} "), Style::default().fg(theme.error)),
         Span::styled("spawn_agent", Style::default().fg(theme.accent)),
         Span::styled(
             format!(
@@ -6749,6 +6828,14 @@ fn highlight_selection(
     let color = palette(state).selection_border;
     for span in &mut line.spans {
         span.style = span.style.fg(color).add_modifier(Modifier::BOLD);
+    }
+    if state.screen_reader {
+        line.spans.insert(
+            0,
+            Span::raw(crate::ui_settings::SCREEN_READER_SELECTION_OPEN),
+        );
+        line.spans
+            .push(Span::raw(crate::ui_settings::SCREEN_READER_SELECTION_CLOSE));
     }
 }
 
@@ -7038,6 +7125,7 @@ fn conversation_content(
                         width.saturating_sub(2),
                         state.show_line_numbers,
                         palette(state),
+                        !state.screen_reader,
                         state.max_prose_width,
                     );
                     links.extend(rendered.links);
@@ -7064,6 +7152,7 @@ fn conversation_content(
                                 width,
                                 expanded,
                                 &palette(state),
+                                state.screen_reader,
                             );
                             remember_block(
                                 &mut blocks,
@@ -7106,6 +7195,7 @@ fn conversation_content(
                                     expanded,
                                     &palette(state),
                                     state.agent_activity_now,
+                                    state.screen_reader,
                                 );
                                 remember_block(
                                     &mut blocks,
@@ -7123,6 +7213,7 @@ fn conversation_content(
                                     None,
                                     &palette(state),
                                     state.agent_activity_now,
+                                    state.screen_reader,
                                 );
                                 remember_block(
                                     &mut blocks,
@@ -7143,6 +7234,7 @@ fn conversation_content(
                                 state.command_presentations.get(&tc.id),
                                 &palette(state),
                                 state.agent_activity_now,
+                                state.screen_reader,
                             );
                             remember_block(
                                 &mut blocks,
@@ -7226,6 +7318,7 @@ fn conversation_content(
                 width.saturating_sub(2),
                 state.show_line_numbers,
                 palette(state),
+                !state.screen_reader,
                 state.max_prose_width,
             );
             links.extend(rendered.links);
@@ -7252,7 +7345,11 @@ fn conversation_content(
             );
         } else if streaming.tool_calls.is_empty() {
             lines.push(Line::from(Span::styled(
-                "⟳ Thinking…",
+                if state.screen_reader {
+                    "Thinking…"
+                } else {
+                    "⟳ Thinking…"
+                },
                 Style::default().fg(palette(state).muted),
             )));
         }
@@ -7280,12 +7377,13 @@ fn conversation_content(
                         expanded,
                         &palette(state),
                         state.agent_activity_now,
+                        state.screen_reader,
                     );
                 } else if !exploration_members.contains(id) {
-                    render_partial_tool_call(&mut lines, ptc, &palette(state));
+                    render_partial_tool_call(&mut lines, ptc, &palette(state), state.screen_reader);
                 }
             } else {
-                render_partial_tool_call(&mut lines, ptc, &palette(state));
+                render_partial_tool_call(&mut lines, ptc, &palette(state), state.screen_reader);
             }
         }
         if let Some(turn_id) = state.active_agent_turn_id {
@@ -7386,12 +7484,18 @@ fn child_approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec
         return Vec::new();
     };
     let theme = palette(state);
+    let title = screen_reader_line(
+        state,
+        false,
+        &format!(
+            "  Approve subagent — {}",
+            crate::terminal_text::sanitize_terminal_text(&request.label)
+        ),
+        "pending",
+    );
     let mut body = vec![
         Line::from(Span::styled(
-            format!(
-                "  Approve subagent — {}",
-                crate::terminal_text::sanitize_terminal_text(&request.label)
-            ),
+            title,
             Style::default().fg(theme.approval_pending),
         )),
         Line::from(Span::styled(
@@ -7407,11 +7511,16 @@ fn child_approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec
     let selected = state.child_approval_card.selected_index();
     for (index, action) in rows.iter().enumerate() {
         let marker = if index == selected { "▸ " } else { "  " };
-        let row = format!(
-            "{marker}{}  {}  [{}]",
-            index + 1,
-            action.label(),
-            action.key()
+        let row = screen_reader_line(
+            state,
+            index == selected,
+            &format!(
+                "{marker}{}  {}  [{}]",
+                index + 1,
+                action.label(),
+                action.key()
+            ),
+            approval_choice_word(*action),
         );
         let foreground = if index == selected {
             if action.is_allow() {
@@ -7452,8 +7561,10 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
         state.approval_queue.progress()
     };
     let n = resolved + 1; // current item is 1-indexed
-    lines.push(Line::from(vec![Span::styled(
-        format!(
+    let title = screen_reader_line(
+        state,
+        false,
+        &format!(
             "  Approve {} [{}/{}] — {}",
             if pa.tool_name == "run_command" {
                 "command"
@@ -7464,6 +7575,10 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
             total,
             pa.tool_name
         ),
+        "pending",
+    );
+    lines.push(Line::from(vec![Span::styled(
+        title,
         Style::default().fg(palette(state).approval_pending),
     )]));
     if let Some(privilege) = state.manual_resolutions.current_privilege() {
@@ -7496,11 +7611,11 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
             state,
             vec![
                 Span::styled(
-                    "  [y] authorize once  ",
+                    screen_reader_line(state, false, "  [y] authorize once  ", "accepted"),
                     Style::default().fg(palette(state).approval_accept),
                 ),
                 Span::styled(
-                    "[n/Esc] deny",
+                    screen_reader_line(state, false, "[n/Esc] deny", "denied"),
                     Style::default().fg(palette(state).approval_deny),
                 ),
             ],
@@ -7535,11 +7650,11 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
             state,
             vec![
                 Span::styled(
-                    "  [y] send exactly once  ",
+                    screen_reader_line(state, false, "  [y] send exactly once  ", "accepted"),
                     Style::default().fg(palette(state).approval_accept),
                 ),
                 Span::styled(
-                    "[n/Esc] deny",
+                    screen_reader_line(state, false, "[n/Esc] deny", "denied"),
                     Style::default().fg(palette(state).approval_deny),
                 ),
             ],
@@ -7586,7 +7701,12 @@ fn approval_row_lines(state: &AppState, width: u16, scope: &str) -> Vec<Line<'st
             } else {
                 action.label().to_string()
             };
-            let row = format!("{marker}{}  {label}  [{}]", index + 1, action.key());
+            let row = screen_reader_line(
+                state,
+                index == selected,
+                &format!("{marker}{}  {label}  [{}]", index + 1, action.key()),
+                approval_choice_word(*action),
+            );
             let foreground = if index == selected {
                 if action.is_allow() {
                     theme.approval_accept
@@ -9751,7 +9871,7 @@ fn render_reasoning_block<'a>(
             .add_modifier(Modifier::BOLD),
     )));
     if expanded {
-        for line in render_safe_markdown(&safe, width.saturating_sub(2), false, theme) {
+        for line in render_safe_markdown(&safe, width.saturating_sub(2), false, theme, true) {
             lines.push(Line::from(
                 line.spans
                     .into_iter()
@@ -9824,8 +9944,10 @@ fn render_safe_markdown(
     width: u16,
     line_numbers: bool,
     theme: ThemePalette,
+    syntax_highlighting: bool,
 ) -> Vec<Line<'static>> {
-    render_safe_markdown_document(input, width, line_numbers, theme, None).lines
+    render_safe_markdown_document(input, width, line_numbers, theme, syntax_highlighting, None)
+        .lines
 }
 
 fn render_safe_markdown_document(
@@ -9833,19 +9955,27 @@ fn render_safe_markdown_document(
     width: u16,
     line_numbers: bool,
     theme: ThemePalette,
+    syntax_highlighting: bool,
     prose_width: Option<u16>,
 ) -> crate::markdown::MarkdownDocument {
-    if let Some(cached) =
-        transcript_cache::memo_document(input, width, line_numbers, theme, prose_width)
-    {
+    if let Some(cached) = transcript_cache::memo_document(
+        input,
+        width,
+        line_numbers,
+        syntax_highlighting,
+        theme,
+        prose_width,
+    ) {
         return cached;
     }
     let safe = crate::terminal_text::sanitize_terminal_text(input);
+    let mut palette = markdown_palette(theme);
+    palette.syntax_highlighting = syntax_highlighting;
     let rendered = markdown::render_markdown_document_with_palette(
         &safe,
         width,
         line_numbers,
-        markdown_palette(theme),
+        palette,
         prose_width,
     );
     let document = crate::markdown::MarkdownDocument {
@@ -9863,7 +9993,15 @@ fn render_safe_markdown_document(
             .collect(),
         links: rendered.links,
     };
-    transcript_cache::memo_insert(input, width, line_numbers, theme, prose_width, &document);
+    transcript_cache::memo_insert(
+        input,
+        width,
+        line_numbers,
+        syntax_highlighting,
+        theme,
+        prose_width,
+        &document,
+    );
     document
 }
 
@@ -14151,6 +14289,7 @@ fn render_plan_reader(frame: &mut ratatui::Frame, area: Rect, state: &AppState) 
         content_area.width.max(1),
         false,
         palette(state),
+        !state.screen_reader,
         None,
     );
     let paragraph = Paragraph::new(rendered.lines).wrap(Wrap { trim: false });

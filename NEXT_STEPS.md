@@ -5,6 +5,11 @@
 Status: Done
 The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, a harness-config eval matrix, and `ca audit` lint for AGENTS.md and skill bundles. Those were not a small fit against the Dec 12–14 harnesses.
 
+## TUI-AX8: Screen-reader mode
+
+Status: Done
+The plan is [TUI-AX8-screen-reader-mode.md](docs/exec-plans/completed/TUI-AX8-screen-reader-mode.md). Focused `screen_reader` tests passed (5). Leaving the alternate screen is the follow-up and is not this task.
+
 ## SES-292: In-flight turn journal
 
 Status: ACTIVE

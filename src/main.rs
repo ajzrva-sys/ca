@@ -5125,6 +5125,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         });
     }
     state.ui_theme = config.ui.theme;
+    state.screen_reader = crate::ui_settings::screen_reader_enabled(config.ui.screen_reader);
     state.terminal_theme_auto = !config_store.ui_theme_is_explicit().unwrap_or(true);
     state.status_indicators_enabled = config.ui.status_indicators;
     state.terminal_hyperlinks_supported = crate::terminal_awareness::supports_osc8();
@@ -5590,6 +5591,8 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         config.ui.terminal_progress,
         config.ui.terminal_progress_title,
     );
+    tui.set_screen_reader(state.screen_reader);
+    debug_assert_eq!(tui.screen_reader_enabled(), state.screen_reader);
     if let Some(warning) = tui.mouse_capture_warning() {
         state.status_message = Some(warning.to_string());
     }
@@ -69903,6 +69906,7 @@ tools = ["read_file", "search_files", "list_dir"]
         let config = store.load_with_env(|_| None).unwrap();
         let mut state = AppState::new(context::ShellHistory::in_memory());
         state.ui_theme = config.ui.theme;
+        state.screen_reader = crate::ui_settings::screen_reader_enabled(config.ui.screen_reader);
         state.ui_compact_mode = config.ui.compact_mode;
         state.status_indicators_enabled = config.ui.status_indicators;
         state.task_filter_preview_enabled = config.ui.filter_preview;

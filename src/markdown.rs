@@ -29,6 +29,7 @@ pub struct MarkdownPalette {
     pub md_h4: Color,
     pub md_h5: Color,
     pub md_h6: Color,
+    pub syntax_highlighting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +62,7 @@ impl Default for MarkdownPalette {
             md_h4: Color::LightCyan,
             md_h5: Color::Gray,
             md_h6: Color::Gray,
+            syntax_highlighting: true,
         }
     }
 }
@@ -362,9 +364,13 @@ pub fn render_markdown_document_with_palette(
                 if in_table {
                     current_cell.push_str(&text);
                 } else {
-                    let mut style = Style::default()
-                        .fg(palette.accent)
-                        .bg(palette.code_background);
+                    let mut style = if palette.syntax_highlighting {
+                        Style::default()
+                            .fg(palette.accent)
+                            .bg(palette.code_background)
+                    } else {
+                        Style::default().fg(palette.text)
+                    };
                     if current_link.is_some() {
                         style = style.fg(palette.link).add_modifier(Modifier::UNDERLINED);
                     }
@@ -607,6 +613,30 @@ fn atoms_to_spans(atoms: Vec<ProseAtom>) -> Vec<Span<'static>> {
     spans
 }
 
+fn push_plain_code_line(
+    lines: &mut Vec<Line>,
+    trimmed: &str,
+    idx: usize,
+    num_width: usize,
+    show_line_numbers: bool,
+    palette: MarkdownPalette,
+) {
+    let mut spans: Vec<Span> = vec![Span::styled("  │ ", Style::default().fg(palette.border))];
+    if show_line_numbers {
+        spans.push(Span::styled(
+            format!("{:>width$} │ ", idx + 1, width = num_width),
+            Style::default()
+                .fg(palette.muted)
+                .add_modifier(Modifier::DIM),
+        ));
+    }
+    spans.push(Span::styled(
+        trimmed.to_string(),
+        Style::default().fg(palette.text),
+    ));
+    lines.push(Line::from(spans));
+}
+
 fn render_code_block(
     lines: &mut Vec<Line>,
     code_buf: &str,
@@ -649,51 +679,50 @@ fn render_code_block(
                 .add_modifier(Modifier::DIM),
         )));
     }
-    let syntax = SYNTAX_SET
-        .find_syntax_by_token(code_lang)
-        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-    let theme = &THEME_SET.themes["base16-ocean.dark"];
-    let mut highlighter = HighlightLines::new(syntax, theme);
     let total = code_buf.lines().count();
     let num_width = if show_line_numbers {
         total.to_string().len()
     } else {
         0
     };
-    for (idx, code_line) in LinesWithEndings::from(code_buf).enumerate() {
-        let trimmed = code_line.trim_end_matches('\n');
-        if let Ok(highlighted) = highlighter.highlight_line(trimmed, &SYNTAX_SET) {
-            let mut spans: Vec<Span> =
-                vec![Span::styled("  │ ", Style::default().fg(palette.border))];
-            if show_line_numbers {
-                spans.push(Span::styled(
-                    format!("{:>width$} │ ", idx + 1, width = num_width),
-                    Style::default()
-                        .fg(palette.muted)
-                        .add_modifier(Modifier::DIM),
-                ));
+    if palette.syntax_highlighting {
+        let syntax = SYNTAX_SET
+            .find_syntax_by_token(code_lang)
+            .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+        let theme = &THEME_SET.themes["base16-ocean.dark"];
+        let mut highlighter = HighlightLines::new(syntax, theme);
+        for (idx, code_line) in LinesWithEndings::from(code_buf).enumerate() {
+            let trimmed = code_line.trim_end_matches('\n');
+            if let Ok(highlighted) = highlighter.highlight_line(trimmed, &SYNTAX_SET) {
+                let mut spans: Vec<Span> =
+                    vec![Span::styled("  │ ", Style::default().fg(palette.border))];
+                if show_line_numbers {
+                    spans.push(Span::styled(
+                        format!("{:>width$} │ ", idx + 1, width = num_width),
+                        Style::default()
+                            .fg(palette.muted)
+                            .add_modifier(Modifier::DIM),
+                    ));
+                }
+                for (style, text) in highlighted {
+                    let color = syntect_to_ratatui(style.foreground);
+                    spans.push(Span::styled(text.to_string(), Style::default().fg(color)));
+                }
+                lines.push(Line::from(spans));
+            } else {
+                push_plain_code_line(lines, trimmed, idx, num_width, show_line_numbers, palette);
             }
-            for (style, text) in highlighted {
-                let color = syntect_to_ratatui(style.foreground);
-                spans.push(Span::styled(text.to_string(), Style::default().fg(color)));
-            }
-            lines.push(Line::from(spans));
-        } else {
-            let mut spans: Vec<Span> =
-                vec![Span::styled("  │ ", Style::default().fg(palette.border))];
-            if show_line_numbers {
-                spans.push(Span::styled(
-                    format!("{:>width$} │ ", idx + 1, width = num_width),
-                    Style::default()
-                        .fg(palette.muted)
-                        .add_modifier(Modifier::DIM),
-                ));
-            }
-            spans.push(Span::styled(
-                trimmed.to_string(),
-                Style::default().fg(palette.text),
-            ));
-            lines.push(Line::from(spans));
+        }
+    } else {
+        for (idx, code_line) in LinesWithEndings::from(code_buf).enumerate() {
+            push_plain_code_line(
+                lines,
+                code_line.trim_end_matches('\n'),
+                idx,
+                num_width,
+                show_line_numbers,
+                palette,
+            );
         }
     }
     lines.push(Line::from(Span::styled(
@@ -1762,6 +1791,7 @@ mod tests {
             md_h4: Color::Blue,
             md_h5: Color::Gray,
             md_h6: Color::Gray,
+            syntax_highlighting: true,
         };
         let rendered = render_markdown_with_palette(
             "# Heading\n\n**important**, [docs](https://example.test), and `path`",
@@ -1944,5 +1974,39 @@ mod tests {
             .join(" ");
         assert!(words.contains("alpha"));
         assert!(words.contains("hotel"));
+    }
+
+    fn code_foregrounds(palette: MarkdownPalette) -> Vec<Color> {
+        let rendered = render_markdown_document_with_palette(
+            "Before `path` after.\n\n```rust\nfn answer() -> i32 { 1 }\n```\n",
+            80,
+            false,
+            palette,
+            None,
+        );
+        rendered
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| {
+                span.content.contains("fn")
+                    || span.content.contains("answer")
+                    || span.content.contains("path")
+                    || span.content.contains("i32")
+            })
+            .filter_map(|span| span.style.fg)
+            .collect()
+    }
+
+    #[test]
+    fn screen_reader_palette_drops_syntax_color() {
+        let colored = code_foregrounds(MarkdownPalette::default());
+        assert!(colored.iter().any(|color| matches!(color, Color::Rgb(..))));
+        assert!(colored.contains(&Color::Yellow));
+        let mut plain = MarkdownPalette::default();
+        plain.syntax_highlighting = false;
+        let colors = code_foregrounds(plain);
+        assert!(!colors.is_empty());
+        assert!(colors.iter().all(|color| *color == Color::White));
     }
 }
