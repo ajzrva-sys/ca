@@ -4399,10 +4399,16 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
         "second worker should have a distinct stable icon:\n{collapsed}"
     );
     let (_, collapsed_buffer) = rendered_frame(&state, 100, 30);
+    let theme = super::render::palette(&state);
+    let first_color = super::render::child_accent(&theme, &first.to_string());
+    let second_color = super::render::child_accent(&theme, &second.to_string());
     assert_eq!(collapsed_buffer[(2, 4)].symbol(), "✿");
-    assert_eq!(collapsed_buffer[(2, 4)].fg, Color::Rgb(244, 107, 147));
+    assert_eq!(collapsed_buffer[(2, 4)].fg, first_color);
+    assert_eq!(collapsed_buffer[(4, 4)].fg, first_color);
     assert_eq!(collapsed_buffer[(2, 5)].symbol(), "◆");
-    assert_eq!(collapsed_buffer[(2, 5)].fg, Color::Rgb(173, 127, 255));
+    assert_eq!(collapsed_buffer[(2, 5)].fg, second_color);
+    assert_eq!(collapsed_buffer[(4, 5)].fg, second_color);
+    assert_ne!(first_color, second_color);
 
     insta::assert_snapshot!(
         "inline_agent_activity_collapsed",
@@ -4448,6 +4454,381 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
             render_to_text(&state, 60, 24)
         )
     );
+}
+
+fn colors_are_distinct(colors: &[Color]) -> bool {
+    let mut seen = Vec::new();
+    for color in colors {
+        if seen.contains(color) {
+            return false;
+        }
+        seen.push(*color);
+    }
+    true
+}
+
+fn historical_worker_color(id: crate::agent::subagent::AgentId) -> Color {
+    const COLORS: [Color; 6] = [
+        Color::Rgb(232, 185, 69),
+        Color::Rgb(173, 127, 255),
+        Color::Rgb(244, 107, 147),
+        Color::Rgb(86, 190, 208),
+        Color::Rgb(118, 199, 127),
+        Color::Rgb(239, 146, 74),
+    ];
+    COLORS[usize::from(id.0.as_bytes()[0]) % COLORS.len()]
+}
+
+fn foreground_on_row(buffer: &Buffer, y: u16, token: &str) -> Color {
+    let row = (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol())
+        .collect::<String>();
+    let index = row
+        .find(token)
+        .unwrap_or_else(|| panic!("missing {token} on row {y}: {row}"));
+    buffer[(index as u16, y)].fg
+}
+
+fn row_containing(buffer: &Buffer, token: &str) -> u16 {
+    for y in 0..buffer.area.height {
+        let row = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>();
+        if row.contains(token) {
+            return y;
+        }
+    }
+    panic!("missing row {token}");
+}
+
+fn accent_state() -> (
+    AppState,
+    crate::agent::subagent::AgentId,
+    crate::agent::subagent::AgentId,
+) {
+    let mut state = test_state();
+    state.terminal_theme_auto = false;
+    let turn_id = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let first = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+    );
+    let second = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+    );
+    let third = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("dddddddd-dddd-4ddd-8ddd-dddddddddddd").unwrap(),
+    );
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "I launched two focused explorations.".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    state.transcript_annotations = vec![crate::app::TranscriptMessageAnnotation {
+        message_timestamp: fixed_time(),
+        turn_id,
+        reasoning_duration_ms: None,
+        provider: None,
+        model: None,
+        total_turn_duration_ms: None,
+        terminal_outcome: None,
+    }];
+    let child = |id,
+                 role: &str,
+                 task: &str,
+                 status: crate::agent::subagent::AgentStatus,
+                 action: &str,
+                 summary| {
+        let phase = if status.terminal() {
+            crate::agent::subagent::AgentExecutionPhase::Finished
+        } else {
+            crate::agent::subagent::AgentExecutionPhase::Tool
+        };
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+            id,
+            parent_turn: turn_id,
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status,
+            task: task.into(),
+            role: Some(role.into()),
+            model: Some("fixture-model".into()),
+            provider: Some("fixture".into()),
+            phase,
+            current_action: Some(action.into()),
+            created_at: fixed_time(),
+            updated_at: fixed_time(),
+            result_summary: summary,
+            recent_output: String::new(),
+            events: Vec::new(),
+        })
+    };
+    state.live_agent_activity = vec![
+        child(
+            first,
+            "Explorer",
+            "Audit learning hooks and tools",
+            crate::agent::subagent::AgentStatus::Running,
+            "read_file",
+            None,
+        ),
+        child(
+            second,
+            "Reviewer",
+            "Audit session structure",
+            crate::agent::subagent::AgentStatus::WaitingApproval,
+            "run_command",
+            None,
+        ),
+        child(
+            third,
+            "Worker",
+            "Write the note",
+            crate::agent::subagent::AgentStatus::Completed,
+            "write_file",
+            Some("done looking".into()),
+        ),
+    ];
+    (state, first, second)
+}
+
+#[test]
+fn child_accent_assignment_is_stable_for_id_and_name() {
+    let mut state = test_state();
+    state.terminal_theme_auto = false;
+    state.ui_theme = crate::ui_settings::UiTheme::Default;
+    let theme = super::render::palette(&state);
+    let first = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+    );
+    let key = super::render::child_accent_key(Some(first), Some("Explorer"));
+    let again = super::render::child_accent_key(Some(first), Some("Worker"));
+    assert_eq!(key, again);
+    assert_eq!(
+        super::render::child_accent(&theme, &key),
+        super::render::child_accent(&theme, &key)
+    );
+    assert_eq!(
+        super::render::child_accent_index(&key),
+        super::render::child_accent_index(&key)
+    );
+    let explorer = super::render::child_accent_key(None, Some("Explorer"));
+    let worker = super::render::child_accent_key(None, Some("Worker"));
+    assert_ne!(
+        super::render::child_accent(&theme, &explorer),
+        super::render::child_accent(&theme, &worker)
+    );
+    assert_eq!(super::render::child_accent_key(None, Some("   ")), "agent");
+    assert_eq!(super::render::child_accent_key(None, None), "agent");
+    assert!(super::render::child_accent_index("agent") < super::render::CHILD_ACCENT_COUNT);
+
+    let mut lines = Vec::new();
+    for ui_theme in crate::ui_settings::UiTheme::ALL {
+        state.ui_theme = ui_theme;
+        state.terminal_appearance = None;
+        let palette = super::render::palette(&state);
+        assert_eq!(palette.categorical.len(), super::render::CHILD_ACCENT_COUNT);
+        if ui_theme == crate::ui_settings::UiTheme::Mono {
+            assert!(palette
+                .categorical
+                .iter()
+                .all(|color| *color == palette.accent));
+            assert!(!colors_are_distinct(&palette.categorical));
+        } else {
+            assert!(
+                colors_are_distinct(&palette.categorical),
+                "{ui_theme:?} categorical hues are not distinct: {:?}",
+                palette.categorical
+            );
+        }
+        lines.push(format!(
+            "{:?} id {} {:?}",
+            ui_theme,
+            key,
+            super::render::child_accent(&palette, &key)
+        ));
+        lines.push(format!(
+            "{:?} name {} {:?}",
+            ui_theme,
+            worker,
+            super::render::child_accent(&palette, &worker)
+        ));
+    }
+    state.terminal_theme_auto = true;
+    state.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+    let light = super::render::palette(&state);
+    assert!(colors_are_distinct(&light.categorical));
+    lines.push(format!(
+        "Light id {} {:?}",
+        key,
+        super::render::child_accent(&light, &key)
+    ));
+    lines.push(format!(
+        "Light name {} {:?}",
+        worker,
+        super::render::child_accent(&light, &worker)
+    ));
+    insta::assert_snapshot!("child_accent_assignment", lines.join("\n"));
+}
+
+#[test]
+fn child_accent_labels_use_the_child_color_and_snapshot() {
+    let (state, first, second) = accent_state();
+    let theme = super::render::palette(&state);
+    let first_color = super::render::child_accent(&theme, &first.to_string());
+    let second_color = super::render::child_accent(&theme, &second.to_string());
+    let third = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("dddddddd-dddd-4ddd-8ddd-dddddddddddd").unwrap(),
+    );
+    let third_color = super::render::child_accent(&theme, &third.to_string());
+    assert_ne!(first_color, second_color);
+    let (_, buffer) = rendered_frame(&state, 120, 36);
+    let explorer = row_containing(&buffer, "✿ Explorer");
+    let reviewer = row_containing(&buffer, "◆ Reviewer");
+    let summary = row_containing(&buffer, "↳");
+    let dock = row_containing(&buffer, "0s · read_file");
+    assert_eq!(
+        foreground_on_row(&buffer, explorer, "Explorer"),
+        first_color
+    );
+    assert_eq!(
+        foreground_on_row(&buffer, reviewer, "Reviewer"),
+        second_color
+    );
+    assert_eq!(foreground_on_row(&buffer, summary, "↳"), third_color);
+    assert_eq!(foreground_on_row(&buffer, summary, "done"), theme.muted);
+    assert_eq!(foreground_on_row(&buffer, dock, "Audit"), first_color);
+    assert_eq!(foreground_on_row(&buffer, dock, "read_file"), theme.text);
+
+    let mut feed = test_state();
+    feed.terminal_theme_auto = false;
+    feed.agent_groups = vec![crate::agent::group::AgentGroupWire {
+        schema: "ca.agent-group.v1".into(),
+        id: crate::agent::group::AgentGroupId(uuid::Uuid::from_u128(9)),
+        label: "lane".into(),
+        created_at: fixed_time(),
+        created_by: None,
+        dropped_oldest: 0,
+        integrity_mismatch: false,
+        entries_sha256: "ab".into(),
+        entries: vec![group_feed_entry(
+            1,
+            "2026-12-08T15:04:01Z",
+            crate::agent::group::GroupEntryKind::Message,
+            "Reviewer",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            None,
+            "shared the fixture",
+        )],
+    }];
+    let (_, feed_buffer) = rendered_frame(&feed, 100, 30);
+    let feed_row = row_containing(&feed_buffer, "Reviewer");
+    assert_eq!(
+        foreground_on_row(&feed_buffer, feed_row, "Reviewer"),
+        first_color
+    );
+    assert_ne!(
+        foreground_on_row(&feed_buffer, feed_row, "Reviewer"),
+        super::render::child_accent(&theme, "Reviewer")
+    );
+
+    let mut approval = test_state();
+    approval.terminal_theme_auto = false;
+    let snapshot = std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+        id: second,
+        parent_turn: uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
+        parent: None,
+        origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+        purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+        status: crate::agent::subagent::AgentStatus::WaitingApproval,
+        task: "Audit session structure".into(),
+        role: Some("Reviewer".into()),
+        model: None,
+        provider: None,
+        phase: crate::agent::subagent::AgentExecutionPhase::WaitingApproval,
+        current_action: Some("run_command".into()),
+        created_at: fixed_time(),
+        updated_at: fixed_time(),
+        result_summary: None,
+        recent_output: String::new(),
+        events: vec![crate::agent::subagent::AgentEvent {
+            sequence: 1,
+            at: fixed_time(),
+            message: "approval required".into(),
+        }],
+    });
+    approval
+        .child_approval_card
+        .sync(std::slice::from_ref(&snapshot));
+    let (_, approval_buffer) = rendered_frame(&approval, 100, 30);
+    let approval_row = row_containing(&approval_buffer, "Approve subagent");
+    let approval_title = foreground_on_row(&approval_buffer, approval_row, "Approve");
+    assert_ne!(approval_title, second_color);
+    assert_eq!(
+        foreground_on_row(&approval_buffer, approval_row, "Reviewer"),
+        second_color
+    );
+
+    let mut mono = state;
+    mono.ui_theme = crate::ui_settings::UiTheme::Mono;
+    let mono_theme = super::render::palette(&mono);
+    let (_, mono_buffer) = rendered_frame(&mono, 120, 36);
+    let mono_row = row_containing(&mono_buffer, "✿ Explorer");
+    assert_eq!(
+        foreground_on_row(&mono_buffer, mono_row, "✿"),
+        historical_worker_color(first)
+    );
+    assert_eq!(
+        foreground_on_row(&mono_buffer, mono_row, "Explorer"),
+        mono_theme.accent
+    );
+    assert!(mono_theme
+        .categorical
+        .iter()
+        .all(|color| *color == Color::White));
+
+    insta::assert_snapshot!(
+        "child_accent_labels",
+        format!(
+            "explorer {first_color:?}\nreviewer {second_color:?}\nsummary {third_color:?}\ndock {first_color:?}\nfeed {first_color:?}\napproval {second_color:?}\napproval-title {approval_title:?}\nmono-icon {:?}\nmono-role {:?}",
+            historical_worker_color(first),
+            mono_theme.accent
+        )
+    );
+}
+
+#[test]
+fn no_color_child_labels_keep_the_existing_styling() {
+    let previous = std::env::var_os("NO_COLOR");
+    std::env::set_var("NO_COLOR", "1");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut state, first, _) = accent_state();
+        state.ui_theme = crate::ui_settings::UiTheme::Ocean;
+        let theme = super::render::palette(&state);
+        let (_, buffer) = rendered_frame(&state, 120, 36);
+        let row = row_containing(&buffer, "✿ Explorer");
+        let icon = foreground_on_row(&buffer, row, "✿");
+        let role = foreground_on_row(&buffer, row, "Explorer");
+        assert!(
+            theme.categorical.iter().all(|color| *color == theme.accent),
+            "NO_COLOR categorical list must be uniform: {:?}",
+            theme.categorical
+        );
+        assert_eq!(icon, historical_worker_color(first));
+        assert_eq!(role, Color::White);
+        assert_ne!(icon, Color::White);
+    }));
+    match previous {
+        Some(value) => std::env::set_var("NO_COLOR", value),
+        None => std::env::remove_var("NO_COLOR"),
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 fn charcoal_reference_state() -> AppState {
@@ -4551,9 +4932,10 @@ fn charcoal_conversation_reference_snapshots_and_colors() {
         let reviewer_byte = agent_line.find("Reviewer").unwrap();
         let reviewer_column =
             unicode_width::UnicodeWidthStr::width(&agent_line[..reviewer_byte]) as u16;
+        let theme = super::render::palette(&state);
         assert_eq!(
             buffer[(reviewer_column, agent_row)].fg,
-            Color::Rgb(189, 147, 249)
+            super::render::child_accent(&theme, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",)
         );
         insta::assert_snapshot!(format!("charcoal_conversation_{width}"), text);
     }

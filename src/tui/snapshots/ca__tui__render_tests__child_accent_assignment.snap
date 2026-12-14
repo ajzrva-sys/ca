@@ -1,0 +1,20 @@
+---
+source: src/tui/render_tests.rs
+expression: "lines.join(\"\\n\")"
+---
+Default id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(86, 190, 208)
+Default name Worker Rgb(214, 153, 235)
+Ocean id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(255, 140, 170)
+Ocean name Worker Rgb(230, 230, 140)
+Amber id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(255, 120, 140)
+Amber name Worker Rgb(230, 210, 120)
+Mimocode id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(255, 91, 95)
+Mimocode name Worker Rgb(255, 160, 120)
+Mono id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa White
+Mono name Worker White
+RosePine id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(196, 167, 231)
+RosePine name Worker Rgb(224, 160, 210)
+Terminal id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Magenta
+Terminal name Worker LightMagenta
+Light id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(160, 30, 70)
+Light name Worker Rgb(110, 40, 130)
