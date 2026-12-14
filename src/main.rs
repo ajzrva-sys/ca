@@ -5133,6 +5133,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     state.ui_compact_mode = config.ui.compact_mode;
     state.task_filter_preview_enabled = config.ui.filter_preview;
     state.show_line_numbers = config.ui.line_numbers;
+    state.max_prose_width = config.ui.max_prose_width;
     state.show_thinking = config.ui.show_thinking;
     state.show_setting_descriptions = config.ui.setting_descriptions;
     state.vim_mode = config.ui.vim_mode;
