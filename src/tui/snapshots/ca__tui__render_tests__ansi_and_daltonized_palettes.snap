@@ -1,0 +1,200 @@
+---
+source: src/tui/render_tests.rs
+expression: dump
+---
+dark-ansi
+  accent: LightCyan
+  heading: White
+  heading_text: White
+  link: LightBlue
+  plan: LightGreen
+  text: Gray
+  accent_foreground: Black
+  title_hint_background: DarkGray
+  surface: Black
+  code_background: Black
+  border: DarkGray
+  muted: DarkGray
+  strong: White
+  warning: Yellow
+  error: LightRed
+  success: LightGreen
+  diff_insert_fg: Black
+  diff_insert_bg: Green
+  diff_delete_fg: Black
+  diff_delete_bg: Red
+  diff_hunk_fg: LightCyan
+  diff_file_header_fg: White
+  paste_fg: Gray
+  paste_bg: DarkGray
+  md_h1: White
+  md_h2: LightCyan
+  md_h3: LightBlue
+  md_h4: LightBlue
+  md_h5: DarkGray
+  md_h6: DarkGray
+  state_needs_input: Yellow
+  state_completed: LightGreen
+  state_failed: LightRed
+  state_blocked: Yellow
+  state_idle: DarkGray
+  state_working: LightCyan
+  scrollbar_fg: DarkGray
+  scrollbar_bg: Black
+  selection_border: LightCyan
+  hover_border: Gray
+  approval_pending: Yellow
+  approval_accept: LightGreen
+  approval_deny: LightRed
+  banner_fg: Black
+  banner_bg: LightCyan
+  tool_frame: DarkGray
+  search_match_text: Black
+  search_match_bg: Yellow
+light-ansi
+  accent: Blue
+  heading: Blue
+  heading_text: Black
+  link: Blue
+  plan: Green
+  text: Black
+  accent_foreground: White
+  title_hint_background: Gray
+  surface: White
+  code_background: Gray
+  border: DarkGray
+  muted: DarkGray
+  strong: Black
+  warning: Yellow
+  error: Red
+  success: Green
+  diff_insert_fg: Black
+  diff_insert_bg: Green
+  diff_delete_fg: White
+  diff_delete_bg: Red
+  diff_hunk_fg: Blue
+  diff_file_header_fg: Black
+  paste_fg: Black
+  paste_bg: Gray
+  md_h1: Blue
+  md_h2: Blue
+  md_h3: Magenta
+  md_h4: Magenta
+  md_h5: DarkGray
+  md_h6: DarkGray
+  state_needs_input: Yellow
+  state_completed: Green
+  state_failed: Red
+  state_blocked: Yellow
+  state_idle: DarkGray
+  state_working: Blue
+  scrollbar_fg: DarkGray
+  scrollbar_bg: White
+  selection_border: Blue
+  hover_border: DarkGray
+  approval_pending: Yellow
+  approval_accept: Green
+  approval_deny: Red
+  banner_fg: White
+  banner_bg: Blue
+  tool_frame: DarkGray
+  search_match_text: Black
+  search_match_bg: Yellow
+dark-daltonized
+  accent: Rgb(100, 140, 255)
+  heading: Rgb(244, 246, 248)
+  heading_text: Rgb(244, 246, 248)
+  link: Rgb(100, 140, 255)
+  plan: Rgb(186, 146, 255)
+  text: Rgb(244, 246, 248)
+  accent_foreground: Rgb(22, 24, 29)
+  title_hint_background: Rgb(40, 44, 56)
+  surface: Rgb(22, 24, 29)
+  code_background: Rgb(30, 33, 42)
+  border: Rgb(86, 92, 108)
+  muted: Rgb(174, 178, 188)
+  strong: Rgb(255, 214, 102)
+  warning: Rgb(245, 200, 40)
+  error: Rgb(255, 100, 50)
+  success: Rgb(100, 140, 255)
+  diff_insert_fg: Rgb(120, 160, 255)
+  diff_insert_bg: Rgb(20, 36, 88)
+  diff_delete_fg: Rgb(255, 100, 50)
+  diff_delete_bg: Rgb(60, 20, 8)
+  diff_hunk_fg: Rgb(100, 140, 255)
+  diff_file_header_fg: Rgb(244, 246, 248)
+  paste_fg: Rgb(244, 246, 248)
+  paste_bg: Rgb(36, 40, 64)
+  md_h1: Rgb(244, 246, 248)
+  md_h2: Rgb(244, 246, 248)
+  md_h3: Rgb(100, 140, 255)
+  md_h4: Rgb(100, 140, 255)
+  md_h5: Rgb(174, 178, 188)
+  md_h6: Rgb(174, 178, 188)
+  state_needs_input: Rgb(245, 200, 40)
+  state_completed: Rgb(100, 140, 255)
+  state_failed: Rgb(255, 100, 50)
+  state_blocked: Rgb(245, 200, 40)
+  state_idle: Rgb(174, 178, 188)
+  state_working: Rgb(100, 140, 255)
+  scrollbar_fg: Rgb(86, 92, 108)
+  scrollbar_bg: Rgb(22, 24, 29)
+  selection_border: Rgb(100, 140, 255)
+  hover_border: Rgb(174, 178, 188)
+  approval_pending: Rgb(245, 200, 40)
+  approval_accept: Rgb(100, 140, 255)
+  approval_deny: Rgb(255, 100, 50)
+  banner_fg: Rgb(22, 24, 29)
+  banner_bg: Rgb(100, 140, 255)
+  tool_frame: Rgb(86, 92, 108)
+  search_match_text: Rgb(22, 24, 29)
+  search_match_bg: Rgb(255, 214, 102)
+light-daltonized
+  accent: Rgb(0, 75, 180)
+  heading: Rgb(27, 30, 36)
+  heading_text: Rgb(27, 30, 36)
+  link: Rgb(0, 75, 180)
+  plan: Rgb(100, 40, 170)
+  text: Rgb(27, 30, 36)
+  accent_foreground: Rgb(247, 248, 250)
+  title_hint_background: Rgb(230, 233, 240)
+  surface: Rgb(247, 248, 250)
+  code_background: Rgb(236, 239, 244)
+  border: Rgb(186, 190, 200)
+  muted: Rgb(80, 86, 99)
+  strong: Rgb(27, 30, 36)
+  warning: Rgb(135, 105, 0)
+  error: Rgb(150, 20, 0)
+  success: Rgb(0, 75, 180)
+  diff_insert_fg: Rgb(0, 75, 180)
+  diff_insert_bg: Rgb(214, 228, 250)
+  diff_delete_fg: Rgb(150, 20, 0)
+  diff_delete_bg: Rgb(252, 226, 214)
+  diff_hunk_fg: Rgb(0, 75, 180)
+  diff_file_header_fg: Rgb(27, 30, 36)
+  paste_fg: Rgb(27, 30, 36)
+  paste_bg: Rgb(230, 233, 240)
+  md_h1: Rgb(27, 30, 36)
+  md_h2: Rgb(27, 30, 36)
+  md_h3: Rgb(0, 75, 180)
+  md_h4: Rgb(0, 75, 180)
+  md_h5: Rgb(80, 86, 99)
+  md_h6: Rgb(80, 86, 99)
+  state_needs_input: Rgb(135, 105, 0)
+  state_completed: Rgb(0, 75, 180)
+  state_failed: Rgb(150, 20, 0)
+  state_blocked: Rgb(135, 105, 0)
+  state_idle: Rgb(80, 86, 99)
+  state_working: Rgb(0, 75, 180)
+  scrollbar_fg: Rgb(140, 146, 160)
+  scrollbar_bg: Rgb(247, 248, 250)
+  selection_border: Rgb(0, 75, 180)
+  hover_border: Rgb(80, 86, 99)
+  approval_pending: Rgb(135, 105, 0)
+  approval_accept: Rgb(0, 75, 180)
+  approval_deny: Rgb(150, 20, 0)
+  banner_fg: Rgb(247, 248, 250)
+  banner_bg: Rgb(0, 75, 180)
+  tool_frame: Rgb(186, 190, 200)
+  search_match_text: Rgb(27, 30, 36)
+  search_match_bg: Rgb(255, 220, 120)

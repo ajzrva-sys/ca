@@ -2028,6 +2028,15 @@ pub struct HistorySearchState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptSearchState {
+    pub query: String,
+    pub cursor: usize,
+    pub current: usize,
+    pub navigating: bool,
+    pub scroll_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptStashPickerState {
     pub entries: Vec<crate::prompt_stash::PromptDraft>,
     pub selected_idx: usize,
@@ -2686,6 +2695,7 @@ pub struct AppState {
     pub keymap_customized: std::collections::HashSet<crate::keymap::KeyAction>,
     pub keymap_hub: Option<KeymapHubState>,
     pub history_search: Option<HistorySearchState>,
+    pub transcript_search: Option<TranscriptSearchState>,
     pub prompt_stash_store: crate::prompt_stash::PromptStashStore,
     pub prompt_stash: Option<PromptStashPickerState>,
     pub hook_manager: Option<HookManagerState>,
@@ -2869,6 +2879,7 @@ pub struct AppState {
     pub project_init_generation: u64,
     pub yank_buffer: String,
     pub show_line_numbers: bool,
+    pub max_prose_width: Option<u16>,
     pub ghost_text: Option<String>,
     pub interaction: Option<crate::interaction::InteractionState>,
     pub pending_privilege_secret: Option<crate::privilege::PendingPrivilegeSecret>,
@@ -2883,6 +2894,8 @@ pub struct AppState {
     pub direct_check_asked: bool,
     pub turn_code_edits: Vec<String>,
     pub turn_has_direct_check: bool,
+    /// Process-local finished-turn receipt. Not stored in the session.
+    pub turn_receipt: Option<crate::turn_receipt::TurnReceipt>,
     pub retired_tool_image_ids: std::collections::HashSet<String>,
     pub repetition_generation: Option<u64>,
     /// How many times this turn has been resent after a server loop flag. Two stops.
@@ -3047,15 +3060,21 @@ pub struct AppState {
     pub terminal_manager: Option<TerminalManagerState>,
     pub terminal_refresh_requested: bool,
     pub ui_theme: crate::ui_settings::UiTheme,
+    pub screen_reader: bool,
+    pub color_depth: crate::terminal_awareness::ColorDepth,
+    pub code_theme: Option<String>,
     pub terminal_theme_auto: bool,
     pub terminal_appearance: Option<crate::terminal_awareness::TerminalAppearance>,
     pub theme_sync_requested: bool,
     pub terminal_focused: bool,
     pub terminal_hyperlinks_supported: bool,
     pub status_indicators_enabled: bool,
+    /// Spinners stay on one glyph and ticks do not redraw only to advance frames.
+    pub reduced_motion: bool,
     pub notification_style: crate::ui_settings::NotificationStyle,
     pub mouse_mode: crate::ui_settings::MouseMode,
     pub ui_compact_mode: bool,
+    pub diff_view: crate::ui_settings::DiffView,
     pub command_output_policy: crate::config::CommandOutputPolicy,
     pub command_output_picker: Option<CommandOutputPickerState>,
     pub command_presentations:
@@ -3375,17 +3394,22 @@ impl AppState {
         pane.worktree_store = self.worktree_store.clone();
         pane.provider_trace = self.provider_trace.clone();
         pane.show_line_numbers = self.show_line_numbers;
+        pane.max_prose_width = self.max_prose_width;
         pane.show_thinking = self.show_thinking;
         pane.show_setting_descriptions = self.show_setting_descriptions;
         pane.show_transcript_timestamps = self.show_transcript_timestamps;
         pane.show_assistant_footers = self.show_assistant_footers;
         pane.vim_mode = self.vim_mode;
         pane.ui_theme = self.ui_theme;
+        pane.screen_reader = self.screen_reader;
+        pane.color_depth = self.color_depth;
+        pane.code_theme = self.code_theme.clone();
         pane.terminal_theme_auto = self.terminal_theme_auto;
         pane.terminal_appearance = self.terminal_appearance;
         pane.terminal_focused = self.terminal_focused;
         pane.terminal_hyperlinks_supported = self.terminal_hyperlinks_supported;
         pane.status_indicators_enabled = self.status_indicators_enabled;
+        pane.reduced_motion = self.reduced_motion;
         pane.notification_style = self.notification_style;
         pane.mouse_mode = self.mouse_mode;
         pane.command_output_policy = self.command_output_policy;
@@ -3499,6 +3523,7 @@ impl AppState {
             keymap_customized: std::collections::HashSet::new(),
             keymap_hub: None,
             history_search: None,
+            transcript_search: None,
             prompt_stash_store: crate::prompt_stash::PromptStashStore::unavailable(),
             prompt_stash: None,
             pending_key_chord: None,
@@ -3637,6 +3662,7 @@ impl AppState {
             project_init_generation: 0,
             yank_buffer: String::new(),
             show_line_numbers: false,
+            max_prose_width: None,
             ghost_text: None,
             interaction: None,
             pending_privilege_secret: None,
@@ -3650,6 +3676,7 @@ impl AppState {
             direct_check_asked: false,
             turn_code_edits: Vec::new(),
             turn_has_direct_check: false,
+            turn_receipt: None,
             retired_tool_image_ids: std::collections::HashSet::new(),
             repetition_generation: None,
             server_loop_resamples: 0,
@@ -3813,15 +3840,20 @@ impl AppState {
             terminal_manager: None,
             terminal_refresh_requested: false,
             ui_theme: crate::ui_settings::UiTheme::Default,
+            screen_reader: false,
+            color_depth: crate::terminal_awareness::ColorDepth::TrueColor,
+            code_theme: None,
             terminal_theme_auto: true,
             terminal_appearance: None,
             theme_sync_requested: false,
             terminal_focused: true,
             terminal_hyperlinks_supported: false,
             status_indicators_enabled: false,
+            reduced_motion: false,
             notification_style: crate::ui_settings::NotificationStyle::Off,
             mouse_mode: crate::ui_settings::MouseMode::Scroll,
             ui_compact_mode: false,
+            diff_view: crate::ui_settings::DiffView::Auto,
             command_output_policy: crate::config::CommandOutputPolicy::Bounded,
             command_output_picker: None,
             command_presentations: std::collections::HashMap::new(),

@@ -126,6 +126,19 @@ impl UsageModalState {
     }
 }
 
+pub(crate) fn context_window_percent(used: u64, window: Option<u64>) -> Option<u16> {
+    window.and_then(|limit| {
+        if limit == 0 {
+            None
+        } else {
+            Some(
+                u16::try_from(used.saturating_mul(100).checked_div(limit).unwrap_or(0))
+                    .unwrap_or(u16::MAX),
+            )
+        }
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardGroup {
     NeedsInput,
@@ -1586,6 +1599,17 @@ mod tests {
             limit_reset: None,
         };
         assert_eq!(modal.percent(), None);
+    }
+
+    #[test]
+    fn context_window_percent_matches_the_usage_modal() {
+        assert_eq!(context_window_percent(78_000, Some(256_000)), Some(30));
+        assert_eq!(context_window_percent(80, Some(100)), Some(80));
+        assert_eq!(context_window_percent(95, Some(100)), Some(95));
+        assert_eq!(context_window_percent(229, Some(100)), Some(229));
+        assert_eq!(context_window_percent(u64::MAX, Some(1)), Some(u16::MAX));
+        assert_eq!(context_window_percent(10, Some(0)), None);
+        assert_eq!(context_window_percent(10, None), None);
     }
 
     #[test]

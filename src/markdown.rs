@@ -29,6 +29,8 @@ pub struct MarkdownPalette {
     pub md_h4: Color,
     pub md_h5: Color,
     pub md_h6: Color,
+    pub syntax_highlighting: bool,
+    pub syntax_theme: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +63,8 @@ impl Default for MarkdownPalette {
             md_h4: Color::LightCyan,
             md_h5: Color::Gray,
             md_h6: Color::Gray,
+            syntax_highlighting: true,
+            syntax_theme: Some("base16-ocean.dark"),
         }
     }
 }
@@ -68,6 +72,7 @@ impl Default for MarkdownPalette {
 #[derive(Debug)]
 struct ListState {
     next: Option<u64>,
+    hanging: usize,
 }
 
 #[cfg(test)]
@@ -77,6 +82,7 @@ pub fn render_markdown(text: &str, max_width: u16, show_line_numbers: bool) -> V
         max_width,
         show_line_numbers,
         MarkdownPalette::default(),
+        None,
     )
     .lines
 }
@@ -88,7 +94,7 @@ fn render_markdown_with_palette(
     show_line_numbers: bool,
     palette: MarkdownPalette,
 ) -> Vec<Line<'static>> {
-    render_markdown_document_with_palette(text, max_width, show_line_numbers, palette).lines
+    render_markdown_document_with_palette(text, max_width, show_line_numbers, palette, None).lines
 }
 
 pub fn render_markdown_document_with_palette(
@@ -96,6 +102,7 @@ pub fn render_markdown_document_with_palette(
     max_width: u16,
     show_line_numbers: bool,
     palette: MarkdownPalette,
+    prose_width: Option<u16>,
 ) -> MarkdownDocument {
     let mut lines: Vec<Line> = Vec::new();
     let mut links = Vec::new();
@@ -112,6 +119,10 @@ pub fn render_markdown_document_with_palette(
     let mut current_row: Vec<String> = Vec::new();
     let mut current_cell = String::new();
     let mut lists: Vec<ListState> = Vec::new();
+    let prose_limit = prose_width.and_then(|prose| {
+        let prose = usize::from(prose);
+        (prose > 0 && prose < usize::from(max_width)).then_some(prose)
+    });
 
     let normalized = normalize_math_delimiters(text);
     let parser = Parser::new_ext(&normalized, Options::ENABLE_TABLES | Options::ENABLE_MATH);
@@ -121,7 +132,12 @@ pub fn render_markdown_document_with_palette(
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {}
                 Tag::Heading { level, .. } => {
-                    flush_inline(&mut lines, &mut current_spans);
+                    flush_inline(
+                        &mut lines,
+                        &mut current_spans,
+                        prose_limit,
+                        list_hanging(&lists),
+                    );
                     in_heading = true;
                     let (prefix, heading_color) = match level {
                         pulldown_cmark::HeadingLevel::H1 => ("### ", palette.md_h1),
@@ -139,7 +155,12 @@ pub fn render_markdown_document_with_palette(
                     ));
                 }
                 Tag::CodeBlock(kind) => {
-                    flush_inline(&mut lines, &mut current_spans);
+                    flush_inline(
+                        &mut lines,
+                        &mut current_spans,
+                        prose_limit,
+                        list_hanging(&lists),
+                    );
                     in_code_block = true;
                     code_buf.clear();
                     if let CodeBlockKind::Fenced(lang) = kind {
@@ -155,9 +176,17 @@ pub fn render_markdown_document_with_palette(
                 Tag::Link { dest_url, .. } => {
                     current_link = Some((dest_url.to_string(), String::new()));
                 }
-                Tag::List(start) => lists.push(ListState { next: start }),
+                Tag::List(start) => lists.push(ListState {
+                    next: start,
+                    hanging: 0,
+                }),
                 Tag::Item => {
-                    flush_inline(&mut lines, &mut current_spans);
+                    flush_inline(
+                        &mut lines,
+                        &mut current_spans,
+                        prose_limit,
+                        list_hanging(&lists),
+                    );
                     let depth = lists.len().max(1);
                     let indent = "  ".repeat(depth);
                     let marker = lists.last_mut().map_or_else(
@@ -171,15 +200,25 @@ pub fn render_markdown_document_with_palette(
                             None => "• ".to_string(),
                         },
                     );
+                    let marker_text = format!("{indent}{marker}");
+                    let marker_width = UnicodeWidthStr::width(marker_text.as_str());
                     current_spans.push(Span::styled(
-                        format!("{indent}{marker}"),
+                        marker_text,
                         Style::default()
                             .fg(palette.accent)
                             .add_modifier(Modifier::BOLD),
                     ));
+                    if let Some(list) = lists.last_mut() {
+                        list.hanging = marker_width;
+                    }
                 }
                 Tag::Table(_) => {
-                    flush_inline(&mut lines, &mut current_spans);
+                    flush_inline(
+                        &mut lines,
+                        &mut current_spans,
+                        prose_limit,
+                        list_hanging(&lists),
+                    );
                     in_table = true;
                     table_rows.clear();
                 }
@@ -196,12 +235,22 @@ pub fn render_markdown_document_with_palette(
                     if in_table {
                         // Don't flush inline during table — we're collecting cells
                     } else {
-                        flush_inline(&mut lines, &mut current_spans);
+                        flush_inline(
+                            &mut lines,
+                            &mut current_spans,
+                            prose_limit,
+                            list_hanging(&lists),
+                        );
                         lines.push(Line::from(""));
                     }
                 }
                 TagEnd::Heading(_) => {
-                    flush_inline(&mut lines, &mut current_spans);
+                    flush_inline(
+                        &mut lines,
+                        &mut current_spans,
+                        prose_limit,
+                        list_hanging(&lists),
+                    );
                     in_heading = false;
                     lines.push(Line::from(""));
                 }
@@ -225,10 +274,20 @@ pub fn render_markdown_document_with_palette(
                     in_bold = false;
                 }
                 TagEnd::Item => {
-                    flush_inline(&mut lines, &mut current_spans);
+                    flush_inline(
+                        &mut lines,
+                        &mut current_spans,
+                        prose_limit,
+                        list_hanging(&lists),
+                    );
                 }
                 TagEnd::List(_) => {
-                    flush_inline(&mut lines, &mut current_spans);
+                    flush_inline(
+                        &mut lines,
+                        &mut current_spans,
+                        prose_limit,
+                        list_hanging(&lists),
+                    );
                     lists.pop();
                     if lists.is_empty() && lines.last().is_some_and(|line| !line.spans.is_empty()) {
                         lines.push(Line::from(""));
@@ -283,7 +342,16 @@ pub fn render_markdown_document_with_palette(
                     }
                     for (i, part) in text.split('\n').enumerate() {
                         if i > 0 {
-                            lines.push(Line::from(std::mem::take(&mut current_spans)));
+                            if current_spans.is_empty() {
+                                lines.push(Line::from(""));
+                            } else {
+                                flush_inline(
+                                    &mut lines,
+                                    &mut current_spans,
+                                    prose_limit,
+                                    list_hanging(&lists),
+                                );
+                            }
                         }
                         if !part.is_empty() {
                             current_spans.push(Span::styled(part.to_string(), style));
@@ -298,9 +366,13 @@ pub fn render_markdown_document_with_palette(
                 if in_table {
                     current_cell.push_str(&text);
                 } else {
-                    let mut style = Style::default()
-                        .fg(palette.accent)
-                        .bg(palette.code_background);
+                    let mut style = if palette.syntax_highlighting {
+                        Style::default()
+                            .fg(palette.accent)
+                            .bg(palette.code_background)
+                    } else {
+                        Style::default().fg(palette.text)
+                    };
                     if current_link.is_some() {
                         style = style.fg(palette.link).add_modifier(Modifier::UNDERLINED);
                     }
@@ -342,7 +414,12 @@ pub fn render_markdown_document_with_palette(
                 if in_table {
                     current_cell.push_str(&rendered);
                 } else {
-                    flush_inline(&mut lines, &mut current_spans);
+                    flush_inline(
+                        &mut lines,
+                        &mut current_spans,
+                        prose_limit,
+                        list_hanging(&lists),
+                    );
                     for line in rendered.lines() {
                         lines.push(Line::from(Span::styled(
                             format!("  {line}"),
@@ -354,12 +431,24 @@ pub fn render_markdown_document_with_palette(
             Event::SoftBreak | Event::HardBreak => {
                 if in_table {
                     current_cell.push(' ');
+                } else if current_spans.is_empty() {
+                    lines.push(Line::from(""));
                 } else {
-                    lines.push(Line::from(std::mem::take(&mut current_spans)));
+                    flush_inline(
+                        &mut lines,
+                        &mut current_spans,
+                        prose_limit,
+                        list_hanging(&lists),
+                    );
                 }
             }
             Event::Rule => {
-                flush_inline(&mut lines, &mut current_spans);
+                flush_inline(
+                    &mut lines,
+                    &mut current_spans,
+                    prose_limit,
+                    list_hanging(&lists),
+                );
                 lines.push(Line::from(Span::styled(
                     "─".repeat(40),
                     Style::default().fg(palette.border),
@@ -369,14 +458,185 @@ pub fn render_markdown_document_with_palette(
         }
     }
 
-    flush_inline(&mut lines, &mut current_spans);
+    flush_inline(
+        &mut lines,
+        &mut current_spans,
+        prose_limit,
+        list_hanging(&lists),
+    );
     MarkdownDocument { lines, links }
 }
 
-fn flush_inline<'a>(lines: &mut Vec<Line<'a>>, spans: &mut Vec<Span<'a>>) {
-    if !spans.is_empty() {
-        lines.push(Line::from(std::mem::take(spans)));
+fn list_hanging(lists: &[ListState]) -> usize {
+    lists.last().map(|list| list.hanging).unwrap_or(0)
+}
+
+fn flush_inline<'a>(
+    lines: &mut Vec<Line<'a>>,
+    spans: &mut Vec<Span<'a>>,
+    prose_limit: Option<usize>,
+    hanging: usize,
+) {
+    if spans.is_empty() {
+        return;
     }
+    let taken = std::mem::take(spans);
+    match prose_limit {
+        Some(limit) => lines.extend(wrap_styled_spans(taken, limit, hanging)),
+        None => lines.push(Line::from(taken)),
+    }
+}
+
+#[derive(Clone)]
+struct ProseAtom {
+    grapheme: String,
+    style: Style,
+    whitespace: bool,
+    width: usize,
+}
+
+fn wrap_styled_spans<'a>(spans: Vec<Span<'a>>, limit: usize, hanging: usize) -> Vec<Line<'a>> {
+    let limit = limit.max(1);
+    let width: usize = spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    if width <= limit {
+        return vec![Line::from(spans)];
+    }
+    let hang = if hanging > 0 && hanging < limit {
+        hanging
+    } else {
+        0
+    };
+    let atoms = prose_atoms(&spans);
+    let mut lines: Vec<Line<'a>> = Vec::new();
+    let mut current: Vec<ProseAtom> = Vec::new();
+    let mut current_width = 0usize;
+    let mut break_at: Option<usize> = None;
+    let mut first = true;
+    let mut index = 0usize;
+    while index < atoms.len() {
+        let budget = if first { limit } else { limit - hang };
+        let atom = &atoms[index];
+        if current.is_empty() && !first && atom.whitespace {
+            index += 1;
+            continue;
+        }
+        if current.is_empty() && atom.width > budget {
+            current.push(atom.clone());
+            index += 1;
+            lines.push(prose_line(std::mem::take(&mut current), first, hang));
+            current_width = 0;
+            break_at = None;
+            first = false;
+            continue;
+        }
+        if current_width > 0 && current_width.saturating_add(atom.width) > budget {
+            if atom.whitespace {
+                lines.push(prose_line(std::mem::take(&mut current), first, hang));
+                current_width = 0;
+                break_at = None;
+                first = false;
+                index += 1;
+                continue;
+            }
+            if let Some(split) = break_at {
+                let mut rest = current.split_off(split);
+                while rest.first().is_some_and(|atom| atom.whitespace) {
+                    rest.remove(0);
+                }
+                while current.last().is_some_and(|atom| atom.whitespace) {
+                    current.pop();
+                }
+                if !current.is_empty() {
+                    lines.push(prose_line(std::mem::take(&mut current), first, hang));
+                    first = false;
+                }
+                current = rest;
+                current_width = current.iter().map(|atom| atom.width).sum();
+                break_at = current.iter().rposition(|atom| atom.whitespace);
+                continue;
+            }
+            lines.push(prose_line(std::mem::take(&mut current), first, hang));
+            current_width = 0;
+            break_at = None;
+            first = false;
+            continue;
+        }
+        if atom.whitespace {
+            break_at = Some(current.len());
+        }
+        current_width = current_width.saturating_add(atom.width);
+        current.push(atom.clone());
+        index += 1;
+    }
+    if !current.is_empty() {
+        lines.push(prose_line(current, first, hang));
+    }
+    lines
+}
+
+fn prose_atoms(spans: &[Span<'_>]) -> Vec<ProseAtom> {
+    let mut atoms = Vec::new();
+    for span in spans {
+        for grapheme in span.content.graphemes(true) {
+            atoms.push(ProseAtom {
+                width: UnicodeWidthStr::width(grapheme),
+                whitespace: grapheme.chars().all(char::is_whitespace),
+                grapheme: grapheme.to_string(),
+                style: span.style,
+            });
+        }
+    }
+    atoms
+}
+
+fn prose_line(atoms: Vec<ProseAtom>, first: bool, hang: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    if !first && hang > 0 {
+        spans.push(Span::raw(" ".repeat(hang)));
+    }
+    spans.extend(atoms_to_spans(atoms));
+    Line::from(spans)
+}
+
+fn atoms_to_spans(atoms: Vec<ProseAtom>) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for atom in atoms {
+        if let Some(last) = spans.last_mut() {
+            if last.style == atom.style {
+                last.content.to_mut().push_str(&atom.grapheme);
+                continue;
+            }
+        }
+        spans.push(Span::styled(atom.grapheme, atom.style));
+    }
+    spans
+}
+
+fn push_plain_code_line(
+    lines: &mut Vec<Line>,
+    trimmed: &str,
+    idx: usize,
+    num_width: usize,
+    show_line_numbers: bool,
+    palette: MarkdownPalette,
+) {
+    let mut spans: Vec<Span> = vec![Span::styled("  │ ", Style::default().fg(palette.border))];
+    if show_line_numbers {
+        spans.push(Span::styled(
+            format!("{:>width$} │ ", idx + 1, width = num_width),
+            Style::default()
+                .fg(palette.muted)
+                .add_modifier(Modifier::DIM),
+        ));
+    }
+    spans.push(Span::styled(
+        trimmed.to_string(),
+        Style::default().fg(palette.text),
+    ));
+    lines.push(Line::from(spans));
 }
 
 fn render_code_block(
@@ -424,8 +684,14 @@ fn render_code_block(
     let syntax = SYNTAX_SET
         .find_syntax_by_token(code_lang)
         .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-    let theme = &THEME_SET.themes["base16-ocean.dark"];
-    let mut highlighter = HighlightLines::new(syntax, theme);
+    let mut highlighter = if palette.syntax_highlighting {
+        palette
+            .syntax_theme
+            .and_then(|name| THEME_SET.themes.get(name))
+            .map(|theme| HighlightLines::new(syntax, theme))
+    } else {
+        None
+    };
     let total = code_buf.lines().count();
     let num_width = if show_line_numbers {
         total.to_string().len()
@@ -434,7 +700,10 @@ fn render_code_block(
     };
     for (idx, code_line) in LinesWithEndings::from(code_buf).enumerate() {
         let trimmed = code_line.trim_end_matches('\n');
-        if let Ok(highlighted) = highlighter.highlight_line(trimmed, &SYNTAX_SET) {
+        if let Some(Ok(highlighted)) = highlighter
+            .as_mut()
+            .map(|highlighter| highlighter.highlight_line(trimmed, &SYNTAX_SET))
+        {
             let mut spans: Vec<Span> =
                 vec![Span::styled("  │ ", Style::default().fg(palette.border))];
             if show_line_numbers {
@@ -451,21 +720,7 @@ fn render_code_block(
             }
             lines.push(Line::from(spans));
         } else {
-            let mut spans: Vec<Span> =
-                vec![Span::styled("  │ ", Style::default().fg(palette.border))];
-            if show_line_numbers {
-                spans.push(Span::styled(
-                    format!("{:>width$} │ ", idx + 1, width = num_width),
-                    Style::default()
-                        .fg(palette.muted)
-                        .add_modifier(Modifier::DIM),
-                ));
-            }
-            spans.push(Span::styled(
-                trimmed.to_string(),
-                Style::default().fg(palette.text),
-            ));
-            lines.push(Line::from(spans));
+            push_plain_code_line(lines, trimmed, idx, num_width, show_line_numbers, palette);
         }
     }
     lines.push(Line::from(Span::styled(
@@ -477,6 +732,64 @@ fn render_code_block(
 
 fn syntect_to_ratatui(color: syntect::highlighting::Color) -> Color {
     Color::Rgb(color.r, color.g, color.b)
+}
+
+const BUNDLED_SYNTAX_THEMES: &[&str] = &[
+    "base16-eighties.dark",
+    "base16-mocha.dark",
+    "base16-ocean.dark",
+    "base16-ocean.light",
+    "InspiredGitHub",
+    "Solarized (dark)",
+    "Solarized (light)",
+];
+
+pub const LIGHT_AUTO_SYNTAX_THEME: &str = "InspiredGitHub";
+
+pub fn bundled_syntax_theme(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    BUNDLED_SYNTAX_THEMES
+        .iter()
+        .copied()
+        .find(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+}
+
+pub fn syntax_theme_for_ui_theme(theme: crate::ui_settings::UiTheme) -> Option<&'static str> {
+    use crate::ui_settings::UiTheme;
+    match theme {
+        UiTheme::Default | UiTheme::Ocean => Some("base16-ocean.dark"),
+        UiTheme::Amber => Some("base16-mocha.dark"),
+        UiTheme::Mimocode => Some("base16-eighties.dark"),
+        UiTheme::Mono => None,
+        UiTheme::RosePine | UiTheme::Terminal | UiTheme::DarkAnsi | UiTheme::DarkDaltonized => {
+            Some("Solarized (dark)")
+        }
+        UiTheme::LightAnsi => Some("InspiredGitHub"),
+        UiTheme::LightDaltonized => Some("Solarized (light)"),
+    }
+}
+
+pub fn effective_syntax_theme(
+    syntax_color: bool,
+    mapped: Option<&'static str>,
+    code_theme: Option<&str>,
+) -> Option<&'static str> {
+    if !syntax_color {
+        return None;
+    }
+    match code_theme.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => bundled_syntax_theme(name).or(mapped),
+        None => mapped,
+    }
+}
+
+#[cfg(test)]
+fn syntax_theme_background_average(name: &str) -> Option<u16> {
+    let background = THEME_SET.themes.get(name)?.settings.background?;
+    Some((u16::from(background.r) + u16::from(background.g) + u16::from(background.b)) / 3)
 }
 
 fn normalize_math_delimiters(input: &str) -> String {
@@ -1321,6 +1634,7 @@ mod tests {
             80,
             false,
             MarkdownPalette::default(),
+            None,
         );
         assert_eq!(
             document.links,
@@ -1533,6 +1847,8 @@ mod tests {
             md_h4: Color::Blue,
             md_h5: Color::Gray,
             md_h6: Color::Gray,
+            syntax_highlighting: true,
+            syntax_theme: Some("base16-ocean.dark"),
         };
         let rendered = render_markdown_with_palette(
             "# Heading\n\n**important**, [docs](https://example.test), and `path`",
@@ -1589,5 +1905,320 @@ mod tests {
                 && span.style.fg == Some(Color::Yellow)
                 && span.style.bg == Some(Color::DarkGray)
         }));
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn render_prose(
+        markdown: &str,
+        terminal_width: u16,
+        prose_width: Option<u16>,
+    ) -> Vec<Line<'static>> {
+        render_markdown_document_with_palette(
+            markdown,
+            terminal_width,
+            false,
+            MarkdownPalette::default(),
+            prose_width,
+        )
+        .lines
+    }
+
+    #[test]
+    fn prose_wraps_at_max_prose_width_while_code_tables_and_diffs_stay_wide() {
+        let sentence = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
+        let code_line = "x".repeat(70);
+        let diff_line = format!("- {}", "y".repeat(70));
+        let cell = "Q".repeat(50);
+        let markdown = format!(
+            "{sentence}\n\n```\n{code_line}\n```\n\n```diff\n{diff_line}\n```\n\n| Column | Value |\n| --- | --- |\n| name | {cell} |\n"
+        );
+        let rendered = render_prose(&markdown, 120, Some(40));
+        let text = rendered.iter().map(line_text).collect::<Vec<_>>();
+        let prose: Vec<&String> = text.iter().take_while(|line| !line.contains('┌')).collect();
+        let prose_body = prose
+            .iter()
+            .filter(|line| !line.is_empty())
+            .map(|line| line.as_str().trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(prose.iter().filter(|line| !line.is_empty()).count() > 1);
+        assert!(prose
+            .iter()
+            .all(|line| UnicodeWidthStr::width(line.as_str()) <= 40));
+        assert!(prose_body.contains("alpha"));
+        assert!(prose_body.contains("lima"));
+        assert!(text.iter().any(|line| line.contains(&code_line)));
+        assert!(text
+            .iter()
+            .any(|line| line.contains(&diff_line) && UnicodeWidthStr::width(line.as_str()) > 40));
+        assert!(text
+            .iter()
+            .any(|line| { line.contains('┼') && UnicodeWidthStr::width(line.as_str()) > 40 }));
+        assert_eq!(
+            text.iter()
+                .map(|line| line.matches('Q').count())
+                .sum::<usize>(),
+            cell.len()
+        );
+        assert!(rendered.iter().all(|line| line.width() <= 120));
+    }
+
+    #[test]
+    fn unset_or_wider_prose_width_leaves_paragraphs_on_one_line() {
+        let sentence = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+        for prose_width in [None, Some(160), Some(80)] {
+            let rendered = render_prose(sentence, 80, prose_width);
+            let nonempty: Vec<_> = rendered
+                .iter()
+                .map(line_text)
+                .filter(|line| !line.is_empty())
+                .collect();
+            assert_eq!(nonempty.len(), 1, "{prose_width:?} {nonempty:?}");
+            assert!(UnicodeWidthStr::width(nonempty[0].as_str()) > 40);
+        }
+    }
+
+    #[test]
+    fn prose_wrap_uses_display_width_and_keeps_span_style() {
+        let rendered = render_prose("界界界界 **bold** tail", 40, Some(4));
+        let nonempty: Vec<_> = rendered.iter().filter(|line| line.width() > 0).collect();
+        assert!(nonempty.len() > 1);
+        assert!(nonempty.iter().all(|line| line.width() <= 4));
+        assert!(nonempty.iter().any(|line| {
+            line.spans.iter().any(|span| {
+                span.content.contains("界") && UnicodeWidthStr::width(span.content.as_ref()) <= 4
+            })
+        }));
+        let bold = rendered
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("bold"))
+            .unwrap();
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn list_items_wrap_with_a_hanging_indent() {
+        let rendered = render_prose(
+            "- alpha bravo charlie delta echo foxtrot golf hotel",
+            80,
+            Some(24),
+        );
+        let lines: Vec<_> = rendered
+            .iter()
+            .map(line_text)
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(lines[0].contains('•'));
+        assert!(lines
+            .iter()
+            .all(|line| UnicodeWidthStr::width(line.as_str()) <= 24));
+        let marker_width = UnicodeWidthStr::width("  • ");
+        assert!(lines[1..]
+            .iter()
+            .all(|line| line.starts_with(&" ".repeat(marker_width))));
+        let words = lines
+            .iter()
+            .map(|line| line.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(words.contains("alpha"));
+        assert!(words.contains("hotel"));
+    }
+
+    fn code_foregrounds(palette: MarkdownPalette) -> Vec<Color> {
+        let rendered = render_markdown_document_with_palette(
+            "Before `path` after.\n\n```rust\nfn answer() -> i32 { 1 }\n```\n",
+            80,
+            false,
+            palette,
+            None,
+        );
+        rendered
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| {
+                span.content.contains("fn")
+                    || span.content.contains("answer")
+                    || span.content.contains("path")
+                    || span.content.contains("i32")
+            })
+            .filter_map(|span| span.style.fg)
+            .collect()
+    }
+
+    #[test]
+    fn screen_reader_palette_drops_syntax_color() {
+        let colored = code_foregrounds(MarkdownPalette::default());
+        assert!(colored.iter().any(|color| matches!(color, Color::Rgb(..))));
+        assert!(colored.contains(&Color::Yellow));
+        let mut plain = MarkdownPalette::default();
+        plain.syntax_highlighting = false;
+        let colors = code_foregrounds(plain);
+        assert!(!colors.is_empty());
+        assert!(colors.iter().all(|color| *color == Color::White));
+    }
+
+    const RUST_FENCE: &str =
+        "```rust\nfn ready(name: &str) -> bool {\n    let flag = true;\n    flag\n}\n```\n";
+    const DIFF_FENCE: &str = "```diff\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n```\n";
+
+    fn palette_with(syntax_theme: Option<&'static str>) -> MarkdownPalette {
+        MarkdownPalette {
+            syntax_theme,
+            ..MarkdownPalette::default()
+        }
+    }
+
+    fn foregrounds_containing(text: &str, palette: MarkdownPalette, needle: &str) -> Vec<Color> {
+        render_markdown_with_palette(text, 100, false, palette)
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .filter(|span| span.content.contains(needle))
+            .filter_map(|span| span.style.fg)
+            .collect()
+    }
+
+    fn line_foregrounds(text: &str, palette: MarkdownPalette, needle: &str) -> Vec<Color> {
+        render_markdown_with_palette(text, 100, false, palette)
+            .into_iter()
+            .filter(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+            .flat_map(|line| line.spans)
+            .filter(|span| {
+                let content = span.content.as_ref();
+                !content.is_empty()
+                    && !content
+                        .chars()
+                        .any(|ch| matches!(ch, '│' | '┌' | '└' | '─'))
+            })
+            .filter_map(|span| span.style.fg)
+            .collect()
+    }
+
+    #[test]
+    fn bundled_syntax_theme_names_match_the_syntect_pack() {
+        let mut actual: Vec<String> = THEME_SET.themes.keys().cloned().collect();
+        actual.sort();
+        let mut expected: Vec<String> = BUNDLED_SYNTAX_THEMES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn light_auto_syntax_theme_uses_a_light_background() {
+        let light =
+            syntax_theme_background_average(LIGHT_AUTO_SYNTAX_THEME).expect("light syntax theme");
+        let dark = syntax_theme_background_average("base16-ocean.dark").expect("dark syntax theme");
+        assert!(light > 180, "light background average {light}");
+        assert!(dark < 80, "dark background average {dark}");
+        assert!(bundled_syntax_theme(LIGHT_AUTO_SYNTAX_THEME).is_some());
+    }
+
+    #[test]
+    fn builtin_palettes_map_to_bundled_themes_and_mono_disables_syntax_color() {
+        use crate::ui_settings::UiTheme;
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Default),
+            Some("base16-ocean.dark")
+        );
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Ocean),
+            Some("base16-ocean.dark")
+        );
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Amber),
+            Some("base16-mocha.dark")
+        );
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Mimocode),
+            Some("base16-eighties.dark")
+        );
+        assert_eq!(syntax_theme_for_ui_theme(UiTheme::Mono), None);
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::RosePine),
+            Some("Solarized (dark)")
+        );
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Terminal),
+            Some("Solarized (dark)")
+        );
+        for theme in UiTheme::ALL {
+            if let Some(name) = syntax_theme_for_ui_theme(theme) {
+                assert!(
+                    THEME_SET.themes.contains_key(name),
+                    "missing syntax theme {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn code_theme_override_replaces_the_map_and_unknown_names_fall_back() {
+        let mapped = syntax_theme_for_ui_theme(crate::ui_settings::UiTheme::Amber);
+        assert_eq!(
+            effective_syntax_theme(true, mapped, Some("InspiredGitHub")),
+            Some("InspiredGitHub")
+        );
+        assert_eq!(
+            effective_syntax_theme(true, mapped, Some("  solarized (light)  ")),
+            Some("Solarized (light)")
+        );
+        assert_eq!(
+            effective_syntax_theme(true, mapped, Some("not-a-theme")),
+            mapped
+        );
+        assert_eq!(effective_syntax_theme(true, mapped, Some("   ")), mapped);
+        assert_eq!(effective_syntax_theme(true, mapped, None), mapped);
+        assert_eq!(
+            effective_syntax_theme(false, mapped, Some("InspiredGitHub")),
+            None
+        );
+    }
+
+    #[test]
+    fn fenced_code_and_diff_colors_follow_the_syntax_theme() {
+        let ocean = palette_with(Some("base16-ocean.dark"));
+        let mocha = palette_with(Some("base16-mocha.dark"));
+        let light = palette_with(Some(LIGHT_AUTO_SYNTAX_THEME));
+        let plain = palette_with(None);
+        let ocean_fn = foregrounds_containing(RUST_FENCE, ocean, "fn");
+        let mocha_fn = foregrounds_containing(RUST_FENCE, mocha, "fn");
+        let light_fn = foregrounds_containing(RUST_FENCE, light, "fn");
+        let plain_fn = foregrounds_containing(RUST_FENCE, plain, "fn");
+        assert!(!ocean_fn.is_empty(), "missing fn span");
+        assert_ne!(ocean_fn, mocha_fn);
+        assert_ne!(ocean_fn, light_fn);
+        assert!(plain_fn.iter().all(|color| *color == plain.text));
+
+        let ocean_added = line_foregrounds(DIFF_FENCE, ocean, "+new");
+        let ocean_removed = line_foregrounds(DIFF_FENCE, ocean, "-old");
+        let light_added = line_foregrounds(DIFF_FENCE, light, "+new");
+        let plain_added = line_foregrounds(DIFF_FENCE, plain, "+new");
+        let plain_removed = line_foregrounds(DIFF_FENCE, plain, "-old");
+        assert!(
+            !ocean_added.is_empty() && !ocean_removed.is_empty(),
+            "added {ocean_added:?} removed {ocean_removed:?}"
+        );
+        assert_ne!(ocean_added, ocean_removed);
+        assert_ne!(ocean_added, light_added);
+        assert_eq!(plain_added, vec![plain.text]);
+        assert_eq!(plain_removed, vec![plain.text]);
     }
 }
