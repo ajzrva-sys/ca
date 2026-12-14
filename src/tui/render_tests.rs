@@ -1329,6 +1329,128 @@ fn group_feed_card_snapshots() {
 }
 
 #[test]
+fn turn_receipt_card_snapshots() {
+    let mut state = test_state();
+    let idle = render_to_text(&state, 100, 30);
+    assert!(!idle.contains("Turn receipt"), "{idle}");
+    state.messages = vec![
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::User,
+            content: "fix the retry".into(),
+            tool_calls: None,
+            thinking: None,
+            response_items: Vec::new(),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+                .unwrap()
+                .to_utc(),
+        },
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "updated the client".into(),
+            tool_calls: Some(vec![
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "edit".into(),
+                    name: "edit_file".into(),
+                    arguments: r#"{"path":"src/client.rs","old_string":"a","new_string":"b"}"#
+                        .into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: ToolStatus::Done,
+                    output: Some("edited".into()),
+                    started_at: None,
+                },
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "cmd".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"printf failed"}"#.into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: ToolStatus::Error,
+                    output: Some("exit code: 7\nstderr:\nfailed".into()),
+                    started_at: None,
+                },
+            ]),
+            thinking: None,
+            response_items: Vec::new(),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:01Z")
+                .unwrap()
+                .to_utc(),
+        },
+    ];
+    crate::turn_receipt::note_completed_response(
+        &mut state,
+        Some(&crate::agent::stream::UsageInfo {
+            prompt_tokens: 1_200,
+            completion_tokens: 30,
+            total_tokens: 1_230,
+            cached_prompt_tokens: Some(400),
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            response_metadata: None,
+            cache_usage_override: None,
+        }),
+    );
+    assert_eq!(state.messages.len(), 2);
+    assert!(!state.messages[1].content.contains("Turn receipt"));
+    state.turn_lifecycle.begin();
+    let busy = render_to_text(&state, 100, 30);
+    assert!(!busy.contains("Turn receipt"), "{busy}");
+    state.turn_lifecycle.complete();
+    let wide = render_to_text(&state, 100, 30);
+    let narrow = render_to_text(&state, 48, 24);
+    assert!(wide.contains("Turn receipt"), "{wide}");
+    assert!(wide.contains("src/client.rs"), "{wide}");
+    assert!(wide.contains("exit 7"), "{wide}");
+    assert!(wide.contains("context 1200"), "{wide}");
+    assert!(wide.contains("cached 400"), "{wide}");
+    assert!(wide.contains("Shell edits are on /diff"), "{wide}");
+    assert!(narrow.contains("Turn receipt"), "{narrow}");
+    insta::assert_snapshot!("turn_receipt_card", wide_narrow(wide, narrow));
+
+    state.agent_groups = vec![crate::agent::group::AgentGroupWire {
+        schema: "ca.agent-group.v1".into(),
+        id: crate::agent::group::AgentGroupId(uuid::Uuid::from_u128(9)),
+        label: "lane".into(),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-12-08T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        created_by: None,
+        dropped_oldest: 0,
+        integrity_mismatch: false,
+        entries_sha256: "ab".into(),
+        entries: vec![group_feed_entry(
+            1,
+            "2026-12-08T15:04:01Z",
+            crate::agent::group::GroupEntryKind::Message,
+            "Reviewer",
+            "3f2a1b0c-1111-4111-8111-111111111111",
+            None,
+            "shared the fixture",
+        )],
+    }];
+    let grouped = render_to_text(&state, 100, 30);
+    assert!(grouped.contains("Group feed"), "{grouped}");
+    assert!(!grouped.contains("Turn receipt"), "{grouped}");
+
+    state.agent_groups.clear();
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"true"}"#.into(),
+        tool_id: "call-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let approval = render_to_text(&state, 100, 30);
+    assert!(approval.contains("Approval"), "{approval}");
+    assert!(!approval.contains("Turn receipt"), "{approval}");
+}
+
+#[test]
 fn approval_card_says_a_draft_stays_typeable() {
     let mut state = test_state();
     state.input = "~/projectsv".into();
