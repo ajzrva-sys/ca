@@ -2883,6 +2883,8 @@ pub struct AppState {
     pub direct_check_asked: bool,
     pub turn_code_edits: Vec<String>,
     pub turn_has_direct_check: bool,
+    /// Process-local finished-turn receipt. Not stored in the session.
+    pub turn_receipt: Option<crate::turn_receipt::TurnReceipt>,
     pub retired_tool_image_ids: std::collections::HashSet<String>,
     pub repetition_generation: Option<u64>,
     /// How many times this turn has been resent after a server loop flag. Two stops.
@@ -3650,6 +3652,7 @@ impl AppState {
             direct_check_asked: false,
             turn_code_edits: Vec::new(),
             turn_has_direct_check: false,
+            turn_receipt: None,
             retired_tool_image_ids: std::collections::HashSet::new(),
             repetition_generation: None,
             server_loop_resamples: 0,

@@ -999,10 +999,22 @@ fn render_pane(
     };
     let mut browser_rows = if browser_card.visible() { 6 } else { 0 };
     let approval_card = pin_card_height(state, area.width) > 0;
-    let mut card_rows = if approval_card {
-        pin_card_height(state, area.width)
+    let group_rows = if approval_card {
+        0
     } else {
         group_feed_card_height(state, area.width)
+    };
+    let receipt_rows = if approval_card || group_rows > 0 || state.turn_lifecycle.is_active() {
+        0
+    } else {
+        turn_receipt_card_height(state, area.width)
+    };
+    let mut card_rows = if approval_card {
+        pin_card_height(state, area.width)
+    } else if group_rows > 0 {
+        group_rows
+    } else {
+        receipt_rows
     };
     let chrome = |input, identity, card, browser| input + key_rows + identity + card + browser + 1;
     if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
@@ -1077,8 +1089,10 @@ fn render_pane(
     }
     if approval_card {
         render_pin_card(frame, pinned, state);
-    } else {
+    } else if group_rows > 0 {
         render_group_feed_card(frame, pinned, state);
+    } else if receipt_rows > 0 {
+        render_turn_receipt_card(frame, pinned, state);
     }
     render_input(frame, input, state, focused);
     render_identity(frame, identity, state);
@@ -13410,6 +13424,66 @@ fn group_feed_card_height(state: &AppState, width: u16) -> u16 {
     } else {
         (count as u16).saturating_add(2).clamp(3, 10)
     }
+}
+
+fn turn_receipt_card_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
+    if state.turn_lifecycle.is_active() {
+        return Vec::new();
+    }
+    let Some(receipt) = state.turn_receipt.as_ref() else {
+        return Vec::new();
+    };
+    let view = crate::turn_receipt::view(&state.messages, receipt);
+    if !view.visible() {
+        return Vec::new();
+    }
+    let theme = palette(state);
+    let inner = usize::from(width.saturating_sub(2)).max(1);
+    let mut lines = Vec::new();
+    for text in view.lines() {
+        for row in crate::tui::output_layout::wrap_cells(&text, inner) {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(theme.text),
+            )));
+            if lines.len() == 6 {
+                return lines;
+            }
+        }
+    }
+    lines
+}
+
+fn turn_receipt_card_height(state: &AppState, width: u16) -> u16 {
+    let count = turn_receipt_card_lines(state, width).len();
+    if count == 0 {
+        0
+    } else {
+        (count as u16).saturating_add(2).clamp(3, 8)
+    }
+}
+
+fn render_turn_receipt_card(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let lines = turn_receipt_card_lines(state, area.width);
+    if lines.is_empty() {
+        return;
+    }
+    let theme = palette(state);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" Turn receipt ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.border)),
+            )
+            .wrap(Wrap { trim: false })
+            .style(painted(theme.text, theme.surface)),
+        area,
+    );
 }
 
 fn render_group_feed_card(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
