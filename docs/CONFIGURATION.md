@@ -273,6 +273,16 @@ model cannot edit that line. It is not part of the cached system prefix.
 Compaction may summarize older lines with the rest of the history. The newest
 line is appended again after the next finished reply.
 
+## Screen reader
+
+`[ui] screen_reader` defaults to false. `CA_SCREEN_READER` overrides it.
+`1`, `true`, `yes`, `on`, and any other set value turn the mode on. `0`,
+`false`, `no`, and `off` turn it off. The mode drops syntax color, writes
+approval and tool state as the words pending, accepted, denied, and failed,
+wraps a selection that would otherwise be only a color in `⟦ ⟧`, and replaces
+spinners with static text. It still enters the alternate screen. Staying in
+the terminal's normal scrollback is a follow-up.
+
 ## Local browser
 
 `~/.config/ca/browser.toml` may set `cdp_url` to a literal loopback address such as `http://127.0.0.1:9222` or `ws://127.0.0.1:9222/devtools/page/...`. `CA_BROWSER_CDP_URL` overrides that file. Hostnames, including `localhost`, and any non-loopback address are refused. When no endpoint is configured, `ca` attaches to a user-started Chrome debugging port recorded in `DevToolsActivePort` under the Chrome or Chromium profile, still on `127.0.0.1` only. Otherwise it launches an ephemeral Chromium. `/browser take` pauses model browser actions until `/browser release`. Saved logins stay in `browser_vault`.

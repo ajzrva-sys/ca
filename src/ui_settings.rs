@@ -407,6 +407,31 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+pub const SCREEN_READER_ENV: &str = "CA_SCREEN_READER";
+pub const SCREEN_READER_SELECTION_OPEN: &str = "\u{27e6}";
+pub const SCREEN_READER_SELECTION_CLOSE: &str = "\u{27e7}";
+
+pub fn screen_reader_from_env() -> Option<bool> {
+    let value = std::env::var_os(SCREEN_READER_ENV)?;
+    let text = value.to_string_lossy();
+    Some(!matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    ))
+}
+
+pub fn screen_reader_enabled(config_flag: bool) -> bool {
+    screen_reader_from_env().unwrap_or(config_flag)
+}
+
+pub fn screen_reader_selection(text: &str) -> String {
+    format!("{SCREEN_READER_SELECTION_OPEN}{text}{SCREEN_READER_SELECTION_CLOSE}")
+}
+
 fn default_three() -> usize {
     3
 }
@@ -489,6 +514,8 @@ pub struct UiConfig {
     /// Notes beside each settings row. On keeps the note on that row.
     #[serde(default = "default_true")]
     pub setting_descriptions: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub screen_reader: bool,
 }
 
 impl Default for UiConfig {
@@ -511,6 +538,7 @@ impl Default for UiConfig {
             auto_light_theme: None,
             scrollbar: ScrollbarConfig::default(),
             setting_descriptions: true,
+            screen_reader: false,
         }
     }
 }
@@ -528,6 +556,7 @@ impl std::fmt::Debug for UiConfig {
             .field("theme", &self.theme)
             .field("notification", &self.notification)
             .field("status_indicators", &self.status_indicators)
+            .field("screen_reader", &self.screen_reader)
             .field("mouse", &self.mouse)
             .field("statusline", &self.statusline)
             .field("transcript", &self.transcript)
@@ -835,6 +864,7 @@ mod tests {
         assert!(!config.line_numbers);
         assert!(!config.show_thinking);
         assert!(!config.vim_mode);
+        assert!(!config.screen_reader);
         assert!(config.setting_descriptions);
         let missing: UiConfig = toml::from_str("").unwrap();
         assert!(missing.setting_descriptions);
@@ -983,5 +1013,46 @@ fields = ["generation_speed", "sitting_cost"]
         let _ = task.await;
         tokio::time::sleep(Duration::from_millis(1_100)).await;
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn screen_reader_config_and_env_override() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert!(!missing.screen_reader);
+        assert!(missing.is_default());
+        let enabled: UiConfig = toml::from_str("screen_reader = true\n").unwrap();
+        assert!(enabled.screen_reader);
+        assert!(!enabled.is_default());
+        let serialized = toml::to_string(&enabled).unwrap();
+        assert!(serialized.contains("screen_reader = true"));
+        assert!(!toml::to_string(&UiConfig::default())
+            .unwrap()
+            .contains("screen_reader"));
+        assert_eq!(
+            screen_reader_selection("run once"),
+            format!("{SCREEN_READER_SELECTION_OPEN}run once{SCREEN_READER_SELECTION_CLOSE}")
+        );
+
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(SCREEN_READER_ENV, value),
+                    None => std::env::remove_var(SCREEN_READER_ENV),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os(SCREEN_READER_ENV));
+        std::env::remove_var(SCREEN_READER_ENV);
+        assert!(!screen_reader_enabled(false));
+        assert!(screen_reader_enabled(true));
+        std::env::set_var(SCREEN_READER_ENV, "1");
+        assert!(screen_reader_enabled(false));
+        std::env::set_var(SCREEN_READER_ENV, "");
+        assert_eq!(screen_reader_from_env(), Some(true));
+        for token in ["0", "false", "no", "off", "OFF"] {
+            std::env::set_var(SCREEN_READER_ENV, token);
+            assert!(!screen_reader_enabled(true), "{token}");
+        }
     }
 }

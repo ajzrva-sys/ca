@@ -25,7 +25,7 @@ struct Key {
     density: crate::tui::transcript::TranscriptDensity,
     expanded_runs: Vec<String>,
     user_prompt_scroll: Vec<(usize, usize)>,
-    flags: (bool, bool, bool, bool),
+    flags: (bool, bool, bool, bool, bool),
     annotations: (usize, usize, usize),
     history: Option<crate::app::SessionHistoryState>,
     agent_focus: Option<crate::app::AgentActivityFocusState>,
@@ -84,6 +84,7 @@ impl Key {
                 state.show_line_numbers,
                 state.show_transcript_timestamps,
                 state.show_assistant_footers,
+                state.screen_reader,
             ),
             annotations: (
                 state.transcript_annotations.len(),
@@ -778,7 +779,8 @@ fn snapshot(
         file_activity_presentations,
         terminal_appearance,
         keymap,
-        cwd
+        cwd,
+        screen_reader
     )
 }
 
@@ -787,6 +789,7 @@ struct MemoKey {
     text: [u8; 32],
     width: u16,
     numbers: bool,
+    syntax: bool,
     theme: ThemePalette,
 }
 
@@ -835,12 +838,13 @@ fn with_memo<T>(memo: MemoContext, operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
-fn memo_key(input: &str, width: u16, numbers: bool, theme: ThemePalette) -> MemoKey {
+fn memo_key(input: &str, width: u16, numbers: bool, syntax: bool, theme: ThemePalette) -> MemoKey {
     use sha2::{Digest, Sha256};
     MemoKey {
         text: Sha256::digest(input.as_bytes()).into(),
         width,
         numbers,
+        syntax,
         theme,
     }
 }
@@ -849,13 +853,14 @@ pub(super) fn memo_document(
     input: &str,
     width: u16,
     numbers: bool,
+    syntax: bool,
     theme: ThemePalette,
 ) -> Option<crate::markdown::MarkdownDocument> {
     let memo = ACTIVE_MEMO.with(|slot| slot.borrow().clone())?;
     if !memo.valid() {
         return None;
     }
-    let key = memo_key(input, width, numbers, theme);
+    let key = memo_key(input, width, numbers, syntax, theme);
     let mut memo = memo.memo.lock().unwrap_or_else(|p| p.into_inner());
     memo.reclaim();
     memo.clock = memo.clock.saturating_add(1);
@@ -871,6 +876,7 @@ pub(super) fn memo_insert(
     input: &str,
     width: u16,
     numbers: bool,
+    syntax: bool,
     theme: ThemePalette,
     doc: &crate::markdown::MarkdownDocument,
 ) {
@@ -889,7 +895,7 @@ pub(super) fn memo_insert(
     if bytes > PAYLOAD_BUDGET {
         return;
     }
-    let key = memo_key(input, width, numbers, theme);
+    let key = memo_key(input, width, numbers, syntax, theme);
     let Ok(mut guard) = memo.memo.try_lock() else {
         return;
     };
@@ -1229,7 +1235,9 @@ mod tests {
             links: Vec::new(),
         };
         let theme = palette(&crate::tui::test_support::test_state());
-        with_memo(stale, || memo_insert("late worker", 80, false, theme, &doc));
+        with_memo(stale, || {
+            memo_insert("late worker", 80, false, true, theme, &doc)
+        });
         assert!(cache.memo.lock().unwrap().documents.is_empty());
     }
     #[test]

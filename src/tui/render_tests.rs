@@ -14093,3 +14093,123 @@ fn idle_browser_card_does_not_change_the_composer() {
     );
     assert!(!screen.contains("local Chrome"), "{screen}");
 }
+
+fn screen_reader_call(id: &str, name: &str, status: ToolStatus, output: Option<&str>) -> ToolCall {
+    ToolCall {
+        observation: None,
+        output_source: None,
+        arguments_retrieved_spans: Vec::new(),
+        id: id.into(),
+        name: name.into(),
+        arguments: "{}".into(),
+        status,
+        output: output.map(str::to_string),
+        started_at: None,
+    }
+}
+
+#[test]
+fn screen_reader_approval_card_writes_pending_accepted_and_denied() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"cargo test"}"#.into(),
+        tool_id: "call-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let text = render_to_text(&state, 120, 36);
+    assert!(text.contains("· pending"), "{text}");
+    assert!(text.contains("· accepted"), "{text}");
+    assert!(text.contains("· denied"), "{text}");
+    assert!(text.contains('⟦') && text.contains('⟧'), "{text}");
+    state.screen_reader = false;
+    let plain = render_to_text(&state, 120, 36);
+    assert!(!plain.contains('⟦'), "{plain}");
+    assert!(!plain.contains("· pending"), "{plain}");
+
+    let mut privilege = privilege_approval_state();
+    privilege.screen_reader = true;
+    let privileged = render_to_text(&privilege, 120, 40);
+    assert!(privileged.contains("· pending"), "{privileged}");
+    assert!(privileged.contains("· accepted"), "{privileged}");
+    assert!(privileged.contains("· denied"), "{privileged}");
+}
+
+#[test]
+fn screen_reader_tool_states_are_words_and_spinners_are_static() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.composer_focus = crate::app::ComposerFocus::Scrollback;
+    state.transcript_selection = 0;
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Visible selection line\n\n```rust\nfn answer() -> i32 { 1 }\n```\n".into(),
+        tool_calls: Some(vec![
+            screen_reader_call("pending-call", "wait_tool", ToolStatus::Pending, None),
+            screen_reader_call("running-call", "spin_tool", ToolStatus::Running, None),
+            screen_reader_call("done-call", "done_tool", ToolStatus::Done, Some("ok")),
+            screen_reader_call(
+                "deny-call",
+                "deny_tool",
+                ToolStatus::Error,
+                Some("Tool denied by user"),
+            ),
+            screen_reader_call(
+                "fail-call",
+                "fail_tool",
+                ToolStatus::Error,
+                Some("permission denied"),
+            ),
+            screen_reader_call("explore-call", "read_file", ToolStatus::Running, None),
+        ]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let text = render_to_text(&state, 120, 40);
+    assert!(text.contains("⟦Visible selection line⟧"), "{text}");
+    assert!(text.contains("fn answer"), "{text}");
+    assert!(text.contains("pending wait_tool"), "{text}");
+    assert!(text.contains("running spin_tool"), "{text}");
+    assert!(text.contains("accepted done_tool"), "{text}");
+    assert!(text.contains("denied deny_tool"), "{text}");
+    assert!(text.contains("failed fail_tool"), "{text}");
+    assert!(text.contains("running Exploring"), "{text}");
+    assert!(!text.contains('⟳'), "{text}");
+    assert!(!text.contains('⠋'), "{text}");
+    assert!(!text.contains('⠙'), "{text}");
+    assert!(!text.contains('⠹'), "{text}");
+    assert!(!text.contains('⠸'), "{text}");
+
+    state.screen_reader = false;
+    state.composer_focus = crate::app::ComposerFocus::Composer;
+    let plain = render_to_text(&state, 120, 40);
+    assert!(!plain.contains('⟦'), "{plain}");
+    assert!(
+        plain.contains('⠋') || plain.contains('⠙') || plain.contains('⠹') || plain.contains('⠸'),
+        "{plain}"
+    );
+    assert!(plain.contains('⟳'), "{plain}");
+
+    let mut thinking = test_state();
+    thinking.screen_reader = true;
+    thinking.streaming = Some(StreamingState {
+        provider_text: Default::default(),
+        content: String::new(),
+        tool_calls: Vec::new(),
+        thinking: None,
+        response_items: Vec::new(),
+        last_usage: None,
+        usage_handle: crate::usage::UsageHandle::test_handle(),
+        reasoning_started_at: None,
+        reasoning_duration: None,
+        generation_started_at: None,
+    });
+    let idle = render_to_text(&thinking, 80, 24);
+    assert!(idle.contains("Thinking…"), "{idle}");
+    assert!(!idle.contains('⟳'), "{idle}");
+}

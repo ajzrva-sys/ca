@@ -134,10 +134,19 @@ struct TerminalLifecycle<C: LifecycleControl> {
     keyboard_enhancement_enabled: bool,
     bracketed_paste_enabled: bool,
     focus_change_enabled: bool,
+    screen_reader: bool,
 }
 
 impl<C: LifecycleControl> TerminalLifecycle<C> {
-    fn enter(mut control: C, mouse_mode: crate::ui_settings::MouseMode) -> io::Result<Self> {
+    fn enter(control: C, mouse_mode: crate::ui_settings::MouseMode) -> io::Result<Self> {
+        Self::enter_with_screen_reader(control, mouse_mode, false)
+    }
+
+    fn enter_with_screen_reader(
+        mut control: C,
+        mouse_mode: crate::ui_settings::MouseMode,
+        screen_reader: bool,
+    ) -> io::Result<Self> {
         control.enable_raw()?;
         let mut lifecycle = Self {
             control,
@@ -149,6 +158,7 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
             keyboard_enhancement_enabled: false,
             bracketed_paste_enabled: false,
             focus_change_enabled: false,
+            screen_reader,
         };
         lifecycle.control.enter_alternate_screen()?;
         lifecycle.alternate_screen_entered = true;
@@ -819,6 +829,14 @@ impl Tui {
         self.lifecycle.set_mouse_mode(mode)
     }
 
+    pub fn set_screen_reader(&mut self, enabled: bool) {
+        self.lifecycle.screen_reader = enabled;
+    }
+
+    pub fn screen_reader_enabled(&self) -> bool {
+        self.lifecycle.screen_reader
+    }
+
     pub fn emit_notification(
         &mut self,
         style: crate::ui_settings::NotificationStyle,
@@ -1167,6 +1185,20 @@ mod lifecycle_tests {
                 "raw-off"
             ]
         );
+    }
+
+    #[test]
+    fn screen_reader_mode_still_enters_the_alternate_screen() {
+        let (control, trace) = control(false, None);
+        let guard = TerminalLifecycle::enter_with_screen_reader(
+            control,
+            crate::ui_settings::MouseMode::Off,
+            true,
+        )
+        .unwrap();
+        assert!(guard.screen_reader);
+        assert!(guard.alternate_screen_entered);
+        assert!(trace.lock().unwrap().contains(&"alt-on"));
     }
 
     #[test]

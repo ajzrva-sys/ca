@@ -1,5 +1,10 @@
 # Next steps
 
+## TUI-AX8: Screen-reader mode
+
+Status: Done
+The plan is [TUI-AX8-screen-reader-mode.md](docs/exec-plans/completed/TUI-AX8-screen-reader-mode.md). Focused `screen_reader` tests passed (5). Leaving the alternate screen is the follow-up and is not this task.
+
 ## SES-292: In-flight turn journal
 
 Status: ACTIVE
