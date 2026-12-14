@@ -476,7 +476,6 @@ fn default_true() -> bool {
     true
 }
 
-
 pub const SCREEN_READER_ENV: &str = "CA_SCREEN_READER";
 pub const SCREEN_READER_SELECTION_OPEN: &str = "\u{27e6}";
 pub const SCREEN_READER_SELECTION_CLOSE: &str = "\u{27e7}";
@@ -1257,7 +1256,11 @@ pub fn parse_user_theme_json(text: &str) -> UserThemeParse {
             continue;
         }
         if key == "syntax_theme" {
-            match value.as_str().map(str::trim).filter(|name| !name.is_empty()) {
+            match value
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
                 Some(name) if crate::markdown::bundled_syntax_theme(name).is_some() => {
                     syntax_theme = Some(name.to_string());
                 }
