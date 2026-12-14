@@ -34,10 +34,15 @@ pub enum KeyAction {
     NextPane,
     PreviousPane,
     ClosePane,
+    ComposerDraftStart,
+    ComposerDraftEnd,
+    ComposerKillWord,
+    ComposerKillToStart,
+    ComposerKillToEnd,
 }
 
 impl KeyAction {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 31] = [
         Self::ModelPicker,
         Self::OpenEditor,
         Self::CycleModel,
@@ -64,6 +69,11 @@ impl KeyAction {
         Self::NextPane,
         Self::PreviousPane,
         Self::ClosePane,
+        Self::ComposerDraftStart,
+        Self::ComposerDraftEnd,
+        Self::ComposerKillWord,
+        Self::ComposerKillToStart,
+        Self::ComposerKillToEnd,
     ];
 
     pub const fn config_key(self) -> &'static str {
@@ -94,6 +104,11 @@ impl KeyAction {
             Self::NextPane => "next_pane",
             Self::PreviousPane => "previous_pane",
             Self::ClosePane => "close_pane",
+            Self::ComposerDraftStart => "composer_draft_start",
+            Self::ComposerDraftEnd => "composer_draft_end",
+            Self::ComposerKillWord => "composer_kill_word",
+            Self::ComposerKillToStart => "composer_kill_to_start",
+            Self::ComposerKillToEnd => "composer_kill_to_end",
         }
     }
 
@@ -125,12 +140,17 @@ impl KeyAction {
             Self::NextPane => "Focus next pane",
             Self::PreviousPane => "Focus previous pane",
             Self::ClosePane => "Close focused pane",
+            Self::ComposerDraftStart => "Move to draft start",
+            Self::ComposerDraftEnd => "Move to draft end",
+            Self::ComposerKillWord => "Delete previous word",
+            Self::ComposerKillToStart => "Delete back to line start",
+            Self::ComposerKillToEnd => "Delete through line end",
         }
     }
 
     pub fn default_chords(self) -> Vec<KeyChord> {
         let values: &[&str] = match self {
-            Self::ModelPicker => &["ctrl+k", "ctrl+l"],
+            Self::ModelPicker => &["ctrl+l"],
             Self::OpenEditor => &["ctrl+g"],
             Self::CycleModel => &["ctrl+p"],
             Self::CycleRecentModel => &["ctrl+x r"],
@@ -159,6 +179,11 @@ impl KeyAction {
             Self::NextPane => &["ctrl+x n"],
             Self::PreviousPane => &["ctrl+x p"],
             Self::ClosePane => &["ctrl+x q"],
+            Self::ComposerDraftStart => &["ctrl+a"],
+            Self::ComposerDraftEnd => &["ctrl+e"],
+            Self::ComposerKillWord => &["ctrl+w"],
+            Self::ComposerKillToStart => &["ctrl+u"],
+            Self::ComposerKillToEnd => &["ctrl+k"],
         };
         values
             .iter()
@@ -222,10 +247,7 @@ impl KeyStroke {
             anyhow::bail!("{} is reserved for emergency control", self);
         }
         if self.modifiers == KeyModifiers::CONTROL
-            && matches!(
-                self.code,
-                KeyCode::Char('a' | 'e' | 'j' | 'u' | 'v' | 'w' | 'y')
-            )
+            && matches!(self.code, KeyCode::Char('j' | 'v' | 'y'))
         {
             anyhow::bail!("{} is reserved for composer editing", self);
         }
@@ -605,10 +627,15 @@ mod tests {
     #[test]
     fn defaults_preserve_existing_shortcuts_and_keep_ctrl_r_fixed() {
         let map = Keymap::default();
+        assert_eq!(map.display_binding(KeyAction::ModelPicker), "Ctrl+L");
+        assert_eq!(map.display_binding(KeyAction::ComposerDraftStart), "Ctrl+A");
+        assert_eq!(map.display_binding(KeyAction::ComposerDraftEnd), "Ctrl+E");
+        assert_eq!(map.display_binding(KeyAction::ComposerKillWord), "Ctrl+W");
         assert_eq!(
-            map.display_binding(KeyAction::ModelPicker),
-            "Ctrl+K / Ctrl+L"
+            map.display_binding(KeyAction::ComposerKillToStart),
+            "Ctrl+U"
         );
+        assert_eq!(map.display_binding(KeyAction::ComposerKillToEnd), "Ctrl+K");
         assert_eq!(map.display_binding(KeyAction::CycleReasoning), "Ctrl+T");
         assert_eq!(
             map.display_binding(KeyAction::HistorySearch),
@@ -664,6 +691,9 @@ mod tests {
         assert!("down".parse::<KeyChord>().is_err());
         assert!("down ctrl+x".parse::<KeyChord>().is_err());
         assert!("s".parse::<KeyChord>().is_err());
+        assert!("ctrl+c".parse::<KeyChord>().is_err());
+        assert!("enter".parse::<KeyChord>().is_err());
+        assert!("esc".parse::<KeyChord>().is_err());
         assert_eq!(
             "ctrl+x s".parse::<KeyChord>().unwrap().to_string(),
             "Ctrl+X S"
@@ -793,7 +823,9 @@ mod tests {
             "ctrl+c",
             "ctrl+d",
             "ctrl+r",
-            "ctrl+w",
+            "ctrl+j",
+            "ctrl+v",
+            "ctrl+y",
             "alt+y",
             "shift+enter",
             "up",

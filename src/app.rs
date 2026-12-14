@@ -93,11 +93,7 @@ impl UiToast {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum VimMode {
-    Normal,
-    Insert,
-}
+pub use crate::tui::vim::VimMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineMode {
@@ -2823,6 +2819,7 @@ pub struct AppState {
     pub pending_workspace_root: Option<std::path::PathBuf>,
     pub vim_mode: bool,
     pub vim_state: VimMode,
+    pub vim_editor: crate::tui::vim::VimEditor,
     pub turn_start: Option<std::time::Instant>,
     pub plan_proposal: Option<crate::work::PlanReview>,
     pub plan_reader: Option<crate::work::PlanReview>,
@@ -3589,6 +3586,7 @@ impl AppState {
             pending_workspace_root: None,
             vim_mode: false,
             vim_state: VimMode::Normal,
+            vim_editor: crate::tui::vim::VimEditor::default(),
             turn_start: None,
             plan_proposal: None,
             plan_reader: None,

@@ -12,6 +12,7 @@ pub(crate) mod provider_pane;
 pub mod render;
 pub mod selection;
 pub mod transcript;
+pub mod vim;
 
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -180,7 +180,7 @@ pub fn handle_event(state: &mut crate::app::AppState, event: &Event, cwd: &str) 
     let kind = match event {
         Event::Key(KeyCode::Char(_), modifiers)
             if (*modifiers == KeyModifiers::NONE || *modifiers == KeyModifiers::SHIFT)
-                && !(state.vim_mode && state.vim_state == crate::app::VimMode::Normal) =>
+                && !(state.vim_mode && state.vim_state != crate::app::VimMode::Insert) =>
         {
             crate::tui::composer::EditKind::Typing
         }
@@ -658,6 +658,13 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     }
                 };
             }
+            if state.vim_mode
+                && state.vim_state != crate::app::VimMode::Insert
+                && *mods == KeyModifiers::CONTROL
+                && *code == KeyCode::Char('r')
+            {
+                return handle_vim(state, *code, *mods);
+            }
             if *mods == KeyModifiers::CONTROL && *code == KeyCode::Char('r') {
                 queue_previous_sessions(state);
                 return true;
@@ -729,9 +736,8 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     return true;
                 }
             }
-            // Vim mode: normal mode intercepts keypresses
-            if state.vim_mode && state.vim_state == crate::app::VimMode::Normal {
-                return handle_vim_normal(state, *code);
+            if state.vim_mode && state.vim_state != crate::app::VimMode::Insert {
+                return handle_vim(state, *code, *mods);
             }
             match (*mods, *code) {
                 (KeyModifiers::NONE, KeyCode::Char('?')) if state.input.is_empty() => {
@@ -849,18 +855,6 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     refresh_inline_completion(state);
                     true
                 }
-                (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
-                    delete_previous_word(state);
-                    true
-                }
-                (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
-                    state.input.clear();
-                    state.input_cursor = 0;
-                    state.composer_ui.clear_for_new_draft();
-                    state.composer_attachments.clear();
-                    state.pasted_images.clear();
-                    true
-                }
                 (modifiers, KeyCode::Char('v')) if is_clipboard_paste(modifiers) => {
                     paste_clipboard(state);
                     true
@@ -908,11 +902,6 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     state.composer_ui.preferred_column = None;
                     true
                 }
-                (KeyModifiers::CONTROL, KeyCode::Char('a')) => {
-                    state.input_cursor = 0;
-                    state.composer_ui.preferred_column = None;
-                    true
-                }
                 (KeyModifiers::NONE, KeyCode::End) => {
                     state.input_cursor =
                         crate::tui::composer::hard_line_bounds(&state.input, state.input_cursor)
@@ -920,13 +909,9 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     state.composer_ui.preferred_column = None;
                     true
                 }
-                (KeyModifiers::CONTROL, KeyCode::Char('e')) => {
-                    state.input_cursor = state.input.len();
-                    state.composer_ui.preferred_column = None;
-                    true
-                }
                 (KeyModifiers::NONE, KeyCode::Esc) => {
                     if state.vim_mode && state.vim_state == crate::app::VimMode::Insert {
+                        state.vim_editor.finish_insert(&state.input);
                         state.vim_state = crate::app::VimMode::Normal;
                         state.status_message = Some("-- NORMAL --".into());
                         true
@@ -4034,6 +4019,17 @@ fn dispatch_key_action(state: &mut crate::app::AppState, action: crate::keymap::
         KeyAction::ClosePane => {
             state.pane_request = Some(crate::panes::PaneRequest::Close);
         }
+        KeyAction::ComposerDraftStart => {
+            state.input_cursor = 0;
+            state.composer_ui.preferred_column = None;
+        }
+        KeyAction::ComposerDraftEnd => {
+            state.input_cursor = state.input.len();
+            state.composer_ui.preferred_column = None;
+        }
+        KeyAction::ComposerKillWord => delete_previous_word(state),
+        KeyAction::ComposerKillToStart => delete_to_hard_line_start(state),
+        KeyAction::ComposerKillToEnd => delete_to_hard_line_end(state),
     }
 }
 
@@ -4889,77 +4885,10 @@ fn previous_char_boundary(text: &str, cursor: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// Find the byte index of the start of the next word from `cursor`.
-/// Skips current non-whitespace word, then skips whitespace.
-/// Uses Unicode `char::is_whitespace` classification and scalar boundaries.
-fn next_word_boundary(text: &str, cursor: usize) -> usize {
-    let cursor = floor_char_boundary(text, cursor);
-    // Phase 1: skip current non-whitespace word
-    let after_word = {
-        let mut pos = cursor;
-        while pos < text.len() {
-            let next = next_char_boundary(text, pos);
-            if text[pos..next]
-                .chars()
-                .next()
-                .is_none_or(|c| c.is_whitespace())
-            {
-                break;
-            }
-            pos = next;
-        }
-        pos
-    };
-    // Phase 2: skip whitespace
-    let mut pos = after_word;
-    while pos < text.len() {
-        let next = next_char_boundary(text, pos);
-        if !text[pos..next]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace())
-        {
-            break;
-        }
-        pos = next;
-    }
-    pos
-}
-
 /// Find the byte index of the start of the previous word from `cursor`.
 /// Skips trailing Unicode whitespace, then skips back over a non-whitespace word.
 fn previous_word_boundary(text: &str, cursor: usize) -> usize {
-    let cursor = floor_char_boundary(text, cursor);
-    // Phase 1: skip trailing whitespace
-    let after_ws = {
-        let mut pos = cursor;
-        while pos > 0 {
-            let prev = previous_char_boundary(text, pos);
-            if !text[prev..pos]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_whitespace())
-            {
-                break;
-            }
-            pos = prev;
-        }
-        pos
-    };
-    // Phase 2: skip back over the word (non-whitespace scalars)
-    let mut pos = after_ws;
-    while pos > 0 {
-        let prev = previous_char_boundary(text, pos);
-        if text[prev..pos]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace())
-        {
-            break;
-        }
-        pos = prev;
-    }
-    pos
+    crate::tui::vim::previous_word_boundary(text, cursor)
 }
 
 /// Find the byte index at the end of the next word from `cursor`.
@@ -5277,6 +5206,18 @@ fn delete_to_hard_line_start(state: &mut crate::app::AppState) {
     delete_composer_range(state, boundary..cursor);
 }
 
+fn delete_to_hard_line_end(state: &mut crate::app::AppState) {
+    let cursor = crate::tui::composer::normalize_boundary(&state.input, state.input_cursor);
+    let bounds = crate::tui::composer::hard_line_bounds(&state.input, cursor);
+    if cursor < bounds.end {
+        delete_composer_range(state, cursor..bounds.end);
+        return;
+    }
+    if bounds.end < state.input.len() && state.input.as_bytes().get(bounds.end) == Some(&b'\n') {
+        delete_composer_range(state, bounds.end..bounds.end + 1);
+    }
+}
+
 /// Pure predicate: should `@` open the file picker?
 /// Returns true when input is empty, cursor is at start, or the Unicode
 /// scalar immediately before cursor is whitespace.
@@ -5443,6 +5384,10 @@ fn decode_dropped_path(value: &str) -> String {
 }
 
 fn composer_move_vertical(state: &mut crate::app::AppState, direction: i8) -> bool {
+    composer_move_rows(state, direction, true)
+}
+
+fn composer_move_rows(state: &mut crate::app::AppState, direction: i8, history: bool) -> bool {
     let layout = crate::tui::composer::ComposerLayout::new(
         &state.input,
         state.input_cursor,
@@ -5454,6 +5399,9 @@ fn composer_move_vertical(state: &mut crate::app::AppState, direction: i8) -> bo
         return true;
     }
     state.composer_ui.preferred_column = None;
+    if !history {
+        return false;
+    }
     if direction < 0 {
         history_up(state)
     } else {
@@ -12082,99 +12030,88 @@ fn handle_trace_delete_confirmation(state: &mut crate::app::AppState, code: KeyC
     true
 }
 
-fn handle_vim_normal(state: &mut crate::app::AppState, code: KeyCode) -> bool {
-    use crate::app::VimMode;
-    match code {
-        KeyCode::Char('i') => {
-            state.vim_state = VimMode::Insert;
-            state.status_message = Some("-- INSERT --".into());
-            true
-        }
-        KeyCode::Char('a') => {
-            state.vim_state = VimMode::Insert;
-            state.input_cursor = state
-                .composer_ui
-                .next_boundary(&state.input, state.input_cursor);
-            state.composer_ui.preferred_column = None;
-            state.status_message = Some("-- INSERT --".into());
-            true
-        }
-        KeyCode::Char('h') => {
-            if state.input_cursor > 0 {
-                state.input_cursor = state
-                    .composer_ui
-                    .previous_boundary(&state.input, state.input_cursor);
+fn handle_vim(state: &mut crate::app::AppState, code: KeyCode, modifiers: KeyModifiers) -> bool {
+    let mode = state.vim_state;
+    let cursor = state.input_cursor;
+    let outcome = crate::tui::vim::handle(
+        &mut state.vim_editor,
+        mode,
+        &state.input,
+        cursor,
+        code,
+        modifiers,
+    );
+    if let Some(replacement) = outcome.replacement.as_ref() {
+        apply_vim_replacement(state, replacement);
+    } else if let Some(vertical) = outcome.vertical {
+        for _ in 0..vertical.count {
+            if !composer_move_rows(state, vertical.direction, vertical.history) {
+                break;
             }
-            state.composer_ui.preferred_column = None;
-            true
         }
-        KeyCode::Char('l') => {
-            if state.input_cursor < state.input.len() {
-                state.input_cursor = state
-                    .composer_ui
-                    .next_boundary(&state.input, state.input_cursor);
-            }
-            state.composer_ui.preferred_column = None;
-            true
-        }
-        KeyCode::Char('j') => composer_move_vertical(state, 1),
-        KeyCode::Char('k') => composer_move_vertical(state, -1),
-        KeyCode::Char('0') => {
-            state.input_cursor =
-                crate::tui::composer::hard_line_bounds(&state.input, state.input_cursor).start;
-            state.composer_ui.preferred_column = None;
-            true
-        }
-        KeyCode::Char('$') => {
-            state.input_cursor =
-                crate::tui::composer::hard_line_bounds(&state.input, state.input_cursor).end;
-            state.composer_ui.preferred_column = None;
-            true
-        }
-        KeyCode::Char('x') => {
-            delete_current_char(state);
-            true
-        }
-        KeyCode::Char('d') => {
-            state.input.clear();
-            state.input_cursor = 0;
-            state.composer_ui.clear_for_new_draft();
-            true
-        }
-        KeyCode::Char('w') => {
-            state.input_cursor = next_word_boundary(&state.input, state.input_cursor);
-            true
-        }
-        KeyCode::Char('b') => {
-            state.input_cursor = previous_word_boundary(&state.input, state.input_cursor);
-            true
-        }
-        KeyCode::Char('p') => {
-            if !state.yank_buffer.is_empty() {
-                state.input_cursor =
-                    crate::tui::composer::normalize_boundary(&state.input, state.input_cursor);
-                state.composer_ui.apply_edit(
-                    state.input_cursor..state.input_cursor,
-                    state.yank_buffer.len(),
-                );
-                state
-                    .input
-                    .insert_str(state.input_cursor, &state.yank_buffer.clone());
-                state.input_cursor += state.yank_buffer.len();
-            }
-            true
-        }
-        KeyCode::Char('u') => {
-            state.undo_composer();
-            true
-        }
-        KeyCode::Char('y') => {
-            state.yank_buffer = state.input.clone();
-            state.status_message = Some("Yanked".into());
-            true
-        }
-        _ => false,
+    } else if let Some(next) = outcome.cursor {
+        state.input_cursor = next.min(state.input.len());
     }
+    state.input_cursor = crate::tui::composer::normalize_boundary(&state.input, state.input_cursor);
+    if outcome.clear_column {
+        state.composer_ui.preferred_column = None;
+    }
+    if let Some(yank) = outcome.yank {
+        state.yank_buffer = yank;
+    }
+    state.vim_state = outcome.mode;
+    if let Some(status) = outcome.status {
+        state.status_message = Some(status);
+    }
+    for _ in 0..outcome.undo {
+        state.undo_composer();
+    }
+    for _ in 0..outcome.redo {
+        state.redo_composer();
+    }
+    true
+}
+
+fn apply_vim_replacement(
+    state: &mut crate::app::AppState,
+    replacement: &crate::tui::vim::VimReplacement,
+) {
+    let start = crate::tui::composer::normalize_boundary(&state.input, replacement.start);
+    let mut end =
+        crate::tui::composer::normalize_boundary(&state.input, replacement.end.max(start));
+    if end < start {
+        end = start;
+    }
+    let range = expand_deletion_to_atomic_elements(state, start..end);
+    let expanded = range.start != start || range.end != end;
+    if range.start < range.end {
+        remove_images_in_range(state, &range);
+        let deleted = state.input[range.clone()].to_string();
+        state
+            .composer_ui
+            .apply_edit(range.clone(), replacement.text.len());
+        state.input.replace_range(range.clone(), &replacement.text);
+        if !deleted.is_empty() {
+            state.kill_ring.insert(0, deleted);
+            state.kill_ring.truncate(10);
+            state.kill_ring_idx = None;
+        }
+    } else if !replacement.text.is_empty() {
+        state
+            .composer_ui
+            .apply_edit(range.start..range.start, replacement.text.len());
+        state.input.insert_str(range.start, &replacement.text);
+    }
+    state
+        .composer_attachments
+        .retain(|attachment| attachment.is_referenced_by(&state.input));
+    renumber_image_chips(state);
+    let cursor = if expanded {
+        range.start + replacement.text.len()
+    } else {
+        replacement.cursor
+    };
+    state.input_cursor = cursor.min(state.input.len());
 }
 
 fn update_ghost(state: &mut crate::app::AppState) {
