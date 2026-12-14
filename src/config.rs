@@ -3412,6 +3412,19 @@ impl ConfigStore {
     }
 
     pub fn update_ui_theme(&self, theme: crate::ui_settings::UiTheme) -> anyhow::Result<()> {
+        self.update_theme_selection(theme, None)
+    }
+
+    pub fn update_theme_selection(
+        &self,
+        theme: crate::ui_settings::UiTheme,
+        user_theme: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if let Some(id) = user_theme {
+            if !crate::ui_settings::theme_id_is_selectable(id) {
+                anyhow::bail!("user theme `{id}` is not a theme file id");
+            }
+        }
         let raw = self.raw_text()?;
         let mut document = raw.parse::<toml_edit::DocumentMut>()?;
         if !document.contains_key("ui") {
@@ -3429,6 +3442,23 @@ impl ConfigStore {
             *value.decor_mut() = decoration;
         } else {
             table["theme"] = toml_edit::value(theme.config_value());
+        }
+        match user_theme {
+            Some(id) => {
+                if let Some(value) = table
+                    .get_mut("user_theme")
+                    .and_then(toml_edit::Item::as_value_mut)
+                {
+                    let decoration = value.decor().clone();
+                    *value = toml_edit::Value::from(id);
+                    *value.decor_mut() = decoration;
+                } else {
+                    table["user_theme"] = toml_edit::value(id);
+                }
+            }
+            None => {
+                table.remove("user_theme");
+            }
         }
         let updated = document.to_string();
         let config: CaConfig = toml::from_str(&updated)?;
@@ -8844,6 +8874,33 @@ refresh_secs = 9
             std::fs::write(&path, raw).unwrap();
             assert!(store.load().is_err(), "accepted invalid UI config: {raw}");
         }
+    }
+
+    #[test]
+    fn user_theme_selection_persists_and_a_builtin_clears_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "[ui]\ntheme = \"default\"\n").unwrap();
+        let store = ConfigStore::new(&path);
+        store
+            .update_theme_selection(crate::ui_settings::UiTheme::Ocean, Some("dusk"))
+            .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.ui.theme, crate::ui_settings::UiTheme::Ocean);
+        assert_eq!(loaded.ui.user_theme.as_deref(), Some("dusk"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("user_theme = \"dusk\""), "{raw}");
+        store
+            .update_ui_theme(crate::ui_settings::UiTheme::Amber)
+            .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.ui.theme, crate::ui_settings::UiTheme::Amber);
+        assert!(loaded.ui.user_theme.is_none());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("user_theme"), "{raw}");
+        assert!(store
+            .update_theme_selection(crate::ui_settings::UiTheme::Ocean, Some("ocean"))
+            .is_err());
     }
 
     #[test]

@@ -1329,6 +1329,128 @@ fn group_feed_card_snapshots() {
 }
 
 #[test]
+fn turn_receipt_card_snapshots() {
+    let mut state = test_state();
+    let idle = render_to_text(&state, 100, 30);
+    assert!(!idle.contains("Turn receipt"), "{idle}");
+    state.messages = vec![
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::User,
+            content: "fix the retry".into(),
+            tool_calls: None,
+            thinking: None,
+            response_items: Vec::new(),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+                .unwrap()
+                .to_utc(),
+        },
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "updated the client".into(),
+            tool_calls: Some(vec![
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "edit".into(),
+                    name: "edit_file".into(),
+                    arguments: r#"{"path":"src/client.rs","old_string":"a","new_string":"b"}"#
+                        .into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: ToolStatus::Done,
+                    output: Some("edited".into()),
+                    started_at: None,
+                },
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "cmd".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"printf failed"}"#.into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: ToolStatus::Error,
+                    output: Some("exit code: 7\nstderr:\nfailed".into()),
+                    started_at: None,
+                },
+            ]),
+            thinking: None,
+            response_items: Vec::new(),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:01Z")
+                .unwrap()
+                .to_utc(),
+        },
+    ];
+    crate::turn_receipt::note_completed_response(
+        &mut state,
+        Some(&crate::agent::stream::UsageInfo {
+            prompt_tokens: 1_200,
+            completion_tokens: 30,
+            total_tokens: 1_230,
+            cached_prompt_tokens: Some(400),
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            response_metadata: None,
+            cache_usage_override: None,
+        }),
+    );
+    assert_eq!(state.messages.len(), 2);
+    assert!(!state.messages[1].content.contains("Turn receipt"));
+    state.turn_lifecycle.begin();
+    let busy = render_to_text(&state, 100, 30);
+    assert!(!busy.contains("Turn receipt"), "{busy}");
+    state.turn_lifecycle.complete();
+    let wide = render_to_text(&state, 100, 30);
+    let narrow = render_to_text(&state, 48, 24);
+    assert!(wide.contains("Turn receipt"), "{wide}");
+    assert!(wide.contains("src/client.rs"), "{wide}");
+    assert!(wide.contains("exit 7"), "{wide}");
+    assert!(wide.contains("context 1200"), "{wide}");
+    assert!(wide.contains("cached 400"), "{wide}");
+    assert!(wide.contains("Shell edits are on /diff"), "{wide}");
+    assert!(narrow.contains("Turn receipt"), "{narrow}");
+    insta::assert_snapshot!("turn_receipt_card", wide_narrow(wide, narrow));
+
+    state.agent_groups = vec![crate::agent::group::AgentGroupWire {
+        schema: "ca.agent-group.v1".into(),
+        id: crate::agent::group::AgentGroupId(uuid::Uuid::from_u128(9)),
+        label: "lane".into(),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-12-08T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        created_by: None,
+        dropped_oldest: 0,
+        integrity_mismatch: false,
+        entries_sha256: "ab".into(),
+        entries: vec![group_feed_entry(
+            1,
+            "2026-12-08T15:04:01Z",
+            crate::agent::group::GroupEntryKind::Message,
+            "Reviewer",
+            "3f2a1b0c-1111-4111-8111-111111111111",
+            None,
+            "shared the fixture",
+        )],
+    }];
+    let grouped = render_to_text(&state, 100, 30);
+    assert!(grouped.contains("Group feed"), "{grouped}");
+    assert!(!grouped.contains("Turn receipt"), "{grouped}");
+
+    state.agent_groups.clear();
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"true"}"#.into(),
+        tool_id: "call-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let approval = render_to_text(&state, 100, 30);
+    assert!(approval.contains("Approval"), "{approval}");
+    assert!(!approval.contains("Turn receipt"), "{approval}");
+}
+
+#[test]
 fn approval_card_says_a_draft_stays_typeable() {
     let mut state = test_state();
     state.input = "~/projectsv".into();
@@ -4399,10 +4521,16 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
         "second worker should have a distinct stable icon:\n{collapsed}"
     );
     let (_, collapsed_buffer) = rendered_frame(&state, 100, 30);
+    let theme = super::render::palette(&state);
+    let first_color = super::render::child_accent(&theme, &first.to_string());
+    let second_color = super::render::child_accent(&theme, &second.to_string());
     assert_eq!(collapsed_buffer[(2, 4)].symbol(), "✿");
-    assert_eq!(collapsed_buffer[(2, 4)].fg, Color::Rgb(244, 107, 147));
+    assert_eq!(collapsed_buffer[(2, 4)].fg, first_color);
+    assert_eq!(collapsed_buffer[(4, 4)].fg, first_color);
     assert_eq!(collapsed_buffer[(2, 5)].symbol(), "◆");
-    assert_eq!(collapsed_buffer[(2, 5)].fg, Color::Rgb(173, 127, 255));
+    assert_eq!(collapsed_buffer[(2, 5)].fg, second_color);
+    assert_eq!(collapsed_buffer[(4, 5)].fg, second_color);
+    assert_ne!(first_color, second_color);
 
     insta::assert_snapshot!(
         "inline_agent_activity_collapsed",
@@ -4448,6 +4576,381 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
             render_to_text(&state, 60, 24)
         )
     );
+}
+
+fn colors_are_distinct(colors: &[Color]) -> bool {
+    let mut seen = Vec::new();
+    for color in colors {
+        if seen.contains(color) {
+            return false;
+        }
+        seen.push(*color);
+    }
+    true
+}
+
+fn historical_worker_color(id: crate::agent::subagent::AgentId) -> Color {
+    const COLORS: [Color; 6] = [
+        Color::Rgb(232, 185, 69),
+        Color::Rgb(173, 127, 255),
+        Color::Rgb(244, 107, 147),
+        Color::Rgb(86, 190, 208),
+        Color::Rgb(118, 199, 127),
+        Color::Rgb(239, 146, 74),
+    ];
+    COLORS[usize::from(id.0.as_bytes()[0]) % COLORS.len()]
+}
+
+fn foreground_on_row(buffer: &Buffer, y: u16, token: &str) -> Color {
+    let row = (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol())
+        .collect::<String>();
+    let index = row
+        .find(token)
+        .unwrap_or_else(|| panic!("missing {token} on row {y}: {row}"));
+    buffer[(index as u16, y)].fg
+}
+
+fn row_containing(buffer: &Buffer, token: &str) -> u16 {
+    for y in 0..buffer.area.height {
+        let row = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>();
+        if row.contains(token) {
+            return y;
+        }
+    }
+    panic!("missing row {token}");
+}
+
+fn accent_state() -> (
+    AppState,
+    crate::agent::subagent::AgentId,
+    crate::agent::subagent::AgentId,
+) {
+    let mut state = test_state();
+    state.terminal_theme_auto = false;
+    let turn_id = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let first = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+    );
+    let second = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+    );
+    let third = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("dddddddd-dddd-4ddd-8ddd-dddddddddddd").unwrap(),
+    );
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "I launched two focused explorations.".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    state.transcript_annotations = vec![crate::app::TranscriptMessageAnnotation {
+        message_timestamp: fixed_time(),
+        turn_id,
+        reasoning_duration_ms: None,
+        provider: None,
+        model: None,
+        total_turn_duration_ms: None,
+        terminal_outcome: None,
+    }];
+    let child = |id,
+                 role: &str,
+                 task: &str,
+                 status: crate::agent::subagent::AgentStatus,
+                 action: &str,
+                 summary| {
+        let phase = if status.terminal() {
+            crate::agent::subagent::AgentExecutionPhase::Finished
+        } else {
+            crate::agent::subagent::AgentExecutionPhase::Tool
+        };
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+            id,
+            parent_turn: turn_id,
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status,
+            task: task.into(),
+            role: Some(role.into()),
+            model: Some("fixture-model".into()),
+            provider: Some("fixture".into()),
+            phase,
+            current_action: Some(action.into()),
+            created_at: fixed_time(),
+            updated_at: fixed_time(),
+            result_summary: summary,
+            recent_output: String::new(),
+            events: Vec::new(),
+        })
+    };
+    state.live_agent_activity = vec![
+        child(
+            first,
+            "Explorer",
+            "Audit learning hooks and tools",
+            crate::agent::subagent::AgentStatus::Running,
+            "read_file",
+            None,
+        ),
+        child(
+            second,
+            "Reviewer",
+            "Audit session structure",
+            crate::agent::subagent::AgentStatus::WaitingApproval,
+            "run_command",
+            None,
+        ),
+        child(
+            third,
+            "Worker",
+            "Write the note",
+            crate::agent::subagent::AgentStatus::Completed,
+            "write_file",
+            Some("done looking".into()),
+        ),
+    ];
+    (state, first, second)
+}
+
+#[test]
+fn child_accent_assignment_is_stable_for_id_and_name() {
+    let mut state = test_state();
+    state.terminal_theme_auto = false;
+    state.ui_theme = crate::ui_settings::UiTheme::Default;
+    let theme = super::render::palette(&state);
+    let first = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+    );
+    let key = super::render::child_accent_key(Some(first), Some("Explorer"));
+    let again = super::render::child_accent_key(Some(first), Some("Worker"));
+    assert_eq!(key, again);
+    assert_eq!(
+        super::render::child_accent(&theme, &key),
+        super::render::child_accent(&theme, &key)
+    );
+    assert_eq!(
+        super::render::child_accent_index(&key),
+        super::render::child_accent_index(&key)
+    );
+    let explorer = super::render::child_accent_key(None, Some("Explorer"));
+    let worker = super::render::child_accent_key(None, Some("Worker"));
+    assert_ne!(
+        super::render::child_accent(&theme, &explorer),
+        super::render::child_accent(&theme, &worker)
+    );
+    assert_eq!(super::render::child_accent_key(None, Some("   ")), "agent");
+    assert_eq!(super::render::child_accent_key(None, None), "agent");
+    assert!(super::render::child_accent_index("agent") < super::render::CHILD_ACCENT_COUNT);
+
+    let mut lines = Vec::new();
+    for ui_theme in crate::ui_settings::UiTheme::ALL {
+        state.ui_theme = ui_theme;
+        state.terminal_appearance = None;
+        let palette = super::render::palette(&state);
+        assert_eq!(palette.categorical.len(), super::render::CHILD_ACCENT_COUNT);
+        if ui_theme == crate::ui_settings::UiTheme::Mono {
+            assert!(palette
+                .categorical
+                .iter()
+                .all(|color| *color == palette.accent));
+            assert!(!colors_are_distinct(&palette.categorical));
+        } else {
+            assert!(
+                colors_are_distinct(&palette.categorical),
+                "{ui_theme:?} categorical hues are not distinct: {:?}",
+                palette.categorical
+            );
+        }
+        lines.push(format!(
+            "{:?} id {} {:?}",
+            ui_theme,
+            key,
+            super::render::child_accent(&palette, &key)
+        ));
+        lines.push(format!(
+            "{:?} name {} {:?}",
+            ui_theme,
+            worker,
+            super::render::child_accent(&palette, &worker)
+        ));
+    }
+    state.terminal_theme_auto = true;
+    state.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+    let light = super::render::palette(&state);
+    assert!(colors_are_distinct(&light.categorical));
+    lines.push(format!(
+        "Light id {} {:?}",
+        key,
+        super::render::child_accent(&light, &key)
+    ));
+    lines.push(format!(
+        "Light name {} {:?}",
+        worker,
+        super::render::child_accent(&light, &worker)
+    ));
+    insta::assert_snapshot!("child_accent_assignment", lines.join("\n"));
+}
+
+#[test]
+fn child_accent_labels_use_the_child_color_and_snapshot() {
+    let (state, first, second) = accent_state();
+    let theme = super::render::palette(&state);
+    let first_color = super::render::child_accent(&theme, &first.to_string());
+    let second_color = super::render::child_accent(&theme, &second.to_string());
+    let third = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("dddddddd-dddd-4ddd-8ddd-dddddddddddd").unwrap(),
+    );
+    let third_color = super::render::child_accent(&theme, &third.to_string());
+    assert_ne!(first_color, second_color);
+    let (_, buffer) = rendered_frame(&state, 120, 36);
+    let explorer = row_containing(&buffer, "✿ Explorer");
+    let reviewer = row_containing(&buffer, "◆ Reviewer");
+    let summary = row_containing(&buffer, "↳");
+    let dock = row_containing(&buffer, "0s · read_file");
+    assert_eq!(
+        foreground_on_row(&buffer, explorer, "Explorer"),
+        first_color
+    );
+    assert_eq!(
+        foreground_on_row(&buffer, reviewer, "Reviewer"),
+        second_color
+    );
+    assert_eq!(foreground_on_row(&buffer, summary, "↳"), third_color);
+    assert_eq!(foreground_on_row(&buffer, summary, "done"), theme.muted);
+    assert_eq!(foreground_on_row(&buffer, dock, "Audit"), first_color);
+    assert_eq!(foreground_on_row(&buffer, dock, "read_file"), theme.text);
+
+    let mut feed = test_state();
+    feed.terminal_theme_auto = false;
+    feed.agent_groups = vec![crate::agent::group::AgentGroupWire {
+        schema: "ca.agent-group.v1".into(),
+        id: crate::agent::group::AgentGroupId(uuid::Uuid::from_u128(9)),
+        label: "lane".into(),
+        created_at: fixed_time(),
+        created_by: None,
+        dropped_oldest: 0,
+        integrity_mismatch: false,
+        entries_sha256: "ab".into(),
+        entries: vec![group_feed_entry(
+            1,
+            "2026-12-08T15:04:01Z",
+            crate::agent::group::GroupEntryKind::Message,
+            "Reviewer",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            None,
+            "shared the fixture",
+        )],
+    }];
+    let (_, feed_buffer) = rendered_frame(&feed, 100, 30);
+    let feed_row = row_containing(&feed_buffer, "Reviewer");
+    assert_eq!(
+        foreground_on_row(&feed_buffer, feed_row, "Reviewer"),
+        first_color
+    );
+    assert_ne!(
+        foreground_on_row(&feed_buffer, feed_row, "Reviewer"),
+        super::render::child_accent(&theme, "Reviewer")
+    );
+
+    let mut approval = test_state();
+    approval.terminal_theme_auto = false;
+    let snapshot = std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+        id: second,
+        parent_turn: uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
+        parent: None,
+        origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+        purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+        status: crate::agent::subagent::AgentStatus::WaitingApproval,
+        task: "Audit session structure".into(),
+        role: Some("Reviewer".into()),
+        model: None,
+        provider: None,
+        phase: crate::agent::subagent::AgentExecutionPhase::WaitingApproval,
+        current_action: Some("run_command".into()),
+        created_at: fixed_time(),
+        updated_at: fixed_time(),
+        result_summary: None,
+        recent_output: String::new(),
+        events: vec![crate::agent::subagent::AgentEvent {
+            sequence: 1,
+            at: fixed_time(),
+            message: "approval required".into(),
+        }],
+    });
+    approval
+        .child_approval_card
+        .sync(std::slice::from_ref(&snapshot));
+    let (_, approval_buffer) = rendered_frame(&approval, 100, 30);
+    let approval_row = row_containing(&approval_buffer, "Approve subagent");
+    let approval_title = foreground_on_row(&approval_buffer, approval_row, "Approve");
+    assert_ne!(approval_title, second_color);
+    assert_eq!(
+        foreground_on_row(&approval_buffer, approval_row, "Reviewer"),
+        second_color
+    );
+
+    let mut mono = state;
+    mono.ui_theme = crate::ui_settings::UiTheme::Mono;
+    let mono_theme = super::render::palette(&mono);
+    let (_, mono_buffer) = rendered_frame(&mono, 120, 36);
+    let mono_row = row_containing(&mono_buffer, "✿ Explorer");
+    assert_eq!(
+        foreground_on_row(&mono_buffer, mono_row, "✿"),
+        historical_worker_color(first)
+    );
+    assert_eq!(
+        foreground_on_row(&mono_buffer, mono_row, "Explorer"),
+        mono_theme.accent
+    );
+    assert!(mono_theme
+        .categorical
+        .iter()
+        .all(|color| *color == Color::White));
+
+    insta::assert_snapshot!(
+        "child_accent_labels",
+        format!(
+            "explorer {first_color:?}\nreviewer {second_color:?}\nsummary {third_color:?}\ndock {first_color:?}\nfeed {first_color:?}\napproval {second_color:?}\napproval-title {approval_title:?}\nmono-icon {:?}\nmono-role {:?}",
+            historical_worker_color(first),
+            mono_theme.accent
+        )
+    );
+}
+
+#[test]
+fn no_color_child_labels_keep_the_existing_styling() {
+    let previous = std::env::var_os("NO_COLOR");
+    std::env::set_var("NO_COLOR", "1");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut state, first, _) = accent_state();
+        state.ui_theme = crate::ui_settings::UiTheme::Ocean;
+        let theme = super::render::palette(&state);
+        let (_, buffer) = rendered_frame(&state, 120, 36);
+        let row = row_containing(&buffer, "✿ Explorer");
+        let icon = foreground_on_row(&buffer, row, "✿");
+        let role = foreground_on_row(&buffer, row, "Explorer");
+        assert!(
+            theme.categorical.iter().all(|color| *color == theme.accent),
+            "NO_COLOR categorical list must be uniform: {:?}",
+            theme.categorical
+        );
+        assert_eq!(icon, historical_worker_color(first));
+        assert_eq!(role, Color::White);
+        assert_ne!(icon, Color::White);
+    }));
+    match previous {
+        Some(value) => std::env::set_var("NO_COLOR", value),
+        None => std::env::remove_var("NO_COLOR"),
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 fn charcoal_reference_state() -> AppState {
@@ -4551,9 +5054,10 @@ fn charcoal_conversation_reference_snapshots_and_colors() {
         let reviewer_byte = agent_line.find("Reviewer").unwrap();
         let reviewer_column =
             unicode_width::UnicodeWidthStr::width(&agent_line[..reviewer_byte]) as u16;
+        let theme = super::render::palette(&state);
         assert_eq!(
             buffer[(reviewer_column, agent_row)].fg,
-            Color::Rgb(189, 147, 249)
+            super::render::child_accent(&theme, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",)
         );
         insta::assert_snapshot!(format!("charcoal_conversation_{width}"), text);
     }
@@ -4604,7 +5108,7 @@ fn dashboard_uses_selected_theme_and_reversible_preview() {
             .iter()
             .position(|theme| *theme == crate::ui_settings::UiTheme::Ocean)
             .unwrap(),
-        saved_theme: state.ui_theme,
+        saved_theme: crate::ui_settings::ThemeChoice::Builtin(state.ui_theme),
         filter: String::new(),
         busy: false,
         notice: None,
@@ -5777,6 +6281,208 @@ fn approval_prompt_snapshots() {
     }]);
     insta::assert_snapshot!(
         "approval_prompt",
+        wide_narrow(
+            render_to_text(&state, 100, 30),
+            render_to_text(&state, 60, 24)
+        )
+    );
+}
+
+fn diff_tool_message() -> Message {
+    Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "call-word-diff".into(),
+            name: "edit_file".into(),
+            arguments: r#"{"path":"src/lib.rs"}"#.into(),
+            status: ToolStatus::Done,
+            output: Some(
+                "\
+@@ src/lib.rs @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@
+ context
+-let value = old_name;
++let value = new_name;
+ kept
++only added
+"
+                .into(),
+            ),
+            started_at: None,
+        }]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    }
+}
+
+fn edit_approval(tool_name: &str, tool_args: &str) -> PendingApproval {
+    PendingApproval {
+        tool_name: tool_name.into(),
+        tool_args: tool_args.into(),
+        tool_id: "call-edit-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }
+}
+
+struct NoColorGuard(Option<std::ffi::OsString>);
+
+impl NoColorGuard {
+    fn force(enabled: bool) -> Self {
+        let previous = std::env::var_os("NO_COLOR");
+        if enabled {
+            std::env::set_var("NO_COLOR", "1");
+        } else {
+            std::env::remove_var("NO_COLOR");
+        }
+        Self(previous)
+    }
+}
+
+impl Drop for NoColorGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("NO_COLOR", value),
+            None => std::env::remove_var("NO_COLOR"),
+        }
+    }
+}
+
+fn cell_on<'a>(
+    text: &str,
+    buffer: &'a Buffer,
+    row_needle: &str,
+    cell_needle: &str,
+) -> &'a ratatui::buffer::Cell {
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(row_needle))
+        .unwrap_or_else(|| panic!("missing row {row_needle}:\n{text}"));
+    let byte = line
+        .find(cell_needle)
+        .unwrap_or_else(|| panic!("missing {cell_needle} on {line}"));
+    let column = unicode_width::UnicodeWidthStr::width(&line[..byte]) as u16;
+    &buffer[(column, row as u16)]
+}
+
+#[test]
+fn diff_washes_and_word_highlights_follow_the_palette() {
+    let _color = NoColorGuard::force(false);
+    let mut state = test_state();
+    state.ui_theme = crate::ui_settings::UiTheme::Default;
+    state.messages.push(diff_tool_message());
+    let text = render_to_text(&state, 100, 30);
+    let (_, buffer) = rendered_frame(&state, 100, 30);
+    let delete_bg = Color::Rgb(61, 27, 27);
+    let insert_bg = Color::Rgb(24, 49, 24);
+    let surface = Color::Rgb(17, 17, 17);
+    let old_word = cell_on(&text, &buffer, "-let value = old_name;", "old_name");
+    let old_kept = cell_on(&text, &buffer, "-let value = old_name;", "value");
+    let new_word = cell_on(&text, &buffer, "+let value = new_name;", "new_name");
+    let added = cell_on(&text, &buffer, "+only added", "only");
+    let context = cell_on(&text, &buffer, "kept", "kept");
+    assert_eq!(old_kept.bg, delete_bg);
+    assert!(!old_kept.modifier.contains(Modifier::BOLD));
+    assert_ne!(old_word.bg, delete_bg);
+    assert!(old_word.modifier.contains(Modifier::BOLD));
+    assert_ne!(new_word.bg, insert_bg);
+    assert!(new_word.modifier.contains(Modifier::BOLD));
+    assert_eq!(added.bg, insert_bg);
+    assert!(!added.modifier.contains(Modifier::BOLD));
+    assert_eq!(context.bg, surface);
+    assert!(text.contains("-let value = old_name;"), "{text}");
+    assert!(text.contains("+only added"), "{text}");
+
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "edit_file",
+        r#"{"path":"src/lib.rs","old_string":"let value = card_old;","new_string":"let value = card_new;"}"#,
+    )]);
+    let approval = render_to_text(&state, 100, 36);
+    let (_, approval_buffer) = rendered_frame(&state, 100, 36);
+    assert!(approval.contains("@@ src/lib.rs @@"), "{approval}");
+    assert!(approval.contains("-let value = card_old;"), "{approval}");
+    assert!(!approval.contains("old_string"), "{approval}");
+    let card_word = cell_on(
+        &approval,
+        &approval_buffer,
+        "-let value = card_old;",
+        "card_old",
+    );
+    let card_kept = cell_on(
+        &approval,
+        &approval_buffer,
+        "-let value = card_old;",
+        "value",
+    );
+    assert_eq!(card_kept.bg, delete_bg);
+    assert_ne!(card_word.bg, delete_bg);
+    assert!(card_word.modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn mono_and_no_color_diffs_use_prefixes_without_backgrounds() {
+    let mut state = test_state();
+    state.ui_theme = crate::ui_settings::UiTheme::Mono;
+    state.messages.push(diff_tool_message());
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "apply_patch",
+        "{\n  \"path\": \"src/lib.rs\",\n  \"patch\": \"@@ -1 +1 @@\\n-beta\\n+gamma\"\n}",
+    )]);
+    let _mono = NoColorGuard::force(false);
+    let mono = render_to_text(&state, 100, 40);
+    let (_, mono_buffer) = rendered_frame(&state, 100, 40);
+    assert!(mono.contains("-let value = old_name;"), "{mono}");
+    assert!(mono.contains("+gamma") || mono.contains("-beta"), "{mono}");
+    let old_word = cell_on(&mono, &mono_buffer, "-let value = old_name;", "old_name");
+    let old_kept = cell_on(&mono, &mono_buffer, "-let value = old_name;", "value");
+    assert_eq!(old_word.bg, Color::Black);
+    assert_eq!(old_kept.bg, Color::Black);
+    assert!(!old_word.modifier.contains(Modifier::BOLD));
+    assert_ne!(old_word.bg, Color::DarkGray);
+    assert_ne!(old_word.bg, Color::Rgb(40, 0, 0));
+
+    drop(_mono);
+    let _no_color = NoColorGuard::force(true);
+    state.ui_theme = crate::ui_settings::UiTheme::Default;
+    let text = render_to_text(&state, 100, 40);
+    let (_, buffer) = rendered_frame(&state, 100, 40);
+    let word = cell_on(&text, &buffer, "-let value = old_name;", "old_name");
+    let kept = cell_on(&text, &buffer, "-let value = old_name;", "value");
+    assert_eq!(word.bg, Color::Black);
+    assert_eq!(kept.bg, Color::Black);
+    assert!(!word.modifier.contains(Modifier::BOLD));
+    assert!(text.contains('+') && text.contains('-'), "{text}");
+}
+
+#[test]
+fn approval_edit_diff_snapshots() {
+    let _color = NoColorGuard::force(false);
+    let mut state = test_state();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::User,
+        content: "Rename the binding".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "edit_file",
+        r#"{"path":"src/lib.rs","old_string":"let value = old_name;","new_string":"let value = new_name;"}"#,
+    )]);
+    insta::assert_snapshot!(
+        "approval_edit_diff",
         wide_narrow(
             render_to_text(&state, 100, 30),
             render_to_text(&state, 60, 24)
@@ -9426,13 +10132,66 @@ fn working_tree_diff_snapshots() {
     state.change_review.diff_path = Some("src/main.rs".into());
     state.change_review.diff_content = "Unstaged changes\ndiff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n-old value\n+new value with a deliberately long explanation that wraps cleanly on narrow terminal widths\n context".into();
 
+    let unified = render_to_text(&state, 100, 30);
+    let narrow = render_to_text(&state, 60, 24);
+    assert!(unified.contains("▸ @@"), "{unified}");
+    assert!(unified.contains("Esc close"), "{unified}");
+    assert!(!unified.contains("+ added"), "{unified}");
+    assert!(narrow.contains("▸ @@"), "{narrow}");
+    assert!(!narrow.contains("+ added"), "{narrow}");
+    insta::assert_snapshot!("working_tree_diff", wide_narrow(unified, narrow));
+}
+
+#[test]
+fn review_diff_side_by_side_snapshot() {
+    let state = populated_review_diff_state();
+    let split = render_to_text(&state, 110, 30);
+    assert!(split.contains("- removed"), "{split}");
+    assert!(split.contains("+ added"), "{split}");
+    assert!(split.contains("▸ @@"), "{split}");
+    assert!(split.contains("old value"), "{split}");
+    assert!(split.contains("new value"), "{split}");
+    let mut marked = populated_review_diff_state();
+    marked
+        .change_review
+        .reviewed_paths
+        .insert("src/main.rs".into());
+    let marked_text = render_to_text(&marked, 110, 16);
+    assert!(marked_text.contains("reviewed"), "{marked_text}");
     insta::assert_snapshot!(
-        "working_tree_diff",
-        wide_narrow(
-            render_to_text(&state, 100, 30),
-            render_to_text(&state, 60, 24)
-        )
+        "review_diff_side_by_side",
+        format!("{split}\n-- marked reviewed --\n{marked_text}")
     );
+}
+
+#[test]
+fn review_diff_layout_follows_width_and_config() {
+    let mut forced_unified = populated_review_diff_state();
+    forced_unified.diff_view = crate::ui_settings::DiffView::Unified;
+    let wide_unified = render_to_text(&forced_unified, 120, 30);
+    assert!(wide_unified.contains("▸ @@"), "{wide_unified}");
+    assert!(
+        !wide_unified.contains("+ added"),
+        "unified stays one column on a wide terminal: {wide_unified}"
+    );
+
+    let mut forced_split = populated_review_diff_state();
+    forced_split.diff_view = crate::ui_settings::DiffView::Split;
+    let narrow_split = render_to_text(&forced_split, 64, 24);
+    assert!(narrow_split.contains("- removed"), "{narrow_split}");
+    assert!(narrow_split.contains("+ added"), "{narrow_split}");
+    insta::assert_snapshot!(
+        "review_diff_forced_layouts",
+        format!("{wide_unified}\n-- split forced at 64 --\n{narrow_split}")
+    );
+}
+
+fn populated_review_diff_state() -> AppState {
+    let mut state = populated_change_review_state();
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.diff_path = Some("src/main.rs".into());
+    state.change_review.diff_content = "Unstaged changes\ndiff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n-old value\n+new value with a deliberately long explanation that wraps cleanly on narrow terminal widths\n context".into();
+    state
 }
 
 fn populated_commit_review_state() -> AppState {
@@ -11584,7 +12343,7 @@ fn theme_render_state(writes: bool) -> AppState {
     let mut state = test_state();
     state.run_capabilities.config_writes = writes;
     state.theme_manager = Some(crate::app::ThemeManagerState {
-        saved_theme: crate::ui_settings::UiTheme::Default,
+        saved_theme: crate::ui_settings::ThemeChoice::Builtin(crate::ui_settings::UiTheme::Default),
         selected_idx: 2,
         filter: String::new(),
         busy: false,
@@ -11654,6 +12413,474 @@ fn theme_no_match_busy_and_failure_snapshots() {
             render_to_text(&failure, 100, 30),
             render_to_text(&failure, 60, 24)
         )
+    );
+}
+
+fn themed_state(theme: crate::ui_settings::UiTheme) -> AppState {
+    let mut state = test_state();
+    state.terminal_theme_auto = false;
+    state.ui_theme = theme;
+    state.color_depth = crate::terminal_awareness::ColorDepth::TrueColor;
+    state
+}
+
+fn palette_slot(palette: &crate::tui::render::ThemePalette, name: &str) -> Color {
+    palette
+        .color_slots()
+        .into_iter()
+        .find(|(slot, _)| *slot == name)
+        .unwrap_or_else(|| panic!("missing palette slot {name}"))
+        .1
+}
+
+fn is_named_ansi16(color: Color) -> bool {
+    matches!(
+        color,
+        Color::Black
+            | Color::Red
+            | Color::Green
+            | Color::Yellow
+            | Color::Blue
+            | Color::Magenta
+            | Color::Cyan
+            | Color::Gray
+            | Color::DarkGray
+            | Color::LightRed
+            | Color::LightGreen
+            | Color::LightYellow
+            | Color::LightBlue
+            | Color::LightMagenta
+            | Color::LightCyan
+            | Color::White
+    )
+}
+
+fn relative_luminance(color: (u8, u8, u8)) -> f64 {
+    let channel = |value: u8| {
+        let scaled = f64::from(value) / 255.0;
+        if scaled <= 0.04045 {
+            scaled / 12.92
+        } else {
+            ((scaled + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.0) + 0.7152 * channel(color.1) + 0.0722 * channel(color.2)
+}
+
+fn contrast_ratio(left: (u8, u8, u8), right: (u8, u8, u8)) -> f64 {
+    let left = relative_luminance(left);
+    let right = relative_luminance(right);
+    let (high, low) = if left > right {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    (high + 0.05) / (low + 0.05)
+}
+
+fn rgb_of(color: Color) -> (u8, u8, u8) {
+    match color {
+        Color::Rgb(red, green, blue) => (red, green, blue),
+        other => panic!("expected an rgb color, got {other:?}"),
+    }
+}
+
+fn simulate_cvd(color: (u8, u8, u8), matrix: [[f64; 3]; 3]) -> (u8, u8, u8) {
+    let linear = [
+        {
+            let scaled = f64::from(color.0) / 255.0;
+            if scaled <= 0.04045 {
+                scaled / 12.92
+            } else {
+                ((scaled + 0.055) / 1.055).powf(2.4)
+            }
+        },
+        {
+            let scaled = f64::from(color.1) / 255.0;
+            if scaled <= 0.04045 {
+                scaled / 12.92
+            } else {
+                ((scaled + 0.055) / 1.055).powf(2.4)
+            }
+        },
+        {
+            let scaled = f64::from(color.2) / 255.0;
+            if scaled <= 0.04045 {
+                scaled / 12.92
+            } else {
+                ((scaled + 0.055) / 1.055).powf(2.4)
+            }
+        },
+    ];
+    let mixed = [
+        matrix[0][0] * linear[0] + matrix[0][1] * linear[1] + matrix[0][2] * linear[2],
+        matrix[1][0] * linear[0] + matrix[1][1] * linear[1] + matrix[1][2] * linear[2],
+        matrix[2][0] * linear[0] + matrix[2][1] * linear[1] + matrix[2][2] * linear[2],
+    ];
+    let encode = |value: f64| {
+        let value = value.max(0.0);
+        let encoded = if value <= 0.0031308 {
+            12.92 * value
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    (encode(mixed[0]), encode(mixed[1]), encode(mixed[2]))
+}
+
+fn color_distance(left: (u8, u8, u8), right: (u8, u8, u8)) -> f64 {
+    let red = f64::from(left.0) - f64::from(right.0);
+    let green = f64::from(left.1) - f64::from(right.1);
+    let blue = f64::from(left.2) - f64::from(right.2);
+    (red * red + green * green + blue * blue).sqrt()
+}
+
+#[test]
+fn rgb_palettes_downsample_when_truecolor_is_unavailable() {
+    let _color = crate::tui::render::ForceColorGuard::new();
+    let mut state = themed_state(crate::ui_settings::UiTheme::Default);
+    let full = crate::tui::render::palette(&state);
+    assert_eq!(full.accent, Color::Rgb(189, 147, 249));
+    assert_eq!(full.surface, Color::Rgb(17, 17, 17));
+
+    state.color_depth = crate::terminal_awareness::ColorDepth::Ansi256;
+    let indexed = crate::tui::render::palette(&state);
+    assert_eq!(indexed.surface, Color::Indexed(233));
+    assert!(matches!(indexed.accent, Color::Indexed(_)));
+    assert!(
+        indexed
+            .color_slots()
+            .iter()
+            .all(|(_, color)| !matches!(color, Color::Rgb(_, _, _))),
+        "256-color palette still contains Rgb"
+    );
+
+    state.color_depth = crate::terminal_awareness::ColorDepth::Ansi16;
+    let ansi = crate::tui::render::palette(&state);
+    assert_eq!(ansi.surface, Color::Black);
+    assert!(
+        ansi.color_slots()
+            .iter()
+            .all(|(_, color)| is_named_ansi16(*color)),
+        "16-color palette must use named ANSI colors: {:?}",
+        ansi.color_slots()
+            .iter()
+            .filter(|(_, color)| !is_named_ansi16(*color))
+            .collect::<Vec<_>>()
+    );
+
+    state.ui_theme = crate::ui_settings::UiTheme::DarkAnsi;
+    let ansi_theme = crate::tui::render::palette(&state);
+    state.color_depth = crate::terminal_awareness::ColorDepth::TrueColor;
+    assert_eq!(ansi_theme, crate::tui::render::palette(&state));
+    state.color_depth = crate::terminal_awareness::ColorDepth::Ansi256;
+    assert_eq!(ansi_theme, crate::tui::render::palette(&state));
+
+    let mut light = themed_state(crate::ui_settings::UiTheme::Default);
+    light.terminal_theme_auto = true;
+    light.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+    light.color_depth = crate::terminal_awareness::ColorDepth::Ansi16;
+    let automatic = crate::tui::render::palette(&light);
+    assert!(
+        automatic
+            .color_slots()
+            .iter()
+            .all(|(_, color)| is_named_ansi16(*color) || *color == Color::Reset),
+        "automatic light palette leaked truecolor: {:?}",
+        automatic
+            .color_slots()
+            .iter()
+            .filter(|(_, color)| !is_named_ansi16(*color) && *color != Color::Reset)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn ansi_themes_use_only_the_terminal_16_colors() {
+    let _color = crate::tui::render::ForceColorGuard::new();
+    for (theme, surface) in [
+        (crate::ui_settings::UiTheme::DarkAnsi, Color::Black),
+        (crate::ui_settings::UiTheme::LightAnsi, Color::White),
+    ] {
+        let state = themed_state(theme);
+        let palette = crate::tui::render::palette(&state);
+        assert_eq!(palette.surface, surface);
+        assert!(
+            palette
+                .color_slots()
+                .iter()
+                .all(|(_, color)| is_named_ansi16(*color)),
+            "{theme:?} uses a non-ANSI color: {:?}",
+            palette
+                .color_slots()
+                .iter()
+                .filter(|(_, color)| !is_named_ansi16(*color))
+                .collect::<Vec<_>>()
+        );
+        let insert = palette_slot(&palette, "diff_insert_fg");
+        let delete = palette_slot(&palette, "diff_delete_fg");
+        let insert_bg = palette_slot(&palette, "diff_insert_bg");
+        let delete_bg = palette_slot(&palette, "diff_delete_bg");
+        assert!(
+            insert != delete || insert_bg != delete_bg,
+            "{theme:?} diffs are not distinct"
+        );
+        let pending = palette_slot(&palette, "approval_pending");
+        let accept = palette_slot(&palette, "approval_accept");
+        let deny = palette_slot(&palette, "approval_deny");
+        assert_ne!(pending, accept, "{theme:?}");
+        assert_ne!(pending, deny, "{theme:?}");
+        assert_ne!(accept, deny, "{theme:?}");
+        let (_, buffer) = rendered_frame(&state, 80, 24);
+        assert_eq!(buffer[(79, 23)].bg, surface);
+    }
+}
+
+#[test]
+fn daltonized_themes_keep_diff_and_approval_colors_distinct() {
+    let _color = crate::tui::render::ForceColorGuard::new();
+    const PROTAN: [[f64; 3]; 3] = [
+        [0.152286, 1.052583, -0.204868],
+        [0.114503, 0.786281, 0.099216],
+        [-0.003882, -0.048116, 1.051998],
+    ];
+    const DEUTAN: [[f64; 3]; 3] = [
+        [0.367322, 0.860646, -0.227968],
+        [0.280085, 0.672501, 0.047413],
+        [-0.011820, 0.042940, 0.968881],
+    ];
+    const TRITAN: [[f64; 3]; 3] = [
+        [1.255528, -0.076749, -0.178779],
+        [-0.078411, 0.930809, 0.147602],
+        [0.004733, 0.691367, 0.303900],
+    ];
+    for theme in [
+        crate::ui_settings::UiTheme::DarkDaltonized,
+        crate::ui_settings::UiTheme::LightDaltonized,
+    ] {
+        let mut state = themed_state(theme);
+        let palette = crate::tui::render::palette(&state);
+        let surface = rgb_of(palette.surface);
+        for name in [
+            "text",
+            "muted",
+            "accent",
+            "warning",
+            "error",
+            "success",
+            "approval_pending",
+            "approval_accept",
+            "approval_deny",
+        ] {
+            let ratio = contrast_ratio(rgb_of(palette_slot(&palette, name)), surface);
+            assert!(
+                ratio >= 4.5,
+                "{theme:?} {name} contrast {ratio:.2} is below 4.5:1"
+            );
+        }
+        let accent_ratio =
+            contrast_ratio(rgb_of(palette.accent_foreground), rgb_of(palette.accent));
+        assert!(
+            accent_ratio >= 4.5,
+            "{theme:?} accent foreground contrast {accent_ratio:.2}"
+        );
+        for (foreground, background) in [
+            ("diff_insert_fg", "diff_insert_bg"),
+            ("diff_delete_fg", "diff_delete_bg"),
+        ] {
+            let ratio = contrast_ratio(
+                rgb_of(palette_slot(&palette, foreground)),
+                rgb_of(palette_slot(&palette, background)),
+            );
+            assert!(
+                ratio >= 4.5,
+                "{theme:?} {foreground} on {background} contrast {ratio:.2}"
+            );
+        }
+        let pending = rgb_of(palette_slot(&palette, "approval_pending"));
+        let accept = rgb_of(palette_slot(&palette, "approval_accept"));
+        let deny = rgb_of(palette_slot(&palette, "approval_deny"));
+        let insert = rgb_of(palette_slot(&palette, "diff_insert_fg"));
+        let delete = rgb_of(palette_slot(&palette, "diff_delete_fg"));
+        for (left_name, left, right_name, right) in [
+            ("pending", pending, "accept", accept),
+            ("pending", pending, "deny", deny),
+            ("accept", accept, "deny", deny),
+            ("insert", insert, "delete", delete),
+        ] {
+            for (kind, matrix) in [
+                ("full", None),
+                ("protan", Some(PROTAN)),
+                ("deutan", Some(DEUTAN)),
+                ("tritan", Some(TRITAN)),
+            ] {
+                let (left, right) = match matrix {
+                    None => (left, right),
+                    Some(matrix) => (simulate_cvd(left, matrix), simulate_cvd(right, matrix)),
+                };
+                let distance = color_distance(left, right);
+                assert!(
+                    distance >= 40.0,
+                    "{theme:?} {left_name}/{right_name} {kind} distance {distance:.1}"
+                );
+            }
+        }
+        for depth in [
+            crate::terminal_awareness::ColorDepth::Ansi256,
+            crate::terminal_awareness::ColorDepth::Ansi16,
+        ] {
+            state.color_depth = depth;
+            let reduced = crate::tui::render::palette(&state);
+            assert_ne!(
+                palette_slot(&reduced, "approval_accept"),
+                palette_slot(&reduced, "approval_deny"),
+                "{theme:?} {depth:?} approval"
+            );
+            assert_ne!(
+                palette_slot(&reduced, "approval_pending"),
+                palette_slot(&reduced, "approval_accept"),
+                "{theme:?} {depth:?} pending/accept"
+            );
+            assert_ne!(
+                palette_slot(&reduced, "approval_pending"),
+                palette_slot(&reduced, "approval_deny"),
+                "{theme:?} {depth:?} pending/deny"
+            );
+            assert_ne!(
+                palette_slot(&reduced, "diff_insert_fg"),
+                palette_slot(&reduced, "diff_delete_fg"),
+                "{theme:?} {depth:?} diff"
+            );
+            assert!(reduced
+                .color_slots()
+                .iter()
+                .all(|(_, color)| !matches!(color, Color::Rgb(_, _, _))));
+        }
+    }
+}
+
+fn palette_dump(theme: crate::ui_settings::UiTheme) -> String {
+    let state = themed_state(theme);
+    let palette = crate::tui::render::palette(&state);
+    let mut lines = vec![theme.config_value().to_string()];
+    for (name, color) in palette.color_slots() {
+        lines.push(format!("  {name}: {color:?}"));
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn ansi_and_daltonized_theme_snapshots() {
+    let _color = crate::tui::render::ForceColorGuard::new();
+    let mut ansi = themed_state(crate::ui_settings::UiTheme::Default);
+    ansi.theme_manager = Some(crate::app::ThemeManagerState {
+        saved_theme: crate::ui_settings::ThemeChoice::Builtin(
+            crate::ui_settings::UiTheme::Default,
+        ),
+        selected_idx: 0,
+        filter: "ansi".into(),
+        busy: false,
+        notice: Some("ANSI themes use the terminal palette".into()),
+        error: None,
+    });
+    ansi.run_capabilities.config_writes = true;
+    insta::assert_snapshot!(
+        "ansi_theme_picker",
+        wide_narrow(
+            render_to_text(&ansi, 100, 30),
+            render_to_text(&ansi, 60, 24)
+        )
+    );
+
+    let mut dalton = themed_state(crate::ui_settings::UiTheme::Default);
+    dalton.theme_manager = Some(crate::app::ThemeManagerState {
+        saved_theme: crate::ui_settings::ThemeChoice::Builtin(
+            crate::ui_settings::UiTheme::Default,
+        ),
+        selected_idx: 1,
+        filter: "dalton".into(),
+        busy: false,
+        notice: Some("Dalton themes keep diffs distinct without red versus green".into()),
+        error: None,
+    });
+    dalton.run_capabilities.config_writes = true;
+    insta::assert_snapshot!(
+        "daltonized_theme_picker",
+        wide_narrow(
+            render_to_text(&dalton, 100, 30),
+            render_to_text(&dalton, 60, 24)
+        )
+    );
+
+    let dump = [
+        crate::ui_settings::UiTheme::DarkAnsi,
+        crate::ui_settings::UiTheme::LightAnsi,
+        crate::ui_settings::UiTheme::DarkDaltonized,
+        crate::ui_settings::UiTheme::LightDaltonized,
+    ]
+    .into_iter()
+    .map(palette_dump)
+    .collect::<Vec<_>>()
+    .join("\n");
+    insta::assert_snapshot!("ansi_and_daltonized_palettes", dump);
+}
+
+#[test]
+fn user_theme_preview_uses_overrides_and_rejection_uses_the_base() {
+    let mut state = test_state();
+    state.dashboard.open = true;
+    state
+        .user_themes
+        .themes
+        .push(crate::ui_settings::UserThemeFile {
+            id: "dusk".into(),
+            origin: crate::ui_settings::UserThemeOrigin::Project,
+            path: std::path::PathBuf::from(".ca/themes/dusk.json"),
+            base: crate::ui_settings::UiTheme::Ocean,
+            overrides: vec![(
+                crate::ui_settings::ThemeColorSlot::Surface,
+                crate::ui_settings::ThemeColor::Rgb(9, 1, 2),
+            )],
+            syntax_theme: None,
+            error: None,
+        });
+    state.user_themes.active = Some("dusk".into());
+    let (_, live) = rendered_frame(&state, 100, 30);
+    assert_eq!(live[(0, 0)].bg, Color::Rgb(9, 1, 2));
+    state.user_themes.themes[0].error = Some("unknown theme key `background`".into());
+    state.user_themes.themes[0].overrides.clear();
+    let (_, rejected_live) = rendered_frame(&state, 100, 30);
+    assert_eq!(rejected_live[(0, 0)].bg, Color::Rgb(18, 34, 48));
+
+    state.dashboard.open = false;
+    state.user_themes.themes[0].error = None;
+    state.user_themes.themes[0].overrides = vec![(
+        crate::ui_settings::ThemeColorSlot::Surface,
+        crate::ui_settings::ThemeColor::Rgb(9, 1, 2),
+    )];
+    state.theme_manager = Some(crate::app::ThemeManagerState {
+        saved_theme: crate::ui_settings::ThemeChoice::User {
+            id: "dusk".into(),
+            base: crate::ui_settings::UiTheme::Ocean,
+        },
+        selected_idx: 7,
+        filter: String::new(),
+        busy: false,
+        notice: None,
+        error: None,
+    });
+    let preview = render_to_text(&state, 100, 30);
+    assert!(preview.contains("dusk"), "{preview}");
+    assert!(preview.contains("project · ocean"), "{preview}");
+    assert!(preview.contains("current"), "{preview}");
+    state.user_themes.themes[0].error = Some("unknown theme key `background`".into());
+    state.user_themes.themes[0].overrides.clear();
+    let rejected = render_to_text(&state, 100, 30);
+    assert!(rejected.contains("invalid"), "{rejected}");
+    assert!(
+        rejected.contains("unknown theme key `background`"),
+        "{rejected}"
     );
 }
 
@@ -13686,6 +14913,69 @@ fn google_vertex_setup_fields_are_readable_at_wide_and_narrow_sizes() {
     }
 }
 
+fn context_percent_color(state: &AppState, needle: &str) -> Color {
+    let (_, buffer) = rendered_frame(state, 100, 30);
+    let width = buffer.area.width as usize;
+    let height = buffer.area.height as usize;
+    for row in 0..height {
+        let mut text = String::new();
+        let mut starts = Vec::new();
+        for column in 0..width {
+            let symbol = buffer[(column as u16, row as u16)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            starts.push((text.len(), column));
+            text.push_str(symbol);
+        }
+        if let Some(index) = text.find(needle) {
+            let column = starts
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= index)
+                .map(|(_, column)| *column)
+                .unwrap_or(0);
+            return buffer[(column as u16, row as u16)].fg;
+        }
+    }
+    panic!("identity line missing {needle}");
+}
+
+#[test]
+fn context_percent_statusline_omits_an_unknown_window_and_shifts_color() {
+    let mut state = test_state();
+    state.statusline_fields = vec![crate::ui_settings::StatusField::ContextPercent];
+    state.current_context_tokens = 80;
+    state.current_context_window_tokens = None;
+    let hidden = render_to_text(&state, 100, 30);
+    assert!(!hidden.contains("% context"), "{hidden}");
+    state.current_context_window_tokens = Some(0);
+    let zero_window = render_to_text(&state, 100, 30);
+    assert!(!zero_window.contains("% context"), "{zero_window}");
+
+    state.current_context_tokens = 79;
+    state.current_context_window_tokens = Some(100);
+    let calm = render_to_text(&state, 100, 30);
+    assert!(calm.contains("79% context"), "{calm}");
+    let theme = crate::tui::render::palette(&state);
+    assert_eq!(context_percent_color(&state, "79% context"), theme.muted);
+
+    state.current_context_tokens = 80;
+    let warning = render_to_text(&state, 100, 30);
+    assert!(warning.contains("80% context"), "{warning}");
+    assert_eq!(context_percent_color(&state, "80% context"), theme.warning);
+
+    state.current_context_tokens = 95;
+    let full = render_to_text(&state, 100, 30);
+    assert!(full.contains("95% context"), "{full}");
+    assert_eq!(context_percent_color(&state, "95% context"), theme.error);
+
+    state.current_context_tokens = 229;
+    let over = render_to_text(&state, 100, 30);
+    assert!(over.contains("229% context"), "{over}");
+    assert_eq!(context_percent_color(&state, "229% context"), theme.error);
+}
+
 #[test]
 fn unknown_generation_speed_is_omitted_from_statusline() {
     let mut state = test_state();
@@ -13768,6 +15058,99 @@ fn running_tool_shows_elapsed_and_spinner() {
         text.contains('⠋') || text.contains('⠙') || text.contains('⠹') || text.contains('⠸'),
         "expected spinner frame:\n{text}"
     );
+}
+
+fn running_lookup(started: chrono::DateTime<chrono::Utc>) -> Message {
+    Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Read a bounded section and report what remains.".into(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "call-elapsed".into(),
+            name: "lookup_thing".into(),
+            arguments: r#"{"q":"x"}"#.into(),
+            status: ToolStatus::Running,
+            output: Some("matching lines…".into()),
+            started_at: Some(started),
+        }]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    }
+}
+
+#[test]
+fn reduced_motion_renders_static_working_indicators() {
+    let early = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let later = early + chrono::Duration::milliseconds(540);
+    let mut state = test_state();
+    state.agent_activity_now = early;
+    state
+        .messages
+        .push(running_lookup(early - chrono::Duration::seconds(12)));
+    state.streaming = Some(StreamingState {
+        provider_text: Default::default(),
+        content: String::new(),
+        tool_calls: vec![PartialToolCall {
+            index: 0,
+            id: Some("partial-lookup".into()),
+            name: Some("lookup_thing".into()),
+            arguments: "{}".into(),
+        }],
+        thinking: None,
+        response_items: Vec::new(),
+        last_usage: None,
+        usage_handle: crate::usage::UsageHandle::test_handle(),
+        reasoning_started_at: None,
+        reasoning_duration: None,
+        generation_started_at: None,
+    });
+
+    let moving_early = render_to_text(&state, 100, 30);
+    state.agent_activity_now = later;
+    state.transcript_cache.invalidate();
+    let moving_later = render_to_text(&state, 100, 30);
+    assert!(
+        moving_early.contains('⠋') && moving_later.contains('⠸'),
+        "spinner should advance:\n{moving_early}\n{moving_later}"
+    );
+    assert!(
+        moving_early.contains('⟳'),
+        "partial tool keeps the spinner mark:\n{moving_early}"
+    );
+
+    state.reduced_motion = true;
+    state.agent_activity_now = early;
+    state.streaming.as_mut().unwrap().tool_calls.clear();
+    state.transcript_cache.invalidate();
+    let still_early = render_to_text(&state, 100, 30);
+    state.agent_activity_now = later;
+    state.transcript_cache.invalidate();
+    let still_later = render_to_text(&state, 100, 30);
+    let still_marks = |text: &str| {
+        text.lines()
+            .filter(|line| line.contains("lookup_thing") || line.contains("Thinking"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(still_marks(&still_early), still_marks(&still_later));
+    assert!(
+        still_early.contains('●'),
+        "expected a static working mark:\n{still_early}"
+    );
+    assert!(
+        still_early.contains("● Thinking…"),
+        "thinking stays a static mark:\n{still_early}"
+    );
+    for frame in ['⠋', '⠙', '⠹', '⠸', '⟳'] {
+        assert!(
+            !still_early.contains(frame),
+            "reduced motion still drew {frame}:\n{still_early}"
+        );
+    }
 }
 
 #[test]
@@ -14092,4 +15475,172 @@ fn idle_browser_card_does_not_change_the_composer() {
         "{screen}"
     );
     assert!(!screen.contains("local Chrome"), "{screen}");
+}
+
+fn screen_reader_call(id: &str, name: &str, status: ToolStatus, output: Option<&str>) -> ToolCall {
+    ToolCall {
+        observation: None,
+        output_source: None,
+        arguments_retrieved_spans: Vec::new(),
+        id: id.into(),
+        name: name.into(),
+        arguments: "{}".into(),
+        status,
+        output: output.map(str::to_string),
+        started_at: None,
+    }
+}
+
+#[test]
+fn screen_reader_approval_card_writes_pending_accepted_and_denied() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"cargo test"}"#.into(),
+        tool_id: "call-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let text = render_to_text(&state, 120, 36);
+    assert!(text.contains("· pending"), "{text}");
+    assert!(text.contains("· accepted"), "{text}");
+    assert!(text.contains("· denied"), "{text}");
+    assert!(text.contains('⟦') && text.contains('⟧'), "{text}");
+    state.screen_reader = false;
+    let plain = render_to_text(&state, 120, 36);
+    assert!(!plain.contains('⟦'), "{plain}");
+    assert!(!plain.contains("· pending"), "{plain}");
+
+    let mut privilege = privilege_approval_state();
+    privilege.screen_reader = true;
+    let privileged = render_to_text(&privilege, 120, 40);
+    assert!(privileged.contains("· pending"), "{privileged}");
+    assert!(privileged.contains("· accepted"), "{privileged}");
+    assert!(privileged.contains("· denied"), "{privileged}");
+}
+
+#[test]
+fn screen_reader_tool_states_are_words_and_spinners_are_static() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.composer_focus = crate::app::ComposerFocus::Scrollback;
+    state.transcript_selection = 0;
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Visible selection line\n\n```rust\nfn answer() -> i32 { 1 }\n```\n".into(),
+        tool_calls: Some(vec![
+            screen_reader_call("pending-call", "wait_tool", ToolStatus::Pending, None),
+            screen_reader_call("running-call", "spin_tool", ToolStatus::Running, None),
+            screen_reader_call("done-call", "done_tool", ToolStatus::Done, Some("ok")),
+            screen_reader_call(
+                "deny-call",
+                "deny_tool",
+                ToolStatus::Error,
+                Some("Tool denied by user"),
+            ),
+            screen_reader_call(
+                "fail-call",
+                "fail_tool",
+                ToolStatus::Error,
+                Some("permission denied"),
+            ),
+            screen_reader_call("explore-call", "read_file", ToolStatus::Running, None),
+        ]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let text = render_to_text(&state, 120, 40);
+    assert!(text.contains("⟦Visible selection line⟧"), "{text}");
+    assert!(text.contains("fn answer"), "{text}");
+    assert!(text.contains("pending wait_tool"), "{text}");
+    assert!(text.contains("running spin_tool"), "{text}");
+    assert!(text.contains("accepted done_tool"), "{text}");
+    assert!(text.contains("denied deny_tool"), "{text}");
+    assert!(text.contains("failed fail_tool"), "{text}");
+    assert!(text.contains("running Exploring"), "{text}");
+    assert!(!text.contains('⟳'), "{text}");
+    assert!(!text.contains('⠋'), "{text}");
+    assert!(!text.contains('⠙'), "{text}");
+    assert!(!text.contains('⠹'), "{text}");
+    assert!(!text.contains('⠸'), "{text}");
+
+    state.screen_reader = false;
+    state.composer_focus = crate::app::ComposerFocus::Composer;
+    let plain = render_to_text(&state, 120, 40);
+    assert!(!plain.contains('⟦'), "{plain}");
+    assert!(
+        plain.contains('⠋') || plain.contains('⠙') || plain.contains('⠹') || plain.contains('⠸'),
+        "{plain}"
+    );
+    assert!(plain.contains('⟳'), "{plain}");
+
+    let mut thinking = test_state();
+    thinking.screen_reader = true;
+    thinking.streaming = Some(StreamingState {
+        provider_text: Default::default(),
+        content: String::new(),
+        tool_calls: Vec::new(),
+        thinking: None,
+        response_items: Vec::new(),
+        last_usage: None,
+        usage_handle: crate::usage::UsageHandle::test_handle(),
+        reasoning_started_at: None,
+        reasoning_duration: None,
+        generation_started_at: None,
+    });
+    let idle = render_to_text(&thinking, 80, 24);
+    assert!(idle.contains("Thinking…"), "{idle}");
+    assert!(!idle.contains('⟳'), "{idle}");
+}
+
+#[test]
+fn transcript_search_paints_match_colors_from_the_palette() {
+    let mut state = test_state();
+    state.viewport_width = 80;
+    state.viewport_height = 24;
+    state.messages.push(Message {
+        role: Role::Assistant,
+        content: "alpha NEEDLE omega".into(),
+        retrieved_spans: None,
+        tool_calls: None,
+        thinking: None,
+        response_items: Vec::new(),
+        timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    });
+    state.transcript_search = Some(crate::app::TranscriptSearchState {
+        query: "needle".into(),
+        cursor: "needle".len(),
+        current: 0,
+        navigating: false,
+        scroll_epoch: 1,
+    });
+    let _ = render_to_text(&state, 80, 24);
+    let screen = render_to_text(&state, 80, 24);
+    assert!(screen.contains("NEEDLE"), "{screen}");
+    assert!(screen.contains("search needle"), "{screen}");
+    assert!(screen.contains("1/1"), "{screen}");
+    let (_, buffer) = rendered_frame(&state, 80, 24);
+    let theme = crate::tui::render::palette(&state);
+    let mut painted = 0;
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width.saturating_sub(5) {
+            let symbols: String = (0..6)
+                .map(|offset| buffer[(x + offset, y)].symbol().to_string())
+                .collect();
+            if symbols != "NEEDLE" {
+                continue;
+            }
+            for offset in 0..6 {
+                let cell = &buffer[(x + offset, y)];
+                assert_eq!(cell.bg, theme.search_match_bg, "{screen}");
+                assert_eq!(cell.fg, theme.search_match_text, "{screen}");
+                painted += 1;
+            }
+        }
+    }
+    assert_eq!(painted, 6, "{screen}");
 }

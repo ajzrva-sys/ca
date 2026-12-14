@@ -339,6 +339,10 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
         }
     }
     if let Event::Paste(pasted) = event {
+        if state.transcript_search.is_some() {
+            insert_transcript_search_text(state, pasted);
+            return true;
+        }
         if state.plan_workflow_graph.is_some() && !state.model_picker_open && !state.pager_open {
             return true;
         }
@@ -453,6 +457,9 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
             }
             if state.history_search.is_some() {
                 return handle_history_search(state, *code);
+            }
+            if state.transcript_search.is_some() {
+                return handle_transcript_search(state, *code, *mods);
             }
             if state.prompt_stash.is_some() {
                 return handle_prompt_stash(state, *code);
@@ -3917,6 +3924,7 @@ fn dispatch_key_action(state: &mut crate::app::AppState, action: crate::keymap::
             }
         }
         KeyAction::HistorySearch => open_history_search(state, String::new()),
+        KeyAction::TranscriptSearch => open_transcript_search(state),
         KeyAction::StashDraft => {
             if state.input.trim().is_empty() {
                 state.status_message = Some("Nothing to stash".into());
@@ -4412,6 +4420,247 @@ pub fn open_keymap_hub(state: &mut crate::app::AppState, filter: String) {
         error: None,
         notice: None,
     });
+}
+
+fn open_transcript_search(state: &mut crate::app::AppState) {
+    if state.transcript_search.is_some() {
+        return;
+    }
+    state.pending_key_chord = None;
+    let scroll_epoch = state
+        .transcript_scroll
+        .applied_search_epoch()
+        .wrapping_add(1);
+    state.transcript_search = Some(crate::app::TranscriptSearchState {
+        query: String::new(),
+        cursor: 0,
+        current: 0,
+        navigating: false,
+        scroll_epoch,
+    });
+}
+
+fn transcript_search_cursor(query: &str, cursor: usize) -> usize {
+    let cursor = cursor.min(query.len());
+    if query.is_char_boundary(cursor) {
+        cursor
+    } else {
+        query.floor_char_boundary(cursor)
+    }
+}
+
+fn mark_transcript_query_edited(state: &mut crate::app::AppState) {
+    if let Some(search) = state.transcript_search.as_mut() {
+        search.navigating = false;
+        search.current = 0;
+        search.scroll_epoch = search.scroll_epoch.wrapping_add(1);
+    }
+    focus_transcript_search(state);
+}
+
+fn focus_transcript_search(state: &mut crate::app::AppState) {
+    let Some(query) = state
+        .transcript_search
+        .as_ref()
+        .map(|search| search.query.clone())
+    else {
+        return;
+    };
+    let current = state
+        .transcript_search
+        .as_ref()
+        .map(|search| search.current)
+        .unwrap_or(0);
+    let lines = crate::tui::render::transcript_search_lines(state);
+    let matches = crate::tui::transcript::find_transcript_matches(&lines, &query);
+    if matches.is_empty() {
+        return;
+    }
+    let current = current % matches.len();
+    if let Some(search) = state.transcript_search.as_mut() {
+        search.current = current;
+    }
+    let line = matches[current].line;
+    let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+    let rows = state.transcript_scroll.viewport_rows();
+    state
+        .transcript_scroll
+        .reveal_search_line(line, total, rows);
+}
+
+fn step_transcript_search(state: &mut crate::app::AppState, forward: bool) {
+    let Some(query) = state
+        .transcript_search
+        .as_ref()
+        .map(|search| search.query.clone())
+    else {
+        return;
+    };
+    let current = state
+        .transcript_search
+        .as_ref()
+        .map(|search| search.current)
+        .unwrap_or(0);
+    let lines = crate::tui::render::transcript_search_lines(state);
+    let matches = crate::tui::transcript::find_transcript_matches(&lines, &query);
+    let line = {
+        let Some(search) = state.transcript_search.as_mut() else {
+            return;
+        };
+        search.scroll_epoch = search.scroll_epoch.wrapping_add(1);
+        if matches.is_empty() {
+            return;
+        }
+        search.navigating = true;
+        let next = if forward {
+            (current + 1) % matches.len()
+        } else {
+            (current + matches.len() - 1) % matches.len()
+        };
+        search.current = next;
+        matches[next].line
+    };
+    let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+    let rows = state.transcript_scroll.viewport_rows();
+    state
+        .transcript_scroll
+        .reveal_search_line(line, total, rows);
+}
+
+fn insert_transcript_search_text(state: &mut crate::app::AppState, text: &str) {
+    let changed = {
+        let Some(search) = state.transcript_search.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        for character in text.chars().filter(|character| !character.is_control()) {
+            if search.query.chars().count() >= 256 {
+                break;
+            }
+            let cursor = transcript_search_cursor(&search.query, search.cursor);
+            search.query.insert(cursor, character);
+            search.cursor = cursor + character.len_utf8();
+            changed = true;
+        }
+        changed
+    };
+    if changed {
+        mark_transcript_query_edited(state);
+    }
+}
+
+fn insert_transcript_search_char(state: &mut crate::app::AppState, character: char) {
+    insert_transcript_search_text(state, &character.to_string());
+}
+
+fn delete_transcript_search_char(state: &mut crate::app::AppState, backward: bool) {
+    let changed = {
+        let Some(search) = state.transcript_search.as_mut() else {
+            return;
+        };
+        let cursor = transcript_search_cursor(&search.query, search.cursor);
+        search.cursor = cursor;
+        if backward {
+            if cursor == 0 {
+                return;
+            }
+            let previous = search.query[..cursor]
+                .char_indices()
+                .next_back()
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            search.query.replace_range(previous..cursor, "");
+            search.cursor = previous;
+        } else if cursor >= search.query.len() {
+            return;
+        } else {
+            let next = search.query[cursor..]
+                .chars()
+                .next()
+                .map(|character| cursor + character.len_utf8())
+                .unwrap_or(cursor);
+            search.query.replace_range(cursor..next, "");
+        }
+        true
+    };
+    if changed {
+        mark_transcript_query_edited(state);
+    }
+}
+
+fn move_transcript_search_cursor(state: &mut crate::app::AppState, forward: bool) {
+    let Some(search) = state.transcript_search.as_mut() else {
+        return;
+    };
+    let cursor = transcript_search_cursor(&search.query, search.cursor);
+    if forward {
+        search.cursor = search.query[cursor..]
+            .chars()
+            .next()
+            .map(|character| cursor + character.len_utf8())
+            .unwrap_or(cursor);
+    } else {
+        search.cursor = search.query[..cursor]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+    }
+}
+
+fn handle_transcript_search(
+    state: &mut crate::app::AppState,
+    code: KeyCode,
+    mods: KeyModifiers,
+) -> bool {
+    if mods == KeyModifiers::CONTROL && matches!(code, KeyCode::Char('c' | 'C')) {
+        state.pending_key_chord = None;
+        state.should_quit = true;
+        return true;
+    }
+    if code == KeyCode::Esc && mods.is_empty() {
+        state.transcript_search = None;
+        return true;
+    }
+    let navigating = state
+        .transcript_search
+        .as_ref()
+        .is_some_and(|search| search.navigating);
+    let shift = mods.contains(KeyModifiers::SHIFT)
+        && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match code {
+        KeyCode::Enter if mods.is_empty() || shift => step_transcript_search(state, !shift),
+        KeyCode::Backspace if mods.is_empty() => delete_transcript_search_char(state, true),
+        KeyCode::Delete if mods.is_empty() => delete_transcript_search_char(state, false),
+        KeyCode::Left if mods.is_empty() => move_transcript_search_cursor(state, false),
+        KeyCode::Right if mods.is_empty() => move_transcript_search_cursor(state, true),
+        KeyCode::Home if mods.is_empty() => {
+            if let Some(search) = state.transcript_search.as_mut() {
+                search.cursor = 0;
+            }
+        }
+        KeyCode::End if mods.is_empty() => {
+            if let Some(search) = state.transcript_search.as_mut() {
+                search.cursor = search.query.len();
+            }
+        }
+        KeyCode::Char(character)
+            if !character.is_control()
+                && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            let next = character == 'n' && mods.is_empty();
+            let previous = matches!(character, 'n' | 'N') && (shift || character == 'N');
+            if navigating && next && !previous {
+                step_transcript_search(state, true);
+            } else if navigating && previous {
+                step_transcript_search(state, false);
+            } else {
+                insert_transcript_search_char(state, character);
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 pub fn open_history_search(state: &mut crate::app::AppState, filter: String) {
@@ -8144,6 +8393,59 @@ fn handle_queue_view(
     true
 }
 
+fn review_motion_key(modifiers: KeyModifiers) -> bool {
+    !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+fn mark_change_reviewed(state: &mut crate::app::AppState) {
+    if let Some((path, marked)) = state.change_review.toggle_review_mark() {
+        state.status_message = Some(if marked {
+            format!("Reviewed {path}")
+        } else {
+            format!("Review mark cleared for {path}")
+        });
+    }
+}
+
+fn open_adjacent_review_file(state: &mut crate::app::AppState, later: bool) {
+    let Some(index) = state
+        .change_review
+        .adjacent_tracked_index(if later { 1 } else { -1 })
+    else {
+        state.status_message = Some(
+            if later {
+                "No later changed file"
+            } else {
+                "No earlier changed file"
+            }
+            .into(),
+        );
+        return;
+    };
+    state.change_review.selected_index = index;
+    state.change_review.hunk_index = 0;
+    state.change_review.scroll = 0;
+    let file = state.change_review.files[index].clone();
+    state.pending_input_action = Some(crate::tui::commands::InputAction::OpenChangeDiff(file));
+}
+
+fn jump_review_hunk(state: &mut crate::app::AppState, later: bool) {
+    let columns = state.change_review.columns_for_layout(state.viewport_width);
+    let split = state.diff_view.split(columns);
+    let offsets = crate::changes::hunk_scroll_offsets(&state.change_review.diff_content, split);
+    if offsets.is_empty() {
+        return;
+    }
+    let current = state.change_review.hunk_index.min(offsets.len() - 1);
+    let next = if later {
+        (current + 1).min(offsets.len() - 1)
+    } else {
+        current.saturating_sub(1)
+    };
+    state.change_review.hunk_index = next;
+    state.change_review.scroll = offsets[next];
+}
+
 fn handle_change_review(
     state: &mut crate::app::AppState,
     code: KeyCode,
@@ -8179,9 +8481,29 @@ fn handle_change_review(
                     state.change_review.selected_index += 1;
                 }
             }
+            KeyCode::Char('n')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                if state.change_review.selected_index + 1 < state.change_review.files.len() {
+                    state.change_review.selected_index += 1;
+                }
+            }
+            KeyCode::Char('p')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                state.change_review.selected_index =
+                    state.change_review.selected_index.saturating_sub(1);
+            }
+            KeyCode::Char('m')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                mark_change_reviewed(state);
+            }
             KeyCode::Enter => {
                 if let Some(file) = selected_file(state) {
                     if file.is_tracked() {
+                        state.change_review.hunk_index = 0;
+                        state.change_review.scroll = 0;
                         state.pending_input_action =
                             Some(crate::tui::commands::InputAction::OpenChangeDiff(file));
                     } else {
@@ -8219,9 +8541,37 @@ fn handle_change_review(
             _ => {}
         },
         ChangeViewMode::Diff => match code {
+            KeyCode::Esc if !state.change_review.is_commit() => {
+                state.change_review.open = false;
+            }
             KeyCode::Esc | KeyCode::Char('q') => {
                 state.change_review.mode = ChangeViewMode::List;
                 state.change_review.scroll = 0;
+            }
+            KeyCode::Char('[')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                jump_review_hunk(state, false);
+            }
+            KeyCode::Char(']')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                jump_review_hunk(state, true);
+            }
+            KeyCode::Char('n')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                open_adjacent_review_file(state, true);
+            }
+            KeyCode::Char('p')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                open_adjacent_review_file(state, false);
+            }
+            KeyCode::Char('m')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                mark_change_reviewed(state);
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 state.change_review.scroll = state.change_review.scroll.saturating_sub(1);
@@ -8773,17 +9123,43 @@ fn handle_theme_manager(
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> bool {
+    if state.theme_manager.is_none() {
+        return false;
+    }
+    if state
+        .theme_manager
+        .as_ref()
+        .is_some_and(|manager| manager.busy)
+    {
+        return true;
+    }
+    let filtered_len = state
+        .theme_manager
+        .as_ref()
+        .map(|manager| manager.filtered_rows(&state.user_themes.themes).len())
+        .unwrap_or(0);
+    let choice = state
+        .theme_manager
+        .as_ref()
+        .and_then(|manager| manager.selected_theme(&state.user_themes.themes));
+    let file_error = match &choice {
+        Some(crate::ui_settings::ThemeChoice::User { id, .. }) => state
+            .user_themes
+            .themes
+            .iter()
+            .find(|theme| &theme.id == id)
+            .and_then(|theme| theme.error.clone()),
+        _ => None,
+    };
     let Some(manager) = state.theme_manager.as_mut() else {
         return false;
     };
-    if manager.busy {
-        return true;
-    }
-    let filtered_len = manager.filtered_themes().len();
     match (modifiers, code) {
         (_, KeyCode::Esc) => state.theme_manager = None,
         (_, KeyCode::Enter) => {
-            if let Some(theme) = manager.selected_theme() {
+            if let Some(error) = file_error {
+                manager.error = Some(error);
+            } else if let Some(theme) = choice {
                 if state.run_capabilities.config_writes {
                     manager.busy = true;
                     manager.error = None;
@@ -10048,7 +10424,9 @@ fn apply_config_save(
                 Some(crate::tui::commands::InputAction::SaveSandboxMode(mode));
         }
         crate::app::ConfigHubAction::ThemeSave(theme) => {
-            state.pending_input_action = Some(crate::tui::commands::InputAction::SaveTheme(theme));
+            state.pending_input_action = Some(crate::tui::commands::InputAction::SaveTheme(
+                crate::ui_settings::ThemeChoice::Builtin(theme),
+            ));
         }
         crate::app::ConfigHubAction::CompactSave(enabled) => {
             state.pending_input_action =
@@ -14152,7 +14530,9 @@ mod ui_manager_input_tests {
         let mut state = crate::app::AppState::default();
         state.run_capabilities.config_writes = writes;
         state.theme_manager = Some(crate::app::ThemeManagerState {
-            saved_theme: crate::ui_settings::UiTheme::Default,
+            saved_theme: crate::ui_settings::ThemeChoice::Builtin(
+                crate::ui_settings::UiTheme::Default,
+            ),
             selected_idx: 0,
             filter: String::new(),
             busy: false,
@@ -14203,8 +14583,14 @@ mod ui_manager_input_tests {
         handle_event(&mut state, &Event::Paste("amb".into()), "/tmp");
         assert_eq!(state.input, "composer stays");
         assert_eq!(
-            state.theme_manager.as_ref().unwrap().selected_theme(),
-            Some(crate::ui_settings::UiTheme::Amber)
+            state
+                .theme_manager
+                .as_ref()
+                .unwrap()
+                .selected_theme(&state.user_themes.themes),
+            Some(crate::ui_settings::ThemeChoice::Builtin(
+                crate::ui_settings::UiTheme::Amber
+            ))
         );
         handle_event(
             &mut state,
@@ -14224,7 +14610,7 @@ mod ui_manager_input_tests {
         assert_eq!(
             state.pending_input_action,
             Some(crate::tui::commands::InputAction::SaveTheme(
-                crate::ui_settings::UiTheme::Amber
+                crate::ui_settings::ThemeChoice::Builtin(crate::ui_settings::UiTheme::Amber)
             ))
         );
         assert!(state.theme_manager.as_ref().unwrap().busy);
@@ -14247,6 +14633,70 @@ mod ui_manager_input_tests {
             .as_deref()
             .unwrap()
             .contains("bare"));
+    }
+
+    #[test]
+    fn user_theme_enter_saves_the_file_and_a_rejected_file_does_not() {
+        let mut state = theme_state(true);
+        state
+            .user_themes
+            .themes
+            .push(crate::ui_settings::UserThemeFile {
+                id: "dusk".into(),
+                origin: crate::ui_settings::UserThemeOrigin::Config,
+                path: std::path::PathBuf::from("dusk.json"),
+                base: crate::ui_settings::UiTheme::Ocean,
+                overrides: vec![(
+                    crate::ui_settings::ThemeColorSlot::Accent,
+                    crate::ui_settings::ThemeColor::Rgb(1, 2, 3),
+                )],
+                syntax_theme: None,
+                error: None,
+            });
+        state.theme_manager.as_mut().unwrap().selected_idx = 7;
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/tmp",
+        );
+        assert_eq!(
+            state.pending_input_action,
+            Some(crate::tui::commands::InputAction::SaveTheme(
+                crate::ui_settings::ThemeChoice::User {
+                    id: "dusk".into(),
+                    base: crate::ui_settings::UiTheme::Ocean,
+                }
+            ))
+        );
+
+        let mut rejected = theme_state(true);
+        rejected
+            .user_themes
+            .themes
+            .push(crate::ui_settings::UserThemeFile {
+                id: "dusk".into(),
+                origin: crate::ui_settings::UserThemeOrigin::Project,
+                path: std::path::PathBuf::from("dusk.json"),
+                base: crate::ui_settings::UiTheme::Amber,
+                overrides: Vec::new(),
+                syntax_theme: None,
+                error: Some("unknown theme key `background`".into()),
+            });
+        rejected.theme_manager.as_mut().unwrap().selected_idx = 7;
+        handle_event(
+            &mut rejected,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/tmp",
+        );
+        assert!(rejected.pending_input_action.is_none());
+        assert!(rejected
+            .theme_manager
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("unknown theme key `background`"));
     }
 
     #[test]

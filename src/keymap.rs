@@ -34,6 +34,8 @@ pub enum KeyAction {
     NextPane,
     PreviousPane,
     ClosePane,
+    TranscriptSearch,
+
     ComposerDraftStart,
     ComposerDraftEnd,
     ComposerKillWord,
@@ -42,7 +44,7 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::ModelPicker,
         Self::OpenEditor,
         Self::CycleModel,
@@ -69,6 +71,7 @@ impl KeyAction {
         Self::NextPane,
         Self::PreviousPane,
         Self::ClosePane,
+        Self::TranscriptSearch,
         Self::ComposerDraftStart,
         Self::ComposerDraftEnd,
         Self::ComposerKillWord,
@@ -104,6 +107,7 @@ impl KeyAction {
             Self::NextPane => "next_pane",
             Self::PreviousPane => "previous_pane",
             Self::ClosePane => "close_pane",
+            Self::TranscriptSearch => "transcript_search",
             Self::ComposerDraftStart => "composer_draft_start",
             Self::ComposerDraftEnd => "composer_draft_end",
             Self::ComposerKillWord => "composer_kill_word",
@@ -140,6 +144,7 @@ impl KeyAction {
             Self::NextPane => "Focus next pane",
             Self::PreviousPane => "Focus previous pane",
             Self::ClosePane => "Close focused pane",
+            Self::TranscriptSearch => "Search the conversation transcript",
             Self::ComposerDraftStart => "Move to draft start",
             Self::ComposerDraftEnd => "Move to draft end",
             Self::ComposerKillWord => "Delete previous word",
@@ -179,6 +184,7 @@ impl KeyAction {
             Self::NextPane => &["ctrl+x n"],
             Self::PreviousPane => &["ctrl+x p"],
             Self::ClosePane => &["ctrl+x q"],
+            Self::TranscriptSearch => &["ctrl+f"],
             Self::ComposerDraftStart => &["ctrl+a"],
             Self::ComposerDraftEnd => &["ctrl+e"],
             Self::ComposerKillWord => &["ctrl+w"],
@@ -668,6 +674,14 @@ mod tests {
         assert_eq!(map.display_binding(KeyAction::NextPane), "Ctrl+X N");
         assert_eq!(map.display_binding(KeyAction::PreviousPane), "Ctrl+X P");
         assert_eq!(map.display_binding(KeyAction::ClosePane), "Ctrl+X Q");
+        assert_eq!(map.display_binding(KeyAction::TranscriptSearch), "Ctrl+F");
+        assert_eq!(
+            map.resolve(
+                KeyStroke::from_event(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                None
+            ),
+            KeyResolution::Action(KeyAction::TranscriptSearch)
+        );
         assert_eq!(
             map.resolve(
                 KeyStroke::from_event(KeyCode::Char('r'), KeyModifiers::CONTROL),

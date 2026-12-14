@@ -1,5 +1,32 @@
 # Next steps
 
+## OBS-339: Finished-turn receipt
+
+Status: Done
+The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, a harness-config eval matrix, and `ca audit` lint for AGENTS.md and skill bundles. Those were not a small fit against the Dec 12–14 harnesses.
+
+## TUI-AX8: Screen-reader mode
+
+Status: Done
+The plan is [TUI-AX8-screen-reader-mode.md](docs/exec-plans/completed/TUI-AX8-screen-reader-mode.md). Focused `screen_reader` tests passed (5). Leaving the alternate screen is the follow-up and is not this task.
+
+## TUI-14: Reduced motion
+
+Status: Done
+
+`[ui.animation] reduced_motion = true` and `fps = 0` freeze working marks and skip animation-frame redraws. The plan is [tui-14-reduced-motion](docs/exec-plans/completed/tui-14-reduced-motion.md). This is not the queue.
+
+## /diff review overlay
+
+Status: Done
+`[ui] diff_view` is `auto`, `split`, or `unified`. The plan is [tui-diff-review-overlay](docs/exec-plans/completed/tui-diff-review-overlay.md).
+
+## Syntax theme follows the palette
+
+Status: Done
+
+Fenced code and diff fences use a syntect theme mapped from the active palette. The light auto palette uses `InspiredGitHub`. `[ui] code_theme` overrides that map for a bundled syntect theme name and falls back to the map when the name is unknown or blank. Mono and `NO_COLOR` draw the fence in the text color. Focused tests passed. The full `./scripts/verify.sh` gate was not run. Linux strict Clippy still fails in untouched files.
+
 ## SES-292: In-flight turn journal
 
 Status: ACTIVE
@@ -146,6 +173,8 @@ Priority: High
 The four test-default failures recorded on 2026-12-10 are repaired and the full `bash scripts/verify.sh` gate is green (`scratch/verify/20261211T135606Z-24322`; test-default 5390 passed, test-all-features 5546 passed, 0 failed). The builtin-tool lock counts 131 with valid-argument samples for `post_group_entry`, `send_peer_message`, and `read_group_log`; the `builtin_workflow_tree` snapshot carries the current definition digest; the lost `.ca/skills/verify-ca` skill is reconstructed from the locked MODE_CYCLE script; and `await_agent` projects the native-control envelope only while a privacy policy, provider filter, or narrow repair is active, so child summaries reach the parent wire in unprotected contexts (`await_result_stays_plain_text_while_privacy_is_off_and_no_repair_is_bound`).
 
 ## Done
+
+TUI-280 is done. A JSON file in the ca config `themes/` directory or a project's `.ca/themes/` inherits a built-in theme and can override existing palette fields. Unknown keys and bad colors fall back to that base. `/theme` lists and previews the file and reloads it when the file changes. The plan is [TUI-280-user-theme-files.md](docs/exec-plans/completed/TUI-280-user-theme-files.md). Focused tests passed (17). It is not a full gate.
 
 RPE-001 is done. Every model-initiated `run_command` result carries `recorded_event_id` and `record_plan_evidence` errors are self-correcting. The plan is [record-plan-evidence-event-id.md](docs/exec-plans/completed/record-plan-evidence-event-id.md). Focused check `scratch/check-change/runs/20261210T041900Z-7659/report.json` passed; full `verify.sh` gate green at `scratch/verify/20261211T135606Z-24322`.
 

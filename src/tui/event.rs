@@ -134,10 +134,19 @@ struct TerminalLifecycle<C: LifecycleControl> {
     keyboard_enhancement_enabled: bool,
     bracketed_paste_enabled: bool,
     focus_change_enabled: bool,
+    screen_reader: bool,
 }
 
 impl<C: LifecycleControl> TerminalLifecycle<C> {
-    fn enter(mut control: C, mouse_mode: crate::ui_settings::MouseMode) -> io::Result<Self> {
+    fn enter(control: C, mouse_mode: crate::ui_settings::MouseMode) -> io::Result<Self> {
+        Self::enter_with_screen_reader(control, mouse_mode, false)
+    }
+
+    fn enter_with_screen_reader(
+        mut control: C,
+        mouse_mode: crate::ui_settings::MouseMode,
+        screen_reader: bool,
+    ) -> io::Result<Self> {
         control.enable_raw()?;
         let mut lifecycle = Self {
             control,
@@ -149,6 +158,7 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
             keyboard_enhancement_enabled: false,
             bracketed_paste_enabled: false,
             focus_change_enabled: false,
+            screen_reader,
         };
         lifecycle.control.enter_alternate_screen()?;
         lifecycle.alternate_screen_entered = true;
@@ -503,6 +513,11 @@ pub struct Tui {
     input_batch: usize,
     last_theme_probe: Option<std::time::Instant>,
     last_title: Option<String>,
+    last_progress: Option<crate::terminal_awareness::TerminalProgressState>,
+    last_progress_at: Option<std::time::Instant>,
+    progress_mode: crate::ui_settings::TerminalProgressMode,
+    progress_title: bool,
+    detected_progress: crate::terminal_awareness::Osc94Support,
     last_draw: std::time::Instant,
     pending_draw: bool,
 }
@@ -637,10 +652,24 @@ impl Tui {
             input_batch: 0,
             last_theme_probe: None,
             last_title: None,
+            last_progress: None,
+            last_progress_at: None,
+            progress_mode: crate::ui_settings::TerminalProgressMode::Auto,
+            progress_title: false,
+            detected_progress: crate::terminal_awareness::detected_osc94_support(),
             // Set to past so the first draw always goes through immediately.
             last_draw: std::time::Instant::now() - MIN_FRAME_DURATION,
             pending_draw: false,
         })
+    }
+
+    pub fn set_terminal_progress(
+        &mut self,
+        mode: crate::ui_settings::TerminalProgressMode,
+        title_markers: bool,
+    ) {
+        self.progress_mode = mode;
+        self.progress_title = title_markers;
     }
 
     pub async fn suspend_for<R, F>(&mut self, operation: F) -> io::Result<R>
@@ -648,6 +677,7 @@ impl Tui {
         R: Send + 'static,
         F: FnOnce() -> R + Send + 'static,
     {
+        self.release_terminal_progress();
         self.input_suspended.store(true, Ordering::Release);
         tokio::time::sleep(Duration::from_millis(60)).await;
         if let Err(error) = self.lifecycle.suspend() {
@@ -746,7 +776,8 @@ impl Tui {
     }
 
     fn update_title(&mut self, state: &crate::app::AppState) -> io::Result<()> {
-        let next = state.status_indicators_enabled.then(|| {
+        self.sync_progress(state)?;
+        let base = state.status_indicators_enabled.then(|| {
             if state.interaction.is_some() {
                 "ca · approval"
             } else if state.streaming.is_some() {
@@ -758,6 +789,18 @@ impl Tui {
             }
             .to_string()
         });
+        let next = if self.titles_enabled() {
+            crate::terminal_awareness::marked_terminal_title(
+                crate::terminal_awareness::title_activity(
+                    approval_prompt(state),
+                    turn_running(state),
+                    turn_finished(state),
+                ),
+                base.as_deref(),
+            )
+        } else {
+            base
+        };
         if next == self.last_title {
             return Ok(());
         }
@@ -778,6 +821,7 @@ impl Tui {
     where
         F: std::future::Future<Output = R>,
     {
+        self.release_terminal_progress();
         self.input_suspended.store(true, Ordering::Release);
         tokio::time::sleep(Duration::from_millis(60)).await;
         if let Err(error) = self.lifecycle.suspend() {
@@ -808,6 +852,9 @@ impl Tui {
         } else {
             self.input_batch += 1;
         }
+        if matches!(event, Event::Tick) {
+            let _ = self.refresh_progress_keepalive();
+        }
         Ok(event)
     }
 
@@ -819,15 +866,162 @@ impl Tui {
         self.lifecycle.set_mouse_mode(mode)
     }
 
+    pub fn set_screen_reader(&mut self, enabled: bool) {
+        self.lifecycle.screen_reader = enabled;
+    }
+
+    pub fn screen_reader_enabled(&self) -> bool {
+        self.lifecycle.screen_reader
+    }
+
     pub fn emit_notification(
         &mut self,
         style: crate::ui_settings::NotificationStyle,
     ) -> io::Result<bool> {
-        let passthrough = std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some();
+        let passthrough = terminal_notification_passthrough();
         let mut output = stdout().lock();
         let is_terminal = output.is_terminal();
         write_notification(&mut output, style, is_terminal, passthrough)
     }
+
+    fn osc_support(&self) -> crate::terminal_awareness::Osc94Support {
+        effective_osc_support(self.progress_mode, self.detected_progress)
+    }
+
+    fn titles_enabled(&self) -> bool {
+        progress_titles_enabled(self.progress_title, self.progress_mode)
+    }
+
+    fn sync_progress(&mut self, state: &crate::app::AppState) -> io::Result<()> {
+        let Some(next) = crate::terminal_awareness::osc_progress_state(
+            approval_prompt(state),
+            turn_running(state),
+            self.osc_support(),
+        ) else {
+            return Ok(());
+        };
+        let elapsed = self
+            .last_progress_at
+            .map(|at| at.elapsed())
+            .unwrap_or(crate::terminal_awareness::PROGRESS_KEEPALIVE);
+        if crate::terminal_awareness::progress_refresh_due(self.last_progress, next, elapsed) {
+            self.emit_progress(next)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_progress_keepalive(&mut self) -> io::Result<()> {
+        let Some(state) = self.last_progress else {
+            return Ok(());
+        };
+        if state == crate::terminal_awareness::TerminalProgressState::Clear {
+            return Ok(());
+        }
+        let elapsed = self
+            .last_progress_at
+            .map(|at| at.elapsed())
+            .unwrap_or_default();
+        if crate::terminal_awareness::progress_refresh_due(Some(state), state, elapsed) {
+            self.emit_progress(state)?;
+        }
+        Ok(())
+    }
+
+    fn emit_progress(
+        &mut self,
+        state: crate::terminal_awareness::TerminalProgressState,
+    ) -> io::Result<()> {
+        let sequence = crate::terminal_awareness::progress_sequence(
+            state,
+            terminal_notification_passthrough(),
+        );
+        let mut output = stdout().lock();
+        let is_terminal = output.is_terminal();
+        if write_progress(&mut output, &sequence, is_terminal)? {
+            self.last_progress = Some(state);
+            self.last_progress_at = Some(std::time::Instant::now());
+        }
+        Ok(())
+    }
+
+    fn release_terminal_progress(&mut self) {
+        if self
+            .last_progress
+            .is_some_and(|state| state != crate::terminal_awareness::TerminalProgressState::Clear)
+        {
+            let _ = self.emit_progress(crate::terminal_awareness::TerminalProgressState::Clear);
+        }
+        self.last_progress = None;
+        self.last_progress_at = None;
+        self.last_title = None;
+    }
+}
+
+impl Drop for Tui {
+    fn drop(&mut self) {
+        self.release_terminal_progress();
+    }
+}
+
+fn effective_osc_support(
+    mode: crate::ui_settings::TerminalProgressMode,
+    detected: crate::terminal_awareness::Osc94Support,
+) -> crate::terminal_awareness::Osc94Support {
+    match mode {
+        crate::ui_settings::TerminalProgressMode::Off => {
+            crate::terminal_awareness::Osc94Support::none()
+        }
+        crate::ui_settings::TerminalProgressMode::Auto => detected,
+        crate::ui_settings::TerminalProgressMode::On => {
+            if detected.reports() {
+                detected
+            } else {
+                crate::terminal_awareness::Osc94Support::full()
+            }
+        }
+    }
+}
+
+fn progress_titles_enabled(
+    title_markers: bool,
+    mode: crate::ui_settings::TerminalProgressMode,
+) -> bool {
+    title_markers && !matches!(mode, crate::ui_settings::TerminalProgressMode::Off)
+}
+
+fn terminal_notification_passthrough() -> bool {
+    std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some()
+}
+
+fn approval_prompt(state: &crate::app::AppState) -> bool {
+    state.interaction.is_some()
+        || state.approval_queue.current().is_some()
+        || matches!(
+            state.turn_lifecycle.phase,
+            crate::activity::ActivityPhase::Interaction
+        )
+}
+
+fn turn_running(state: &crate::app::AppState) -> bool {
+    state.turn_lifecycle.is_active() || state.streaming.is_some()
+}
+
+fn turn_finished(state: &crate::app::AppState) -> bool {
+    matches!(
+        state.turn_lifecycle.outcome,
+        crate::activity::TurnOutcome::Completed
+            | crate::activity::TurnOutcome::Failed
+            | crate::activity::TurnOutcome::Cancelled
+    )
+}
+
+fn write_progress<W: Write>(output: &mut W, sequence: &str, is_terminal: bool) -> io::Result<bool> {
+    if !is_terminal {
+        return Ok(false);
+    }
+    output.write_all(sequence.as_bytes())?;
+    output.flush()?;
+    Ok(true)
 }
 
 fn write_notification<W: Write>(
@@ -1052,6 +1246,66 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn progress_writer_is_tty_only_and_byte_exact() {
+        let sequence = crate::terminal_awareness::progress_sequence(
+            crate::terminal_awareness::TerminalProgressState::Indeterminate,
+            true,
+        );
+        let mut piped = Vec::new();
+        assert!(!write_progress(&mut piped, &sequence, false).unwrap());
+        assert!(piped.is_empty());
+
+        let mut terminal = Vec::new();
+        assert!(write_progress(&mut terminal, &sequence, true).unwrap());
+        assert_eq!(terminal, b"\x1bPtmux;\x1b\x1b]9;4;3;0\x07\x1b\\");
+
+        let waiting = crate::terminal_awareness::progress_sequence(
+            crate::terminal_awareness::TerminalProgressState::Waiting,
+            false,
+        );
+        let mut plain = Vec::new();
+        assert!(write_progress(&mut plain, &waiting, true).unwrap());
+        assert_eq!(plain, b"\x1b]9;4;4;0\x07");
+
+        let clear = crate::terminal_awareness::progress_sequence(
+            crate::terminal_awareness::TerminalProgressState::Clear,
+            false,
+        );
+        let mut idle = Vec::new();
+        assert!(write_progress(&mut idle, &clear, true).unwrap());
+        assert_eq!(idle, b"\x1b]9;4;0;0\x07");
+    }
+
+    #[test]
+    fn terminal_progress_auto_emits_only_when_detected_and_on_forces_it() {
+        use crate::terminal_awareness::Osc94Support;
+        use crate::ui_settings::TerminalProgressMode;
+        assert_eq!(
+            effective_osc_support(TerminalProgressMode::Off, Osc94Support::full()),
+            Osc94Support::none()
+        );
+        assert_eq!(
+            effective_osc_support(TerminalProgressMode::Auto, Osc94Support::none()),
+            Osc94Support::none()
+        );
+        assert_eq!(
+            effective_osc_support(TerminalProgressMode::Auto, Osc94Support::full()),
+            Osc94Support::full()
+        );
+        assert_eq!(
+            effective_osc_support(TerminalProgressMode::On, Osc94Support::none()),
+            Osc94Support::full()
+        );
+        assert_eq!(
+            effective_osc_support(TerminalProgressMode::On, Osc94Support::indeterminate_only()),
+            Osc94Support::indeterminate_only()
+        );
+        assert!(!progress_titles_enabled(false, TerminalProgressMode::Auto));
+        assert!(progress_titles_enabled(true, TerminalProgressMode::Auto));
+        assert!(!progress_titles_enabled(true, TerminalProgressMode::Off));
+    }
+
+    #[test]
     fn mouse_events_keep_wheel_scrolling_and_forward_left_drag_selection() {
         let mouse = |kind, column, row| crossterm::event::MouseEvent {
             kind,
@@ -1167,6 +1421,20 @@ mod lifecycle_tests {
                 "raw-off"
             ]
         );
+    }
+
+    #[test]
+    fn screen_reader_mode_still_enters_the_alternate_screen() {
+        let (control, trace) = control(false, None);
+        let guard = TerminalLifecycle::enter_with_screen_reader(
+            control,
+            crate::ui_settings::MouseMode::Off,
+            true,
+        )
+        .unwrap();
+        assert!(guard.screen_reader);
+        assert!(guard.alternate_screen_entered);
+        assert!(trace.lock().unwrap().contains(&"alt-on"));
     }
 
     #[test]
