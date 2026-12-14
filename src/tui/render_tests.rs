@@ -9426,13 +9426,66 @@ fn working_tree_diff_snapshots() {
     state.change_review.diff_path = Some("src/main.rs".into());
     state.change_review.diff_content = "Unstaged changes\ndiff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n-old value\n+new value with a deliberately long explanation that wraps cleanly on narrow terminal widths\n context".into();
 
+    let unified = render_to_text(&state, 100, 30);
+    let narrow = render_to_text(&state, 60, 24);
+    assert!(unified.contains("▸ @@"), "{unified}");
+    assert!(unified.contains("Esc close"), "{unified}");
+    assert!(!unified.contains("+ added"), "{unified}");
+    assert!(narrow.contains("▸ @@"), "{narrow}");
+    assert!(!narrow.contains("+ added"), "{narrow}");
+    insta::assert_snapshot!("working_tree_diff", wide_narrow(unified, narrow));
+}
+
+#[test]
+fn review_diff_side_by_side_snapshot() {
+    let state = populated_review_diff_state();
+    let split = render_to_text(&state, 110, 30);
+    assert!(split.contains("- removed"), "{split}");
+    assert!(split.contains("+ added"), "{split}");
+    assert!(split.contains("▸ @@"), "{split}");
+    assert!(split.contains("old value"), "{split}");
+    assert!(split.contains("new value"), "{split}");
+    let mut marked = populated_review_diff_state();
+    marked
+        .change_review
+        .reviewed_paths
+        .insert("src/main.rs".into());
+    let marked_text = render_to_text(&marked, 110, 16);
+    assert!(marked_text.contains("reviewed"), "{marked_text}");
     insta::assert_snapshot!(
-        "working_tree_diff",
-        wide_narrow(
-            render_to_text(&state, 100, 30),
-            render_to_text(&state, 60, 24)
-        )
+        "review_diff_side_by_side",
+        format!("{split}\n-- marked reviewed --\n{marked_text}")
     );
+}
+
+#[test]
+fn review_diff_layout_follows_width_and_config() {
+    let mut forced_unified = populated_review_diff_state();
+    forced_unified.diff_view = crate::ui_settings::DiffView::Unified;
+    let wide_unified = render_to_text(&forced_unified, 120, 30);
+    assert!(wide_unified.contains("▸ @@"), "{wide_unified}");
+    assert!(
+        !wide_unified.contains("+ added"),
+        "unified stays one column on a wide terminal: {wide_unified}"
+    );
+
+    let mut forced_split = populated_review_diff_state();
+    forced_split.diff_view = crate::ui_settings::DiffView::Split;
+    let narrow_split = render_to_text(&forced_split, 64, 24);
+    assert!(narrow_split.contains("- removed"), "{narrow_split}");
+    assert!(narrow_split.contains("+ added"), "{narrow_split}");
+    insta::assert_snapshot!(
+        "review_diff_forced_layouts",
+        format!("{wide_unified}\n-- split forced at 64 --\n{narrow_split}")
+    );
+}
+
+fn populated_review_diff_state() -> AppState {
+    let mut state = populated_change_review_state();
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.diff_path = Some("src/main.rs".into());
+    state.change_review.diff_content = "Unstaged changes\ndiff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n-old value\n+new value with a deliberately long explanation that wraps cleanly on narrow terminal widths\n context".into();
+    state
 }
 
 fn populated_commit_review_state() -> AppState {

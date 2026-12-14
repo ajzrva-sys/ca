@@ -5130,6 +5130,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     state.notification_style = config.ui.notification;
     state.mouse_mode = config.ui.mouse;
     state.ui_compact_mode = config.ui.compact_mode;
+    state.diff_view = config.ui.diff_view;
     state.task_filter_preview_enabled = config.ui.filter_preview;
     state.show_line_numbers = config.ui.line_numbers;
     state.show_thinking = config.ui.show_thinking;
@@ -8329,6 +8330,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 state.change_review.diff_path = Some(file.display_path());
                                                 state.change_review.diff_content.clear();
                                                 state.change_review.scroll = 0;
+                                                state.change_review.hunk_index = 0;
                                                 state.change_review.generation =
                                                     state.change_review.generation.wrapping_add(1);
                                                 let generation = state.change_review.generation;

@@ -14472,10 +14472,195 @@ fn render_path_completion(frame: &mut ratatui::Frame, area: Rect, state: &AppSta
     frame.render_widget(Paragraph::new(lines).block(block), pa);
 }
 
+fn diff_text_style(theme: &ThemePalette, line: &str) -> Style {
+    if line.starts_with("+++") || line.starts_with("---") {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else if line.starts_with('+') {
+        Style::default().fg(theme.success)
+    } else if line.starts_with('-') {
+        Style::default().fg(theme.error)
+    } else if line.starts_with("@@") {
+        Style::default().fg(theme.accent)
+    } else if line == "Staged changes" || line == "Unstaged changes" {
+        Style::default()
+            .fg(theme.warning)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text)
+    }
+}
+
+fn review_kind_style(
+    theme: &ThemePalette,
+    kind: crate::changes::ReviewDiffKind,
+    line: &str,
+    current: bool,
+) -> Style {
+    use crate::changes::ReviewDiffKind;
+    let mut style = match kind {
+        ReviewDiffKind::Hunk => Style::default().fg(theme.accent),
+        ReviewDiffKind::Delete => Style::default().fg(theme.error),
+        ReviewDiffKind::Insert => Style::default().fg(theme.success),
+        ReviewDiffKind::Meta
+            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") =>
+        {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        }
+        ReviewDiffKind::Meta if line == "Staged changes" || line == "Unstaged changes" => {
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD)
+        }
+        ReviewDiffKind::Meta | ReviewDiffKind::Context | ReviewDiffKind::Empty => {
+            Style::default().fg(theme.text)
+        }
+    };
+    if current {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    style
+}
+
+fn fit_display_width(text: &str, width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if width == 0 {
+        return String::new();
+    }
+    let current = UnicodeWidthStr::width(text);
+    if current <= width {
+        let mut out = text.to_string();
+        out.extend(std::iter::repeat_n(' ', width - current));
+        return out;
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = width.saturating_sub(1);
+    for character in text.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + character_width > limit {
+            break;
+        }
+        out.push(character);
+        used += character_width;
+    }
+    out.push('…');
+    let painted = UnicodeWidthStr::width(out.as_str());
+    if painted < width {
+        out.extend(std::iter::repeat_n(' ', width - painted));
+    }
+    out
+}
+
+fn inspect_diff_title(state: &AppState) -> String {
+    let review = &state.change_review;
+    let total = review.files.len();
+    let position = if total == 0 {
+        String::new()
+    } else {
+        let index = review.selected_index.min(total - 1) + 1;
+        format!(" · {index}/{total}")
+    };
+    let path = review.diff_path.as_deref().unwrap_or("tracked file");
+    let reviewed = if review.selected_is_reviewed() {
+        " · reviewed"
+    } else {
+        ""
+    };
+    format!(" Working tree changes{position} · {path}{reviewed} ")
+}
+
+fn inspect_diff_hint(hunk_index: usize, hunk_count: usize) -> String {
+    if hunk_count == 0 {
+        "n/p files · m reviewed · ↑↓ scroll · Esc close".to_string()
+    } else {
+        let current = hunk_index.min(hunk_count - 1) + 1;
+        format!("hunk {current}/{hunk_count} · [ ] hunks · n/p files · m reviewed · Esc close")
+    }
+}
+
+fn current_hunk_index(offsets: &[u16], hunk_index: usize) -> usize {
+    if offsets.is_empty() {
+        0
+    } else {
+        hunk_index.min(offsets.len() - 1)
+    }
+}
+
+fn render_inspect_diff(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let theme = palette(state);
+    let split = state
+        .diff_view
+        .split(state.change_review.review_columns.get());
+    let offsets = crate::changes::hunk_scroll_offsets(&state.change_review.diff_content, split);
+    let hunk_index = current_hunk_index(&offsets, state.change_review.hunk_index);
+    let current_offset = offsets.get(hunk_index).copied();
+    let lines = if split {
+        let width = usize::from(area.width);
+        let left_width = width.saturating_sub(1) / 2;
+        let right_width = width.saturating_sub(1 + left_width);
+        crate::changes::review_diff_rows(&state.change_review.diff_content, true)
+            .into_iter()
+            .map(|row| {
+                let current = row.hunk_header && row.hunk == Some(hunk_index);
+                if let Some(right) = row.right {
+                    let left_style = review_kind_style(&theme, row.left_kind, &row.left, current);
+                    let right_style = review_kind_style(&theme, row.right_kind, &right, current);
+                    Line::from(vec![
+                        Span::styled(fit_display_width(&row.left, left_width), left_style),
+                        Span::styled("│", Style::default().fg(theme.muted)),
+                        Span::styled(fit_display_width(&right, right_width), right_style),
+                    ])
+                } else {
+                    let style = review_kind_style(&theme, row.left_kind, &row.left, current);
+                    let shown = if current {
+                        format!("▸ {}", row.left)
+                    } else {
+                        row.left
+                    };
+                    Line::from(Span::styled(shown, style))
+                }
+            })
+            .collect::<Vec<_>>()
+    } else {
+        state
+            .change_review
+            .diff_content
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let current = current_offset == Some(u16::try_from(index).unwrap_or(u16::MAX));
+                let shown = if current {
+                    format!("▸ {line}")
+                } else {
+                    line.to_string()
+                };
+                let mut style = diff_text_style(&theme, line);
+                if current {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                Line::from(Span::styled(shown, style))
+            })
+            .collect::<Vec<_>>()
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .scroll((state.change_review.scroll, 0))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     let theme = palette(state);
     use crate::changes::{ChangeReviewPurpose, ChangeViewMode, GitReviewOperation};
 
+    if area.width > 0 {
+        state.change_review.review_columns.set(area.width);
+    }
     frame.render_widget(Clear, area);
     let title_prefix = match state.change_review.purpose {
         ChangeReviewPurpose::Inspect => "Working tree changes",
@@ -14483,6 +14668,7 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
     };
     let title = match state.change_review.mode {
         ChangeViewMode::List => format!(" {title_prefix} "),
+        ChangeViewMode::Diff if !state.change_review.is_commit() => inspect_diff_title(state),
         ChangeViewMode::Diff => format!(
             " {title_prefix} · {} ",
             state
@@ -14623,12 +14809,23 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
                                 _ if file.is_tracked() => "  binary".into(),
                                 _ => String::new(),
                             };
+                            let reviewed = if !state.change_review.is_commit()
+                                && state
+                                    .change_review
+                                    .reviewed_paths
+                                    .contains(&file.display_path())
+                            {
+                                "  reviewed"
+                            } else {
+                                ""
+                            };
                             let line = format!(
-                                " {}  {:<17} {}{}",
+                                " {}  {:<17} {}{}{}",
                                 file.marker(),
                                 file.location_label(),
                                 path,
-                                counts
+                                counts,
+                                reviewed
                             );
                             let style = if index == selected {
                                 Style::default()
@@ -14643,30 +14840,19 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
                     frame.render_widget(List::new(items), chunks[1]);
                 }
             }
+            ChangeViewMode::Diff if !state.change_review.is_commit() => {
+                render_inspect_diff(frame, chunks[1], state);
+            }
             ChangeViewMode::Diff => {
                 let lines = state
                     .change_review
                     .diff_content
                     .lines()
                     .map(|line| {
-                        let style = if line.starts_with("+++") || line.starts_with("---") {
-                            Style::default()
-                                .fg(theme.accent)
-                                .add_modifier(Modifier::BOLD)
-                        } else if line.starts_with('+') {
-                            Style::default().fg(theme.success)
-                        } else if line.starts_with('-') {
-                            Style::default().fg(theme.error)
-                        } else if line.starts_with("@@") {
-                            Style::default().fg(theme.accent)
-                        } else if line == "Staged changes" || line == "Unstaged changes" {
-                            Style::default()
-                                .fg(theme.warning)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(theme.text)
-                        };
-                        Line::from(Span::styled(line.to_string(), style))
+                        Line::from(Span::styled(
+                            line.to_string(),
+                            diff_text_style(&theme, line),
+                        ))
                     })
                     .collect::<Vec<_>>();
                 frame.render_widget(
@@ -14778,15 +14964,27 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
         }
     }
 
+    let inspect_hint = if state.change_review.mode == ChangeViewMode::Diff
+        && !state.change_review.is_commit()
+    {
+        let split = state
+            .diff_view
+            .split(state.change_review.review_columns.get());
+        let offsets = crate::changes::hunk_scroll_offsets(&state.change_review.diff_content, split);
+        let index = current_hunk_index(&offsets, state.change_review.hunk_index);
+        Some(inspect_diff_hint(index, offsets.len()))
+    } else {
+        None
+    };
     let hint = match state.change_review.mode {
         ChangeViewMode::List if state.change_review.is_commit() => {
             "↑↓ select · Enter diff · s stage · u unstage · c commit · r refresh · Esc close"
         }
-        ChangeViewMode::List => "↑↓ select · Enter open tracked diff · Esc close",
+        ChangeViewMode::List => "↑↓ · Enter diff · n/p files · m reviewed · Esc close",
         ChangeViewMode::Diff if state.change_review.is_commit() => {
             "↑↓/Pg scroll · s stage · u unstage · c commit · Esc list"
         }
-        ChangeViewMode::Diff => "↑↓/PgUp/PgDn scroll · Esc return to file list",
+        ChangeViewMode::Diff => inspect_hint.as_deref().unwrap_or(""),
         ChangeViewMode::Subject => "Enter review commit · Esc return to file list",
         ChangeViewMode::Confirm => "←/→ choose · ↑↓/Pg scroll · Enter select · Esc edit subject",
     };

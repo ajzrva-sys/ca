@@ -1,5 +1,7 @@
 # Next steps
 
+`/diff` review overlay is on its own branch. It is not this queue. `[ui] diff_view` is `auto`, `split`, or `unified`. The plan is [tui-diff-review-overlay](docs/exec-plans/completed/tui-diff-review-overlay.md).
+
 ## SES-292: In-flight turn journal
 
 Status: ACTIVE

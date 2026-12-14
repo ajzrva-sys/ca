@@ -3501,19 +3501,130 @@ fn change_review_opens_only_tracked_file_diffs() {
 }
 
 #[test]
-fn escape_returns_from_diff_before_closing_change_review() {
+fn escape_closes_working_tree_diff_review() {
     let mut state = state_with_input("", 0);
     state.change_review.open = true;
     state.change_review.mode = crate::changes::ChangeViewMode::Diff;
 
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.change_review.open);
+}
+
+#[test]
+fn commit_diff_escape_returns_to_the_file_list() {
+    let mut state = commit_review_state();
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
     press(&mut state, KeyCode::Esc);
     assert!(state.change_review.open);
     assert_eq!(
         state.change_review.mode,
         crate::changes::ChangeViewMode::List
     );
-    press(&mut state, KeyCode::Esc);
-    assert!(!state.change_review.open);
+    assert_eq!(state.input, "composer stays");
+}
+
+#[test]
+fn review_diff_jumps_hunks_files_and_marks_reviewed() {
+    const DIFF: &str = "@@ -1,3 +1,3 @@\n-a\n-b\n+c\n+d\n context\n@@ -20 +20 @@\n+z\n";
+    let mut state = state_with_input("", 0);
+    state.change_review.open = true;
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.diff_content = DIFF.into();
+    state.change_review.diff_path = Some("src/main.rs".into());
+    state.change_review.files = vec![
+        tracked_change("src/main.rs"),
+        tracked_change("notes/untracked-looking.txt"),
+        tracked_change("src/next.rs"),
+    ];
+    state.change_review.files[1].kind = crate::changes::ChangeKind::Untracked;
+    state.change_review.review_columns.set(100);
+
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.hunk_index, 1);
+    assert_eq!(state.change_review.scroll, 6);
+    press(&mut state, KeyCode::Char('['));
+    assert_eq!(state.change_review.hunk_index, 0);
+    assert_eq!(state.change_review.scroll, 0);
+
+    state.change_review.review_columns.set(110);
+    state.change_review.hunk_index = 0;
+    state.change_review.scroll = 0;
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.hunk_index, 1);
+    assert_eq!(state.change_review.scroll, 5);
+
+    state.diff_view = crate::ui_settings::DiffView::Unified;
+    state.change_review.review_columns.set(140);
+    state.change_review.hunk_index = 0;
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.scroll, 6);
+    state.diff_view = crate::ui_settings::DiffView::Split;
+    state.change_review.review_columns.set(40);
+    state.change_review.hunk_index = 0;
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.scroll, 5);
+
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.change_review.selected_index, 2);
+    assert!(matches!(
+        state.pending_input_action,
+        Some(crate::tui::commands::InputAction::OpenChangeDiff(ref file))
+            if file.path == std::path::Path::new("src/next.rs")
+    ));
+    state.pending_input_action = None;
+    press(&mut state, KeyCode::Char('p'));
+    assert_eq!(state.change_review.selected_index, 0);
+    assert!(matches!(
+        state.pending_input_action,
+        Some(crate::tui::commands::InputAction::OpenChangeDiff(ref file))
+            if file.path == std::path::Path::new("src/main.rs")
+    ));
+    state.pending_input_action = None;
+    press(&mut state, KeyCode::Char('p'));
+    assert!(state.pending_input_action.is_none());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("No earlier changed file")
+    );
+
+    press(&mut state, KeyCode::Char('m'));
+    assert!(state.change_review.reviewed_paths.contains("src/main.rs"));
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Reviewed src/main.rs")
+    );
+    press(&mut state, KeyCode::Char('m'));
+    assert!(!state.change_review.reviewed_paths.contains("src/main.rs"));
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Review mark cleared for src/main.rs")
+    );
+
+    state.change_review.mode = crate::changes::ChangeViewMode::List;
+    state.change_review.selected_index = 0;
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.change_review.selected_index, 1);
+    press(&mut state, KeyCode::Char('m'));
+    assert!(state
+        .change_review
+        .reviewed_paths
+        .contains("notes/untracked-looking.txt"));
+    press(&mut state, KeyCode::Char('p'));
+    assert_eq!(state.change_review.selected_index, 0);
+}
+
+fn tracked_change(path: &str) -> crate::changes::ChangeFile {
+    crate::changes::ChangeFile {
+        path: path.into(),
+        old_path: None,
+        kind: crate::changes::ChangeKind::Modified,
+        conflicted: false,
+        staged: false,
+        unstaged: true,
+        additions: Some(1),
+        deletions: Some(1),
+        state_fingerprint: "tracked".into(),
+    }
 }
 
 fn commit_review_state() -> AppState {

@@ -1,4 +1,6 @@
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -176,6 +178,9 @@ pub struct ChangeReviewState {
     pub diff_path: Option<String>,
     pub diff_content: String,
     pub scroll: u16,
+    pub hunk_index: usize,
+    pub reviewed_paths: BTreeSet<String>,
+    pub review_columns: Cell<u16>,
     pub subject: String,
     pub subject_cursor: usize,
     pub commit_snapshot: Option<GitCommitSnapshot>,
@@ -202,6 +207,9 @@ impl Default for ChangeReviewState {
             diff_path: None,
             diff_content: String::new(),
             scroll: 0,
+            hunk_index: 0,
+            reviewed_paths: BTreeSet::new(),
+            review_columns: Cell::new(0),
             subject: String::new(),
             subject_cursor: 0,
             commit_snapshot: None,
@@ -228,6 +236,207 @@ impl ChangeReviewState {
 
     pub fn is_commit(&self) -> bool {
         self.purpose == ChangeReviewPurpose::Commit
+    }
+
+    pub fn columns_for_layout(&self, viewport_width: u16) -> u16 {
+        let stored = self.review_columns.get();
+        if stored == 0 {
+            viewport_width
+        } else {
+            stored
+        }
+    }
+
+    pub fn adjacent_tracked_index(&self, delta: isize) -> Option<usize> {
+        let len = self.files.len();
+        if len == 0 || delta == 0 {
+            return None;
+        }
+        let mut index = self.selected_index.min(len - 1);
+        let step: isize = if delta < 0 { -1 } else { 1 };
+        loop {
+            let next = index as isize + step;
+            if next < 0 || next as usize >= len {
+                return None;
+            }
+            index = next as usize;
+            if self.files[index].is_tracked() {
+                return Some(index);
+            }
+        }
+    }
+
+    pub fn toggle_review_mark(&mut self) -> Option<(String, bool)> {
+        let path = self.review_path()?;
+        let marked = if self.reviewed_paths.contains(&path) {
+            self.reviewed_paths.remove(&path);
+            false
+        } else {
+            self.reviewed_paths.insert(path.clone());
+            true
+        };
+        Some((path, marked))
+    }
+
+    pub fn selected_is_reviewed(&self) -> bool {
+        self.review_path()
+            .is_some_and(|path| self.reviewed_paths.contains(&path))
+    }
+
+    fn review_path(&self) -> Option<String> {
+        if self.mode == ChangeViewMode::Diff {
+            if let Some(path) = &self.diff_path {
+                return Some(path.clone());
+            }
+        }
+        self.files
+            .get(self.selected_index)
+            .map(|file| file.display_path())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDiffKind {
+    Meta,
+    Hunk,
+    Delete,
+    Insert,
+    Context,
+    Empty,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewDiffRow {
+    pub left: String,
+    pub right: Option<String>,
+    pub left_kind: ReviewDiffKind,
+    pub right_kind: ReviewDiffKind,
+    pub hunk: Option<usize>,
+    pub hunk_header: bool,
+}
+
+pub fn classify_diff_line(line: &str) -> ReviewDiffKind {
+    if line.starts_with("@@") {
+        ReviewDiffKind::Hunk
+    } else if line.starts_with("+++") || line.starts_with("---") {
+        ReviewDiffKind::Meta
+    } else if line.starts_with('+') {
+        ReviewDiffKind::Insert
+    } else if line.starts_with('-') {
+        ReviewDiffKind::Delete
+    } else if line.starts_with(' ') || line.starts_with('\t') {
+        ReviewDiffKind::Context
+    } else {
+        ReviewDiffKind::Meta
+    }
+}
+
+pub fn review_diff_rows(diff: &str, split: bool) -> Vec<ReviewDiffRow> {
+    let mut rows = Vec::new();
+    let mut hunk = None;
+    let mut next_hunk = 0usize;
+    let mut lines = diff.lines().peekable();
+    while let Some(line) = lines.next() {
+        let kind = classify_diff_line(line);
+        match kind {
+            ReviewDiffKind::Hunk => {
+                hunk = Some(next_hunk);
+                next_hunk += 1;
+                rows.push(span_row(line, ReviewDiffKind::Hunk, hunk, true));
+            }
+            ReviewDiffKind::Delete | ReviewDiffKind::Insert if split && hunk.is_some() => {
+                let mut deletes = Vec::new();
+                let mut inserts = Vec::new();
+                if kind == ReviewDiffKind::Delete {
+                    deletes.push(line.to_string());
+                    while lines
+                        .peek()
+                        .is_some_and(|next| classify_diff_line(next) == ReviewDiffKind::Delete)
+                    {
+                        deletes.push(lines.next().unwrap_or_default().to_string());
+                    }
+                } else {
+                    inserts.push(line.to_string());
+                }
+                while lines
+                    .peek()
+                    .is_some_and(|next| classify_diff_line(next) == ReviewDiffKind::Insert)
+                {
+                    inserts.push(lines.next().unwrap_or_default().to_string());
+                }
+                let count = deletes.len().max(inserts.len());
+                for index in 0..count {
+                    let left_present = index < deletes.len();
+                    let right_present = index < inserts.len();
+                    rows.push(ReviewDiffRow {
+                        left: deletes.get(index).cloned().unwrap_or_default(),
+                        right: Some(inserts.get(index).cloned().unwrap_or_default()),
+                        left_kind: if left_present {
+                            ReviewDiffKind::Delete
+                        } else {
+                            ReviewDiffKind::Empty
+                        },
+                        right_kind: if right_present {
+                            ReviewDiffKind::Insert
+                        } else {
+                            ReviewDiffKind::Empty
+                        },
+                        hunk,
+                        hunk_header: false,
+                    });
+                }
+            }
+            ReviewDiffKind::Context if split && hunk.is_some() => {
+                rows.push(ReviewDiffRow {
+                    left: line.to_string(),
+                    right: Some(line.to_string()),
+                    left_kind: ReviewDiffKind::Context,
+                    right_kind: ReviewDiffKind::Context,
+                    hunk,
+                    hunk_header: false,
+                });
+            }
+            other => rows.push(span_row(line, other, hunk, false)),
+        }
+    }
+    if split && rows.iter().any(|row| row.hunk_header) {
+        rows.insert(
+            0,
+            ReviewDiffRow {
+                left: "- removed".into(),
+                right: Some("+ added".into()),
+                left_kind: ReviewDiffKind::Delete,
+                right_kind: ReviewDiffKind::Insert,
+                hunk: None,
+                hunk_header: false,
+            },
+        );
+    }
+    rows
+}
+
+pub fn hunk_scroll_offsets(diff: &str, split: bool) -> Vec<u16> {
+    review_diff_rows(diff, split)
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.hunk_header)
+        .map(|(index, _)| u16::try_from(index).unwrap_or(u16::MAX))
+        .collect()
+}
+
+fn span_row(
+    text: &str,
+    kind: ReviewDiffKind,
+    hunk: Option<usize>,
+    hunk_header: bool,
+) -> ReviewDiffRow {
+    ReviewDiffRow {
+        left: text.to_string(),
+        right: None,
+        left_kind: kind,
+        right_kind: ReviewDiffKind::Empty,
+        hunk,
+        hunk_header,
     }
 }
 
@@ -1506,6 +1715,37 @@ mod tests {
     use super::*;
     use std::process::Command as StdCommand;
     use tempfile::TempDir;
+
+    const PAIRED_DIFF: &str = "@@ -1,3 +1,3 @@\n-a\n-b\n+c\n+d\n context\n@@ -20 +20 @@\n+z\n";
+
+    #[test]
+    fn review_diff_pairs_removed_and_added_lines() {
+        let unified = review_diff_rows(PAIRED_DIFF, false);
+        assert!(unified.iter().all(|row| row.right.is_none()));
+        assert_eq!(hunk_scroll_offsets(PAIRED_DIFF, false), vec![0, 6]);
+
+        let split = review_diff_rows(PAIRED_DIFF, true);
+        assert_eq!(split[0].left, "- removed");
+        assert_eq!(split[0].right.as_deref(), Some("+ added"));
+        let paired = split
+            .iter()
+            .find(|row| row.left == "-a" && row.right.as_deref() == Some("+c"))
+            .expect("a removed line sits beside the added line");
+        assert_eq!(paired.left_kind, ReviewDiffKind::Delete);
+        assert_eq!(paired.right_kind, ReviewDiffKind::Insert);
+        let context = split
+            .iter()
+            .find(|row| row.left == " context")
+            .expect("context is copied to both columns");
+        assert_eq!(context.right.as_deref(), Some(" context"));
+        assert_eq!(hunk_scroll_offsets(PAIRED_DIFF, true), vec![1, 5]);
+        let tail = split
+            .iter()
+            .find(|row| row.right.as_deref() == Some("+z"))
+            .expect("an addition without a removal leaves the removed column empty");
+        assert_eq!(tail.left, "");
+        assert_eq!(tail.left_kind, ReviewDiffKind::Empty);
+    }
 
     fn git(root: &Path, args: &[&str]) {
         let status = StdCommand::new("git")
