@@ -1,0 +1,236 @@
+---
+source: src/tui/render.rs
+expression: latte
+---
+ThemePalette {
+    accent: Rgb(
+        136,
+        57,
+        239,
+    ),
+    heading: Rgb(
+        114,
+        135,
+        253,
+    ),
+    heading_text: Rgb(
+        76,
+        79,
+        105,
+    ),
+    link: Rgb(
+        30,
+        102,
+        245,
+    ),
+    plan: Rgb(
+        64,
+        160,
+        43,
+    ),
+    text: Rgb(
+        76,
+        79,
+        105,
+    ),
+    accent_foreground: Rgb(
+        239,
+        241,
+        245,
+    ),
+    title_hint_background: Rgb(
+        204,
+        208,
+        218,
+    ),
+    surface: Rgb(
+        239,
+        241,
+        245,
+    ),
+    code_background: Rgb(
+        230,
+        233,
+        239,
+    ),
+    border: Rgb(
+        156,
+        160,
+        176,
+    ),
+    muted: Rgb(
+        140,
+        143,
+        161,
+    ),
+    strong: Rgb(
+        254,
+        100,
+        11,
+    ),
+    warning: Rgb(
+        223,
+        142,
+        29,
+    ),
+    error: Rgb(
+        210,
+        15,
+        57,
+    ),
+    success: Rgb(
+        64,
+        160,
+        43,
+    ),
+    diff_insert_fg: Rgb(
+        64,
+        160,
+        43,
+    ),
+    diff_insert_bg: Rgb(
+        204,
+        208,
+        218,
+    ),
+    diff_delete_fg: Rgb(
+        210,
+        15,
+        57,
+    ),
+    diff_delete_bg: Rgb(
+        188,
+        192,
+        204,
+    ),
+    diff_hunk_fg: Rgb(
+        254,
+        100,
+        11,
+    ),
+    diff_file_header_fg: Rgb(
+        30,
+        102,
+        245,
+    ),
+    paste_fg: Rgb(
+        76,
+        79,
+        105,
+    ),
+    paste_bg: Rgb(
+        204,
+        208,
+        218,
+    ),
+    md_h1: Rgb(
+        210,
+        15,
+        57,
+    ),
+    md_h2: Rgb(
+        254,
+        100,
+        11,
+    ),
+    md_h3: Rgb(
+        223,
+        142,
+        29,
+    ),
+    md_h4: Rgb(
+        64,
+        160,
+        43,
+    ),
+    md_h5: Rgb(
+        32,
+        159,
+        181,
+    ),
+    md_h6: Rgb(
+        114,
+        135,
+        253,
+    ),
+    state_needs_input: Rgb(
+        223,
+        142,
+        29,
+    ),
+    state_completed: Rgb(
+        64,
+        160,
+        43,
+    ),
+    state_failed: Rgb(
+        210,
+        15,
+        57,
+    ),
+    state_blocked: Rgb(
+        254,
+        100,
+        11,
+    ),
+    state_idle: Rgb(
+        140,
+        143,
+        161,
+    ),
+    state_working: Rgb(
+        30,
+        102,
+        245,
+    ),
+    scrollbar_fg: Rgb(
+        156,
+        160,
+        176,
+    ),
+    scrollbar_bg: Rgb(
+        230,
+        233,
+        239,
+    ),
+    selection_border: Rgb(
+        114,
+        135,
+        253,
+    ),
+    hover_border: Rgb(
+        4,
+        165,
+        229,
+    ),
+    approval_pending: Rgb(
+        223,
+        142,
+        29,
+    ),
+    approval_accept: Rgb(
+        64,
+        160,
+        43,
+    ),
+    approval_deny: Rgb(
+        210,
+        15,
+        57,
+    ),
+    banner_fg: Rgb(
+        239,
+        241,
+        245,
+    ),
+    banner_bg: Rgb(
+        136,
+        57,
+        239,
+    ),
+    tool_frame: Rgb(
+        172,
+        176,
+        190,
+    ),
+}

@@ -21,18 +21,24 @@ pub enum UiTheme {
     Mimocode,
     Mono,
     RosePine,
+    /// Catppuccin Mocha. Dark built-in from the published palette.
+    CatppuccinMocha,
+    /// Catppuccin Latte. Light built-in from the published palette.
+    CatppuccinLatte,
     /// No filled background. Body text and borders use the terminal default.
     Terminal,
 }
 
 impl UiTheme {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Default,
         Self::Ocean,
         Self::Amber,
         Self::Mimocode,
         Self::Mono,
         Self::RosePine,
+        Self::CatppuccinMocha,
+        Self::CatppuccinLatte,
         Self::Terminal,
     ];
 
@@ -44,6 +50,8 @@ impl UiTheme {
             Self::Mimocode => "Mimocode",
             Self::Mono => "Mono",
             Self::RosePine => "Rose Pine",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::CatppuccinLatte => "Catppuccin Latte",
             Self::Terminal => "Terminal",
         }
     }
@@ -56,6 +64,8 @@ impl UiTheme {
             Self::Mimocode => "mimocode",
             Self::Mono => "mono",
             Self::RosePine => "rose-pine",
+            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::CatppuccinLatte => "catppuccin-latte",
             Self::Terminal => "terminal",
         }
     }
@@ -983,5 +993,51 @@ fields = ["generation_speed", "sitting_cost"]
         let _ = task.await;
         tokio::time::sleep(Duration::from_millis(1_100)).await;
         assert!(!marker.exists());
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct ThemeWire {
+        theme: UiTheme,
+    }
+
+    #[test]
+    fn catppuccin_themes_round_trip_as_theme_and_auto_pins() {
+        assert!(UiTheme::ALL.contains(&UiTheme::CatppuccinMocha));
+        assert!(UiTheme::ALL.contains(&UiTheme::CatppuccinLatte));
+        assert_eq!(UiTheme::CatppuccinMocha.label(), "Catppuccin Mocha");
+        assert_eq!(UiTheme::CatppuccinLatte.label(), "Catppuccin Latte");
+        let config: UiConfig = toml::from_str(
+            r#"
+theme = "catppuccin-mocha"
+auto_dark_theme = "catppuccin-mocha"
+auto_light_theme = "catppuccin-latte"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.theme, UiTheme::CatppuccinMocha);
+        assert_eq!(config.auto_dark_theme, Some(UiTheme::CatppuccinMocha));
+        assert_eq!(config.auto_light_theme, Some(UiTheme::CatppuccinLatte));
+        let labels: std::collections::BTreeSet<_> =
+            UiTheme::ALL.iter().map(|theme| theme.label()).collect();
+        assert_eq!(labels.len(), UiTheme::ALL.len());
+        for theme in UiTheme::ALL {
+            let wire = toml::to_string(&ThemeWire { theme }).unwrap();
+            assert_eq!(wire.trim(), format!("theme = \"{}\"", theme.config_value()));
+            let parsed: ThemeWire = toml::from_str(&wire).unwrap();
+            assert_eq!(parsed.theme, theme);
+        }
+        let manager = crate::app::ThemeManagerState {
+            saved_theme: UiTheme::CatppuccinMocha,
+            selected_idx: 1,
+            filter: "catppuccin".into(),
+            busy: false,
+            notice: None,
+            error: None,
+        };
+        assert_eq!(
+            manager.filtered_themes(),
+            vec![UiTheme::CatppuccinMocha, UiTheme::CatppuccinLatte]
+        );
+        assert_eq!(manager.selected_theme(), Some(UiTheme::CatppuccinLatte));
     }
 }

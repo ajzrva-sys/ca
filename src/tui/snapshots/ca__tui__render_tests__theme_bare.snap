@@ -17,9 +17,9 @@ expression: "wide_narrow(render_to_text(&bare, 100, 30), render_to_text(&bare, 6
                   │ Mimocode                                                     │
                   │ Mono                                                         │
                   │ Rose Pine                                                    │
+                  │ Catppuccin Mocha                                             │
+                  │ Catppuccin Latte                                             │
                   │ Terminal                                                     │
-                  │                                                              │
-                  │                                                              │
                   │                                                              │
                   │                                                              │
                   │Bare profile · preview only · Esc restore                     │
@@ -45,9 +45,9 @@ ca · model auto
  │ Mimocode                                               │
  │ Mono                                                   │
  │ Rose Pine                                              │
+ │ Catppuccin Mocha                                       │
+ │ Catppuccin Latte                                       │
  │ Terminal                                               │
- │                                                        │
- │                                                        │
  │                                                        │
  │                                                        │
  │Bare profile · preview only · Esc restore               │

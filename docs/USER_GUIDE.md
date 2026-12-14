@@ -247,8 +247,10 @@ for retrieval limits and scope settings.
 
 The Default theme uses charcoal panels, shaded user prompts, readable gray
 activity text, purple agent identities and green completion markers. Other
-themes remain selectable in UI settings. Terminal leaves the background
-unpainted and keeps ANSI accents. `NO_COLOR` still selects Mono.
+themes remain selectable in UI settings. Catppuccin Mocha and Catppuccin
+Latte are built in, and either can be pinned for a dark or light terminal.
+Terminal leaves the background unpainted and keeps ANSI accents. `NO_COLOR`
+still selects Mono.
 
 ## Sessions and dashboard
 
