@@ -18,10 +18,10 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
                   │ Mono                                                         │
                   │ Rose Pine                                                    │
                   │ Terminal                                                     │
-                  │                                                              │
-                  │                                                              │
-                  │                                                              │
-                  │                                                              │
+                  │ Dark ANSI                                                    │
+                  │ Light ANSI                                                   │
+                  │ Dark Dalton                                                  │
+                  │ Light Dalton                                                 │
                   │Enter save · Esc restore · ↑↓ navigate · type to filter       │
                   │Highlighting Amber previews the palette                       │
                   │                                                              │
@@ -46,10 +46,10 @@ ca · model auto
  │ Mono                                                   │
  │ Rose Pine                                              │
  │ Terminal                                               │
- │                                                        │
- │                                                        │
- │                                                        │
- │                                                        │
+ │ Dark ANSI                                              │
+ │ Light ANSI                                             │
+ │ Dark Dalton                                            │
+ │ Light Dalton                                           │
  │Enter save · Esc restore · ↑↓ navigate · type to filter │
  │Highlighting Amber previews the palette                 │
 ╭│                                                        │╮

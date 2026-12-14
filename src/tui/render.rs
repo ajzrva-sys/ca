@@ -69,6 +69,120 @@ pub(super) struct ThemePalette {
     tool_frame: Color,
 }
 
+impl ThemePalette {
+    fn map_colors(self, map: impl Fn(Color) -> Color) -> Self {
+        let mut colors = self.color_slots().map(|(_, color)| color);
+        for color in &mut colors {
+            *color = map(*color);
+        }
+        Self::from_colors(colors)
+    }
+
+    pub(super) fn color_slots(&self) -> [(&'static str, Color); 46] {
+        [
+            ("accent", self.accent),
+            ("heading", self.heading),
+            ("heading_text", self.heading_text),
+            ("link", self.link),
+            ("plan", self.plan),
+            ("text", self.text),
+            ("accent_foreground", self.accent_foreground),
+            ("title_hint_background", self.title_hint_background),
+            ("surface", self.surface),
+            ("code_background", self.code_background),
+            ("border", self.border),
+            ("muted", self.muted),
+            ("strong", self.strong),
+            ("warning", self.warning),
+            ("error", self.error),
+            ("success", self.success),
+            ("diff_insert_fg", self.diff_insert_fg),
+            ("diff_insert_bg", self.diff_insert_bg),
+            ("diff_delete_fg", self.diff_delete_fg),
+            ("diff_delete_bg", self.diff_delete_bg),
+            ("diff_hunk_fg", self.diff_hunk_fg),
+            ("diff_file_header_fg", self.diff_file_header_fg),
+            ("paste_fg", self.paste_fg),
+            ("paste_bg", self.paste_bg),
+            ("md_h1", self.md_h1),
+            ("md_h2", self.md_h2),
+            ("md_h3", self.md_h3),
+            ("md_h4", self.md_h4),
+            ("md_h5", self.md_h5),
+            ("md_h6", self.md_h6),
+            ("state_needs_input", self.state_needs_input),
+            ("state_completed", self.state_completed),
+            ("state_failed", self.state_failed),
+            ("state_blocked", self.state_blocked),
+            ("state_idle", self.state_idle),
+            ("state_working", self.state_working),
+            ("scrollbar_fg", self.scrollbar_fg),
+            ("scrollbar_bg", self.scrollbar_bg),
+            ("selection_border", self.selection_border),
+            ("hover_border", self.hover_border),
+            ("approval_pending", self.approval_pending),
+            ("approval_accept", self.approval_accept),
+            ("approval_deny", self.approval_deny),
+            ("banner_fg", self.banner_fg),
+            ("banner_bg", self.banner_bg),
+            ("tool_frame", self.tool_frame),
+        ]
+    }
+
+    fn from_colors(colors: [Color; 46]) -> Self {
+        let [accent, heading, heading_text, link, plan, text, accent_foreground, title_hint_background, surface, code_background, border, muted, strong, warning, error, success, diff_insert_fg, diff_insert_bg, diff_delete_fg, diff_delete_bg, diff_hunk_fg, diff_file_header_fg, paste_fg, paste_bg, md_h1, md_h2, md_h3, md_h4, md_h5, md_h6, state_needs_input, state_completed, state_failed, state_blocked, state_idle, state_working, scrollbar_fg, scrollbar_bg, selection_border, hover_border, approval_pending, approval_accept, approval_deny, banner_fg, banner_bg, tool_frame] =
+            colors;
+        Self {
+            accent,
+            heading,
+            heading_text,
+            link,
+            plan,
+            text,
+            accent_foreground,
+            title_hint_background,
+            surface,
+            code_background,
+            border,
+            muted,
+            strong,
+            warning,
+            error,
+            success,
+            diff_insert_fg,
+            diff_insert_bg,
+            diff_delete_fg,
+            diff_delete_bg,
+            diff_hunk_fg,
+            diff_file_header_fg,
+            paste_fg,
+            paste_bg,
+            md_h1,
+            md_h2,
+            md_h3,
+            md_h4,
+            md_h5,
+            md_h6,
+            state_needs_input,
+            state_completed,
+            state_failed,
+            state_blocked,
+            state_idle,
+            state_working,
+            scrollbar_fg,
+            scrollbar_bg,
+            selection_border,
+            hover_border,
+            approval_pending,
+            approval_accept,
+            approval_deny,
+            banner_fg,
+            banner_bg,
+            tool_frame,
+        }
+    }
+}
+
 fn active_theme(state: &AppState) -> crate::ui_settings::UiTheme {
     state
         .theme_manager
@@ -133,7 +247,87 @@ fn mono_palette() -> ThemePalette {
 }
 
 pub(super) fn palette(state: &AppState) -> ThemePalette {
-    if std::env::var_os("NO_COLOR").is_some() {
+    quantize_palette(base_palette(state), state.color_depth)
+}
+
+fn quantize_palette(
+    palette: ThemePalette,
+    depth: crate::terminal_awareness::ColorDepth,
+) -> ThemePalette {
+    if depth == crate::terminal_awareness::ColorDepth::TrueColor {
+        return palette;
+    }
+    palette.map_colors(|color| quantize_color(color, depth))
+}
+
+fn quantize_color(color: Color, depth: crate::terminal_awareness::ColorDepth) -> Color {
+    let Color::Rgb(red, green, blue) = color else {
+        return color;
+    };
+    match crate::terminal_awareness::quantize_rgb(red, green, blue, depth) {
+        crate::terminal_awareness::QuantizedColor::Rgb(red, green, blue) => {
+            Color::Rgb(red, green, blue)
+        }
+        crate::terminal_awareness::QuantizedColor::Indexed(index) => Color::Indexed(index),
+        crate::terminal_awareness::QuantizedColor::Ansi(index) => ansi16_named(index),
+    }
+}
+
+fn ansi16_named(index: u8) -> Color {
+    const NAMED: [Color; 16] = [
+        Color::Black,
+        Color::Red,
+        Color::Green,
+        Color::Yellow,
+        Color::Blue,
+        Color::Magenta,
+        Color::Cyan,
+        Color::Gray,
+        Color::DarkGray,
+        Color::LightRed,
+        Color::LightGreen,
+        Color::LightYellow,
+        Color::LightBlue,
+        Color::LightMagenta,
+        Color::LightCyan,
+        Color::White,
+    ];
+    NAMED.get(index as usize).copied().unwrap_or(Color::Gray)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_COLOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) struct ForceColorGuard;
+
+#[cfg(test)]
+impl ForceColorGuard {
+    pub(super) fn new() -> Self {
+        FORCE_COLOR.with(|cell| cell.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceColorGuard {
+    fn drop(&mut self) {
+        FORCE_COLOR.with(|cell| cell.set(false));
+    }
+}
+
+fn no_color_enabled() -> bool {
+    #[cfg(test)]
+    if FORCE_COLOR.with(|cell| cell.get()) {
+        return false;
+    }
+    std::env::var_os("NO_COLOR").is_some()
+}
+
+fn base_palette(state: &AppState) -> ThemePalette {
+    if no_color_enabled() {
         return mono_palette();
     }
     if state.theme_manager.is_none()
@@ -526,6 +720,214 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_bg: Color::Cyan,
             tool_frame: Color::DarkGray,
         },
+        crate::ui_settings::UiTheme::DarkAnsi => dark_ansi_palette(),
+        crate::ui_settings::UiTheme::LightAnsi => light_ansi_palette(),
+        crate::ui_settings::UiTheme::DarkDaltonized => dark_daltonized_palette(),
+        crate::ui_settings::UiTheme::LightDaltonized => light_daltonized_palette(),
+    }
+}
+
+fn dark_ansi_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::LightCyan,
+        heading: Color::White,
+        heading_text: Color::White,
+        link: Color::LightBlue,
+        plan: Color::LightGreen,
+        text: Color::Gray,
+        accent_foreground: Color::Black,
+        title_hint_background: Color::DarkGray,
+        surface: Color::Black,
+        code_background: Color::Black,
+        border: Color::DarkGray,
+        muted: Color::DarkGray,
+        strong: Color::White,
+        warning: Color::Yellow,
+        error: Color::LightRed,
+        success: Color::LightGreen,
+        diff_insert_fg: Color::Black,
+        diff_insert_bg: Color::Green,
+        diff_delete_fg: Color::Black,
+        diff_delete_bg: Color::Red,
+        diff_hunk_fg: Color::LightCyan,
+        diff_file_header_fg: Color::White,
+        paste_fg: Color::Gray,
+        paste_bg: Color::DarkGray,
+        md_h1: Color::White,
+        md_h2: Color::LightCyan,
+        md_h3: Color::LightBlue,
+        md_h4: Color::LightBlue,
+        md_h5: Color::DarkGray,
+        md_h6: Color::DarkGray,
+        state_needs_input: Color::Yellow,
+        state_completed: Color::LightGreen,
+        state_failed: Color::LightRed,
+        state_blocked: Color::Yellow,
+        state_idle: Color::DarkGray,
+        state_working: Color::LightCyan,
+        scrollbar_fg: Color::DarkGray,
+        scrollbar_bg: Color::Black,
+        selection_border: Color::LightCyan,
+        hover_border: Color::Gray,
+        approval_pending: Color::Yellow,
+        approval_accept: Color::LightGreen,
+        approval_deny: Color::LightRed,
+        banner_fg: Color::Black,
+        banner_bg: Color::LightCyan,
+        tool_frame: Color::DarkGray,
+    }
+}
+
+fn light_ansi_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::Blue,
+        heading: Color::Blue,
+        heading_text: Color::Black,
+        link: Color::Blue,
+        plan: Color::Green,
+        text: Color::Black,
+        accent_foreground: Color::White,
+        title_hint_background: Color::Gray,
+        surface: Color::White,
+        code_background: Color::Gray,
+        border: Color::DarkGray,
+        muted: Color::DarkGray,
+        strong: Color::Black,
+        warning: Color::Yellow,
+        error: Color::Red,
+        success: Color::Green,
+        diff_insert_fg: Color::Black,
+        diff_insert_bg: Color::Green,
+        diff_delete_fg: Color::White,
+        diff_delete_bg: Color::Red,
+        diff_hunk_fg: Color::Blue,
+        diff_file_header_fg: Color::Black,
+        paste_fg: Color::Black,
+        paste_bg: Color::Gray,
+        md_h1: Color::Blue,
+        md_h2: Color::Blue,
+        md_h3: Color::Magenta,
+        md_h4: Color::Magenta,
+        md_h5: Color::DarkGray,
+        md_h6: Color::DarkGray,
+        state_needs_input: Color::Yellow,
+        state_completed: Color::Green,
+        state_failed: Color::Red,
+        state_blocked: Color::Yellow,
+        state_idle: Color::DarkGray,
+        state_working: Color::Blue,
+        scrollbar_fg: Color::DarkGray,
+        scrollbar_bg: Color::White,
+        selection_border: Color::Blue,
+        hover_border: Color::DarkGray,
+        approval_pending: Color::Yellow,
+        approval_accept: Color::Green,
+        approval_deny: Color::Red,
+        banner_fg: Color::White,
+        banner_bg: Color::Blue,
+        tool_frame: Color::DarkGray,
+    }
+}
+
+fn dark_daltonized_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::Rgb(100, 140, 255),
+        heading: Color::Rgb(244, 246, 248),
+        heading_text: Color::Rgb(244, 246, 248),
+        link: Color::Rgb(100, 140, 255),
+        plan: Color::Rgb(186, 146, 255),
+        text: Color::Rgb(244, 246, 248),
+        accent_foreground: Color::Rgb(22, 24, 29),
+        title_hint_background: Color::Rgb(40, 44, 56),
+        surface: Color::Rgb(22, 24, 29),
+        code_background: Color::Rgb(30, 33, 42),
+        border: Color::Rgb(86, 92, 108),
+        muted: Color::Rgb(174, 178, 188),
+        strong: Color::Rgb(255, 214, 102),
+        warning: Color::Rgb(245, 200, 40),
+        error: Color::Rgb(255, 100, 50),
+        success: Color::Rgb(100, 140, 255),
+        diff_insert_fg: Color::Rgb(120, 160, 255),
+        diff_insert_bg: Color::Rgb(20, 36, 88),
+        diff_delete_fg: Color::Rgb(255, 100, 50),
+        diff_delete_bg: Color::Rgb(60, 20, 8),
+        diff_hunk_fg: Color::Rgb(100, 140, 255),
+        diff_file_header_fg: Color::Rgb(244, 246, 248),
+        paste_fg: Color::Rgb(244, 246, 248),
+        paste_bg: Color::Rgb(36, 40, 64),
+        md_h1: Color::Rgb(244, 246, 248),
+        md_h2: Color::Rgb(244, 246, 248),
+        md_h3: Color::Rgb(100, 140, 255),
+        md_h4: Color::Rgb(100, 140, 255),
+        md_h5: Color::Rgb(174, 178, 188),
+        md_h6: Color::Rgb(174, 178, 188),
+        state_needs_input: Color::Rgb(245, 200, 40),
+        state_completed: Color::Rgb(100, 140, 255),
+        state_failed: Color::Rgb(255, 100, 50),
+        state_blocked: Color::Rgb(245, 200, 40),
+        state_idle: Color::Rgb(174, 178, 188),
+        state_working: Color::Rgb(100, 140, 255),
+        scrollbar_fg: Color::Rgb(86, 92, 108),
+        scrollbar_bg: Color::Rgb(22, 24, 29),
+        selection_border: Color::Rgb(100, 140, 255),
+        hover_border: Color::Rgb(174, 178, 188),
+        approval_pending: Color::Rgb(245, 200, 40),
+        approval_accept: Color::Rgb(100, 140, 255),
+        approval_deny: Color::Rgb(255, 100, 50),
+        banner_fg: Color::Rgb(22, 24, 29),
+        banner_bg: Color::Rgb(100, 140, 255),
+        tool_frame: Color::Rgb(86, 92, 108),
+    }
+}
+
+fn light_daltonized_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::Rgb(0, 75, 180),
+        heading: Color::Rgb(27, 30, 36),
+        heading_text: Color::Rgb(27, 30, 36),
+        link: Color::Rgb(0, 75, 180),
+        plan: Color::Rgb(100, 40, 170),
+        text: Color::Rgb(27, 30, 36),
+        accent_foreground: Color::Rgb(247, 248, 250),
+        title_hint_background: Color::Rgb(230, 233, 240),
+        surface: Color::Rgb(247, 248, 250),
+        code_background: Color::Rgb(236, 239, 244),
+        border: Color::Rgb(186, 190, 200),
+        muted: Color::Rgb(80, 86, 99),
+        strong: Color::Rgb(27, 30, 36),
+        warning: Color::Rgb(135, 105, 0),
+        error: Color::Rgb(150, 20, 0),
+        success: Color::Rgb(0, 75, 180),
+        diff_insert_fg: Color::Rgb(0, 75, 180),
+        diff_insert_bg: Color::Rgb(214, 228, 250),
+        diff_delete_fg: Color::Rgb(150, 20, 0),
+        diff_delete_bg: Color::Rgb(252, 226, 214),
+        diff_hunk_fg: Color::Rgb(0, 75, 180),
+        diff_file_header_fg: Color::Rgb(27, 30, 36),
+        paste_fg: Color::Rgb(27, 30, 36),
+        paste_bg: Color::Rgb(230, 233, 240),
+        md_h1: Color::Rgb(27, 30, 36),
+        md_h2: Color::Rgb(27, 30, 36),
+        md_h3: Color::Rgb(0, 75, 180),
+        md_h4: Color::Rgb(0, 75, 180),
+        md_h5: Color::Rgb(80, 86, 99),
+        md_h6: Color::Rgb(80, 86, 99),
+        state_needs_input: Color::Rgb(135, 105, 0),
+        state_completed: Color::Rgb(0, 75, 180),
+        state_failed: Color::Rgb(150, 20, 0),
+        state_blocked: Color::Rgb(135, 105, 0),
+        state_idle: Color::Rgb(80, 86, 99),
+        state_working: Color::Rgb(0, 75, 180),
+        scrollbar_fg: Color::Rgb(140, 146, 160),
+        scrollbar_bg: Color::Rgb(247, 248, 250),
+        selection_border: Color::Rgb(0, 75, 180),
+        hover_border: Color::Rgb(80, 86, 99),
+        approval_pending: Color::Rgb(135, 105, 0),
+        approval_accept: Color::Rgb(0, 75, 180),
+        approval_deny: Color::Rgb(150, 20, 0),
+        banner_fg: Color::Rgb(247, 248, 250),
+        banner_bg: Color::Rgb(0, 75, 180),
+        tool_frame: Color::Rgb(186, 190, 200),
     }
 }
 
@@ -563,6 +965,7 @@ pub fn theme_accent_rgb(state: &AppState) -> (u8, u8, u8) {
     let accent = palette(state).accent;
     match accent {
         Color::Rgb(r, g, b) => (r, g, b),
+        Color::Indexed(index) => crate::terminal_awareness::xterm_rgb(index),
         Color::Cyan => (0, 255, 255),
         Color::Blue => (0, 0, 255),
         Color::White => (255, 255, 255),

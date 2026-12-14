@@ -5124,6 +5124,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         });
     }
     state.ui_theme = config.ui.theme;
+    state.color_depth = crate::terminal_awareness::resolve_color_depth(
+        config.ui.color_depth,
+        std::env::var("COLORTERM").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+    );
     state.terminal_theme_auto = !config_store.ui_theme_is_explicit().unwrap_or(true);
     state.status_indicators_enabled = config.ui.status_indicators;
     state.terminal_hyperlinks_supported = crate::terminal_awareness::supports_osc8();
