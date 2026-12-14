@@ -18,10 +18,10 @@ expression: "wide_narrow(render_to_text(&bare, 100, 30), render_to_text(&bare, 6
                   │ Mono                                                         │
                   │ Rose Pine                                                    │
                   │ Terminal                                                     │
-                  │                                                              │
-                  │                                                              │
-                  │                                                              │
-                  │                                                              │
+                  │ Dark ANSI                                                    │
+                  │ Light ANSI                                                   │
+                  │ Dark Dalton                                                  │
+                  │ Light Dalton                                                 │
                   │Bare profile · preview only · Esc restore                     │
                   │Theme preview is available in bare mode, but persistent change│
                   │                                                              │
@@ -46,10 +46,10 @@ ca · model auto
  │ Mono                                                   │
  │ Rose Pine                                              │
  │ Terminal                                               │
- │                                                        │
- │                                                        │
- │                                                        │
- │                                                        │
+ │ Dark ANSI                                              │
+ │ Light ANSI                                             │
+ │ Dark Dalton                                            │
+ │ Light Dalton                                           │
  │Bare profile · preview only · Esc restore               │
  │Theme preview is available in bare mode, but persistent │
 ╭│                                                        │╮

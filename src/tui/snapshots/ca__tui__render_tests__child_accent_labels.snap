@@ -1,0 +1,13 @@
+---
+source: src/tui/render_tests.rs
+expression: "format!(\"explorer {first_color:?}\\nreviewer {second_color:?}\\nsummary {third_color:?}\\ndock {first_color:?}\\nfeed {first_color:?}\\napproval {second_color:?}\\napproval-title {approval_title:?}\\nmono-icon {:?}\\nmono-role {:?}\",\nhistorical_worker_color(first), mono_theme.accent)"
+---
+explorer Rgb(86, 190, 208)
+reviewer Rgb(173, 127, 255)
+summary Rgb(239, 146, 74)
+dock Rgb(86, 190, 208)
+feed Rgb(86, 190, 208)
+approval Rgb(173, 127, 255)
+approval-title Rgb(229, 190, 111)
+mono-icon Rgb(244, 107, 147)
+mono-role White

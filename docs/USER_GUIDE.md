@@ -248,12 +248,24 @@ for retrieval limits and scope settings.
 The Default theme uses charcoal panels, shaded user prompts, readable gray
 activity text, purple agent identities and green completion markers. Other
 themes remain selectable in UI settings. Terminal leaves the background
-unpainted and keeps ANSI accents. `NO_COLOR` still selects Mono. A JSON file
-in `~/.config/ca/themes/` or the project's `.ca/themes/` can name one of those
-built-in themes as `base` and override existing palette fields. `/theme` lists
-the file, previews it, and reloads it when the file changes. Unknown keys and
-bad colors are rejected and the built-in base stays in use. The schema is in
-the configuration guide.
+unpainted and keeps ANSI accents. `NO_COLOR` still selects Mono.
+`[ui] screen_reader = true` or `CA_SCREEN_READER=1` turns off syntax color,
+writes approval and tool state as pending, accepted, denied, or failed, wraps a
+color-only selection in `⟦ ⟧`, and draws spinners as static text. The session
+still uses the alternate screen; leaving that screen is a follow-up.
+
+Fenced code and diff fences use a syntax theme chosen for the active palette.
+The automatic light palette uses a light syntax theme. Mono and `NO_COLOR`
+draw that code in the text color. Set `code_theme` under `[ui]` to a bundled
+syntect theme name, such as `InspiredGitHub` or `Solarized (dark)`, to keep
+the chrome and use different code colors. An unknown name keeps the palette's
+syntax theme. A JSON file in `~/.config/ca/themes/` or the project's
+`.ca/themes/` can name one of those built-in themes as `base` and override
+existing palette fields, including diff backgrounds, search colors, and
+`categorical_0` through `categorical_7` for subagent accents. `syntax_theme`
+names a bundled syntax theme. `/theme` lists the file, previews it, and
+reloads it when the file changes. Unknown keys and bad colors are rejected
+and the built-in base stays in use. The schema is in the configuration guide.
 
 ## Sessions and dashboard
 
