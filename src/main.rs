@@ -5158,6 +5158,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         std::env::var("COLORTERM").ok().as_deref(),
         std::env::var("TERM").ok().as_deref(),
     );
+    state.code_theme = config.ui.code_theme.clone();
     state.terminal_theme_auto = !config_store.ui_theme_is_explicit().unwrap_or(true);
     state.status_indicators_enabled = config.ui.status_indicators;
     state.reduced_motion = config.ui.animation.motion_reduced();

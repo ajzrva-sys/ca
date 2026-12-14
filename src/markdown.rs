@@ -30,6 +30,7 @@ pub struct MarkdownPalette {
     pub md_h5: Color,
     pub md_h6: Color,
     pub syntax_highlighting: bool,
+    pub syntax_theme: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +64,7 @@ impl Default for MarkdownPalette {
             md_h5: Color::Gray,
             md_h6: Color::Gray,
             syntax_highlighting: true,
+            syntax_theme: Some("base16-ocean.dark"),
         }
     }
 }
@@ -679,50 +681,46 @@ fn render_code_block(
                 .add_modifier(Modifier::DIM),
         )));
     }
+    let syntax = SYNTAX_SET
+        .find_syntax_by_token(code_lang)
+        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+    let mut highlighter = if palette.syntax_highlighting {
+        palette
+            .syntax_theme
+            .and_then(|name| THEME_SET.themes.get(name))
+            .map(|theme| HighlightLines::new(syntax, theme))
+    } else {
+        None
+    };
     let total = code_buf.lines().count();
     let num_width = if show_line_numbers {
         total.to_string().len()
     } else {
         0
     };
-    if palette.syntax_highlighting {
-        let syntax = SYNTAX_SET
-            .find_syntax_by_token(code_lang)
-            .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-        let theme = &THEME_SET.themes["base16-ocean.dark"];
-        let mut highlighter = HighlightLines::new(syntax, theme);
-        for (idx, code_line) in LinesWithEndings::from(code_buf).enumerate() {
-            let trimmed = code_line.trim_end_matches('\n');
-            if let Ok(highlighted) = highlighter.highlight_line(trimmed, &SYNTAX_SET) {
-                let mut spans: Vec<Span> =
-                    vec![Span::styled("  │ ", Style::default().fg(palette.border))];
-                if show_line_numbers {
-                    spans.push(Span::styled(
-                        format!("{:>width$} │ ", idx + 1, width = num_width),
-                        Style::default()
-                            .fg(palette.muted)
-                            .add_modifier(Modifier::DIM),
-                    ));
-                }
-                for (style, text) in highlighted {
-                    let color = syntect_to_ratatui(style.foreground);
-                    spans.push(Span::styled(text.to_string(), Style::default().fg(color)));
-                }
-                lines.push(Line::from(spans));
-            } else {
-                push_plain_code_line(lines, trimmed, idx, num_width, show_line_numbers, palette);
+    for (idx, code_line) in LinesWithEndings::from(code_buf).enumerate() {
+        let trimmed = code_line.trim_end_matches('\n');
+        if let Some(Ok(highlighted)) = highlighter
+            .as_mut()
+            .map(|highlighter| highlighter.highlight_line(trimmed, &SYNTAX_SET))
+        {
+            let mut spans: Vec<Span> =
+                vec![Span::styled("  │ ", Style::default().fg(palette.border))];
+            if show_line_numbers {
+                spans.push(Span::styled(
+                    format!("{:>width$} │ ", idx + 1, width = num_width),
+                    Style::default()
+                        .fg(palette.muted)
+                        .add_modifier(Modifier::DIM),
+                ));
             }
-        }
-    } else {
-        for (idx, code_line) in LinesWithEndings::from(code_buf).enumerate() {
-            push_plain_code_line(
-                lines,
-                code_line.trim_end_matches('\n'),
-                idx,
-                num_width,
-                show_line_numbers,
-                palette,
-            );
+            for (style, text) in highlighted {
+                let color = syntect_to_ratatui(style.foreground);
+                spans.push(Span::styled(text.to_string(), Style::default().fg(color)));
+            }
+            lines.push(Line::from(spans));
+        } else {
+            push_plain_code_line(lines, trimmed, idx, num_width, show_line_numbers, palette);
         }
     }
     lines.push(Line::from(Span::styled(
@@ -734,6 +732,64 @@ fn render_code_block(
 
 fn syntect_to_ratatui(color: syntect::highlighting::Color) -> Color {
     Color::Rgb(color.r, color.g, color.b)
+}
+
+const BUNDLED_SYNTAX_THEMES: &[&str] = &[
+    "base16-eighties.dark",
+    "base16-mocha.dark",
+    "base16-ocean.dark",
+    "base16-ocean.light",
+    "InspiredGitHub",
+    "Solarized (dark)",
+    "Solarized (light)",
+];
+
+pub const LIGHT_AUTO_SYNTAX_THEME: &str = "InspiredGitHub";
+
+pub fn bundled_syntax_theme(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    BUNDLED_SYNTAX_THEMES
+        .iter()
+        .copied()
+        .find(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+}
+
+pub fn syntax_theme_for_ui_theme(theme: crate::ui_settings::UiTheme) -> Option<&'static str> {
+    use crate::ui_settings::UiTheme;
+    match theme {
+        UiTheme::Default | UiTheme::Ocean => Some("base16-ocean.dark"),
+        UiTheme::Amber => Some("base16-mocha.dark"),
+        UiTheme::Mimocode => Some("base16-eighties.dark"),
+        UiTheme::Mono => None,
+        UiTheme::RosePine | UiTheme::Terminal | UiTheme::DarkAnsi | UiTheme::DarkDaltonized => {
+            Some("Solarized (dark)")
+        }
+        UiTheme::LightAnsi => Some("InspiredGitHub"),
+        UiTheme::LightDaltonized => Some("Solarized (light)"),
+    }
+}
+
+pub fn effective_syntax_theme(
+    syntax_color: bool,
+    mapped: Option<&'static str>,
+    code_theme: Option<&str>,
+) -> Option<&'static str> {
+    if !syntax_color {
+        return None;
+    }
+    match code_theme.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => bundled_syntax_theme(name).or(mapped),
+        None => mapped,
+    }
+}
+
+#[cfg(test)]
+fn syntax_theme_background_average(name: &str) -> Option<u16> {
+    let background = THEME_SET.themes.get(name)?.settings.background?;
+    Some((u16::from(background.r) + u16::from(background.g) + u16::from(background.b)) / 3)
 }
 
 fn normalize_math_delimiters(input: &str) -> String {
@@ -1792,6 +1848,7 @@ mod tests {
             md_h5: Color::Gray,
             md_h6: Color::Gray,
             syntax_highlighting: true,
+            syntax_theme: Some("base16-ocean.dark"),
         };
         let rendered = render_markdown_with_palette(
             "# Heading\n\n**important**, [docs](https://example.test), and `path`",
@@ -2008,5 +2065,160 @@ mod tests {
         let colors = code_foregrounds(plain);
         assert!(!colors.is_empty());
         assert!(colors.iter().all(|color| *color == Color::White));
+    }
+
+    const RUST_FENCE: &str =
+        "```rust\nfn ready(name: &str) -> bool {\n    let flag = true;\n    flag\n}\n```\n";
+    const DIFF_FENCE: &str = "```diff\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n```\n";
+
+    fn palette_with(syntax_theme: Option<&'static str>) -> MarkdownPalette {
+        MarkdownPalette {
+            syntax_theme,
+            ..MarkdownPalette::default()
+        }
+    }
+
+    fn foregrounds_containing(text: &str, palette: MarkdownPalette, needle: &str) -> Vec<Color> {
+        render_markdown_with_palette(text, 100, false, palette)
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .filter(|span| span.content.contains(needle))
+            .filter_map(|span| span.style.fg)
+            .collect()
+    }
+
+    fn line_foregrounds(text: &str, palette: MarkdownPalette, needle: &str) -> Vec<Color> {
+        render_markdown_with_palette(text, 100, false, palette)
+            .into_iter()
+            .filter(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+            .flat_map(|line| line.spans)
+            .filter(|span| {
+                let content = span.content.as_ref();
+                !content.is_empty()
+                    && !content
+                        .chars()
+                        .any(|ch| matches!(ch, '│' | '┌' | '└' | '─'))
+            })
+            .filter_map(|span| span.style.fg)
+            .collect()
+    }
+
+    #[test]
+    fn bundled_syntax_theme_names_match_the_syntect_pack() {
+        let mut actual: Vec<String> = THEME_SET.themes.keys().cloned().collect();
+        actual.sort();
+        let mut expected: Vec<String> = BUNDLED_SYNTAX_THEMES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn light_auto_syntax_theme_uses_a_light_background() {
+        let light =
+            syntax_theme_background_average(LIGHT_AUTO_SYNTAX_THEME).expect("light syntax theme");
+        let dark = syntax_theme_background_average("base16-ocean.dark").expect("dark syntax theme");
+        assert!(light > 180, "light background average {light}");
+        assert!(dark < 80, "dark background average {dark}");
+        assert!(bundled_syntax_theme(LIGHT_AUTO_SYNTAX_THEME).is_some());
+    }
+
+    #[test]
+    fn builtin_palettes_map_to_bundled_themes_and_mono_disables_syntax_color() {
+        use crate::ui_settings::UiTheme;
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Default),
+            Some("base16-ocean.dark")
+        );
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Ocean),
+            Some("base16-ocean.dark")
+        );
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Amber),
+            Some("base16-mocha.dark")
+        );
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Mimocode),
+            Some("base16-eighties.dark")
+        );
+        assert_eq!(syntax_theme_for_ui_theme(UiTheme::Mono), None);
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::RosePine),
+            Some("Solarized (dark)")
+        );
+        assert_eq!(
+            syntax_theme_for_ui_theme(UiTheme::Terminal),
+            Some("Solarized (dark)")
+        );
+        for theme in UiTheme::ALL {
+            if let Some(name) = syntax_theme_for_ui_theme(theme) {
+                assert!(
+                    THEME_SET.themes.contains_key(name),
+                    "missing syntax theme {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn code_theme_override_replaces_the_map_and_unknown_names_fall_back() {
+        let mapped = syntax_theme_for_ui_theme(crate::ui_settings::UiTheme::Amber);
+        assert_eq!(
+            effective_syntax_theme(true, mapped, Some("InspiredGitHub")),
+            Some("InspiredGitHub")
+        );
+        assert_eq!(
+            effective_syntax_theme(true, mapped, Some("  solarized (light)  ")),
+            Some("Solarized (light)")
+        );
+        assert_eq!(
+            effective_syntax_theme(true, mapped, Some("not-a-theme")),
+            mapped
+        );
+        assert_eq!(effective_syntax_theme(true, mapped, Some("   ")), mapped);
+        assert_eq!(effective_syntax_theme(true, mapped, None), mapped);
+        assert_eq!(
+            effective_syntax_theme(false, mapped, Some("InspiredGitHub")),
+            None
+        );
+    }
+
+    #[test]
+    fn fenced_code_and_diff_colors_follow_the_syntax_theme() {
+        let ocean = palette_with(Some("base16-ocean.dark"));
+        let mocha = palette_with(Some("base16-mocha.dark"));
+        let light = palette_with(Some(LIGHT_AUTO_SYNTAX_THEME));
+        let plain = palette_with(None);
+        let ocean_fn = foregrounds_containing(RUST_FENCE, ocean, "fn");
+        let mocha_fn = foregrounds_containing(RUST_FENCE, mocha, "fn");
+        let light_fn = foregrounds_containing(RUST_FENCE, light, "fn");
+        let plain_fn = foregrounds_containing(RUST_FENCE, plain, "fn");
+        assert!(!ocean_fn.is_empty(), "missing fn span");
+        assert_ne!(ocean_fn, mocha_fn);
+        assert_ne!(ocean_fn, light_fn);
+        assert!(plain_fn.iter().all(|color| *color == plain.text));
+
+        let ocean_added = line_foregrounds(DIFF_FENCE, ocean, "+new");
+        let ocean_removed = line_foregrounds(DIFF_FENCE, ocean, "-old");
+        let light_added = line_foregrounds(DIFF_FENCE, light, "+new");
+        let plain_added = line_foregrounds(DIFF_FENCE, plain, "+new");
+        let plain_removed = line_foregrounds(DIFF_FENCE, plain, "-old");
+        assert!(
+            !ocean_added.is_empty() && !ocean_removed.is_empty(),
+            "added {ocean_added:?} removed {ocean_removed:?}"
+        );
+        assert_ne!(ocean_added, ocean_removed);
+        assert_ne!(ocean_added, light_added);
+        assert_eq!(plain_added, vec![plain.text]);
+        assert_eq!(plain_removed, vec![plain.text]);
     }
 }

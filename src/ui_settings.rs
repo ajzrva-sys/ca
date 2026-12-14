@@ -603,6 +603,8 @@ pub struct UiConfig {
     #[serde(default)]
     pub auto_light_theme: Option<UiTheme>,
     #[serde(default)]
+    pub code_theme: Option<String>,
+    #[serde(default)]
     pub scrollbar: ScrollbarConfig,
     /// Notes beside each settings row. On keeps the note on that row.
     #[serde(default = "default_true")]
@@ -638,6 +640,7 @@ impl Default for UiConfig {
             blocks: BlockStyleConfig::default(),
             auto_dark_theme: None,
             auto_light_theme: None,
+            code_theme: None,
             scrollbar: ScrollbarConfig::default(),
             setting_descriptions: true,
             screen_reader: false,
@@ -981,8 +984,10 @@ mod tests {
         assert!(config.setting_descriptions);
         let missing: UiConfig = toml::from_str("").unwrap();
         assert!(missing.setting_descriptions);
+        assert_eq!(missing.code_theme, None);
         let hidden: UiConfig = toml::from_str("setting_descriptions = false").unwrap();
         assert!(!hidden.setting_descriptions);
+        assert_eq!(config.code_theme, None);
         assert_eq!(config.mouse, MouseMode::Scroll);
         assert_eq!(
             config.color_depth,
@@ -1044,6 +1049,25 @@ fields = ["context_percent"]
             .statusline
             .fields
             .contains(&StatusField::ContextPercent));
+    }
+
+    #[test]
+    fn code_theme_parses_and_unknown_names_still_validate() {
+        let named: UiConfig = toml::from_str("code_theme = \"InspiredGitHub\"\n").unwrap();
+        assert_eq!(named.code_theme.as_deref(), Some("InspiredGitHub"));
+        assert!(named.validate().is_ok());
+        let unknown: UiConfig = toml::from_str("code_theme = \"not-a-theme\"\n").unwrap();
+        assert_eq!(unknown.code_theme.as_deref(), Some("not-a-theme"));
+        assert!(unknown.validate().is_ok());
+        let blank: UiConfig = toml::from_str("code_theme = \"  \"\n").unwrap();
+        assert_eq!(
+            crate::markdown::effective_syntax_theme(
+                true,
+                Some("base16-ocean.dark"),
+                blank.code_theme.as_deref()
+            ),
+            Some("base16-ocean.dark")
+        );
     }
 
     #[test]

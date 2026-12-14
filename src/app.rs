@@ -3062,6 +3062,7 @@ pub struct AppState {
     pub ui_theme: crate::ui_settings::UiTheme,
     pub screen_reader: bool,
     pub color_depth: crate::terminal_awareness::ColorDepth,
+    pub code_theme: Option<String>,
     pub terminal_theme_auto: bool,
     pub terminal_appearance: Option<crate::terminal_awareness::TerminalAppearance>,
     pub theme_sync_requested: bool,
@@ -3402,6 +3403,7 @@ impl AppState {
         pane.ui_theme = self.ui_theme;
         pane.screen_reader = self.screen_reader;
         pane.color_depth = self.color_depth;
+        pane.code_theme = self.code_theme.clone();
         pane.terminal_theme_auto = self.terminal_theme_auto;
         pane.terminal_appearance = self.terminal_appearance;
         pane.terminal_focused = self.terminal_focused;
@@ -3840,6 +3842,7 @@ impl AppState {
             ui_theme: crate::ui_settings::UiTheme::Default,
             screen_reader: false,
             color_depth: crate::terminal_awareness::ColorDepth::TrueColor,
+            code_theme: None,
             terminal_theme_auto: true,
             terminal_appearance: None,
             theme_sync_requested: false,

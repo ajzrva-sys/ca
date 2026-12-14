@@ -254,6 +254,13 @@ writes approval and tool state as pending, accepted, denied, or failed, wraps a
 color-only selection in `⟦ ⟧`, and draws spinners as static text. The session
 still uses the alternate screen; leaving that screen is a follow-up.
 
+Fenced code and diff fences use a syntax theme chosen for the active palette.
+The automatic light palette uses a light syntax theme. Mono and `NO_COLOR`
+draw that code in the text color. Set `code_theme` under `[ui]` to a bundled
+syntect theme name, such as `InspiredGitHub` or `Solarized (dark)`, to keep
+the chrome and use different code colors. An unknown name keeps the palette's
+syntax theme.
+
 ## Sessions and dashboard
 
 ```sh
