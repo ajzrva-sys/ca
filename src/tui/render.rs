@@ -367,9 +367,9 @@ fn mono_palette() -> ThemePalette {
         error: Color::LightRed,
         success: Color::White,
         diff_insert_fg: Color::White,
-        diff_insert_bg: Color::DarkGray,
+        diff_insert_bg: Color::Reset,
         diff_delete_fg: Color::LightRed,
-        diff_delete_bg: Color::Rgb(40, 0, 0),
+        diff_delete_bg: Color::Reset,
         diff_hunk_fg: Color::Gray,
         diff_file_header_fg: Color::White,
         paste_fg: Color::White,
@@ -778,9 +778,9 @@ fn base_palette(state: &AppState) -> ThemePalette {
             error: Color::LightRed,
             success: Color::White,
             diff_insert_fg: Color::White,
-            diff_insert_bg: Color::DarkGray,
+            diff_insert_bg: Color::Reset,
             diff_delete_fg: Color::LightRed,
-            diff_delete_bg: Color::Rgb(40, 0, 0),
+            diff_delete_bg: Color::Reset,
             diff_hunk_fg: Color::Gray,
             diff_file_header_fg: Color::White,
             paste_fg: Color::White,
@@ -9225,6 +9225,10 @@ fn approval_argument_lines(
         }
     }
 
+    if let Some(preview) = approval_diff_preview(&pa.tool_name, arguments.as_ref()) {
+        return approval_diff_lines(&preview, theme, width, budget);
+    }
+
     crate::terminal_text::sanitize_terminal_text(&pa.tool_args)
         .split('\n')
         .take(budget.min(2))
@@ -9235,6 +9239,130 @@ fn approval_argument_lines(
             ))
         })
         .collect()
+}
+
+fn approval_diff_preview(
+    tool_name: &str,
+    arguments: Option<&serde_json::Value>,
+) -> Option<Vec<String>> {
+    let arguments = arguments?;
+    match tool_name {
+        "edit_file" | "search_replace" => edit_pair_preview(arguments),
+        "apply_patch" => patch_preview(arguments),
+        _ => None,
+    }
+}
+
+fn argument_str<'a>(arguments: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    arguments.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn sanitized_argument(arguments: &serde_json::Value, key: &str) -> String {
+    argument_str(arguments, key)
+        .map(crate::terminal_text::sanitize_terminal_text)
+        .unwrap_or_default()
+}
+
+fn edit_pair_preview(arguments: &serde_json::Value) -> Option<Vec<String>> {
+    if arguments.get("old_string").is_none() && arguments.get("new_string").is_none() {
+        return None;
+    }
+    let old = sanitized_argument(arguments, "old_string");
+    let new = sanitized_argument(arguments, "new_string");
+    let mut lines = Vec::new();
+    if let Some(path) = argument_str(arguments, "path")
+        .or_else(|| argument_str(arguments, "file_path"))
+        .filter(|path| !path.is_empty())
+    {
+        lines.push(format!(
+            "@@ {} @@",
+            crate::terminal_text::sanitize_terminal_text(path)
+        ));
+    }
+    push_diff_side(&mut lines, '-', &old);
+    push_diff_side(&mut lines, '+', &new);
+    let changed = lines
+        .iter()
+        .any(|line| line.starts_with('+') || line.starts_with('-'));
+    changed.then_some(lines)
+}
+
+fn patch_preview(arguments: &serde_json::Value) -> Option<Vec<String>> {
+    let patch = argument_str(arguments, "patch")?;
+    if patch.is_empty() {
+        return None;
+    }
+    let patch = crate::terminal_text::sanitize_terminal_text(patch);
+    let mut lines: Vec<String> = patch.lines().map(str::to_string).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    if let Some(path) = argument_str(arguments, "path").filter(|path| !path.is_empty()) {
+        let header = lines.first().map(String::as_str).unwrap_or("");
+        if !header.starts_with("@@")
+            && !header.starts_with("diff ")
+            && !header.starts_with("---")
+            && !header.starts_with("+++")
+        {
+            lines.insert(
+                0,
+                format!(
+                    "@@ {} @@",
+                    crate::terminal_text::sanitize_terminal_text(path)
+                ),
+            );
+        }
+    }
+    Some(lines)
+}
+
+fn push_diff_side(lines: &mut Vec<String>, marker: char, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    for line in text.lines() {
+        lines.push(format!("{marker}{line}"));
+    }
+}
+
+fn approval_diff_lines(
+    preview: &[String],
+    theme: &ThemePalette,
+    width: u16,
+    budget: usize,
+) -> Vec<Line<'static>> {
+    if budget == 0 || preview.is_empty() {
+        return Vec::new();
+    }
+    let room = usize::from(width).saturating_sub(2);
+    let indent = "    ";
+    let content_max = room.saturating_sub(indent.chars().count());
+    let source: Vec<&str> = preview.iter().map(String::as_str).collect();
+    let painted = paint_inline_diff(&source, content_max, theme);
+    let truncated = painted.len() > budget;
+    let body_budget = if truncated {
+        budget.saturating_sub(1)
+    } else {
+        budget
+    };
+    let mut lines = Vec::new();
+    for line in painted.into_iter().take(body_budget) {
+        let style = line
+            .spans
+            .first()
+            .map(|span| span.style)
+            .unwrap_or_default();
+        let mut spans = vec![Span::styled(indent, style)];
+        spans.extend(line.spans);
+        lines.push(Line::from(spans));
+    }
+    if truncated {
+        lines.push(Line::from(Span::styled(
+            fit_approval_row("    ", "… more (v to expand)", width),
+            Style::default().fg(theme.muted),
+        )));
+    }
+    lines
 }
 
 #[derive(Clone)]
@@ -14850,6 +14978,432 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffLineKind {
+    FileHeader,
+    Insert,
+    Delete,
+    Hunk,
+    Other,
+}
+
+fn diff_line_kind(line: &str) -> DiffLineKind {
+    if line.starts_with("+++") || line.starts_with("---") {
+        DiffLineKind::FileHeader
+    } else if line.starts_with('+') {
+        DiffLineKind::Insert
+    } else if line.starts_with('-') {
+        DiffLineKind::Delete
+    } else if line.starts_with("@@") {
+        DiffLineKind::Hunk
+    } else {
+        DiffLineKind::Other
+    }
+}
+
+fn diff_body(line: &str) -> &str {
+    match diff_line_kind(line) {
+        DiffLineKind::Insert | DiffLineKind::Delete => line.get(1..).unwrap_or(""),
+        _ => line,
+    }
+}
+
+fn wash_color(color: Color) -> Option<Color> {
+    (color != Color::Reset).then_some(color)
+}
+
+fn with_wash(style: Style, wash: Option<Color>) -> Style {
+    match wash {
+        Some(color) => style.bg(color),
+        None => style,
+    }
+}
+
+fn channel_luma(red: u8, green: u8, blue: u8) -> u16 {
+    u16::from(red) * 30 + u16::from(green) * 59 + u16::from(blue) * 11
+}
+
+fn brighter_diff_wash(color: Color) -> Option<Color> {
+    let Color::Rgb(red, green, blue) = color else {
+        return None;
+    };
+    let lighten = channel_luma(red, green, blue) < 12_800;
+    let shift = |channel: u8| -> u8 {
+        if lighten {
+            channel.saturating_add(((255 - u16::from(channel)) / 2) as u8)
+        } else {
+            channel.saturating_sub(channel / 4)
+        }
+    };
+    let next = Color::Rgb(shift(red), shift(green), shift(blue));
+    (next != color).then_some(next)
+}
+
+fn diff_line_style(kind: DiffLineKind, theme: &ThemePalette) -> Style {
+    match kind {
+        DiffLineKind::FileHeader => Style::default()
+            .fg(theme.diff_file_header_fg)
+            .add_modifier(Modifier::BOLD),
+        DiffLineKind::Insert => with_wash(
+            Style::default().fg(theme.diff_insert_fg),
+            wash_color(theme.diff_insert_bg),
+        ),
+        DiffLineKind::Delete => with_wash(
+            Style::default().fg(theme.diff_delete_fg),
+            wash_color(theme.diff_delete_bg),
+        ),
+        DiffLineKind::Hunk => Style::default().fg(theme.diff_hunk_fg),
+        DiffLineKind::Other => Style::default().fg(theme.text),
+    }
+}
+
+fn diff_word_style(kind: DiffLineKind, theme: &ThemePalette) -> Style {
+    let line = diff_line_style(kind, theme);
+    let wash = match kind {
+        DiffLineKind::Insert => wash_color(theme.diff_insert_bg),
+        DiffLineKind::Delete => wash_color(theme.diff_delete_bg),
+        _ => None,
+    };
+    match wash.and_then(brighter_diff_wash) {
+        Some(color) => line.bg(color).add_modifier(Modifier::BOLD),
+        None => line,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenClass {
+    Word,
+    Space,
+    Mark,
+}
+
+fn token_class(ch: char) -> TokenClass {
+    if ch.is_whitespace() {
+        TokenClass::Space
+    } else if ch.is_alphanumeric() || ch == '_' {
+        TokenClass::Word
+    } else {
+        TokenClass::Mark
+    }
+}
+
+struct DiffToken<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+}
+
+fn diff_tokens(text: &str) -> Vec<DiffToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        let class = token_class(ch);
+        let mut end = start + ch.len_utf8();
+        while let Some(&(next, next_ch)) = chars.peek() {
+            if token_class(next_ch) != class {
+                break;
+            }
+            end = next + next_ch.len_utf8();
+            chars.next();
+        }
+        tokens.push(DiffToken {
+            text: &text[start..end],
+            start,
+            end,
+        });
+    }
+    tokens
+}
+
+fn unchanged_token_mask(left: &[DiffToken<'_>], right: &[DiffToken<'_>]) -> Vec<bool> {
+    let row = right.len() + 1;
+    let mut scores = vec![0u16; (left.len() + 1) * row];
+    let at = |i: usize, j: usize| i * row + j;
+    for i in 1..=left.len() {
+        for j in 1..=right.len() {
+            scores[at(i, j)] = if left[i - 1].text == right[j - 1].text {
+                scores[at(i - 1, j - 1)].saturating_add(1)
+            } else {
+                scores[at(i - 1, j)].max(scores[at(i, j - 1)])
+            };
+        }
+    }
+    let mut keep = vec![false; left.len()];
+    let mut i = left.len();
+    let mut j = right.len();
+    while i > 0 && j > 0 {
+        if left[i - 1].text == right[j - 1].text
+            && scores[at(i, j)] == scores[at(i - 1, j - 1)].saturating_add(1)
+        {
+            keep[i - 1] = true;
+            i -= 1;
+            j -= 1;
+        } else if scores[at(i - 1, j)] >= scores[at(i, j - 1)] {
+            i -= 1;
+        } else {
+            j -= 1;
+        }
+    }
+    keep
+}
+
+fn changed_ranges(text: &str, other: &str) -> Vec<(usize, usize)> {
+    let left = diff_tokens(text);
+    let right = diff_tokens(other);
+    if left.is_empty() || left.len() > 256 || right.len() > 256 {
+        return Vec::new();
+    }
+    let keep = unchanged_token_mask(&left, &right);
+    if keep.iter().all(|flag| *flag) {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut current: Option<(usize, usize)> = None;
+    for (token, unchanged) in left.iter().zip(keep) {
+        if unchanged {
+            if let Some(range) = current.take() {
+                ranges.push(range);
+            }
+        } else if let Some((_, end)) = current.as_mut() {
+            *end = token.end;
+        } else {
+            current = Some((token.start, token.end));
+        }
+    }
+    if let Some(range) = current {
+        ranges.push(range);
+    }
+    ranges
+}
+
+fn word_ranges_for_line(line: &str, other: &str) -> Vec<(usize, usize)> {
+    let prefix = line.len().saturating_sub(diff_body(line).len());
+    changed_ranges(diff_body(line), diff_body(other))
+        .into_iter()
+        .map(|(start, end)| (start + prefix, end + prefix))
+        .filter(|(start, end)| *start < *end && *end <= line.len())
+        .collect()
+}
+
+fn shared_word_count(left: &str, right: &str) -> u32 {
+    let left_tokens = diff_tokens(left);
+    let right_tokens = diff_tokens(right);
+    if left_tokens.len() > 256 || right_tokens.len() > 256 {
+        return 0;
+    }
+    let mut counts = std::collections::HashMap::<&str, u32>::new();
+    for token in &left_tokens {
+        if token.text.chars().all(char::is_whitespace) {
+            continue;
+        }
+        *counts.entry(token.text).or_default() += 1;
+    }
+    let mut shared = 0u32;
+    for token in &right_tokens {
+        if token.text.chars().all(char::is_whitespace) {
+            continue;
+        }
+        if let Some(count) = counts.get_mut(token.text) {
+            if *count > 0 {
+                *count -= 1;
+                shared += 1;
+            }
+        }
+    }
+    shared
+}
+
+fn pair_modified_lines(lines: &[&str]) -> Vec<Option<usize>> {
+    let mut pairs = vec![None; lines.len()];
+    let mut index = 0;
+    while index < lines.len() {
+        if diff_line_kind(lines[index]) != DiffLineKind::Delete {
+            index += 1;
+            continue;
+        }
+        let delete_start = index;
+        while index < lines.len() && diff_line_kind(lines[index]) == DiffLineKind::Delete {
+            index += 1;
+        }
+        let insert_start = index;
+        while index < lines.len() && diff_line_kind(lines[index]) == DiffLineKind::Insert {
+            index += 1;
+        }
+        align_modified_group(&mut pairs, lines, delete_start, insert_start, index);
+    }
+    pairs
+}
+
+fn align_modified_group(
+    pairs: &mut [Option<usize>],
+    lines: &[&str],
+    delete_start: usize,
+    insert_start: usize,
+    insert_end: usize,
+) {
+    let deletes = insert_start - delete_start;
+    let inserts = insert_end - insert_start;
+    if deletes == 0 || inserts == 0 {
+        return;
+    }
+    if deletes == inserts {
+        for offset in 0..deletes {
+            let left = delete_start + offset;
+            let right = insert_start + offset;
+            pairs[left] = Some(right);
+            pairs[right] = Some(left);
+        }
+        return;
+    }
+    if deletes > 48 || inserts > 48 {
+        return;
+    }
+    let mut score = vec![0u32; deletes * inserts];
+    for delete in 0..deletes {
+        for insert in 0..inserts {
+            score[delete * inserts + insert] = shared_word_count(
+                diff_body(lines[delete_start + delete]),
+                diff_body(lines[insert_start + insert]),
+            );
+        }
+    }
+    let row = inserts + 1;
+    let mut best = vec![0u32; (deletes + 1) * row];
+    let mut choice = vec![0u8; (deletes + 1) * row];
+    let at = |delete: usize, insert: usize| delete * row + insert;
+    for delete in 1..=deletes {
+        choice[at(delete, 0)] = 1;
+    }
+    for insert in 1..=inserts {
+        choice[at(0, insert)] = 2;
+    }
+    for delete in 1..=deletes {
+        for insert in 1..=inserts {
+            let paired = score[(delete - 1) * inserts + (insert - 1)];
+            let pair_total = if paired > 0 {
+                best[at(delete - 1, insert - 1)].saturating_add(paired)
+            } else {
+                0
+            };
+            let skip_delete = best[at(delete - 1, insert)];
+            let skip_insert = best[at(delete, insert - 1)];
+            if paired > 0 && pair_total >= skip_delete && pair_total >= skip_insert {
+                best[at(delete, insert)] = pair_total;
+                choice[at(delete, insert)] = 3;
+            } else if skip_delete >= skip_insert {
+                best[at(delete, insert)] = skip_delete;
+                choice[at(delete, insert)] = 1;
+            } else {
+                best[at(delete, insert)] = skip_insert;
+                choice[at(delete, insert)] = 2;
+            }
+        }
+    }
+    let mut delete = deletes;
+    let mut insert = inserts;
+    while delete > 0 || insert > 0 {
+        match choice[at(delete, insert)] {
+            3 => {
+                let left = delete_start + delete - 1;
+                let right = insert_start + insert - 1;
+                pairs[left] = Some(right);
+                pairs[right] = Some(left);
+                delete -= 1;
+                insert -= 1;
+            }
+            1 => delete -= 1,
+            _ => {
+                if insert == 0 {
+                    break;
+                }
+                insert -= 1;
+            }
+        }
+    }
+}
+
+fn styled_diff_spans(
+    line: &str,
+    kind: DiffLineKind,
+    ranges: &[(usize, usize)],
+    theme: &ThemePalette,
+) -> Vec<Span<'static>> {
+    let base = diff_line_style(kind, theme);
+    if ranges.is_empty() {
+        return vec![Span::styled(line.to_string(), base)];
+    }
+    let word = diff_word_style(kind, theme);
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    for &(start, end) in ranges {
+        if start > cursor {
+            spans.push(Span::styled(line[cursor..start].to_string(), base));
+        }
+        if end > start {
+            spans.push(Span::styled(line[start..end].to_string(), word));
+        }
+        cursor = end;
+    }
+    if cursor < line.len() {
+        spans.push(Span::styled(line[cursor..].to_string(), base));
+    }
+    spans
+}
+
+fn truncate_diff_line(spans: Vec<Span<'static>>, max_chars: usize) -> Line<'static> {
+    let total: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    if total <= max_chars {
+        return Line::from(spans);
+    }
+    let mut remaining = max_chars.saturating_sub(1);
+    let mut kept = Vec::new();
+    for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let count = span.content.chars().count();
+        if count <= remaining {
+            remaining -= count;
+            kept.push(span);
+        } else {
+            let text: String = span.content.chars().take(remaining).collect();
+            kept.push(Span::styled(text, span.style));
+            remaining = 0;
+        }
+    }
+    let style = kept.last().map(|span| span.style).unwrap_or_default();
+    kept.push(Span::styled("…", style));
+    Line::from(kept)
+}
+
+fn paint_inline_diff(
+    source: &[&str],
+    max_chars: usize,
+    theme: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let pairs = pair_modified_lines(source);
+    source
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let kind = diff_line_kind(line);
+            let line_style = diff_line_style(kind, theme);
+            let word_style = diff_word_style(kind, theme);
+            let ranges = if word_style != line_style {
+                pairs
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map(|other| word_ranges_for_line(line, source[other]))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            truncate_diff_line(styled_diff_spans(line, kind, &ranges, theme), max_chars)
+        })
+        .collect()
+}
+
 fn render_diff_lines_expanded(
     output: &str,
     width: u16,
@@ -14861,25 +15415,8 @@ fn render_diff_lines_expanded(
     // Collapsed diffs preview the hunks; expanded diffs use a higher cap distinct
     // from the normal tool-output source-line budget.
     let take = if expanded { 200 } else { 30 };
-    for line in output.lines().take(take) {
-        let (style, prefix) = if line.starts_with("+++") || line.starts_with("---") {
-            (
-                Style::default()
-                    .fg(theme.diff_file_header_fg)
-                    .add_modifier(Modifier::BOLD),
-                line,
-            )
-        } else if line.starts_with('+') {
-            (Style::default().fg(theme.diff_insert_fg), line)
-        } else if line.starts_with('-') {
-            (Style::default().fg(theme.diff_delete_fg), line)
-        } else if line.starts_with("@@") {
-            (Style::default().fg(theme.diff_hunk_fg), line)
-        } else {
-            (Style::default().fg(theme.text), line)
-        };
-        lines.push(Line::from(Span::styled(truncate(prefix, max), style)));
-    }
+    let source: Vec<&str> = output.lines().take(take).collect();
+    lines.extend(paint_inline_diff(&source, max, theme));
     let count = output.lines().count();
     if count > take {
         lines.push(Line::from(Span::styled(
@@ -17892,5 +18429,269 @@ mod syntax_theme_tests {
         let mono = palette(&state);
         assert_eq!(fence_color(&state, rust, "fn"), vec![mono.text]);
         assert_eq!(fence_color(&state, diff, "+new"), vec![mono.text]);
+    }
+}
+
+#[cfg(test)]
+mod diff_highlight_tests {
+    use super::*;
+
+    fn theme_for(theme: crate::ui_settings::UiTheme, no_color: bool) -> ThemePalette {
+        let previous = std::env::var_os("NO_COLOR");
+        if no_color {
+            std::env::set_var("NO_COLOR", "1");
+        } else {
+            std::env::remove_var("NO_COLOR");
+        }
+        let mut state = crate::tui::test_support::test_state();
+        state.ui_theme = theme;
+        let palette = palette(&state);
+        match previous {
+            Some(value) => std::env::set_var("NO_COLOR", value),
+            None => std::env::remove_var("NO_COLOR"),
+        }
+        palette
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn span_with<'a>(line: &'a Line<'a>, needle: &str) -> &'a Span<'a> {
+        line.spans
+            .iter()
+            .find(|span| span.content.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle} in {}", line_text(line)))
+    }
+
+    fn paint<'a>(lines: &'a [&'a str], theme: &ThemePalette) -> Vec<Line<'static>> {
+        paint_inline_diff(lines, 120, theme)
+    }
+
+    #[test]
+    fn modified_pair_washes_the_line_and_bolds_the_changed_word() {
+        let theme = theme_for(crate::ui_settings::UiTheme::Default, false);
+        let lines = paint(
+            &[
+                "--- a/src/lib.rs",
+                "+++ b/src/lib.rs",
+                "@@ -1,3 +1,4 @@",
+                " context",
+                "-let value = old_name;",
+                "+let value = new_name;",
+                " kept",
+                "+only added",
+            ],
+            &theme,
+        );
+        let delete = &lines[4];
+        let insert = &lines[5];
+        let old_word = span_with(delete, "old_name");
+        let new_word = span_with(insert, "new_name");
+        let kept_word = span_with(delete, "value");
+        assert_eq!(kept_word.style.bg, Some(theme.diff_delete_bg));
+        assert!(!kept_word.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(old_word.style.fg, Some(theme.diff_delete_fg));
+        assert_ne!(old_word.style.bg, Some(theme.diff_delete_bg));
+        assert!(old_word.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(new_word.style.fg, Some(theme.diff_insert_fg));
+        assert_ne!(new_word.style.bg, Some(theme.diff_insert_bg));
+        assert!(new_word.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(span_with(delete, "-").style.bg, Some(theme.diff_delete_bg));
+        assert!(!span_with(delete, "-")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(span_with(&lines[0], "---").style.bg.is_none());
+        assert!(span_with(&lines[2], "@@").style.bg.is_none());
+        assert!(span_with(&lines[3], "context").style.bg.is_none());
+        assert_eq!(span_with(&lines[6], "kept").style.fg, Some(theme.text));
+        let added = span_with(&lines[7], "only");
+        assert_eq!(added.style.bg, Some(theme.diff_insert_bg));
+        assert!(!added.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(line_text(delete), "-let value = old_name;");
+        assert_eq!(line_text(insert), "+let value = new_name;");
+    }
+
+    #[test]
+    fn one_word_replacement_highlights_the_body_and_keeps_the_prefix() {
+        let theme = theme_for(crate::ui_settings::UiTheme::Default, false);
+        let lines = paint(&["-old", "+new"], &theme);
+        assert_eq!(
+            span_with(&lines[0], "-").style.bg,
+            Some(theme.diff_delete_bg)
+        );
+        assert!(span_with(&lines[0], "old")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert_ne!(
+            span_with(&lines[0], "old").style.bg,
+            span_with(&lines[0], "-").style.bg
+        );
+        assert!(span_with(&lines[1], "new")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn unequal_change_groups_pair_only_similar_lines() {
+        let theme = theme_for(crate::ui_settings::UiTheme::Ocean, false);
+        let lines = paint(
+            &[
+                "-let value = old_name;",
+                "-removed entirely",
+                "+let value = new_name;",
+            ],
+            &theme,
+        );
+        assert!(span_with(&lines[0], "old_name")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(!span_with(&lines[1], "removed")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert_eq!(
+            span_with(&lines[1], "removed").style.bg,
+            Some(theme.diff_delete_bg)
+        );
+        assert!(span_with(&lines[2], "new_name")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn identical_pair_keeps_the_line_wash_without_a_word_mark() {
+        let theme = theme_for(crate::ui_settings::UiTheme::Amber, false);
+        let lines = paint(&["-same line", "+same line"], &theme);
+        assert_eq!(lines[0].spans.len(), 1);
+        assert_eq!(lines[0].spans[0].style.bg, Some(theme.diff_delete_bg));
+        assert!(!lines[0].spans[0]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert_eq!(lines[1].spans[0].style.bg, Some(theme.diff_insert_bg));
+    }
+
+    #[test]
+    fn mono_and_no_color_keep_prefixes_without_a_wash() {
+        for theme in [
+            theme_for(crate::ui_settings::UiTheme::Mono, false),
+            theme_for(crate::ui_settings::UiTheme::Default, true),
+        ] {
+            assert_eq!(theme.diff_insert_bg, Color::Reset);
+            assert_eq!(theme.diff_delete_bg, Color::Reset);
+            let lines = paint(
+                &[
+                    "-let value = old_name;",
+                    "+let value = new_name;",
+                    "+only added",
+                ],
+                &theme,
+            );
+            for line in &lines {
+                assert_eq!(line.spans.len(), 1, "{}", line_text(line));
+                assert!(line.spans[0].style.bg.is_none(), "{}", line_text(line));
+                assert!(!line.spans[0].style.add_modifier.contains(Modifier::BOLD));
+            }
+            assert_eq!(line_text(&lines[0]), "-let value = old_name;");
+            assert_eq!(lines[0].spans[0].style.fg, Some(Color::LightRed));
+            assert_eq!(lines[1].spans[0].style.fg, Some(Color::White));
+        }
+    }
+
+    #[test]
+    fn truncation_keeps_the_existing_character_budget() {
+        let theme = theme_for(crate::ui_settings::UiTheme::Default, false);
+        let line = format!("+{}", "word ".repeat(40));
+        let painted = paint_inline_diff(&[line.as_str()], 20, &theme);
+        let text = line_text(&painted[0]);
+        assert_eq!(text.chars().count(), 20);
+        assert!(text.ends_with('…'));
+        assert!(text.starts_with("+word"));
+    }
+
+    #[test]
+    fn approval_cards_paint_edit_and_patch_diffs() {
+        let theme = theme_for(crate::ui_settings::UiTheme::RosePine, false);
+        let edit = crate::app::PendingApproval {
+            tool_name: "search_replace".into(),
+            tool_id: "call".into(),
+            tool_args: serde_json::json!({
+                "file_path": "src/lib.rs",
+                "old_string": "let value = old_name;",
+                "new_string": "let value = new_name;"
+            })
+            .to_string(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        };
+        let lines = approval_argument_lines(&edit, &theme, 80, 8);
+        let text = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("@@ src/lib.rs @@"), "{text}");
+        assert!(text.contains("-let value = old_name;"), "{text}");
+        assert!(!text.contains("old_string"), "{text}");
+        let delete = lines
+            .iter()
+            .find(|line| line_text(line).contains("old_name"))
+            .unwrap();
+        assert!(span_with(delete, "old_name")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert_eq!(
+            span_with(delete, "value").style.bg,
+            Some(theme.diff_delete_bg)
+        );
+
+        let patch = crate::app::PendingApproval {
+            tool_name: "apply_patch".into(),
+            tool_id: "call".into(),
+            tool_args: serde_json::json!({
+                "path": "src/lib.rs",
+                "patch": "@@ -1 +1 @@\n-beta\n+gamma"
+            })
+            .to_string(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        };
+        let patch_lines = approval_argument_lines(&patch, &theme, 80, 8);
+        let patch_text = patch_lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(patch_text.contains("-beta"), "{patch_text}");
+        assert!(patch_text.contains("+gamma"), "{patch_text}");
+        let gamma = patch_lines
+            .iter()
+            .find(|line| line_text(line).contains("gamma"))
+            .unwrap();
+        assert!(span_with(gamma, "gamma")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+
+        let path_only = crate::app::PendingApproval {
+            tool_name: "edit_file".into(),
+            tool_id: "call".into(),
+            tool_args: r#"{"path":"src/bar.rs"}"#.into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        };
+        let plain = approval_argument_lines(&path_only, &theme, 80, 3);
+        let plain_text = plain.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(plain_text.contains("src/bar.rs"), "{plain_text}");
+        assert!(!plain_text.contains("@@"), "{plain_text}");
     }
 }
