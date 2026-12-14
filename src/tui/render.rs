@@ -67,6 +67,7 @@ pub(super) struct ThemePalette {
     banner_bg: Color,
     // Tool / activity frames
     tool_frame: Color,
+    syntax_theme: Option<&'static str>,
 }
 
 fn active_theme(state: &AppState) -> crate::ui_settings::UiTheme {
@@ -129,6 +130,7 @@ fn mono_palette() -> ThemePalette {
         banner_fg: Color::Black,
         banner_bg: Color::White,
         tool_frame: Color::Gray,
+        syntax_theme: None,
     }
 }
 
@@ -136,11 +138,12 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
     if std::env::var_os("NO_COLOR").is_some() {
         return mono_palette();
     }
-    if state.theme_manager.is_none()
+    let theme = active_theme(state);
+    let light_auto = state.theme_manager.is_none()
         && state.terminal_theme_auto
-        && state.terminal_appearance == Some(crate::terminal_awareness::TerminalAppearance::Light)
-    {
-        return ThemePalette {
+        && state.terminal_appearance == Some(crate::terminal_awareness::TerminalAppearance::Light);
+    if light_auto {
+        let mut colors = ThemePalette {
             accent: Color::Blue,
             heading: Color::Blue,
             heading_text: Color::Black,
@@ -187,9 +190,16 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: FILTER_BANNER_FG,
             banner_bg: FILTER_BANNER_BG,
             tool_frame: Color::DarkGray,
+            syntax_theme: None,
         };
+        colors.syntax_theme = crate::markdown::effective_syntax_theme(
+            theme != crate::ui_settings::UiTheme::Mono,
+            Some(crate::markdown::LIGHT_AUTO_SYNTAX_THEME),
+            state.code_theme.as_deref(),
+        );
+        return colors;
     }
-    match active_theme(state) {
+    let mut colors = match theme {
         crate::ui_settings::UiTheme::Default => ThemePalette {
             accent: Color::Rgb(189, 147, 249),
             heading: Color::Rgb(214, 214, 214),
@@ -237,6 +247,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: FILTER_BANNER_FG,
             banner_bg: FILTER_BANNER_BG,
             tool_frame: Color::Rgb(83, 83, 89),
+            syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Ocean => ThemePalette {
             accent: Color::Rgb(82, 165, 255),
@@ -285,6 +296,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(82, 165, 255),
             tool_frame: Color::Rgb(83, 83, 89),
+            syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Amber => ThemePalette {
             accent: Color::Rgb(255, 184, 77),
@@ -333,6 +345,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(200, 150, 80),
             tool_frame: Color::Rgb(83, 83, 89),
+            syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Mimocode => ThemePalette {
             accent: Color::Rgb(255, 106, 0),
@@ -381,6 +394,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(189, 147, 249),
             tool_frame: Color::Rgb(83, 83, 89),
+            syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Mono => ThemePalette {
             accent: Color::White,
@@ -429,6 +443,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::White,
             tool_frame: Color::Gray,
+            syntax_theme: None,
         },
         crate::ui_settings::UiTheme::RosePine => ThemePalette {
             accent: Color::Rgb(196, 167, 231),
@@ -477,6 +492,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(140, 120, 180),
             tool_frame: Color::Rgb(83, 83, 89),
+            syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Terminal => ThemePalette {
             accent: Color::Cyan,
@@ -525,8 +541,15 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Cyan,
             tool_frame: Color::DarkGray,
+            syntax_theme: None,
         },
-    }
+    };
+    colors.syntax_theme = crate::markdown::effective_syntax_theme(
+        theme != crate::ui_settings::UiTheme::Mono,
+        crate::markdown::syntax_theme_for_ui_theme(theme),
+        state.code_theme.as_deref(),
+    );
+    colors
 }
 
 fn painted(fg: Color, bg: Color) -> Style {
@@ -555,6 +578,7 @@ fn markdown_palette(theme: ThemePalette) -> markdown::MarkdownPalette {
         md_h4: theme.md_h4,
         md_h5: theme.md_h5,
         md_h6: theme.md_h6,
+        syntax_theme: theme.syntax_theme,
     }
 }
 
@@ -16356,5 +16380,100 @@ mod agy295_inline_render_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod syntax_theme_tests {
+    use super::*;
+
+    fn fence_color(state: &AppState, source: &str, needle: &str) -> Vec<ratatui::style::Color> {
+        render_safe_markdown(source, 80, false, palette(state))
+            .into_iter()
+            .filter(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+            .flat_map(|line| line.spans)
+            .filter(|span| {
+                let content = span.content.as_ref();
+                !content.is_empty()
+                    && !content
+                        .chars()
+                        .any(|ch| matches!(ch, '│' | '┌' | '└' | '─'))
+            })
+            .filter_map(|span| span.style.fg)
+            .collect()
+    }
+
+    struct RestoreEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl RestoreEnv {
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn syntax_highlight_follows_the_palette_override_and_no_color() {
+        let _restore_color = RestoreEnv::remove("NO_COLOR");
+        let rust = "```rust\nfn ready() {}\n```\n";
+        let diff = "```diff\n-old\n+new\n```\n";
+        let mut state = crate::tui::test_support::test_state();
+        assert_eq!(palette(&state).syntax_theme, Some("base16-ocean.dark"));
+        let default_fn = fence_color(&state, rust, "fn");
+        let default_added = fence_color(&state, diff, "+new");
+
+        state.ui_theme = crate::ui_settings::UiTheme::Amber;
+        assert_eq!(palette(&state).syntax_theme, Some("base16-mocha.dark"));
+        assert_ne!(default_fn, fence_color(&state, rust, "fn"));
+        assert_ne!(default_added, fence_color(&state, diff, "+new"));
+
+        state.ui_theme = crate::ui_settings::UiTheme::Mono;
+        state.code_theme = Some("InspiredGitHub".into());
+        assert_eq!(palette(&state).syntax_theme, None);
+        let mono = palette(&state);
+        assert_eq!(fence_color(&state, rust, "fn"), vec![mono.text]);
+        assert_eq!(fence_color(&state, diff, "+new"), vec![mono.text]);
+        assert_eq!(fence_color(&state, diff, "-old"), vec![mono.text]);
+
+        state.ui_theme = crate::ui_settings::UiTheme::Ocean;
+        state.code_theme = Some("not-a-theme".into());
+        assert_eq!(palette(&state).syntax_theme, Some("base16-ocean.dark"));
+        state.code_theme = Some(" InspiredGitHub ".into());
+        assert_eq!(palette(&state).syntax_theme, Some("InspiredGitHub"));
+
+        state.code_theme = None;
+        state.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+        assert_eq!(
+            palette(&state).syntax_theme,
+            Some(crate::markdown::LIGHT_AUTO_SYNTAX_THEME)
+        );
+        assert_ne!(default_fn, fence_color(&state, rust, "fn"));
+        state.code_theme = Some("Solarized (light)".into());
+        assert_eq!(palette(&state).syntax_theme, Some("Solarized (light)"));
+
+        std::env::set_var("NO_COLOR", "1");
+        assert_eq!(palette(&state).syntax_theme, None);
+        let mono = palette(&state);
+        assert_eq!(fence_color(&state, rust, "fn"), vec![mono.text]);
+        assert_eq!(fence_color(&state, diff, "+new"), vec![mono.text]);
     }
 }

@@ -1,5 +1,11 @@
 # Next steps
 
+## Syntax theme follows the palette
+
+Status: Done
+
+Fenced code and diff fences use a syntect theme mapped from the active palette. The light auto palette uses `InspiredGitHub`. `[ui] code_theme` overrides that map for a bundled syntect theme name and falls back to the map when the name is unknown or blank. Mono and `NO_COLOR` draw the fence in the text color. Focused tests passed. The full `./scripts/verify.sh` gate was not run. Linux strict Clippy still fails in untouched files.
+
 ## SES-292: In-flight turn journal
 
 Status: ACTIVE

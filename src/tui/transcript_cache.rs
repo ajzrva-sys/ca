@@ -777,6 +777,7 @@ fn snapshot(
         command_presentations,
         file_activity_presentations,
         terminal_appearance,
+        code_theme,
         keymap,
         cwd
     )

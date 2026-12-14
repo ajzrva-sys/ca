@@ -250,6 +250,13 @@ activity text, purple agent identities and green completion markers. Other
 themes remain selectable in UI settings. Terminal leaves the background
 unpainted and keeps ANSI accents. `NO_COLOR` still selects Mono.
 
+Fenced code and diff fences use a syntax theme chosen for the active palette.
+The automatic light palette uses a light syntax theme. Mono and `NO_COLOR`
+draw that code in the text color. Set `code_theme` under `[ui]` to a bundled
+syntect theme name, such as `InspiredGitHub` or `Solarized (dark)`, to keep
+the chrome and use different code colors. An unknown name keeps the palette's
+syntax theme.
+
 ## Sessions and dashboard
 
 ```sh
