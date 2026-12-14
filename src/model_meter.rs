@@ -99,7 +99,7 @@ pub fn append_model_meter(
     });
 }
 
-fn known_cost(state: &AppState, usage: &UsageInfo) -> Option<String> {
+pub(crate) fn known_cost(state: &AppState, usage: &UsageInfo) -> Option<String> {
     let catalog = state.official_pricing.as_ref()?;
     let (provider, model) = route_identity(state)?;
     let card = catalog.find(&provider, &model)?;

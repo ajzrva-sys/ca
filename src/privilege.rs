@@ -367,9 +367,7 @@ impl PreparedPrivilegeInvocation {
         })?;
         let program = program.canonicalize().map_err(|error| error.to_string())?;
         let helper = helper.canonicalize().map_err(|error| error.to_string())?;
-        let askpass = PathBuf::from(FIXED_ASKPASS_PATH)
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
+        let askpass = PathBuf::from(FIXED_ASKPASS_PATH);
         Self::finish(
             program.clone(),
             args,

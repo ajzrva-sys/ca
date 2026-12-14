@@ -25,7 +25,8 @@ struct Key {
     density: crate::tui::transcript::TranscriptDensity,
     expanded_runs: Vec<String>,
     user_prompt_scroll: Vec<(usize, usize)>,
-    flags: (bool, bool, bool, bool),
+    flags: (bool, bool, bool, bool, bool),
+    prose_width: Option<u16>,
     annotations: (usize, usize, usize),
     history: Option<crate::app::SessionHistoryState>,
     agent_focus: Option<crate::app::AgentActivityFocusState>,
@@ -76,7 +77,9 @@ impl Key {
                 state.show_line_numbers,
                 state.show_transcript_timestamps,
                 state.show_assistant_footers,
+                state.screen_reader,
             ),
+            prose_width: state.max_prose_width,
             annotations: (
                 state.transcript_annotations.len(),
                 state.transcript_agent_summaries.len(),
@@ -109,6 +112,7 @@ impl Key {
             && self.theme == next.theme
             && self.focused == next.focused
             && self.flags == next.flags
+            && self.prose_width == next.prose_width
             && self.expanded == next.expanded
             && self.density == next.density
             && self.expanded_runs == next.expanded_runs
@@ -804,6 +808,7 @@ fn snapshot(
         show_line_numbers,
         show_transcript_timestamps,
         show_assistant_footers,
+        max_prose_width,
         expanded_blocks,
         composer_focus,
         transcript_selection,
@@ -813,7 +818,8 @@ fn snapshot(
         file_activity_presentations,
         terminal_appearance,
         keymap,
-        cwd
+        cwd,
+        screen_reader
     )
 }
 
@@ -822,7 +828,9 @@ struct MemoKey {
     text: [u8; 32],
     width: u16,
     numbers: bool,
+    syntax: bool,
     theme: ThemePalette,
+    prose_width: Option<u16>,
 }
 
 #[derive(Debug, Default)]
@@ -870,13 +878,22 @@ fn with_memo<T>(memo: MemoContext, operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
-fn memo_key(input: &str, width: u16, numbers: bool, theme: ThemePalette) -> MemoKey {
+fn memo_key(
+    input: &str,
+    width: u16,
+    numbers: bool,
+    syntax: bool,
+    theme: ThemePalette,
+    prose_width: Option<u16>,
+) -> MemoKey {
     use sha2::{Digest, Sha256};
     MemoKey {
         text: Sha256::digest(input.as_bytes()).into(),
         width,
         numbers,
+        syntax,
         theme,
+        prose_width,
     }
 }
 
@@ -884,13 +901,15 @@ pub(super) fn memo_document(
     input: &str,
     width: u16,
     numbers: bool,
+    syntax: bool,
     theme: ThemePalette,
+    prose_width: Option<u16>,
 ) -> Option<crate::markdown::MarkdownDocument> {
     let memo = ACTIVE_MEMO.with(|slot| slot.borrow().clone())?;
     if !memo.valid() {
         return None;
     }
-    let key = memo_key(input, width, numbers, theme);
+    let key = memo_key(input, width, numbers, syntax, theme, prose_width);
     let mut memo = memo.memo.lock().unwrap_or_else(|p| p.into_inner());
     memo.reclaim();
     memo.clock = memo.clock.saturating_add(1);
@@ -906,7 +925,9 @@ pub(super) fn memo_insert(
     input: &str,
     width: u16,
     numbers: bool,
+    syntax: bool,
     theme: ThemePalette,
+    prose_width: Option<u16>,
     doc: &crate::markdown::MarkdownDocument,
 ) {
     let Some(memo) = ACTIVE_MEMO.with(|slot| slot.borrow().clone()) else {
@@ -924,7 +945,7 @@ pub(super) fn memo_insert(
     if bytes > PAYLOAD_BUDGET {
         return;
     }
-    let key = memo_key(input, width, numbers, theme);
+    let key = memo_key(input, width, numbers, syntax, theme, prose_width);
     let Ok(mut guard) = memo.memo.try_lock() else {
         return;
     };
@@ -1264,7 +1285,9 @@ mod tests {
             links: Vec::new(),
         };
         let theme = palette(&crate::tui::test_support::test_state());
-        with_memo(stale, || memo_insert("late worker", 80, false, theme, &doc));
+        with_memo(stale, || {
+            memo_insert("late worker", 80, false, true, theme, None, &doc)
+        });
         assert!(cache.memo.lock().unwrap().documents.is_empty());
     }
     #[test]
@@ -1472,6 +1495,45 @@ mod tests {
             state.transcript_scroll.bottom_offset(),
             requested,
             "a pending layout rebuild must not reset the scroll offset to the bottom"
+        );
+    }
+
+    #[test]
+    fn max_prose_width_wraps_assistant_prose_and_keeps_fenced_code() {
+        use crate::app::{Message, Role};
+        let sentence = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+        let code = "x".repeat(30);
+        let body = format!("{sentence}\n\n```\n{code}\n```\n");
+        let message = |content: String| Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content,
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            response_items: Vec::new(),
+        };
+        let mut wrapped = crate::tui::test_support::test_state();
+        wrapped.max_prose_width = Some(24);
+        wrapped.messages.push(message(body.clone()));
+        let screen = crate::tui::test_support::render_to_text(&wrapped, 100, 40);
+        assert!(screen.contains(&code), "{screen}");
+        assert!(
+            screen.lines().any(|line| line.contains("alpha"))
+                && screen.lines().any(|line| line.contains("juliet"))
+                && screen
+                    .lines()
+                    .all(|line| !(line.contains("alpha") && line.contains("juliet"))),
+            "{screen}"
+        );
+        let mut full = crate::tui::test_support::test_state();
+        full.messages.push(message(body));
+        let screen = crate::tui::test_support::render_to_text(&full, 100, 40);
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains("alpha") && line.contains("juliet")),
+            "{screen}"
         );
     }
 }
