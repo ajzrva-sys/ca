@@ -34,10 +34,11 @@ pub enum KeyAction {
     NextPane,
     PreviousPane,
     ClosePane,
+    TranscriptSearch,
 }
 
 impl KeyAction {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::ModelPicker,
         Self::OpenEditor,
         Self::CycleModel,
@@ -64,6 +65,7 @@ impl KeyAction {
         Self::NextPane,
         Self::PreviousPane,
         Self::ClosePane,
+        Self::TranscriptSearch,
     ];
 
     pub const fn config_key(self) -> &'static str {
@@ -94,6 +96,7 @@ impl KeyAction {
             Self::NextPane => "next_pane",
             Self::PreviousPane => "previous_pane",
             Self::ClosePane => "close_pane",
+            Self::TranscriptSearch => "transcript_search",
         }
     }
 
@@ -125,6 +128,7 @@ impl KeyAction {
             Self::NextPane => "Focus next pane",
             Self::PreviousPane => "Focus previous pane",
             Self::ClosePane => "Close focused pane",
+            Self::TranscriptSearch => "Search the conversation transcript",
         }
     }
 
@@ -159,6 +163,7 @@ impl KeyAction {
             Self::NextPane => &["ctrl+x n"],
             Self::PreviousPane => &["ctrl+x p"],
             Self::ClosePane => &["ctrl+x q"],
+            Self::TranscriptSearch => &["ctrl+f"],
         };
         values
             .iter()
@@ -641,6 +646,14 @@ mod tests {
         assert_eq!(map.display_binding(KeyAction::NextPane), "Ctrl+X N");
         assert_eq!(map.display_binding(KeyAction::PreviousPane), "Ctrl+X P");
         assert_eq!(map.display_binding(KeyAction::ClosePane), "Ctrl+X Q");
+        assert_eq!(map.display_binding(KeyAction::TranscriptSearch), "Ctrl+F");
+        assert_eq!(
+            map.resolve(
+                KeyStroke::from_event(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                None
+            ),
+            KeyResolution::Action(KeyAction::TranscriptSearch)
+        );
         assert_eq!(
             map.resolve(
                 KeyStroke::from_event(KeyCode::Char('r'), KeyModifiers::CONTROL),

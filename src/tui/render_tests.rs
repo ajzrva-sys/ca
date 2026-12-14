@@ -14335,3 +14335,51 @@ fn screen_reader_tool_states_are_words_and_spinners_are_static() {
     assert!(idle.contains("Thinking…"), "{idle}");
     assert!(!idle.contains('⟳'), "{idle}");
 }
+
+#[test]
+fn transcript_search_paints_match_colors_from_the_palette() {
+    let mut state = test_state();
+    state.viewport_width = 80;
+    state.viewport_height = 24;
+    state.messages.push(Message {
+        role: Role::Assistant,
+        content: "alpha NEEDLE omega".into(),
+        retrieved_spans: None,
+        tool_calls: None,
+        thinking: None,
+        response_items: Vec::new(),
+        timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    });
+    state.transcript_search = Some(crate::app::TranscriptSearchState {
+        query: "needle".into(),
+        cursor: "needle".len(),
+        current: 0,
+        navigating: false,
+        scroll_epoch: 1,
+    });
+    let _ = render_to_text(&state, 80, 24);
+    let screen = render_to_text(&state, 80, 24);
+    assert!(screen.contains("NEEDLE"), "{screen}");
+    assert!(screen.contains("search needle"), "{screen}");
+    assert!(screen.contains("1/1"), "{screen}");
+    let (_, buffer) = rendered_frame(&state, 80, 24);
+    let theme = crate::tui::render::palette(&state);
+    let mut painted = 0;
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width.saturating_sub(5) {
+            let symbols: String = (0..6)
+                .map(|offset| buffer[(x + offset, y)].symbol().to_string())
+                .collect();
+            if symbols != "NEEDLE" {
+                continue;
+            }
+            for offset in 0..6 {
+                let cell = &buffer[(x + offset, y)];
+                assert_eq!(cell.bg, theme.search_match_bg, "{screen}");
+                assert_eq!(cell.fg, theme.search_match_text, "{screen}");
+                painted += 1;
+            }
+        }
+    }
+    assert_eq!(painted, 6, "{screen}");
+}

@@ -2028,6 +2028,15 @@ pub struct HistorySearchState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptSearchState {
+    pub query: String,
+    pub cursor: usize,
+    pub current: usize,
+    pub navigating: bool,
+    pub scroll_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptStashPickerState {
     pub entries: Vec<crate::prompt_stash::PromptDraft>,
     pub selected_idx: usize,
@@ -2686,6 +2695,7 @@ pub struct AppState {
     pub keymap_customized: std::collections::HashSet<crate::keymap::KeyAction>,
     pub keymap_hub: Option<KeymapHubState>,
     pub history_search: Option<HistorySearchState>,
+    pub transcript_search: Option<TranscriptSearchState>,
     pub prompt_stash_store: crate::prompt_stash::PromptStashStore,
     pub prompt_stash: Option<PromptStashPickerState>,
     pub hook_manager: Option<HookManagerState>,
@@ -3505,6 +3515,7 @@ impl AppState {
             keymap_customized: std::collections::HashSet::new(),
             keymap_hub: None,
             history_search: None,
+            transcript_search: None,
             prompt_stash_store: crate::prompt_stash::PromptStashStore::unavailable(),
             prompt_stash: None,
             pending_key_chord: None,

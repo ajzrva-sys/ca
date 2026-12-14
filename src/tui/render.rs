@@ -67,6 +67,8 @@ pub(super) struct ThemePalette {
     banner_bg: Color,
     // Tool / activity frames
     tool_frame: Color,
+    pub(super) search_match_text: Color,
+    pub(super) search_match_bg: Color,
 }
 
 fn active_theme(state: &AppState) -> crate::ui_settings::UiTheme {
@@ -129,6 +131,8 @@ fn mono_palette() -> ThemePalette {
         banner_fg: Color::Black,
         banner_bg: Color::White,
         tool_frame: Color::Gray,
+        search_match_text: Color::Black,
+        search_match_bg: Color::White,
     }
 }
 
@@ -187,6 +191,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: FILTER_BANNER_FG,
             banner_bg: FILTER_BANNER_BG,
             tool_frame: Color::DarkGray,
+            search_match_text: Color::Black,
+            search_match_bg: Color::Rgb(255, 214, 64),
         };
     }
     match active_theme(state) {
@@ -237,6 +243,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: FILTER_BANNER_FG,
             banner_bg: FILTER_BANNER_BG,
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Rgb(17, 17, 17),
+            search_match_bg: Color::Rgb(214, 168, 48),
         },
         crate::ui_settings::UiTheme::Ocean => ThemePalette {
             accent: Color::Rgb(82, 165, 255),
@@ -285,6 +293,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(82, 165, 255),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Black,
+            search_match_bg: Color::Rgb(255, 207, 112),
         },
         crate::ui_settings::UiTheme::Amber => ThemePalette {
             accent: Color::Rgb(255, 184, 77),
@@ -333,6 +343,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(200, 150, 80),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Rgb(38, 31, 20),
+            search_match_bg: Color::Rgb(255, 211, 92),
         },
         crate::ui_settings::UiTheme::Mimocode => ThemePalette {
             accent: Color::Rgb(255, 106, 0),
@@ -381,6 +393,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(189, 147, 249),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Black,
+            search_match_bg: Color::Rgb(255, 194, 35),
         },
         crate::ui_settings::UiTheme::Mono => ThemePalette {
             accent: Color::White,
@@ -429,6 +443,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::White,
             tool_frame: Color::Gray,
+            search_match_text: Color::Black,
+            search_match_bg: Color::White,
         },
         crate::ui_settings::UiTheme::RosePine => ThemePalette {
             accent: Color::Rgb(196, 167, 231),
@@ -477,6 +493,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(140, 120, 180),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Rgb(34, 33, 48),
+            search_match_bg: Color::Rgb(246, 193, 119),
         },
         crate::ui_settings::UiTheme::Terminal => ThemePalette {
             accent: Color::Cyan,
@@ -525,6 +543,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Cyan,
             tool_frame: Color::DarkGray,
+            search_match_text: Color::Black,
+            search_match_bg: Color::Yellow,
         },
     }
 }
@@ -1017,7 +1037,10 @@ fn render_pane(
     } else {
         receipt_rows
     };
-    let chrome = |input, identity, card, browser| input + key_rows + identity + card + browser + 1;
+    let search_rows = u16::from(state.transcript_search.is_some());
+    let chrome = |input, identity, card, browser| {
+        input + key_rows + identity + card + browser + search_rows + 1
+    };
     if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
         identity_rows = 0;
     }
@@ -1032,21 +1055,31 @@ fn render_pane(
     if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
         input_height = area
             .height
-            .saturating_sub(key_rows + identity_rows + card_rows + browser_rows + 1);
+            .saturating_sub(key_rows + identity_rows + card_rows + browser_rows + search_rows + 1);
     }
     let notice_rows = status_notice_rows(state, area.width);
     let activity_rows = background_activity_rows(
         state,
         area.height.saturating_sub(
-            input_height + key_rows + identity_rows + card_rows + browser_rows + notice_rows + 1,
+            input_height
+                + key_rows
+                + identity_rows
+                + card_rows
+                + browser_rows
+                + notice_rows
+                + search_rows
+                + 1,
         ),
     );
 
-    let mut constraints = vec![
-        Constraint::Min(1),                // conversation
-        Constraint::Length(notice_rows),   // status notice, above the composer
-        Constraint::Length(activity_rows), // activity strip
-    ];
+    let mut constraints = vec![Constraint::Min(1)];
+    if search_rows > 0 {
+        constraints.push(Constraint::Length(search_rows));
+    }
+    constraints.extend([
+        Constraint::Length(notice_rows),
+        Constraint::Length(activity_rows),
+    ]);
     if browser_rows > 0 {
         constraints.push(Constraint::Length(browser_rows));
     }
@@ -1063,6 +1096,13 @@ fn render_pane(
     let mut next = 0;
     let conversation = chunks[next];
     next += 1;
+    let search_bar = if search_rows > 0 {
+        let area = chunks[next];
+        next += 1;
+        Some(area)
+    } else {
+        None
+    };
     let notice = chunks[next];
     next += 1;
     let activity = chunks[next];
@@ -1083,6 +1123,9 @@ fn render_pane(
     let keys = chunks[next];
 
     let transcript_top = render_conversation(frame, conversation, state, focused);
+    if let Some(area) = search_bar {
+        render_transcript_search_bar(frame, area, state);
+    }
     render_toast(frame, notice, state);
     render_background_activity(frame, activity, state);
     if let Some(area) = browser_area {
@@ -1104,6 +1147,7 @@ fn render_pane(
         u32::from(transcript_top),
     );
     state.transcript_scroll.render_selection(frame.buffer_mut());
+    paint_transcript_search(frame, conversation, state);
 
     if !focused {
         state.transcript_scroll.clear_activity_hit_targets();
@@ -7742,6 +7786,143 @@ fn approval_row_lines(state: &AppState, width: u16, scope: &str) -> Vec<Line<'st
         Style::default().fg(theme.muted),
     )));
     lines
+}
+
+pub(crate) fn transcript_search_lines(state: &AppState) -> Vec<String> {
+    transcript_search_lines_at(state, state.viewport_width)
+}
+
+pub(crate) fn transcript_search_lines_at(state: &AppState, width: u16) -> Vec<String> {
+    conversation_content(state, width.max(1), true, true, None)
+        .lines
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .into_iter()
+                .map(|span| span.content.into_owned())
+                .collect()
+        })
+        .collect()
+}
+
+pub(super) fn note_transcript_search(state: &AppState, rows: &[(String, u32)], viewport_rows: u16) {
+    let Some(search) = state.transcript_search.as_ref() else {
+        return;
+    };
+    if search.scroll_epoch == state.transcript_scroll.applied_search_epoch() {
+        return;
+    }
+    let current = search.current;
+    let query = search.query.clone();
+    state
+        .transcript_scroll
+        .set_applied_search_epoch(search.scroll_epoch);
+    let lines = rows
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>();
+    let matches = crate::tui::transcript::find_transcript_matches(&lines, &query);
+    let current = if matches.is_empty() {
+        0
+    } else {
+        current % matches.len()
+    };
+    state
+        .transcript_scroll
+        .set_search_matches(matches.len(), current);
+    if let Some(hit) = matches.get(current) {
+        let visual = rows
+            .get(usize::try_from(hit.line).unwrap_or(usize::MAX))
+            .map(|(_, visual)| *visual)
+            .unwrap_or(hit.line);
+        state
+            .transcript_scroll
+            .reveal_visual_row(visual, viewport_rows);
+    }
+}
+
+fn render_transcript_search_bar(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let Some(search) = state.transcript_search.as_ref() else {
+        return;
+    };
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let theme = palette(state);
+    let tally = if search.query.trim().is_empty() {
+        "type a query".to_string()
+    } else if state.transcript_scroll.search_match_count() == 0 {
+        "no matches".to_string()
+    } else {
+        format!(
+            "{}/{}",
+            state.transcript_scroll.search_match_current() + 1,
+            state.transcript_scroll.search_match_count()
+        )
+    };
+    let hint = if search.navigating {
+        "n/Enter next · N/Shift+Enter previous · Esc close"
+    } else {
+        "Enter next · Shift+Enter previous · Esc close"
+    };
+    let query = crate::terminal_text::sanitize_terminal_text(&search.query);
+    let label = format!(" search {query}  {tally}  {hint}");
+    let text = crate::tui::selection::truncate_cells(&label, usize::from(area.width));
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            text,
+            painted(theme.text, theme.title_hint_background),
+        )),
+        area,
+    );
+}
+
+fn paint_transcript_search(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let Some(search) = state.transcript_search.as_ref() else {
+        return;
+    };
+    let needle = crate::tui::transcript::folded_chars(search.query.trim());
+    if needle.is_empty() || area.is_empty() {
+        return;
+    }
+    let theme = palette(state);
+    let style = Style::default()
+        .fg(theme.search_match_text)
+        .bg(theme.search_match_bg);
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        let mut row = Vec::new();
+        for x in area.left()..area.right() {
+            let symbol = buffer[(x, y)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            row.push((x, symbol.to_string()));
+        }
+        let mut folded = Vec::new();
+        for (cell_index, (_, symbol)) in row.iter().enumerate() {
+            for ch in symbol.chars().flat_map(char::to_lowercase) {
+                folded.push((cell_index, ch));
+            }
+        }
+        let mut offset = 0;
+        while offset + needle.len() <= folded.len() {
+            let matched = folded[offset..offset + needle.len()]
+                .iter()
+                .zip(needle.iter())
+                .all(|((_, hay), needle)| hay == needle);
+            if matched {
+                let start = folded[offset].0;
+                let end = folded[offset + needle.len() - 1].0;
+                for (x, _) in row.iter().take(end + 1).skip(start) {
+                    buffer[(*x, y)].set_style(style);
+                }
+                offset += needle.len();
+            } else {
+                offset += 1;
+            }
+        }
+    }
 }
 
 pub(crate) fn privacy_safe_transcript_text(state: &AppState, width: u16) -> String {
