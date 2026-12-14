@@ -10,6 +10,7 @@ expression: "wide_narrow(rendered, render_to_text(&state, 60, 24))"
            │The configured command text is never shown here.                            │
            │ [ 2] Messages                                                              │
            │ [off] Tokens                                                               │
+           │ [off] Context percent                                                      │
            │ [ 1] Model                                                                 │
            │ [off] Profile                                                              │
            │ [off] Mode                                                                 │
@@ -21,7 +22,6 @@ expression: "wide_narrow(rendered, render_to_text(&state, 60, 24))"
            │ [off] Send hint                                                            │
            │ [off] History hint                                                         │
            │ [ 4] Commands hint                                                         │
-           │                                                                            │
            │                                                                            │
            │                                                                            │
            │Space toggle · Shift+↑/↓ reorder · e enable custom                          │
@@ -40,6 +40,7 @@ ca · model mimo-v2.5-pro · tests green
  │The configured command text is never shown here.        │
  │ [ 2] Messages                                          │
  │ [off] Tokens                                           │
+ │ [off] Context percent                                  │
  │ [ 1] Model                                             │
  │ [off] Profile                                          │
  │ [off] Mode                                             │
@@ -50,7 +51,6 @@ ca · model mimo-v2.5-pro · tests green
  │ [ 3] Custom command                                    │
  │ [off] Send hint                                        │
  │ [off] History hint                                     │
- │ [ 4] Commands hint                                     │
  │Space toggle · ⇧↑↓ reorder · e custom                   │
 ╭│⇧T test · Enter save · Esc cancel                       │╮
 ││Custom status succeeded                                 ││

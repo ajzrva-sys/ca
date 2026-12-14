@@ -13808,6 +13808,69 @@ fn google_vertex_setup_fields_are_readable_at_wide_and_narrow_sizes() {
     }
 }
 
+fn context_percent_color(state: &AppState, needle: &str) -> Color {
+    let (_, buffer) = rendered_frame(state, 100, 30);
+    let width = buffer.area.width as usize;
+    let height = buffer.area.height as usize;
+    for row in 0..height {
+        let mut text = String::new();
+        let mut starts = Vec::new();
+        for column in 0..width {
+            let symbol = buffer[(column as u16, row as u16)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            starts.push((text.len(), column));
+            text.push_str(symbol);
+        }
+        if let Some(index) = text.find(needle) {
+            let column = starts
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= index)
+                .map(|(_, column)| *column)
+                .unwrap_or(0);
+            return buffer[(column as u16, row as u16)].fg;
+        }
+    }
+    panic!("identity line missing {needle}");
+}
+
+#[test]
+fn context_percent_statusline_omits_an_unknown_window_and_shifts_color() {
+    let mut state = test_state();
+    state.statusline_fields = vec![crate::ui_settings::StatusField::ContextPercent];
+    state.current_context_tokens = 80;
+    state.current_context_window_tokens = None;
+    let hidden = render_to_text(&state, 100, 30);
+    assert!(!hidden.contains("% context"), "{hidden}");
+    state.current_context_window_tokens = Some(0);
+    let zero_window = render_to_text(&state, 100, 30);
+    assert!(!zero_window.contains("% context"), "{zero_window}");
+
+    state.current_context_tokens = 79;
+    state.current_context_window_tokens = Some(100);
+    let calm = render_to_text(&state, 100, 30);
+    assert!(calm.contains("79% context"), "{calm}");
+    let theme = crate::tui::render::palette(&state);
+    assert_eq!(context_percent_color(&state, "79% context"), theme.muted);
+
+    state.current_context_tokens = 80;
+    let warning = render_to_text(&state, 100, 30);
+    assert!(warning.contains("80% context"), "{warning}");
+    assert_eq!(context_percent_color(&state, "80% context"), theme.warning);
+
+    state.current_context_tokens = 95;
+    let full = render_to_text(&state, 100, 30);
+    assert!(full.contains("95% context"), "{full}");
+    assert_eq!(context_percent_color(&state, "95% context"), theme.error);
+
+    state.current_context_tokens = 229;
+    let over = render_to_text(&state, 100, 30);
+    assert!(over.contains("229% context"), "{over}");
+    assert_eq!(context_percent_color(&state, "229% context"), theme.error);
+}
+
 #[test]
 fn unknown_generation_speed_is_omitted_from_statusline() {
     let mut state = test_state();

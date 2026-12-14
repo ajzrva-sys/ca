@@ -164,6 +164,7 @@ pub fn notification_sequence(style: NotificationStyle, passthrough: bool) -> Opt
 pub enum StatusField {
     Messages,
     Tokens,
+    ContextPercent,
     Model,
     Profile,
     Mode,
@@ -178,9 +179,10 @@ pub enum StatusField {
 }
 
 impl StatusField {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Messages,
         Self::Tokens,
+        Self::ContextPercent,
         Self::Model,
         Self::Profile,
         Self::Mode,
@@ -198,6 +200,7 @@ impl StatusField {
         match self {
             Self::Messages => "Messages",
             Self::Tokens => "Tokens",
+            Self::ContextPercent => "Context percent",
             Self::Model => "Model",
             Self::Profile => "Profile",
             Self::Mode => "Mode",
@@ -216,6 +219,7 @@ impl StatusField {
         match self {
             Self::Messages => "messages",
             Self::Tokens => "tokens",
+            Self::ContextPercent => "context_percent",
             Self::Model => "model",
             Self::Profile => "profile",
             Self::Mode => "mode",
@@ -241,6 +245,7 @@ pub struct TranscriptConfig {
 
 fn default_status_fields() -> Vec<StatusField> {
     vec![
+        StatusField::ContextPercent,
         StatusField::Messages,
         StatusField::Tokens,
         StatusField::SendHint,
@@ -916,6 +921,33 @@ mod tests {
         assert!(!config.transcript.timestamps);
         assert!(!config.transcript.assistant_footers);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn context_percent_is_on_by_default_and_parses_as_context_percent() {
+        assert_eq!(StatusField::ContextPercent.label(), "Context percent");
+        assert_eq!(
+            StatusField::ContextPercent.config_value(),
+            "context_percent"
+        );
+        assert_eq!(
+            default_status_fields().first().copied(),
+            Some(StatusField::ContextPercent)
+        );
+        let config: UiConfig = toml::from_str(
+            r#"
+[statusline]
+fields = ["context_percent"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.statusline.fields, vec![StatusField::ContextPercent]);
+        assert!(config.validate().is_ok());
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert!(missing
+            .statusline
+            .fields
+            .contains(&StatusField::ContextPercent));
     }
 
     #[test]

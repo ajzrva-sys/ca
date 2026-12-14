@@ -5293,11 +5293,48 @@ fn context_meter(state: &AppState) -> Option<String> {
     ))
 }
 
-fn identity_line(state: &AppState) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatuslineTone {
+    Muted,
+    Warning,
+    Error,
+}
+
+struct StatuslineText {
+    text: String,
+    tone: StatuslineTone,
+}
+
+fn context_percent_tone(percent: u16) -> StatuslineTone {
+    if percent >= 95 {
+        StatuslineTone::Error
+    } else if percent >= 80 {
+        StatuslineTone::Warning
+    } else {
+        StatuslineTone::Muted
+    }
+}
+
+fn statusline_tone_color(tone: StatuslineTone, theme: &ThemePalette) -> Color {
+    match tone {
+        StatuslineTone::Muted => theme.muted,
+        StatuslineTone::Warning => theme.warning,
+        StatuslineTone::Error => theme.error,
+    }
+}
+
+fn push_identity(parts: &mut Vec<(String, StatuslineTone)>, text: String, tone: StatuslineTone) {
+    let text = crate::terminal_text::sanitize_terminal_text(&text);
+    if !text.is_empty() {
+        parts.push((text, tone));
+    }
+}
+
+fn identity_segments(state: &AppState) -> Vec<(String, StatuslineTone)> {
     let mut parts = Vec::new();
     let workspace = workspace_basename(&state.cwd);
     if !workspace.is_empty() {
-        parts.push(workspace);
+        push_identity(&mut parts, workspace, StatuslineTone::Muted);
     }
     let model = state
         .current_model
@@ -5307,24 +5344,30 @@ fn identity_line(state: &AppState) -> String {
     let model = state
         .reasoning_effort
         .map_or_else(|| model.to_string(), |effort| format!("{model} ({effort})"));
-    parts.push(format!("model {model}"));
+    push_identity(&mut parts, format!("model {model}"), StatuslineTone::Muted);
     if let Some(context) = context_meter(state) {
-        parts.push(context);
+        push_identity(&mut parts, context, StatuslineTone::Muted);
     }
     if state.turn_lifecycle.phase == crate::activity::ActivityPhase::Paused {
-        parts.push(
+        push_identity(
+            &mut parts,
             state
                 .status_message
                 .as_deref()
                 .filter(|message| message.starts_with("Paused"))
                 .unwrap_or("Paused")
                 .to_string(),
+            StatuslineTone::Muted,
         );
     } else {
         match state.approval {
             crate::app::ApprovalMode::Allowlist => {}
-            crate::app::ApprovalMode::AutoReview => parts.push("auto-review".into()),
-            crate::app::ApprovalMode::RunEverything => parts.push("yolo".into()),
+            crate::app::ApprovalMode::AutoReview => {
+                push_identity(&mut parts, "auto-review".into(), StatuslineTone::Muted);
+            }
+            crate::app::ApprovalMode::RunEverything => {
+                push_identity(&mut parts, "yolo".into(), StatuslineTone::Muted);
+            }
         }
     }
     for field in &state.statusline_fields {
@@ -5337,11 +5380,13 @@ fn identity_line(state: &AppState) -> String {
             _ => statusline_field_value(state, field, false),
         };
         if let Some(value) = value {
-            parts.push(value);
+            push_identity(&mut parts, value.text, value.tone);
         }
     }
-    parts.extend(identity_operational_details(state));
-    crate::terminal_text::sanitize_terminal_text(&parts.join(" · "))
+    for detail in identity_operational_details(state) {
+        push_identity(&mut parts, detail, StatuslineTone::Muted);
+    }
+    parts
 }
 
 fn identity_operational_details(state: &AppState) -> Vec<String> {
@@ -5399,11 +5444,29 @@ fn render_identity(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
         return;
     }
     let theme = palette(state);
-    let text = crate::tui::selection::truncate_cells(&identity_line(state), area.width as usize);
-    frame.render_widget(
-        Paragraph::new(Span::styled(text, Style::default().fg(theme.muted))),
-        area,
-    );
+    let segments = identity_segments(state);
+    let full = segments
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let shown = crate::tui::selection::truncate_cells(&full, area.width as usize);
+    let line = if shown == full {
+        let mut spans = Vec::with_capacity(segments.len().saturating_mul(2));
+        for (index, (text, tone)) in segments.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+            }
+            spans.push(Span::styled(
+                text,
+                Style::default().fg(statusline_tone_color(tone, &theme)),
+            ));
+        }
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled(shown, Style::default().fg(theme.muted)))
+    };
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn running_key_line(state: &AppState) -> Option<String> {
@@ -9798,53 +9861,75 @@ fn statusline_field_value(
     state: &AppState,
     field: &crate::ui_settings::StatusField,
     include_hints: bool,
-) -> Option<String> {
-    let value = match field {
-        crate::ui_settings::StatusField::Messages => {
-            (!state.messages.is_empty()).then(|| format!("{} messages", state.messages.len()))
-        }
+) -> Option<StatuslineText> {
+    let muted = StatuslineTone::Muted;
+    let (value, tone) = match field {
+        crate::ui_settings::StatusField::Messages => (!state.messages.is_empty())
+            .then(|| format!("{} messages", state.messages.len()))
+            .map(|text| (text, muted)),
         crate::ui_settings::StatusField::Tokens => {
             let total = state.token_count.0.saturating_add(state.token_count.1);
             if total == 0 {
                 None
             } else if total >= 1_000 {
-                Some(format!("{:.1}k tokens", total as f32 / 1_000.0))
+                Some((format!("{:.1}k tokens", total as f32 / 1_000.0), muted))
             } else {
-                Some(format!("{total} tokens"))
+                Some((format!("{total} tokens"), muted))
             }
+        }
+        crate::ui_settings::StatusField::ContextPercent => {
+            let percent = crate::tui::dashboard::context_window_percent(
+                state.current_context_tokens,
+                state.current_context_window_tokens,
+            )?;
+            Some((format!("{percent}% context"), context_percent_tone(percent)))
         }
         crate::ui_settings::StatusField::Model => state
             .current_model
             .as_ref()
-            .map(|model| format!("model {}", model.display_name)),
+            .map(|model| (format!("model {}", model.display_name), muted)),
         crate::ui_settings::StatusField::Profile => {
-            Some(format!("profile {}", state.active_profile.label()))
+            Some((format!("profile {}", state.active_profile.label()), muted))
         }
-        crate::ui_settings::StatusField::Mode => {
-            Some(format!("mode {}", state.mode.status_label(&state.approval)))
-        }
+        crate::ui_settings::StatusField::Mode => Some((
+            format!("mode {}", state.mode.status_label(&state.approval)),
+            muted,
+        )),
         crate::ui_settings::StatusField::Workspace => std::path::Path::new(&state.cwd)
             .file_name()
-            .map(|name| format!("workspace {}", name.to_string_lossy())),
+            .map(|name| (format!("workspace {}", name.to_string_lossy()), muted)),
         crate::ui_settings::StatusField::GitBranch => state
             .attached_worktree
             .as_ref()
             .map(|record| record.branch.clone())
             .or_else(|| state.status_git_branch.clone())
-            .map(|branch| format!("branch {branch}")),
+            .map(|branch| (format!("branch {branch}"), muted)),
         crate::ui_settings::StatusField::GenerationSpeed => state
             .latest_generation_speed_tenths
-            .map(|tenths| format!("{}.{:01} tok/s", tenths / 10, tenths % 10)),
-        crate::ui_settings::StatusField::SittingCost => Some(state.sitting_cost.compact_label()),
-        crate::ui_settings::StatusField::Custom => state.status_command.output.clone(),
-        crate::ui_settings::StatusField::SendHint if include_hints => Some("Enter send".into()),
-        crate::ui_settings::StatusField::HistoryHint if include_hints => Some("↑↓ history".into()),
-        crate::ui_settings::StatusField::CommandsHint if include_hints => Some("/ commands".into()),
+            .map(|tenths| (format!("{}.{:01} tok/s", tenths / 10, tenths % 10), muted)),
+        crate::ui_settings::StatusField::SittingCost => {
+            Some((state.sitting_cost.compact_label(), muted))
+        }
+        crate::ui_settings::StatusField::Custom => state
+            .status_command
+            .output
+            .clone()
+            .map(|text| (text, muted)),
+        crate::ui_settings::StatusField::SendHint if include_hints => {
+            Some(("Enter send".into(), muted))
+        }
+        crate::ui_settings::StatusField::HistoryHint if include_hints => {
+            Some(("↑↓ history".into(), muted))
+        }
+        crate::ui_settings::StatusField::CommandsHint if include_hints => {
+            Some(("/ commands".into(), muted))
+        }
         crate::ui_settings::StatusField::SendHint
         | crate::ui_settings::StatusField::HistoryHint
         | crate::ui_settings::StatusField::CommandsHint => None,
     }?;
-    (!value.is_empty()).then(|| crate::terminal_text::sanitize_terminal_text(&value))
+    let value = crate::terminal_text::sanitize_terminal_text(&value);
+    (!value.is_empty()).then_some(StatuslineText { text: value, tone })
 }
 
 fn suggestion_overlay_open(state: &AppState) -> bool {
