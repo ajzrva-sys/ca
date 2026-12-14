@@ -70,11 +70,43 @@ pub(super) struct ThemePalette {
 }
 
 fn active_theme(state: &AppState) -> crate::ui_settings::UiTheme {
-    state
-        .theme_manager
-        .as_ref()
-        .and_then(crate::app::ThemeManagerState::selected_theme)
-        .unwrap_or(state.ui_theme)
+    if let Some(manager) = state.theme_manager.as_ref() {
+        if let Some(row) = manager.selected_row(&state.user_themes.themes) {
+            return match row {
+                crate::ui_settings::ThemeRow::Builtin(theme) => theme,
+                crate::ui_settings::ThemeRow::User(id) => state
+                    .user_themes
+                    .themes
+                    .iter()
+                    .find(|theme| theme.id == id)
+                    .map(|theme| theme.base)
+                    .unwrap_or(state.ui_theme),
+            };
+        }
+    } else if let Some(theme) = state.user_themes.active_file() {
+        return theme.base;
+    }
+    state.ui_theme
+}
+
+fn active_user_theme_file(state: &AppState) -> Option<&crate::ui_settings::UserThemeFile> {
+    if std::env::var_os("NO_COLOR").is_some() {
+        return None;
+    }
+    let id = if let Some(manager) = state.theme_manager.as_ref() {
+        match manager.selected_row(&state.user_themes.themes)? {
+            crate::ui_settings::ThemeRow::Builtin(_) => return None,
+            crate::ui_settings::ThemeRow::User(id) => id,
+        }
+    } else {
+        state.user_themes.active.clone()?
+    };
+    let theme = state
+        .user_themes
+        .themes
+        .iter()
+        .find(|theme| theme.id == id)?;
+    theme.error.is_none().then_some(theme)
 }
 
 pub(super) fn standalone_palette() -> ThemePalette {
@@ -133,10 +165,19 @@ fn mono_palette() -> ThemePalette {
 }
 
 pub(super) fn palette(state: &AppState) -> ThemePalette {
+    let mut palette = builtin_palette(state);
+    if let Some(theme) = active_user_theme_file(state) {
+        apply_user_theme_overrides(&mut palette, &theme.overrides);
+    }
+    palette
+}
+
+fn builtin_palette(state: &AppState) -> ThemePalette {
     if std::env::var_os("NO_COLOR").is_some() {
         return mono_palette();
     }
     if state.theme_manager.is_none()
+        && state.user_themes.active.is_none()
         && state.terminal_theme_auto
         && state.terminal_appearance == Some(crate::terminal_awareness::TerminalAppearance::Light)
     {
@@ -526,6 +567,91 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_bg: Color::Cyan,
             tool_frame: Color::DarkGray,
         },
+    }
+}
+
+fn ratatui_theme_color(color: crate::ui_settings::ThemeColor) -> Color {
+    use crate::ui_settings::ThemeColor;
+    match color {
+        ThemeColor::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+        ThemeColor::Black => Color::Black,
+        ThemeColor::Red => Color::Red,
+        ThemeColor::Green => Color::Green,
+        ThemeColor::Yellow => Color::Yellow,
+        ThemeColor::Blue => Color::Blue,
+        ThemeColor::Magenta => Color::Magenta,
+        ThemeColor::Cyan => Color::Cyan,
+        ThemeColor::White => Color::White,
+        ThemeColor::Gray => Color::Gray,
+        ThemeColor::DarkGray => Color::DarkGray,
+        ThemeColor::LightRed => Color::LightRed,
+        ThemeColor::LightGreen => Color::LightGreen,
+        ThemeColor::LightYellow => Color::LightYellow,
+        ThemeColor::LightBlue => Color::LightBlue,
+        ThemeColor::LightMagenta => Color::LightMagenta,
+        ThemeColor::LightCyan => Color::LightCyan,
+        ThemeColor::Reset => Color::Reset,
+    }
+}
+
+fn apply_user_theme_overrides(
+    palette: &mut ThemePalette,
+    overrides: &[(
+        crate::ui_settings::ThemeColorSlot,
+        crate::ui_settings::ThemeColor,
+    )],
+) {
+    use crate::ui_settings::ThemeColorSlot;
+    for (slot, color) in overrides {
+        let color = ratatui_theme_color(*color);
+        match slot {
+            ThemeColorSlot::Accent => palette.accent = color,
+            ThemeColorSlot::Heading => palette.heading = color,
+            ThemeColorSlot::HeadingText => palette.heading_text = color,
+            ThemeColorSlot::Link => palette.link = color,
+            ThemeColorSlot::Plan => palette.plan = color,
+            ThemeColorSlot::Text => palette.text = color,
+            ThemeColorSlot::AccentForeground => palette.accent_foreground = color,
+            ThemeColorSlot::TitleHintBackground => palette.title_hint_background = color,
+            ThemeColorSlot::Surface => palette.surface = color,
+            ThemeColorSlot::CodeBackground => palette.code_background = color,
+            ThemeColorSlot::Border => palette.border = color,
+            ThemeColorSlot::Muted => palette.muted = color,
+            ThemeColorSlot::Strong => palette.strong = color,
+            ThemeColorSlot::Warning => palette.warning = color,
+            ThemeColorSlot::Error => palette.error = color,
+            ThemeColorSlot::Success => palette.success = color,
+            ThemeColorSlot::DiffInsertFg => palette.diff_insert_fg = color,
+            ThemeColorSlot::DiffInsertBg => palette.diff_insert_bg = color,
+            ThemeColorSlot::DiffDeleteFg => palette.diff_delete_fg = color,
+            ThemeColorSlot::DiffDeleteBg => palette.diff_delete_bg = color,
+            ThemeColorSlot::DiffHunkFg => palette.diff_hunk_fg = color,
+            ThemeColorSlot::DiffFileHeaderFg => palette.diff_file_header_fg = color,
+            ThemeColorSlot::PasteFg => palette.paste_fg = color,
+            ThemeColorSlot::PasteBg => palette.paste_bg = color,
+            ThemeColorSlot::MdH1 => palette.md_h1 = color,
+            ThemeColorSlot::MdH2 => palette.md_h2 = color,
+            ThemeColorSlot::MdH3 => palette.md_h3 = color,
+            ThemeColorSlot::MdH4 => palette.md_h4 = color,
+            ThemeColorSlot::MdH5 => palette.md_h5 = color,
+            ThemeColorSlot::MdH6 => palette.md_h6 = color,
+            ThemeColorSlot::StateNeedsInput => palette.state_needs_input = color,
+            ThemeColorSlot::StateCompleted => palette.state_completed = color,
+            ThemeColorSlot::StateFailed => palette.state_failed = color,
+            ThemeColorSlot::StateBlocked => palette.state_blocked = color,
+            ThemeColorSlot::StateIdle => palette.state_idle = color,
+            ThemeColorSlot::StateWorking => palette.state_working = color,
+            ThemeColorSlot::ScrollbarFg => palette.scrollbar_fg = color,
+            ThemeColorSlot::ScrollbarBg => palette.scrollbar_bg = color,
+            ThemeColorSlot::SelectionBorder => palette.selection_border = color,
+            ThemeColorSlot::HoverBorder => palette.hover_border = color,
+            ThemeColorSlot::ApprovalPending => palette.approval_pending = color,
+            ThemeColorSlot::ApprovalAccept => palette.approval_accept = color,
+            ThemeColorSlot::ApprovalDeny => palette.approval_deny = color,
+            ThemeColorSlot::BannerFg => palette.banner_fg = color,
+            ThemeColorSlot::BannerBg => palette.banner_bg = color,
+            ThemeColorSlot::ToolFrame => palette.tool_frame = color,
+        }
     }
 }
 
@@ -15485,7 +15611,13 @@ fn render_theme_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppState
     };
     let palette = palette(state);
     let width = 64.min(area.width.saturating_sub(2));
-    let height = 18.min(area.height.saturating_sub(2));
+    let height = if state.user_themes.themes.is_empty() {
+        18.min(area.height.saturating_sub(2))
+    } else {
+        (18 + state.user_themes.themes.len() as u16)
+            .min(24)
+            .min(area.height.saturating_sub(2))
+    };
     let popup = centered_rect(width, height, area);
     frame.render_widget(Clear, popup);
     let block = crate::tui::overlay::standard_block(" Theme ", palette.accent);
@@ -15509,7 +15641,20 @@ fn render_theme_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppState
         ]),
         chunks[0],
     );
-    let themes = manager.filtered_themes();
+    let themes = manager.filtered_rows(&state.user_themes.themes);
+    let file_error = manager
+        .selected_row(&state.user_themes.themes)
+        .and_then(|row| {
+            let crate::ui_settings::ThemeRow::User(id) = row else {
+                return None;
+            };
+            state
+                .user_themes
+                .themes
+                .iter()
+                .find(|theme| theme.id == id)
+                .and_then(|theme| theme.error.clone())
+        });
     if themes.is_empty() {
         frame.render_widget(
             Paragraph::new("No themes match this filter.")
@@ -15518,22 +15663,44 @@ fn render_theme_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppState
         );
     } else {
         let selected = manager.selected_idx.min(themes.len().saturating_sub(1));
+        let visible = usize::from(chunks[1].height);
+        let start = if themes.len() <= visible || visible == 0 {
+            0
+        } else {
+            selected
+                .saturating_sub(visible / 2)
+                .min(themes.len().saturating_sub(visible))
+        };
+        let end = (start + visible).min(themes.len());
         let items = themes
             .iter()
             .enumerate()
-            .map(|(index, theme)| {
-                let current = if *theme == manager.saved_theme {
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .map(|(index, row)| {
+                let current = if theme_row_is_current(&manager.saved_theme, row) {
                     "  current"
                 } else {
                     ""
                 };
                 let preview = if index == selected { "  preview" } else { "" };
-                let line = format!(" {:<12}{current}{preview}", theme.label());
+                let line = match row {
+                    crate::ui_settings::ThemeRow::Builtin(theme) => {
+                        format!(" {:<12}{current}{preview}", theme.label())
+                    }
+                    crate::ui_settings::ThemeRow::User(id) => state
+                        .user_themes
+                        .themes
+                        .iter()
+                        .find(|theme| &theme.id == id)
+                        .map(|theme| user_theme_row_text(theme, current, preview))
+                        .unwrap_or_else(|| format!(" {id}{current}{preview}")),
+                };
                 let style = if index == selected {
                     Style::default()
                         .fg(palette.accent_foreground)
                         .bg(palette.accent)
-                } else if *theme == manager.saved_theme {
+                } else if theme_row_is_current(&manager.saved_theme, row) {
                     Style::default().fg(palette.success)
                 } else {
                     Style::default()
@@ -15553,18 +15720,71 @@ fn render_theme_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppState
     if let Some(error) = &manager.error {
         footer.push('\n');
         footer.push_str(&crate::terminal_text::sanitize_terminal_text(error));
+    } else if let Some(error) = &file_error {
+        footer.push('\n');
+        footer.push_str(&crate::terminal_text::sanitize_terminal_text(error));
     } else if let Some(notice) = &manager.notice {
         footer.push('\n');
         footer.push_str(&crate::terminal_text::sanitize_terminal_text(notice));
+    } else if let Some(warning) = &state.user_themes.warning {
+        footer.push('\n');
+        footer.push_str(&crate::terminal_text::sanitize_terminal_text(warning));
     }
     frame.render_widget(
-        Paragraph::new(footer).style(Style::default().fg(if manager.error.is_some() {
-            palette.error
-        } else {
-            palette.muted
-        })),
+        Paragraph::new(footer).style(Style::default().fg(
+            if manager.error.is_some() || file_error.is_some() {
+                palette.error
+            } else {
+                palette.muted
+            },
+        )),
         chunks[2],
     );
+}
+
+fn theme_row_is_current(
+    saved: &crate::ui_settings::ThemeChoice,
+    row: &crate::ui_settings::ThemeRow,
+) -> bool {
+    match (saved, row) {
+        (
+            crate::ui_settings::ThemeChoice::Builtin(saved),
+            crate::ui_settings::ThemeRow::Builtin(row),
+        ) => saved == row,
+        (
+            crate::ui_settings::ThemeChoice::User { id, .. },
+            crate::ui_settings::ThemeRow::User(row),
+        ) => id == row,
+        _ => false,
+    }
+}
+
+fn user_theme_row_text(
+    theme: &crate::ui_settings::UserThemeFile,
+    current: &str,
+    preview: &str,
+) -> String {
+    let detail = if theme.error.is_some() {
+        "invalid".to_string()
+    } else {
+        format!("{} · {}", theme.origin.label(), theme.base.config_value())
+    };
+    format!(" {} {detail}{current}{preview}", theme_id_cell(&theme.id))
+}
+
+fn theme_id_cell(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 12 {
+        let mut cell: String = chars.into_iter().collect();
+        while cell.chars().count() < 12 {
+            cell.push(' ');
+        }
+        cell
+    } else {
+        let mut cell: String = chars.into_iter().take(11).collect();
+        cell.push('…');
+        cell
+    }
 }
 
 fn render_notification_picker(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {

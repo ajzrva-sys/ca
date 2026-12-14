@@ -8825,17 +8825,43 @@ fn handle_theme_manager(
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> bool {
+    if state.theme_manager.is_none() {
+        return false;
+    }
+    if state
+        .theme_manager
+        .as_ref()
+        .is_some_and(|manager| manager.busy)
+    {
+        return true;
+    }
+    let filtered_len = state
+        .theme_manager
+        .as_ref()
+        .map(|manager| manager.filtered_rows(&state.user_themes.themes).len())
+        .unwrap_or(0);
+    let choice = state
+        .theme_manager
+        .as_ref()
+        .and_then(|manager| manager.selected_theme(&state.user_themes.themes));
+    let file_error = match &choice {
+        Some(crate::ui_settings::ThemeChoice::User { id, .. }) => state
+            .user_themes
+            .themes
+            .iter()
+            .find(|theme| &theme.id == id)
+            .and_then(|theme| theme.error.clone()),
+        _ => None,
+    };
     let Some(manager) = state.theme_manager.as_mut() else {
         return false;
     };
-    if manager.busy {
-        return true;
-    }
-    let filtered_len = manager.filtered_themes().len();
     match (modifiers, code) {
         (_, KeyCode::Esc) => state.theme_manager = None,
         (_, KeyCode::Enter) => {
-            if let Some(theme) = manager.selected_theme() {
+            if let Some(error) = file_error {
+                manager.error = Some(error);
+            } else if let Some(theme) = choice {
                 if state.run_capabilities.config_writes {
                     manager.busy = true;
                     manager.error = None;
@@ -10100,7 +10126,9 @@ fn apply_config_save(
                 Some(crate::tui::commands::InputAction::SaveSandboxMode(mode));
         }
         crate::app::ConfigHubAction::ThemeSave(theme) => {
-            state.pending_input_action = Some(crate::tui::commands::InputAction::SaveTheme(theme));
+            state.pending_input_action = Some(crate::tui::commands::InputAction::SaveTheme(
+                crate::ui_settings::ThemeChoice::Builtin(theme),
+            ));
         }
         crate::app::ConfigHubAction::CompactSave(enabled) => {
             state.pending_input_action =
@@ -14215,7 +14243,9 @@ mod ui_manager_input_tests {
         let mut state = crate::app::AppState::default();
         state.run_capabilities.config_writes = writes;
         state.theme_manager = Some(crate::app::ThemeManagerState {
-            saved_theme: crate::ui_settings::UiTheme::Default,
+            saved_theme: crate::ui_settings::ThemeChoice::Builtin(
+                crate::ui_settings::UiTheme::Default,
+            ),
             selected_idx: 0,
             filter: String::new(),
             busy: false,
@@ -14266,8 +14296,14 @@ mod ui_manager_input_tests {
         handle_event(&mut state, &Event::Paste("amb".into()), "/tmp");
         assert_eq!(state.input, "composer stays");
         assert_eq!(
-            state.theme_manager.as_ref().unwrap().selected_theme(),
-            Some(crate::ui_settings::UiTheme::Amber)
+            state
+                .theme_manager
+                .as_ref()
+                .unwrap()
+                .selected_theme(&state.user_themes.themes),
+            Some(crate::ui_settings::ThemeChoice::Builtin(
+                crate::ui_settings::UiTheme::Amber
+            ))
         );
         handle_event(
             &mut state,
@@ -14287,7 +14323,7 @@ mod ui_manager_input_tests {
         assert_eq!(
             state.pending_input_action,
             Some(crate::tui::commands::InputAction::SaveTheme(
-                crate::ui_settings::UiTheme::Amber
+                crate::ui_settings::ThemeChoice::Builtin(crate::ui_settings::UiTheme::Amber)
             ))
         );
         assert!(state.theme_manager.as_ref().unwrap().busy);
@@ -14310,6 +14346,68 @@ mod ui_manager_input_tests {
             .as_deref()
             .unwrap()
             .contains("bare"));
+    }
+
+    #[test]
+    fn user_theme_enter_saves_the_file_and_a_rejected_file_does_not() {
+        let mut state = theme_state(true);
+        state
+            .user_themes
+            .themes
+            .push(crate::ui_settings::UserThemeFile {
+                id: "dusk".into(),
+                origin: crate::ui_settings::UserThemeOrigin::Config,
+                path: std::path::PathBuf::from("dusk.json"),
+                base: crate::ui_settings::UiTheme::Ocean,
+                overrides: vec![(
+                    crate::ui_settings::ThemeColorSlot::Accent,
+                    crate::ui_settings::ThemeColor::Rgb(1, 2, 3),
+                )],
+                error: None,
+            });
+        state.theme_manager.as_mut().unwrap().selected_idx = 7;
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/tmp",
+        );
+        assert_eq!(
+            state.pending_input_action,
+            Some(crate::tui::commands::InputAction::SaveTheme(
+                crate::ui_settings::ThemeChoice::User {
+                    id: "dusk".into(),
+                    base: crate::ui_settings::UiTheme::Ocean,
+                }
+            ))
+        );
+
+        let mut rejected = theme_state(true);
+        rejected
+            .user_themes
+            .themes
+            .push(crate::ui_settings::UserThemeFile {
+                id: "dusk".into(),
+                origin: crate::ui_settings::UserThemeOrigin::Project,
+                path: std::path::PathBuf::from("dusk.json"),
+                base: crate::ui_settings::UiTheme::Amber,
+                overrides: Vec::new(),
+                error: Some("unknown theme key `background`".into()),
+            });
+        rejected.theme_manager.as_mut().unwrap().selected_idx = 7;
+        handle_event(
+            &mut rejected,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/tmp",
+        );
+        assert!(rejected.pending_input_action.is_none());
+        assert!(rejected
+            .theme_manager
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("unknown theme key `background`"));
     }
 
     #[test]

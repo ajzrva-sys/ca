@@ -273,6 +273,27 @@ model cannot edit that line. It is not part of the cached system prefix.
 Compaction may summarize older lines with the rest of the history. The newest
 line is appended again after the next finished reply.
 
+## User theme files
+
+A theme file is JSON. `base` names a built-in theme: `default`, `ocean`, `amber`, `mimocode`, `mono`, `rose-pine`, or `terminal`. Every other key must be an existing palette field, and its value must be a color. `ca` does not edit these colors inside the terminal.
+
+```json
+{
+  "base": "ocean",
+  "accent": "#52a5ff",
+  "surface": "rgb(18, 34, 48)",
+  "text": "reset"
+}
+```
+
+Colors are `#RGB`, `#RRGGBB`, `rgb(r, g, b)` with components from 0 to 255, `reset`, or a named ANSI color: `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `gray` (`grey`), `darkgray` (`darkgrey`), `lightred`, `lightgreen`, `lightyellow`, `lightblue`, `lightmagenta`, or `lightcyan`. An unknown key, a bad color, or a bad `base` rejects the file. The built-in `base` is still used, and the error is shown in `/theme`. A file whose name is a built-in theme is rejected; rename it.
+
+Put files in `~/.config/ca/themes/` (the ca config directory, shared by profiles) or in the project's `.ca/themes/`. The file stem is the theme id: lowercase letters, digits, `-`, or `_`, from 1 to 64 characters. A project file with the same id replaces the config file. Only the first 32 `.json` files in each directory are loaded, and a file larger than 64 KiB is rejected.
+
+`/theme` lists these files after the built-in themes. Highlighting one previews `base` plus its overrides. Enter saves `ui.theme` as that base and `ui.user_theme` as the file id. Esc restores the saved theme. While `ca` is open it re-reads the files about once a second, and again when `/theme` opens. `NO_COLOR` still forces the mono palette.
+
+The palette fields are: `accent`, `heading`, `heading_text`, `link`, `plan`, `text`, `accent_foreground`, `title_hint_background`, `surface`, `code_background`, `border`, `muted`, `strong`, `warning`, `error`, `success`, `diff_insert_fg`, `diff_insert_bg`, `diff_delete_fg`, `diff_delete_bg`, `diff_hunk_fg`, `diff_file_header_fg`, `paste_fg`, `paste_bg`, `md_h1`, `md_h2`, `md_h3`, `md_h4`, `md_h5`, `md_h6`, `state_needs_input`, `state_completed`, `state_failed`, `state_blocked`, `state_idle`, `state_working`, `scrollbar_fg`, `scrollbar_bg`, `selection_border`, `hover_border`, `approval_pending`, `approval_accept`, `approval_deny`, `banner_fg`, `banner_bg`, and `tool_frame`.
+
 ## Local browser
 
 `~/.config/ca/browser.toml` may set `cdp_url` to a literal loopback address such as `http://127.0.0.1:9222` or `ws://127.0.0.1:9222/devtools/page/...`. `CA_BROWSER_CDP_URL` overrides that file. Hostnames, including `localhost`, and any non-loopback address are refused. When no endpoint is configured, `ca` attaches to a user-started Chrome debugging port recorded in `DevToolsActivePort` under the Chrome or Chromium profile, still on `127.0.0.1` only. Otherwise it launches an ephemeral Chromium. `/browser take` pauses model browser actions until `/browser release`. Saved logins stay in `browser_vault`.

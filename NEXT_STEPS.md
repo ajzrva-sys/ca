@@ -147,6 +147,8 @@ The four test-default failures recorded on 2026-12-10 are repaired and the full 
 
 ## Done
 
+TUI-280 is done. A JSON file in the ca config `themes/` directory or a project's `.ca/themes/` inherits a built-in theme and can override existing palette fields. Unknown keys and bad colors fall back to that base. `/theme` lists and previews the file and reloads it when the file changes. The plan is [TUI-280-user-theme-files.md](docs/exec-plans/completed/TUI-280-user-theme-files.md). Focused tests passed (17). It is not a full gate.
+
 RPE-001 is done. Every model-initiated `run_command` result carries `recorded_event_id` and `record_plan_evidence` errors are self-correcting. The plan is [record-plan-evidence-event-id.md](docs/exec-plans/completed/record-plan-evidence-event-id.md). Focused check `scratch/check-change/runs/20261210T041900Z-7659/report.json` passed; full `verify.sh` gate green at `scratch/verify/20261211T135606Z-24322`.
 
 AGT-272 is done. Grouped children share one append-only log, message one named peer, and the TUI shows the feed when no approval card is up. The plan is [AGT-272-agent-groups-shared-log.md](docs/exec-plans/completed/AGT-272-agent-groups-shared-log.md). Focused check `scratch/check-change/runs/20261209T000807Z-88470/report.json` passed. It is not a full gate.

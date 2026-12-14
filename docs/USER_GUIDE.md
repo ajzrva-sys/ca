@@ -248,7 +248,12 @@ for retrieval limits and scope settings.
 The Default theme uses charcoal panels, shaded user prompts, readable gray
 activity text, purple agent identities and green completion markers. Other
 themes remain selectable in UI settings. Terminal leaves the background
-unpainted and keeps ANSI accents. `NO_COLOR` still selects Mono.
+unpainted and keeps ANSI accents. `NO_COLOR` still selects Mono. A JSON file
+in `~/.config/ca/themes/` or the project's `.ca/themes/` can name one of those
+built-in themes as `base` and override existing palette fields. `/theme` lists
+the file, previews it, and reloads it when the file changes. Unknown keys and
+bad colors are rejected and the built-in base stays in use. The schema is in
+the configuration guide.
 
 ## Sessions and dashboard
 

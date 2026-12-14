@@ -4604,7 +4604,7 @@ fn dashboard_uses_selected_theme_and_reversible_preview() {
             .iter()
             .position(|theme| *theme == crate::ui_settings::UiTheme::Ocean)
             .unwrap(),
-        saved_theme: state.ui_theme,
+        saved_theme: crate::ui_settings::ThemeChoice::Builtin(state.ui_theme),
         filter: String::new(),
         busy: false,
         notice: None,
@@ -11584,7 +11584,7 @@ fn theme_render_state(writes: bool) -> AppState {
     let mut state = test_state();
     state.run_capabilities.config_writes = writes;
     state.theme_manager = Some(crate::app::ThemeManagerState {
-        saved_theme: crate::ui_settings::UiTheme::Default,
+        saved_theme: crate::ui_settings::ThemeChoice::Builtin(crate::ui_settings::UiTheme::Default),
         selected_idx: 2,
         filter: String::new(),
         busy: false,
@@ -11654,6 +11654,63 @@ fn theme_no_match_busy_and_failure_snapshots() {
             render_to_text(&failure, 100, 30),
             render_to_text(&failure, 60, 24)
         )
+    );
+}
+
+#[test]
+fn user_theme_preview_uses_overrides_and_rejection_uses_the_base() {
+    let mut state = test_state();
+    state.dashboard.open = true;
+    state
+        .user_themes
+        .themes
+        .push(crate::ui_settings::UserThemeFile {
+            id: "dusk".into(),
+            origin: crate::ui_settings::UserThemeOrigin::Project,
+            path: std::path::PathBuf::from(".ca/themes/dusk.json"),
+            base: crate::ui_settings::UiTheme::Ocean,
+            overrides: vec![(
+                crate::ui_settings::ThemeColorSlot::Surface,
+                crate::ui_settings::ThemeColor::Rgb(9, 1, 2),
+            )],
+            error: None,
+        });
+    state.user_themes.active = Some("dusk".into());
+    let (_, live) = rendered_frame(&state, 100, 30);
+    assert_eq!(live[(0, 0)].bg, Color::Rgb(9, 1, 2));
+    state.user_themes.themes[0].error = Some("unknown theme key `background`".into());
+    state.user_themes.themes[0].overrides.clear();
+    let (_, rejected_live) = rendered_frame(&state, 100, 30);
+    assert_eq!(rejected_live[(0, 0)].bg, Color::Rgb(18, 34, 48));
+
+    state.dashboard.open = false;
+    state.user_themes.themes[0].error = None;
+    state.user_themes.themes[0].overrides = vec![(
+        crate::ui_settings::ThemeColorSlot::Surface,
+        crate::ui_settings::ThemeColor::Rgb(9, 1, 2),
+    )];
+    state.theme_manager = Some(crate::app::ThemeManagerState {
+        saved_theme: crate::ui_settings::ThemeChoice::User {
+            id: "dusk".into(),
+            base: crate::ui_settings::UiTheme::Ocean,
+        },
+        selected_idx: 7,
+        filter: String::new(),
+        busy: false,
+        notice: None,
+        error: None,
+    });
+    let preview = render_to_text(&state, 100, 30);
+    assert!(preview.contains("dusk"), "{preview}");
+    assert!(preview.contains("project · ocean"), "{preview}");
+    assert!(preview.contains("current"), "{preview}");
+    state.user_themes.themes[0].error = Some("unknown theme key `background`".into());
+    state.user_themes.themes[0].overrides.clear();
+    let rejected = render_to_text(&state, 100, 30);
+    assert!(rejected.contains("invalid"), "{rejected}");
+    assert!(
+        rejected.contains("unknown theme key `background`"),
+        "{rejected}"
     );
 }
 
