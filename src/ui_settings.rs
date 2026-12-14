@@ -444,7 +444,6 @@ fn default_true() -> bool {
     true
 }
 
-
 pub const SCREEN_READER_ENV: &str = "CA_SCREEN_READER";
 pub const SCREEN_READER_SELECTION_OPEN: &str = "\u{27e6}";
 pub const SCREEN_READER_SELECTION_CLOSE: &str = "\u{27e7}";
