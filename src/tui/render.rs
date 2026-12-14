@@ -69,6 +69,145 @@ pub(super) struct ThemePalette {
     tool_frame: Color,
     pub(super) search_match_text: Color,
     pub(super) search_match_bg: Color,
+    /// Eight hues for running children. A uniform list means Mono or `NO_COLOR`.
+    pub(super) categorical: [Color; CHILD_ACCENT_COUNT],
+}
+
+pub(super) const CHILD_ACCENT_COUNT: usize = 8;
+
+const MONO_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [Color::White; CHILD_ACCENT_COUNT];
+
+const DEFAULT_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(232, 185, 69),
+    Color::Rgb(173, 127, 255),
+    Color::Rgb(244, 107, 147),
+    Color::Rgb(86, 190, 208),
+    Color::Rgb(118, 199, 127),
+    Color::Rgb(239, 146, 74),
+    Color::Rgb(137, 183, 235),
+    Color::Rgb(214, 153, 235),
+];
+
+const OCEAN_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(113, 183, 255),
+    Color::Rgb(144, 221, 181),
+    Color::Rgb(255, 196, 120),
+    Color::Rgb(255, 140, 170),
+    Color::Rgb(186, 154, 255),
+    Color::Rgb(120, 220, 230),
+    Color::Rgb(255, 160, 110),
+    Color::Rgb(230, 230, 140),
+];
+
+const AMBER_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(255, 184, 77),
+    Color::Rgb(126, 211, 91),
+    Color::Rgb(120, 180, 255),
+    Color::Rgb(255, 120, 140),
+    Color::Rgb(190, 150, 255),
+    Color::Rgb(90, 200, 200),
+    Color::Rgb(255, 140, 70),
+    Color::Rgb(230, 210, 120),
+];
+
+const MIMOCODE_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(255, 106, 0),
+    Color::Rgb(137, 147, 255),
+    Color::Rgb(194, 226, 164),
+    Color::Rgb(255, 91, 95),
+    Color::Rgb(255, 194, 35),
+    Color::Rgb(120, 210, 220),
+    Color::Rgb(220, 140, 255),
+    Color::Rgb(255, 160, 120),
+];
+
+const ROSE_PINE_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(235, 111, 146),
+    Color::Rgb(246, 193, 119),
+    Color::Rgb(156, 207, 216),
+    Color::Rgb(196, 167, 231),
+    Color::Rgb(166, 218, 149),
+    Color::Rgb(235, 188, 186),
+    Color::Rgb(62, 180, 200),
+    Color::Rgb(224, 160, 210),
+];
+
+const TERMINAL_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Blue,
+    Color::Green,
+    Color::Cyan,
+    Color::Magenta,
+    Color::LightBlue,
+    Color::LightGreen,
+    Color::LightCyan,
+    Color::LightMagenta,
+];
+
+const LIGHT_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(0, 90, 180),
+    Color::Rgb(0, 120, 70),
+    Color::Rgb(160, 80, 0),
+    Color::Rgb(160, 30, 70),
+    Color::Rgb(90, 50, 160),
+    Color::Rgb(0, 110, 130),
+    Color::Rgb(170, 60, 10),
+    Color::Rgb(110, 40, 130),
+];
+
+pub(super) fn child_accent_index(key: &str) -> usize {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in key.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (hash as usize) % CHILD_ACCENT_COUNT
+}
+
+pub(super) fn child_accent_key(
+    id: Option<crate::agent::subagent::AgentId>,
+    name: Option<&str>,
+) -> String {
+    if let Some(id) = id {
+        return id.to_string();
+    }
+    let name = name.unwrap_or("").trim();
+    if name.is_empty() { "agent" } else { name }.to_string()
+}
+
+pub(super) fn child_accent(theme: &ThemePalette, key: &str) -> Color {
+    theme.categorical[child_accent_index(key)]
+}
+
+fn categorical_accents(theme: &ThemePalette) -> bool {
+    let first = theme.categorical[0];
+    theme
+        .categorical
+        .iter()
+        .skip(1)
+        .any(|color| *color != first)
+}
+
+fn active_child_color(
+    theme: &ThemePalette,
+    id: Option<crate::agent::subagent::AgentId>,
+    name: Option<&str>,
+) -> Option<Color> {
+    categorical_accents(theme).then(|| child_accent(theme, &child_accent_key(id, name)))
+}
+
+fn split_cells_owned(value: &str, width: usize) -> (String, String) {
+    if width == 0 {
+        return (String::new(), value.to_string());
+    }
+    let mut cells = 0;
+    for (index, character) in value.char_indices() {
+        let next = cells + unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        if next > width {
+            return (value[..index].to_string(), value[index..].to_string());
+        }
+        cells = next;
+    }
+    (value.to_string(), String::new())
 }
 
 fn active_theme(state: &AppState) -> crate::ui_settings::UiTheme {
@@ -133,6 +272,7 @@ fn mono_palette() -> ThemePalette {
         tool_frame: Color::Gray,
         search_match_text: Color::Black,
         search_match_bg: Color::White,
+        categorical: MONO_CHILD_ACCENTS,
     }
 }
 
@@ -193,6 +333,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             tool_frame: Color::DarkGray,
             search_match_text: Color::Black,
             search_match_bg: Color::Rgb(255, 214, 64),
+            categorical: LIGHT_CHILD_ACCENTS,
         };
     }
     match active_theme(state) {
@@ -245,6 +386,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             tool_frame: Color::Rgb(83, 83, 89),
             search_match_text: Color::Rgb(17, 17, 17),
             search_match_bg: Color::Rgb(214, 168, 48),
+            categorical: DEFAULT_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Ocean => ThemePalette {
             accent: Color::Rgb(82, 165, 255),
@@ -295,6 +437,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             tool_frame: Color::Rgb(83, 83, 89),
             search_match_text: Color::Black,
             search_match_bg: Color::Rgb(255, 207, 112),
+            categorical: OCEAN_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Amber => ThemePalette {
             accent: Color::Rgb(255, 184, 77),
@@ -345,6 +488,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             tool_frame: Color::Rgb(83, 83, 89),
             search_match_text: Color::Rgb(38, 31, 20),
             search_match_bg: Color::Rgb(255, 211, 92),
+            categorical: AMBER_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Mimocode => ThemePalette {
             accent: Color::Rgb(255, 106, 0),
@@ -395,6 +539,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             tool_frame: Color::Rgb(83, 83, 89),
             search_match_text: Color::Black,
             search_match_bg: Color::Rgb(255, 194, 35),
+            categorical: MIMOCODE_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Mono => ThemePalette {
             accent: Color::White,
@@ -445,6 +590,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             tool_frame: Color::Gray,
             search_match_text: Color::Black,
             search_match_bg: Color::White,
+            categorical: MONO_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::RosePine => ThemePalette {
             accent: Color::Rgb(196, 167, 231),
@@ -495,6 +641,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             tool_frame: Color::Rgb(83, 83, 89),
             search_match_text: Color::Rgb(34, 33, 48),
             search_match_bg: Color::Rgb(246, 193, 119),
+            categorical: ROSE_PINE_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Terminal => ThemePalette {
             accent: Color::Cyan,
@@ -545,6 +692,7 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             tool_frame: Color::DarkGray,
             search_match_text: Color::Black,
             search_match_bg: Color::Yellow,
+            categorical: TERMINAL_CHILD_ACCENTS,
         },
     }
 }
@@ -7643,20 +7791,35 @@ fn child_approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec
         return Vec::new();
     };
     let theme = palette(state);
-    let title = screen_reader_line(
-        state,
-        false,
-        &format!(
-            "  Approve subagent — {}",
-            crate::terminal_text::sanitize_terminal_text(&request.label)
-        ),
-        "pending",
-    );
-    let mut body = vec![
+    let name = crate::terminal_text::sanitize_terminal_text(&request.label);
+    let title = if state.screen_reader {
         Line::from(Span::styled(
-            title,
+            screen_reader_line(
+                state,
+                false,
+                &format!("  Approve subagent — {name}"),
+                "pending",
+            ),
             Style::default().fg(theme.approval_pending),
-        )),
+        ))
+    } else if let Some(color) =
+        active_child_color(&theme, Some(request.agent_id), Some(request.label.as_str()))
+    {
+        Line::from(vec![
+            Span::styled(
+                "  Approve subagent — ".to_string(),
+                Style::default().fg(theme.approval_pending),
+            ),
+            Span::styled(name, Style::default().fg(color)),
+        ])
+    } else {
+        Line::from(Span::styled(
+            format!("  Approve subagent — {name}"),
+            Style::default().fg(theme.approval_pending),
+        ))
+    };
+    let mut body = vec![
+        title,
         Line::from(Span::styled(
             fit_approval_row(
                 "    ",
@@ -8775,6 +8938,9 @@ fn render_agent_activity_group<'a>(
     for row in &rows {
         let selected = focus.and_then(|focus| focus.selected_agent) == Some(row.id);
         let icon = agent_worker_icon(row.id);
+        let identity = active_child_color(&theme, Some(row.id), row.role.as_deref());
+        let icon_color = identity.unwrap_or(icon.color);
+        let role_color = identity.unwrap_or(theme.accent);
         let marker = if selected { "›" } else { " " };
         let role = crate::tui::selection::truncate_cells(
             &crate::terminal_text::sanitize_terminal_text(row.role.as_deref().unwrap_or("Agent")),
@@ -8839,10 +9005,10 @@ fn render_agent_activity_group<'a>(
             " ".repeat((width as usize).saturating_sub(left_width + middle_used + right_width + 1));
         lines.push(Line::from(vec![
             Span::styled(format!(" {marker}"), Style::default().fg(theme.accent)),
-            Span::styled(icon.glyph, Style::default().fg(icon.color)),
+            Span::styled(icon.glyph, Style::default().fg(icon_color)),
             Span::styled(
                 format!(" {role} "),
-                Style::default().fg(theme.accent).add_modifier(if selected {
+                Style::default().fg(role_color).add_modifier(if selected {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
@@ -8858,16 +9024,17 @@ fn render_agent_activity_group<'a>(
         ]));
         if row.status.terminal() {
             if let Some(summary) = row.summary.as_deref() {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "      ↳ {}",
-                        crate::tui::selection::truncate_cells(
-                            &crate::terminal_text::sanitize_terminal_text(summary),
-                            width.saturating_sub(8) as usize
-                        )
+                let summary = crate::tui::selection::truncate_cells(
+                    &crate::terminal_text::sanitize_terminal_text(summary),
+                    width.saturating_sub(8) as usize,
+                );
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "      ↳ ",
+                        Style::default().fg(identity.unwrap_or(theme.muted)),
                     ),
-                    Style::default().fg(theme.muted),
-                )));
+                    Span::styled(summary, Style::default().fg(theme.muted)),
+                ]));
             }
         }
     }
@@ -8910,14 +9077,16 @@ fn render_agent_activity_detail<'a>(
 ) {
     let body_width = width.saturating_sub(10) as usize;
     let id = row.id.to_string();
-    lines.push(Line::from(Span::styled(
-        format!(
-            "      status: {} · id: {}",
-            agent_status_label(&row.status),
-            &id[..8]
+    let short = id[..8].to_string();
+    let id_color =
+        active_child_color(&theme, Some(row.id), row.role.as_deref()).unwrap_or(theme.text);
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("      status: {} · id: ", agent_status_label(&row.status)),
+            Style::default().fg(theme.text),
         ),
-        Style::default().fg(theme.text),
-    )));
+        Span::styled(short, Style::default().fg(id_color)),
+    ]));
     let route = activity_route_label(row.provider.as_deref(), row.model.as_deref());
     if !route.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -9176,18 +9345,14 @@ fn render_background_activity(frame: &mut ratatui::Frame, area: Rect, state: &Ap
     let children = live_child_agents(state);
     let child_rows = (children.len() as u16).min(area.height);
     if child_rows > 0 {
+        let theme = palette(state);
         let lines = children
             .iter()
             .take(child_rows as usize)
-            .map(|agent| {
-                Line::from(crate::tui::selection::truncate_cells(
-                    &live_child_dock_line(state, agent),
-                    area.width as usize,
-                ))
-            })
+            .map(|agent| live_child_dock_rendered(state, agent, &theme, area.width))
             .collect::<Vec<_>>();
         frame.render_widget(
-            Paragraph::new(lines).style(Style::default().fg(palette(state).text)),
+            Paragraph::new(lines).style(Style::default().fg(theme.text)),
             Rect {
                 height: child_rows,
                 ..area
@@ -9297,6 +9462,33 @@ fn render_background_activity(frame: &mut ratatui::Frame, area: Rect, state: &Ap
             .style(Style::default().fg(palette(state).muted)),
         area,
     );
+}
+
+fn live_child_dock_rendered(
+    state: &AppState,
+    agent: &crate::agent::subagent::AgentActivitySnapshot,
+    theme: &ThemePalette,
+    width: u16,
+) -> Line<'static> {
+    let full = live_child_dock_line(state, agent);
+    let shown = crate::tui::selection::truncate_cells(&full, usize::from(width));
+    let Some(color) = active_child_color(theme, Some(agent.id), agent.role.as_deref()) else {
+        return Line::from(shown);
+    };
+    let selected = state
+        .agent_activity_focus
+        .as_ref()
+        .and_then(|focus| focus.selected_agent)
+        == Some(agent.id);
+    let marker = if selected { "›" } else { " " };
+    let label = format!(" {marker}{}", dock_task_label(agent));
+    let label_cells = unicode_width::UnicodeWidthStr::width(label.as_str());
+    let (head, tail) = split_cells_owned(&shown, label_cells);
+    let mut spans = vec![Span::styled(head, Style::default().fg(color))];
+    if !tail.is_empty() {
+        spans.push(Span::styled(tail, Style::default().fg(theme.text)));
+    }
+    Line::from(spans)
 }
 
 fn live_child_dock_line(
@@ -13830,6 +14022,46 @@ fn group_feed_title(group: &crate::agent::group::AgentGroupWire) -> String {
     title
 }
 
+fn push_labeled_rows(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    width: usize,
+    label_cells: usize,
+    label_color: Option<Color>,
+    body_color: Color,
+) {
+    let mut remaining = label_cells;
+    for row in crate::tui::output_layout::wrap_cells(text, width) {
+        let Some(color) = label_color else {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(body_color),
+            )));
+            continue;
+        };
+        if remaining == 0 {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(body_color),
+            )));
+            continue;
+        }
+        let row_cells = unicode_width::UnicodeWidthStr::width(row.as_str());
+        if row_cells <= remaining {
+            remaining = remaining.saturating_sub(row_cells);
+            lines.push(Line::from(Span::styled(row, Style::default().fg(color))));
+            continue;
+        }
+        let (head, tail) = split_cells_owned(&row, remaining);
+        remaining = 0;
+        let mut spans = vec![Span::styled(head, Style::default().fg(color))];
+        if !tail.is_empty() {
+            spans.push(Span::styled(tail, Style::default().fg(body_color)));
+        }
+        lines.push(Line::from(spans));
+    }
+}
+
 fn group_feed_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<'static>> {
     let Some(group) = watched_group(state) else {
         return Vec::new();
@@ -13865,13 +14097,10 @@ fn group_feed_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Lin
             prefix.push_str(&id);
         }
         prefix.push_str("  ");
+        let label_cells = unicode_width::UnicodeWidthStr::width(prefix.as_str());
         let text = format!("{prefix}{}", entry.body);
-        for row in crate::tui::output_layout::wrap_cells(&text, inner) {
-            lines.push(Line::from(Span::styled(
-                row,
-                Style::default().fg(theme.text),
-            )));
-        }
+        let color = active_child_color(&theme, entry.author.agent_id, entry.author.role.as_deref());
+        push_labeled_rows(&mut lines, &text, inner, label_cells, color, theme.text);
     }
     if lines.len() > budget {
         lines.drain(0..lines.len() - budget);
