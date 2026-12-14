@@ -259,7 +259,13 @@ The automatic light palette uses a light syntax theme. Mono and `NO_COLOR`
 draw that code in the text color. Set `code_theme` under `[ui]` to a bundled
 syntect theme name, such as `InspiredGitHub` or `Solarized (dark)`, to keep
 the chrome and use different code colors. An unknown name keeps the palette's
-syntax theme.
+syntax theme. A JSON file in `~/.config/ca/themes/` or the project's
+`.ca/themes/` can name one of those built-in themes as `base` and override
+existing palette fields, including diff backgrounds, search colors, and
+`categorical_0` through `categorical_7` for subagent accents. `syntax_theme`
+names a bundled syntax theme. `/theme` lists the file, previews it, and
+reloads it when the file changes. Unknown keys and bad colors are rejected
+and the built-in base stays in use. The schema is in the configuration guide.
 
 ## Sessions and dashboard
 

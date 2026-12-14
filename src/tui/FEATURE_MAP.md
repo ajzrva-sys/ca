@@ -109,7 +109,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /delegate	Show codex-team delegation readiness or recover one durable delegation job	[JOB_ID]	Always
 /evidence	Explain mechanistic preflight, verification, diagnosis, and cache evidence	[JOB_ID|metrics]	Always
 /term	Manage durable tmux terminals	[filter]	IdleOnly
-/theme	Select a built-in terminal theme	[filter]	IdleOnly
+/theme	Select a built-in theme or a user theme file	[filter]	IdleOnly
 /sync-theme	Detect the current terminal background again		Always
 /status-indicators	Configure terminal-title status indicators	[on|off]	Always
 /statusline	Configure statusline fields and custom status		IdleOnly

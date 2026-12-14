@@ -5380,6 +5380,16 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     }
     state.status_git_branch = read_status_git_branch(std::path::Path::new(&cwd));
     state.cwd = cwd;
+    state.user_themes.active = config.ui.user_theme.clone().filter(|id| !id.is_empty());
+    state.user_themes.config_themes = Some(base_runtime_paths.config_root.join("themes"));
+    let theme_refresh = state.user_themes.poll(
+        std::path::Path::new(&state.cwd),
+        std::time::Instant::now(),
+        true,
+    );
+    if state.status_message.is_none() {
+        state.status_message = theme_refresh.notice;
+    }
     state.outcome_tracker = crate::session_outcome::OutcomeTracker::new(
         state
             .current_session
@@ -11818,11 +11828,28 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         animating,
                                         state.reduced_motion,
                                     );
+                                let theme_changed = if matches!(event, tui::Event::Tick) {
+                                    let refresh = state.user_themes.poll(
+                                        std::path::Path::new(&state.cwd),
+                                        std::time::Instant::now(),
+                                        false,
+                                    );
+                                    if state.status_message.is_none() {
+                                        if let Some(notice) = refresh.notice {
+                                            state.status_message = Some(notice);
+                                            state.status_set_at = Some(std::time::Instant::now());
+                                        }
+                                    }
+                                    refresh.changed
+                                } else {
+                                    false
+                                };
                                 if !matches!(event, tui::Event::Tick)
                                     || cursor_before_tick != state.cursor_blink_visible
                                     || status_before_tick != state.status_message
                                     || state.transcript_cache.pending()
                                     || animation_due
+                                    || theme_changed
                                 {
                                     if animation_due {
                                         last_turn_animation = std::time::Instant::now();
@@ -16915,7 +16942,7 @@ struct KeymapSaveSuccess {
 type KeymapSaveResult = Result<KeymapSaveSuccess, String>;
 
 enum UiSaveRequest {
-    Theme(ui_settings::UiTheme),
+    Theme(ui_settings::ThemeChoice),
     CompactMode(bool),
     StatusIndicators(bool),
     FilterPreview(bool),
@@ -17033,7 +17060,9 @@ fn apply_saved_setting(state: &mut AppState, setting: crate::app::SettingWrite) 
 
 fn perform_ui_save(config_store: &ConfigStore, request: UiSaveRequest) -> UiSaveResult {
     match &request {
-        UiSaveRequest::Theme(theme) => config_store.update_ui_theme(*theme),
+        UiSaveRequest::Theme(choice) => {
+            config_store.update_theme_selection(choice.base(), choice.user_id())
+        }
         UiSaveRequest::CompactMode(enabled) => config_store.update_compact_mode(*enabled),
         UiSaveRequest::StatusIndicators(enabled) => config_store.update_status_indicators(*enabled),
         UiSaveRequest::FilterPreview(enabled) => config_store.update_filter_preview(*enabled),
@@ -17073,12 +17102,13 @@ fn apply_ui_save_result(state: &mut AppState, config: &mut CaConfig, result: UiS
         Ok(saved) => {
             *config = saved.config;
             match saved.request {
-                UiSaveRequest::Theme(theme) => {
-                    state.ui_theme = theme;
+                UiSaveRequest::Theme(choice) => {
+                    state.ui_theme = choice.base();
+                    state.user_themes.active = choice.user_id().map(str::to_string);
                     state.terminal_theme_auto = false;
                     state.terminal_appearance = None;
                     state.theme_manager = None;
-                    state.status_message = Some(format!("Theme saved: {}", theme.label()));
+                    state.status_message = Some(format!("Theme saved: {}", choice.saved_label()));
                 }
                 UiSaveRequest::CompactMode(enabled) => {
                     state.ui_compact_mode = enabled;
@@ -19668,6 +19698,13 @@ fn on_off_label(enabled: bool) -> &'static str {
     }
 }
 
+fn theme_settings_value(ui: &ui_settings::UiConfig) -> String {
+    match ui.user_theme.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => format!("{id} ({})", ui.theme.label()),
+        None => ui.theme.label().to_string(),
+    }
+}
+
 fn theme_setting_choices() -> Vec<crate::app::ConfigHubChoice> {
     crate::ui_settings::UiTheme::ALL
         .into_iter()
@@ -19970,7 +20007,7 @@ fn open_config_hub(
         crate::app::ConfigHubItem::row(
             crate::app::ConfigHubSection::Appearance,
             "Theme",
-            config.ui.theme.label(),
+            theme_settings_value(&config.ui),
             "theme color palette appearance",
             "Color theme for the terminal UI",
             crate::app::ConfigHubAction::ThemeSave(config.ui.theme),
@@ -23630,16 +23667,48 @@ fn execute_command_action(
                 state.status_message = Some("Checking safe terminal color hints…".into());
                 return;
             }
+            let refresh = state.user_themes.poll(
+                std::path::Path::new(&state.cwd),
+                std::time::Instant::now(),
+                true,
+            );
+            if state.status_message.is_none() {
+                state.status_message = refresh.notice;
+            }
+            let saved_theme = state
+                .user_themes
+                .active
+                .as_ref()
+                .and_then(|id| {
+                    state
+                        .user_themes
+                        .themes
+                        .iter()
+                        .find(|theme| &theme.id == id)
+                        .map(|theme| ui_settings::ThemeChoice::User {
+                            id: id.clone(),
+                            base: theme.base,
+                        })
+                })
+                .unwrap_or(ui_settings::ThemeChoice::Builtin(state.ui_theme));
             let mut manager = crate::app::ThemeManagerState {
-                saved_theme: state.ui_theme,
+                saved_theme: saved_theme.clone(),
                 selected_idx: 0,
                 filter: action.args,
                 busy: false,
                 notice: None,
                 error: None,
             };
-            let themes = manager.filtered_themes();
-            if let Some(index) = themes.iter().position(|theme| *theme == state.ui_theme) {
+            let rows = manager.filtered_rows(&state.user_themes.themes);
+            if let Some(index) = rows.iter().position(|row| match (&saved_theme, row) {
+                (ui_settings::ThemeChoice::Builtin(saved), ui_settings::ThemeRow::Builtin(row)) => {
+                    saved == row
+                }
+                (ui_settings::ThemeChoice::User { id, .. }, ui_settings::ThemeRow::User(row)) => {
+                    id == row
+                }
+                _ => false,
+            }) {
                 manager.selected_idx = index;
             }
             state.theme_manager = Some(manager);
@@ -70156,18 +70225,21 @@ tools = ["read_file", "search_files", "list_dir"]
         press_settings(&mut state, crossterm::event::KeyCode::Char('j'));
         press_settings(&mut state, crossterm::event::KeyCode::Enter);
         let chosen = match state.pending_input_action.take() {
-            Some(tui::commands::InputAction::SaveTheme(theme)) => theme,
+            Some(tui::commands::InputAction::SaveTheme(ui_settings::ThemeChoice::Builtin(
+                theme,
+            ))) => theme,
             other => panic!("theme choice should reach SaveTheme, got {other:?}"),
         };
         assert_ne!(chosen, original_theme);
         execute_input_action(
             &mut state,
-            tui::commands::InputAction::SaveTheme(chosen),
+            tui::commands::InputAction::SaveTheme(ui_settings::ThemeChoice::Builtin(chosen)),
             &sessions,
             &mut config,
             &store,
         );
         assert_eq!(store.load().unwrap().ui.theme, chosen);
+        assert!(store.load().unwrap().ui.user_theme.is_none());
         assert_eq!(config.ui.theme, chosen);
 
         open_real_settings(&mut state, &config, &store);
@@ -70598,7 +70670,7 @@ tools = ["read_file", "search_files", "list_dir"]
         let mut config = store.load_with_env(|_| None).unwrap();
         let mut state = AppState {
             theme_manager: Some(crate::app::ThemeManagerState {
-                saved_theme: ui_settings::UiTheme::Default,
+                saved_theme: ui_settings::ThemeChoice::Builtin(ui_settings::UiTheme::Default),
                 selected_idx: 2,
                 filter: String::new(),
                 busy: true,
@@ -70607,7 +70679,12 @@ tools = ["read_file", "search_files", "list_dir"]
             }),
             ..AppState::default()
         };
-        let result = perform_ui_save(&store, UiSaveRequest::Theme(ui_settings::UiTheme::Amber));
+        let result = perform_ui_save(
+            &store,
+            UiSaveRequest::Theme(ui_settings::ThemeChoice::Builtin(
+                ui_settings::UiTheme::Amber,
+            )),
+        );
         apply_ui_save_result(&mut state, &mut config, result);
         assert_eq!(state.ui_theme, ui_settings::UiTheme::Amber);
         assert!(state.theme_manager.is_none());

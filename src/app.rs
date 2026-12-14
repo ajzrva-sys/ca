@@ -2305,7 +2305,7 @@ impl TerminalManagerState {
 
 #[derive(Debug, Clone)]
 pub struct ThemeManagerState {
-    pub saved_theme: crate::ui_settings::UiTheme,
+    pub saved_theme: crate::ui_settings::ThemeChoice,
     pub selected_idx: usize,
     pub filter: String,
     pub busy: bool,
@@ -2314,21 +2314,53 @@ pub struct ThemeManagerState {
 }
 
 impl ThemeManagerState {
-    pub fn filtered_themes(&self) -> Vec<crate::ui_settings::UiTheme> {
+    pub fn filtered_rows(
+        &self,
+        themes: &[crate::ui_settings::UserThemeFile],
+    ) -> Vec<crate::ui_settings::ThemeRow> {
         let filter = self.filter.to_ascii_lowercase();
-        crate::ui_settings::UiTheme::ALL
-            .into_iter()
-            .filter(|theme| {
-                filter.is_empty() || theme.label().to_ascii_lowercase().contains(&filter)
-            })
-            .collect()
+        let mut rows = Vec::new();
+        for theme in crate::ui_settings::UiTheme::ALL {
+            if filter.is_empty() || theme.label().to_ascii_lowercase().contains(&filter) {
+                rows.push(crate::ui_settings::ThemeRow::Builtin(theme));
+            }
+        }
+        for theme in themes {
+            if filter.is_empty() || theme.id.to_ascii_lowercase().contains(&filter) {
+                rows.push(crate::ui_settings::ThemeRow::User(theme.id.clone()));
+            }
+        }
+        rows
     }
 
-    pub fn selected_theme(&self) -> Option<crate::ui_settings::UiTheme> {
-        let themes = self.filtered_themes();
-        themes
-            .get(self.selected_idx.min(themes.len().saturating_sub(1)))
-            .copied()
+    pub fn selected_row(
+        &self,
+        themes: &[crate::ui_settings::UserThemeFile],
+    ) -> Option<crate::ui_settings::ThemeRow> {
+        let rows = self.filtered_rows(themes);
+        if rows.is_empty() {
+            return None;
+        }
+        rows.get(self.selected_idx.min(rows.len() - 1)).cloned()
+    }
+
+    pub fn selected_theme(
+        &self,
+        themes: &[crate::ui_settings::UserThemeFile],
+    ) -> Option<crate::ui_settings::ThemeChoice> {
+        Some(match self.selected_row(themes)? {
+            crate::ui_settings::ThemeRow::Builtin(theme) => {
+                crate::ui_settings::ThemeChoice::Builtin(theme)
+            }
+            crate::ui_settings::ThemeRow::User(id) => {
+                let base = themes
+                    .iter()
+                    .find(|theme| theme.id == id)
+                    .map(|theme| theme.base)
+                    .unwrap_or(self.saved_theme.base());
+                crate::ui_settings::ThemeChoice::User { id, base }
+            }
+        })
     }
 }
 
@@ -3063,6 +3095,7 @@ pub struct AppState {
     pub screen_reader: bool,
     pub color_depth: crate::terminal_awareness::ColorDepth,
     pub code_theme: Option<String>,
+    pub user_themes: crate::ui_settings::UserThemeState,
     pub terminal_theme_auto: bool,
     pub terminal_appearance: Option<crate::terminal_awareness::TerminalAppearance>,
     pub theme_sync_requested: bool,
@@ -3404,6 +3437,7 @@ impl AppState {
         pane.screen_reader = self.screen_reader;
         pane.color_depth = self.color_depth;
         pane.code_theme = self.code_theme.clone();
+        pane.user_themes = self.user_themes.clone();
         pane.terminal_theme_auto = self.terminal_theme_auto;
         pane.terminal_appearance = self.terminal_appearance;
         pane.terminal_focused = self.terminal_focused;
@@ -3843,6 +3877,7 @@ impl AppState {
             screen_reader: false,
             color_depth: crate::terminal_awareness::ColorDepth::TrueColor,
             code_theme: None,
+            user_themes: crate::ui_settings::UserThemeState::default(),
             terminal_theme_auto: true,
             terminal_appearance: None,
             theme_sync_requested: false,
