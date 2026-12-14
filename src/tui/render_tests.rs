@@ -1329,6 +1329,128 @@ fn group_feed_card_snapshots() {
 }
 
 #[test]
+fn turn_receipt_card_snapshots() {
+    let mut state = test_state();
+    let idle = render_to_text(&state, 100, 30);
+    assert!(!idle.contains("Turn receipt"), "{idle}");
+    state.messages = vec![
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::User,
+            content: "fix the retry".into(),
+            tool_calls: None,
+            thinking: None,
+            response_items: Vec::new(),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+                .unwrap()
+                .to_utc(),
+        },
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "updated the client".into(),
+            tool_calls: Some(vec![
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "edit".into(),
+                    name: "edit_file".into(),
+                    arguments: r#"{"path":"src/client.rs","old_string":"a","new_string":"b"}"#
+                        .into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: ToolStatus::Done,
+                    output: Some("edited".into()),
+                    started_at: None,
+                },
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "cmd".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"printf failed"}"#.into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: ToolStatus::Error,
+                    output: Some("exit code: 7\nstderr:\nfailed".into()),
+                    started_at: None,
+                },
+            ]),
+            thinking: None,
+            response_items: Vec::new(),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:01Z")
+                .unwrap()
+                .to_utc(),
+        },
+    ];
+    crate::turn_receipt::note_completed_response(
+        &mut state,
+        Some(&crate::agent::stream::UsageInfo {
+            prompt_tokens: 1_200,
+            completion_tokens: 30,
+            total_tokens: 1_230,
+            cached_prompt_tokens: Some(400),
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            response_metadata: None,
+            cache_usage_override: None,
+        }),
+    );
+    assert_eq!(state.messages.len(), 2);
+    assert!(!state.messages[1].content.contains("Turn receipt"));
+    state.turn_lifecycle.begin();
+    let busy = render_to_text(&state, 100, 30);
+    assert!(!busy.contains("Turn receipt"), "{busy}");
+    state.turn_lifecycle.complete();
+    let wide = render_to_text(&state, 100, 30);
+    let narrow = render_to_text(&state, 48, 24);
+    assert!(wide.contains("Turn receipt"), "{wide}");
+    assert!(wide.contains("src/client.rs"), "{wide}");
+    assert!(wide.contains("exit 7"), "{wide}");
+    assert!(wide.contains("context 1200"), "{wide}");
+    assert!(wide.contains("cached 400"), "{wide}");
+    assert!(wide.contains("Shell edits are on /diff"), "{wide}");
+    assert!(narrow.contains("Turn receipt"), "{narrow}");
+    insta::assert_snapshot!("turn_receipt_card", wide_narrow(wide, narrow));
+
+    state.agent_groups = vec![crate::agent::group::AgentGroupWire {
+        schema: "ca.agent-group.v1".into(),
+        id: crate::agent::group::AgentGroupId(uuid::Uuid::from_u128(9)),
+        label: "lane".into(),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-12-08T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        created_by: None,
+        dropped_oldest: 0,
+        integrity_mismatch: false,
+        entries_sha256: "ab".into(),
+        entries: vec![group_feed_entry(
+            1,
+            "2026-12-08T15:04:01Z",
+            crate::agent::group::GroupEntryKind::Message,
+            "Reviewer",
+            "3f2a1b0c-1111-4111-8111-111111111111",
+            None,
+            "shared the fixture",
+        )],
+    }];
+    let grouped = render_to_text(&state, 100, 30);
+    assert!(grouped.contains("Group feed"), "{grouped}");
+    assert!(!grouped.contains("Turn receipt"), "{grouped}");
+
+    state.agent_groups.clear();
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"true"}"#.into(),
+        tool_id: "call-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let approval = render_to_text(&state, 100, 30);
+    assert!(approval.contains("Approval"), "{approval}");
+    assert!(!approval.contains("Turn receipt"), "{approval}");
+}
+
+#[test]
 fn approval_card_says_a_draft_stays_typeable() {
     let mut state = test_state();
     state.input = "~/projectsv".into();
@@ -4399,10 +4521,16 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
         "second worker should have a distinct stable icon:\n{collapsed}"
     );
     let (_, collapsed_buffer) = rendered_frame(&state, 100, 30);
+    let theme = super::render::palette(&state);
+    let first_color = super::render::child_accent(&theme, &first.to_string());
+    let second_color = super::render::child_accent(&theme, &second.to_string());
     assert_eq!(collapsed_buffer[(2, 4)].symbol(), "✿");
-    assert_eq!(collapsed_buffer[(2, 4)].fg, Color::Rgb(244, 107, 147));
+    assert_eq!(collapsed_buffer[(2, 4)].fg, first_color);
+    assert_eq!(collapsed_buffer[(4, 4)].fg, first_color);
     assert_eq!(collapsed_buffer[(2, 5)].symbol(), "◆");
-    assert_eq!(collapsed_buffer[(2, 5)].fg, Color::Rgb(173, 127, 255));
+    assert_eq!(collapsed_buffer[(2, 5)].fg, second_color);
+    assert_eq!(collapsed_buffer[(4, 5)].fg, second_color);
+    assert_ne!(first_color, second_color);
 
     insta::assert_snapshot!(
         "inline_agent_activity_collapsed",
@@ -4448,6 +4576,381 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
             render_to_text(&state, 60, 24)
         )
     );
+}
+
+fn colors_are_distinct(colors: &[Color]) -> bool {
+    let mut seen = Vec::new();
+    for color in colors {
+        if seen.contains(color) {
+            return false;
+        }
+        seen.push(*color);
+    }
+    true
+}
+
+fn historical_worker_color(id: crate::agent::subagent::AgentId) -> Color {
+    const COLORS: [Color; 6] = [
+        Color::Rgb(232, 185, 69),
+        Color::Rgb(173, 127, 255),
+        Color::Rgb(244, 107, 147),
+        Color::Rgb(86, 190, 208),
+        Color::Rgb(118, 199, 127),
+        Color::Rgb(239, 146, 74),
+    ];
+    COLORS[usize::from(id.0.as_bytes()[0]) % COLORS.len()]
+}
+
+fn foreground_on_row(buffer: &Buffer, y: u16, token: &str) -> Color {
+    let row = (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol())
+        .collect::<String>();
+    let index = row
+        .find(token)
+        .unwrap_or_else(|| panic!("missing {token} on row {y}: {row}"));
+    buffer[(index as u16, y)].fg
+}
+
+fn row_containing(buffer: &Buffer, token: &str) -> u16 {
+    for y in 0..buffer.area.height {
+        let row = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>();
+        if row.contains(token) {
+            return y;
+        }
+    }
+    panic!("missing row {token}");
+}
+
+fn accent_state() -> (
+    AppState,
+    crate::agent::subagent::AgentId,
+    crate::agent::subagent::AgentId,
+) {
+    let mut state = test_state();
+    state.terminal_theme_auto = false;
+    let turn_id = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let first = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+    );
+    let second = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+    );
+    let third = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("dddddddd-dddd-4ddd-8ddd-dddddddddddd").unwrap(),
+    );
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "I launched two focused explorations.".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    state.transcript_annotations = vec![crate::app::TranscriptMessageAnnotation {
+        message_timestamp: fixed_time(),
+        turn_id,
+        reasoning_duration_ms: None,
+        provider: None,
+        model: None,
+        total_turn_duration_ms: None,
+        terminal_outcome: None,
+    }];
+    let child = |id,
+                 role: &str,
+                 task: &str,
+                 status: crate::agent::subagent::AgentStatus,
+                 action: &str,
+                 summary| {
+        let phase = if status.terminal() {
+            crate::agent::subagent::AgentExecutionPhase::Finished
+        } else {
+            crate::agent::subagent::AgentExecutionPhase::Tool
+        };
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+            id,
+            parent_turn: turn_id,
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status,
+            task: task.into(),
+            role: Some(role.into()),
+            model: Some("fixture-model".into()),
+            provider: Some("fixture".into()),
+            phase,
+            current_action: Some(action.into()),
+            created_at: fixed_time(),
+            updated_at: fixed_time(),
+            result_summary: summary,
+            recent_output: String::new(),
+            events: Vec::new(),
+        })
+    };
+    state.live_agent_activity = vec![
+        child(
+            first,
+            "Explorer",
+            "Audit learning hooks and tools",
+            crate::agent::subagent::AgentStatus::Running,
+            "read_file",
+            None,
+        ),
+        child(
+            second,
+            "Reviewer",
+            "Audit session structure",
+            crate::agent::subagent::AgentStatus::WaitingApproval,
+            "run_command",
+            None,
+        ),
+        child(
+            third,
+            "Worker",
+            "Write the note",
+            crate::agent::subagent::AgentStatus::Completed,
+            "write_file",
+            Some("done looking".into()),
+        ),
+    ];
+    (state, first, second)
+}
+
+#[test]
+fn child_accent_assignment_is_stable_for_id_and_name() {
+    let mut state = test_state();
+    state.terminal_theme_auto = false;
+    state.ui_theme = crate::ui_settings::UiTheme::Default;
+    let theme = super::render::palette(&state);
+    let first = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+    );
+    let key = super::render::child_accent_key(Some(first), Some("Explorer"));
+    let again = super::render::child_accent_key(Some(first), Some("Worker"));
+    assert_eq!(key, again);
+    assert_eq!(
+        super::render::child_accent(&theme, &key),
+        super::render::child_accent(&theme, &key)
+    );
+    assert_eq!(
+        super::render::child_accent_index(&key),
+        super::render::child_accent_index(&key)
+    );
+    let explorer = super::render::child_accent_key(None, Some("Explorer"));
+    let worker = super::render::child_accent_key(None, Some("Worker"));
+    assert_ne!(
+        super::render::child_accent(&theme, &explorer),
+        super::render::child_accent(&theme, &worker)
+    );
+    assert_eq!(super::render::child_accent_key(None, Some("   ")), "agent");
+    assert_eq!(super::render::child_accent_key(None, None), "agent");
+    assert!(super::render::child_accent_index("agent") < super::render::CHILD_ACCENT_COUNT);
+
+    let mut lines = Vec::new();
+    for ui_theme in crate::ui_settings::UiTheme::ALL {
+        state.ui_theme = ui_theme;
+        state.terminal_appearance = None;
+        let palette = super::render::palette(&state);
+        assert_eq!(palette.categorical.len(), super::render::CHILD_ACCENT_COUNT);
+        if ui_theme == crate::ui_settings::UiTheme::Mono {
+            assert!(palette
+                .categorical
+                .iter()
+                .all(|color| *color == palette.accent));
+            assert!(!colors_are_distinct(&palette.categorical));
+        } else {
+            assert!(
+                colors_are_distinct(&palette.categorical),
+                "{ui_theme:?} categorical hues are not distinct: {:?}",
+                palette.categorical
+            );
+        }
+        lines.push(format!(
+            "{:?} id {} {:?}",
+            ui_theme,
+            key,
+            super::render::child_accent(&palette, &key)
+        ));
+        lines.push(format!(
+            "{:?} name {} {:?}",
+            ui_theme,
+            worker,
+            super::render::child_accent(&palette, &worker)
+        ));
+    }
+    state.terminal_theme_auto = true;
+    state.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+    let light = super::render::palette(&state);
+    assert!(colors_are_distinct(&light.categorical));
+    lines.push(format!(
+        "Light id {} {:?}",
+        key,
+        super::render::child_accent(&light, &key)
+    ));
+    lines.push(format!(
+        "Light name {} {:?}",
+        worker,
+        super::render::child_accent(&light, &worker)
+    ));
+    insta::assert_snapshot!("child_accent_assignment", lines.join("\n"));
+}
+
+#[test]
+fn child_accent_labels_use_the_child_color_and_snapshot() {
+    let (state, first, second) = accent_state();
+    let theme = super::render::palette(&state);
+    let first_color = super::render::child_accent(&theme, &first.to_string());
+    let second_color = super::render::child_accent(&theme, &second.to_string());
+    let third = crate::agent::subagent::AgentId(
+        uuid::Uuid::parse_str("dddddddd-dddd-4ddd-8ddd-dddddddddddd").unwrap(),
+    );
+    let third_color = super::render::child_accent(&theme, &third.to_string());
+    assert_ne!(first_color, second_color);
+    let (_, buffer) = rendered_frame(&state, 120, 36);
+    let explorer = row_containing(&buffer, "✿ Explorer");
+    let reviewer = row_containing(&buffer, "◆ Reviewer");
+    let summary = row_containing(&buffer, "↳");
+    let dock = row_containing(&buffer, "0s · read_file");
+    assert_eq!(
+        foreground_on_row(&buffer, explorer, "Explorer"),
+        first_color
+    );
+    assert_eq!(
+        foreground_on_row(&buffer, reviewer, "Reviewer"),
+        second_color
+    );
+    assert_eq!(foreground_on_row(&buffer, summary, "↳"), third_color);
+    assert_eq!(foreground_on_row(&buffer, summary, "done"), theme.muted);
+    assert_eq!(foreground_on_row(&buffer, dock, "Audit"), first_color);
+    assert_eq!(foreground_on_row(&buffer, dock, "read_file"), theme.text);
+
+    let mut feed = test_state();
+    feed.terminal_theme_auto = false;
+    feed.agent_groups = vec![crate::agent::group::AgentGroupWire {
+        schema: "ca.agent-group.v1".into(),
+        id: crate::agent::group::AgentGroupId(uuid::Uuid::from_u128(9)),
+        label: "lane".into(),
+        created_at: fixed_time(),
+        created_by: None,
+        dropped_oldest: 0,
+        integrity_mismatch: false,
+        entries_sha256: "ab".into(),
+        entries: vec![group_feed_entry(
+            1,
+            "2026-12-08T15:04:01Z",
+            crate::agent::group::GroupEntryKind::Message,
+            "Reviewer",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            None,
+            "shared the fixture",
+        )],
+    }];
+    let (_, feed_buffer) = rendered_frame(&feed, 100, 30);
+    let feed_row = row_containing(&feed_buffer, "Reviewer");
+    assert_eq!(
+        foreground_on_row(&feed_buffer, feed_row, "Reviewer"),
+        first_color
+    );
+    assert_ne!(
+        foreground_on_row(&feed_buffer, feed_row, "Reviewer"),
+        super::render::child_accent(&theme, "Reviewer")
+    );
+
+    let mut approval = test_state();
+    approval.terminal_theme_auto = false;
+    let snapshot = std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+        id: second,
+        parent_turn: uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
+        parent: None,
+        origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+        purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+        status: crate::agent::subagent::AgentStatus::WaitingApproval,
+        task: "Audit session structure".into(),
+        role: Some("Reviewer".into()),
+        model: None,
+        provider: None,
+        phase: crate::agent::subagent::AgentExecutionPhase::WaitingApproval,
+        current_action: Some("run_command".into()),
+        created_at: fixed_time(),
+        updated_at: fixed_time(),
+        result_summary: None,
+        recent_output: String::new(),
+        events: vec![crate::agent::subagent::AgentEvent {
+            sequence: 1,
+            at: fixed_time(),
+            message: "approval required".into(),
+        }],
+    });
+    approval
+        .child_approval_card
+        .sync(std::slice::from_ref(&snapshot));
+    let (_, approval_buffer) = rendered_frame(&approval, 100, 30);
+    let approval_row = row_containing(&approval_buffer, "Approve subagent");
+    let approval_title = foreground_on_row(&approval_buffer, approval_row, "Approve");
+    assert_ne!(approval_title, second_color);
+    assert_eq!(
+        foreground_on_row(&approval_buffer, approval_row, "Reviewer"),
+        second_color
+    );
+
+    let mut mono = state;
+    mono.ui_theme = crate::ui_settings::UiTheme::Mono;
+    let mono_theme = super::render::palette(&mono);
+    let (_, mono_buffer) = rendered_frame(&mono, 120, 36);
+    let mono_row = row_containing(&mono_buffer, "✿ Explorer");
+    assert_eq!(
+        foreground_on_row(&mono_buffer, mono_row, "✿"),
+        historical_worker_color(first)
+    );
+    assert_eq!(
+        foreground_on_row(&mono_buffer, mono_row, "Explorer"),
+        mono_theme.accent
+    );
+    assert!(mono_theme
+        .categorical
+        .iter()
+        .all(|color| *color == Color::White));
+
+    insta::assert_snapshot!(
+        "child_accent_labels",
+        format!(
+            "explorer {first_color:?}\nreviewer {second_color:?}\nsummary {third_color:?}\ndock {first_color:?}\nfeed {first_color:?}\napproval {second_color:?}\napproval-title {approval_title:?}\nmono-icon {:?}\nmono-role {:?}",
+            historical_worker_color(first),
+            mono_theme.accent
+        )
+    );
+}
+
+#[test]
+fn no_color_child_labels_keep_the_existing_styling() {
+    let previous = std::env::var_os("NO_COLOR");
+    std::env::set_var("NO_COLOR", "1");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut state, first, _) = accent_state();
+        state.ui_theme = crate::ui_settings::UiTheme::Ocean;
+        let theme = super::render::palette(&state);
+        let (_, buffer) = rendered_frame(&state, 120, 36);
+        let row = row_containing(&buffer, "✿ Explorer");
+        let icon = foreground_on_row(&buffer, row, "✿");
+        let role = foreground_on_row(&buffer, row, "Explorer");
+        assert!(
+            theme.categorical.iter().all(|color| *color == theme.accent),
+            "NO_COLOR categorical list must be uniform: {:?}",
+            theme.categorical
+        );
+        assert_eq!(icon, historical_worker_color(first));
+        assert_eq!(role, Color::White);
+        assert_ne!(icon, Color::White);
+    }));
+    match previous {
+        Some(value) => std::env::set_var("NO_COLOR", value),
+        None => std::env::remove_var("NO_COLOR"),
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 fn charcoal_reference_state() -> AppState {
@@ -4551,9 +5054,10 @@ fn charcoal_conversation_reference_snapshots_and_colors() {
         let reviewer_byte = agent_line.find("Reviewer").unwrap();
         let reviewer_column =
             unicode_width::UnicodeWidthStr::width(&agent_line[..reviewer_byte]) as u16;
+        let theme = super::render::palette(&state);
         assert_eq!(
             buffer[(reviewer_column, agent_row)].fg,
-            Color::Rgb(189, 147, 249)
+            super::render::child_accent(&theme, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",)
         );
         insta::assert_snapshot!(format!("charcoal_conversation_{width}"), text);
     }
@@ -14092,6 +14596,69 @@ fn google_vertex_setup_fields_are_readable_at_wide_and_narrow_sizes() {
     }
 }
 
+fn context_percent_color(state: &AppState, needle: &str) -> Color {
+    let (_, buffer) = rendered_frame(state, 100, 30);
+    let width = buffer.area.width as usize;
+    let height = buffer.area.height as usize;
+    for row in 0..height {
+        let mut text = String::new();
+        let mut starts = Vec::new();
+        for column in 0..width {
+            let symbol = buffer[(column as u16, row as u16)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            starts.push((text.len(), column));
+            text.push_str(symbol);
+        }
+        if let Some(index) = text.find(needle) {
+            let column = starts
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= index)
+                .map(|(_, column)| *column)
+                .unwrap_or(0);
+            return buffer[(column as u16, row as u16)].fg;
+        }
+    }
+    panic!("identity line missing {needle}");
+}
+
+#[test]
+fn context_percent_statusline_omits_an_unknown_window_and_shifts_color() {
+    let mut state = test_state();
+    state.statusline_fields = vec![crate::ui_settings::StatusField::ContextPercent];
+    state.current_context_tokens = 80;
+    state.current_context_window_tokens = None;
+    let hidden = render_to_text(&state, 100, 30);
+    assert!(!hidden.contains("% context"), "{hidden}");
+    state.current_context_window_tokens = Some(0);
+    let zero_window = render_to_text(&state, 100, 30);
+    assert!(!zero_window.contains("% context"), "{zero_window}");
+
+    state.current_context_tokens = 79;
+    state.current_context_window_tokens = Some(100);
+    let calm = render_to_text(&state, 100, 30);
+    assert!(calm.contains("79% context"), "{calm}");
+    let theme = crate::tui::render::palette(&state);
+    assert_eq!(context_percent_color(&state, "79% context"), theme.muted);
+
+    state.current_context_tokens = 80;
+    let warning = render_to_text(&state, 100, 30);
+    assert!(warning.contains("80% context"), "{warning}");
+    assert_eq!(context_percent_color(&state, "80% context"), theme.warning);
+
+    state.current_context_tokens = 95;
+    let full = render_to_text(&state, 100, 30);
+    assert!(full.contains("95% context"), "{full}");
+    assert_eq!(context_percent_color(&state, "95% context"), theme.error);
+
+    state.current_context_tokens = 229;
+    let over = render_to_text(&state, 100, 30);
+    assert!(over.contains("229% context"), "{over}");
+    assert_eq!(context_percent_color(&state, "229% context"), theme.error);
+}
+
 #[test]
 fn unknown_generation_speed_is_omitted_from_statusline() {
     let mut state = test_state();
@@ -14174,6 +14741,99 @@ fn running_tool_shows_elapsed_and_spinner() {
         text.contains('⠋') || text.contains('⠙') || text.contains('⠹') || text.contains('⠸'),
         "expected spinner frame:\n{text}"
     );
+}
+
+fn running_lookup(started: chrono::DateTime<chrono::Utc>) -> Message {
+    Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Read a bounded section and report what remains.".into(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "call-elapsed".into(),
+            name: "lookup_thing".into(),
+            arguments: r#"{"q":"x"}"#.into(),
+            status: ToolStatus::Running,
+            output: Some("matching lines…".into()),
+            started_at: Some(started),
+        }]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    }
+}
+
+#[test]
+fn reduced_motion_renders_static_working_indicators() {
+    let early = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let later = early + chrono::Duration::milliseconds(540);
+    let mut state = test_state();
+    state.agent_activity_now = early;
+    state
+        .messages
+        .push(running_lookup(early - chrono::Duration::seconds(12)));
+    state.streaming = Some(StreamingState {
+        provider_text: Default::default(),
+        content: String::new(),
+        tool_calls: vec![PartialToolCall {
+            index: 0,
+            id: Some("partial-lookup".into()),
+            name: Some("lookup_thing".into()),
+            arguments: "{}".into(),
+        }],
+        thinking: None,
+        response_items: Vec::new(),
+        last_usage: None,
+        usage_handle: crate::usage::UsageHandle::test_handle(),
+        reasoning_started_at: None,
+        reasoning_duration: None,
+        generation_started_at: None,
+    });
+
+    let moving_early = render_to_text(&state, 100, 30);
+    state.agent_activity_now = later;
+    state.transcript_cache.invalidate();
+    let moving_later = render_to_text(&state, 100, 30);
+    assert!(
+        moving_early.contains('⠋') && moving_later.contains('⠸'),
+        "spinner should advance:\n{moving_early}\n{moving_later}"
+    );
+    assert!(
+        moving_early.contains('⟳'),
+        "partial tool keeps the spinner mark:\n{moving_early}"
+    );
+
+    state.reduced_motion = true;
+    state.agent_activity_now = early;
+    state.streaming.as_mut().unwrap().tool_calls.clear();
+    state.transcript_cache.invalidate();
+    let still_early = render_to_text(&state, 100, 30);
+    state.agent_activity_now = later;
+    state.transcript_cache.invalidate();
+    let still_later = render_to_text(&state, 100, 30);
+    let still_marks = |text: &str| {
+        text.lines()
+            .filter(|line| line.contains("lookup_thing") || line.contains("Thinking"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(still_marks(&still_early), still_marks(&still_later));
+    assert!(
+        still_early.contains('●'),
+        "expected a static working mark:\n{still_early}"
+    );
+    assert!(
+        still_early.contains("● Thinking…"),
+        "thinking stays a static mark:\n{still_early}"
+    );
+    for frame in ['⠋', '⠙', '⠹', '⠸', '⟳'] {
+        assert!(
+            !still_early.contains(frame),
+            "reduced motion still drew {frame}:\n{still_early}"
+        );
+    }
 }
 
 #[test]
@@ -14498,4 +15158,172 @@ fn idle_browser_card_does_not_change_the_composer() {
         "{screen}"
     );
     assert!(!screen.contains("local Chrome"), "{screen}");
+}
+
+fn screen_reader_call(id: &str, name: &str, status: ToolStatus, output: Option<&str>) -> ToolCall {
+    ToolCall {
+        observation: None,
+        output_source: None,
+        arguments_retrieved_spans: Vec::new(),
+        id: id.into(),
+        name: name.into(),
+        arguments: "{}".into(),
+        status,
+        output: output.map(str::to_string),
+        started_at: None,
+    }
+}
+
+#[test]
+fn screen_reader_approval_card_writes_pending_accepted_and_denied() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"cargo test"}"#.into(),
+        tool_id: "call-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let text = render_to_text(&state, 120, 36);
+    assert!(text.contains("· pending"), "{text}");
+    assert!(text.contains("· accepted"), "{text}");
+    assert!(text.contains("· denied"), "{text}");
+    assert!(text.contains('⟦') && text.contains('⟧'), "{text}");
+    state.screen_reader = false;
+    let plain = render_to_text(&state, 120, 36);
+    assert!(!plain.contains('⟦'), "{plain}");
+    assert!(!plain.contains("· pending"), "{plain}");
+
+    let mut privilege = privilege_approval_state();
+    privilege.screen_reader = true;
+    let privileged = render_to_text(&privilege, 120, 40);
+    assert!(privileged.contains("· pending"), "{privileged}");
+    assert!(privileged.contains("· accepted"), "{privileged}");
+    assert!(privileged.contains("· denied"), "{privileged}");
+}
+
+#[test]
+fn screen_reader_tool_states_are_words_and_spinners_are_static() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.composer_focus = crate::app::ComposerFocus::Scrollback;
+    state.transcript_selection = 0;
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Visible selection line\n\n```rust\nfn answer() -> i32 { 1 }\n```\n".into(),
+        tool_calls: Some(vec![
+            screen_reader_call("pending-call", "wait_tool", ToolStatus::Pending, None),
+            screen_reader_call("running-call", "spin_tool", ToolStatus::Running, None),
+            screen_reader_call("done-call", "done_tool", ToolStatus::Done, Some("ok")),
+            screen_reader_call(
+                "deny-call",
+                "deny_tool",
+                ToolStatus::Error,
+                Some("Tool denied by user"),
+            ),
+            screen_reader_call(
+                "fail-call",
+                "fail_tool",
+                ToolStatus::Error,
+                Some("permission denied"),
+            ),
+            screen_reader_call("explore-call", "read_file", ToolStatus::Running, None),
+        ]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let text = render_to_text(&state, 120, 40);
+    assert!(text.contains("⟦Visible selection line⟧"), "{text}");
+    assert!(text.contains("fn answer"), "{text}");
+    assert!(text.contains("pending wait_tool"), "{text}");
+    assert!(text.contains("running spin_tool"), "{text}");
+    assert!(text.contains("accepted done_tool"), "{text}");
+    assert!(text.contains("denied deny_tool"), "{text}");
+    assert!(text.contains("failed fail_tool"), "{text}");
+    assert!(text.contains("running Exploring"), "{text}");
+    assert!(!text.contains('⟳'), "{text}");
+    assert!(!text.contains('⠋'), "{text}");
+    assert!(!text.contains('⠙'), "{text}");
+    assert!(!text.contains('⠹'), "{text}");
+    assert!(!text.contains('⠸'), "{text}");
+
+    state.screen_reader = false;
+    state.composer_focus = crate::app::ComposerFocus::Composer;
+    let plain = render_to_text(&state, 120, 40);
+    assert!(!plain.contains('⟦'), "{plain}");
+    assert!(
+        plain.contains('⠋') || plain.contains('⠙') || plain.contains('⠹') || plain.contains('⠸'),
+        "{plain}"
+    );
+    assert!(plain.contains('⟳'), "{plain}");
+
+    let mut thinking = test_state();
+    thinking.screen_reader = true;
+    thinking.streaming = Some(StreamingState {
+        provider_text: Default::default(),
+        content: String::new(),
+        tool_calls: Vec::new(),
+        thinking: None,
+        response_items: Vec::new(),
+        last_usage: None,
+        usage_handle: crate::usage::UsageHandle::test_handle(),
+        reasoning_started_at: None,
+        reasoning_duration: None,
+        generation_started_at: None,
+    });
+    let idle = render_to_text(&thinking, 80, 24);
+    assert!(idle.contains("Thinking…"), "{idle}");
+    assert!(!idle.contains('⟳'), "{idle}");
+}
+
+#[test]
+fn transcript_search_paints_match_colors_from_the_palette() {
+    let mut state = test_state();
+    state.viewport_width = 80;
+    state.viewport_height = 24;
+    state.messages.push(Message {
+        role: Role::Assistant,
+        content: "alpha NEEDLE omega".into(),
+        retrieved_spans: None,
+        tool_calls: None,
+        thinking: None,
+        response_items: Vec::new(),
+        timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    });
+    state.transcript_search = Some(crate::app::TranscriptSearchState {
+        query: "needle".into(),
+        cursor: "needle".len(),
+        current: 0,
+        navigating: false,
+        scroll_epoch: 1,
+    });
+    let _ = render_to_text(&state, 80, 24);
+    let screen = render_to_text(&state, 80, 24);
+    assert!(screen.contains("NEEDLE"), "{screen}");
+    assert!(screen.contains("search needle"), "{screen}");
+    assert!(screen.contains("1/1"), "{screen}");
+    let (_, buffer) = rendered_frame(&state, 80, 24);
+    let theme = crate::tui::render::palette(&state);
+    let mut painted = 0;
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width.saturating_sub(5) {
+            let symbols: String = (0..6)
+                .map(|offset| buffer[(x + offset, y)].symbol().to_string())
+                .collect();
+            if symbols != "NEEDLE" {
+                continue;
+            }
+            for offset in 0..6 {
+                let cell = &buffer[(x + offset, y)];
+                assert_eq!(cell.bg, theme.search_match_bg, "{screen}");
+                assert_eq!(cell.fg, theme.search_match_text, "{screen}");
+                painted += 1;
+            }
+        }
+    }
+    assert_eq!(painted, 6, "{screen}");
 }

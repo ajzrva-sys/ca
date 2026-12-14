@@ -1,0 +1,59 @@
+---
+source: src/tui/render_tests.rs
+expression: "wide_narrow(wide, narrow)"
+---
+
+ › fix the retry
+
+updated the client
+
+  [ ✗ Edited 1 file, ran a command with errors ▸ ]
+
+
+
+
+
+
+
+
+
+
+
+
+
+┌ Turn receipt ────────────────────────────────────────────────────────────────────────────────────┐
+│Files: src/client.rs                                                                              │
+│Commands: printf failed exit 7                                                                    │
+│Shell edits are on /diff                                                                          │
+│1 request · context 1200 · output 30 · cached 400                                                 │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask anything…                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ca · model auto · 2 messages
+/ commands · Ctrl+\ dashboard · ↑ history
+-- narrow --
+
+ › fix the retry
+
+updated the client
+
+  [ ✗ Edited 1 file, ran a command with err… ▸ ]
+
+
+
+
+
+
+┌ Turn receipt ────────────────────────────────┐
+│Files: src/client.rs                          │
+│Commands: printf failed exit 7                │
+│Shell edits are on /diff                      │
+│1 request · context 1200 · output 30 · cached │
+│400                                           │
+└──────────────────────────────────────────────┘
+╭──────────────────────────────────────────────╮
+│› Ask anything…                               │
+╰──────────────────────────────────────────────╯
+ca · model auto · 2 messages
+/ commands · Ctrl+\ dashboard · ↑ history

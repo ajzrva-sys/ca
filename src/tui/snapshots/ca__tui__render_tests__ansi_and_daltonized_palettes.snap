@@ -49,6 +49,8 @@ dark-ansi
   banner_fg: Black
   banner_bg: LightCyan
   tool_frame: DarkGray
+  search_match_text: Black
+  search_match_bg: Yellow
 light-ansi
   accent: Blue
   heading: Blue
@@ -96,6 +98,8 @@ light-ansi
   banner_fg: White
   banner_bg: Blue
   tool_frame: DarkGray
+  search_match_text: Black
+  search_match_bg: Yellow
 dark-daltonized
   accent: Rgb(100, 140, 255)
   heading: Rgb(244, 246, 248)
@@ -143,6 +147,8 @@ dark-daltonized
   banner_fg: Rgb(22, 24, 29)
   banner_bg: Rgb(100, 140, 255)
   tool_frame: Rgb(86, 92, 108)
+  search_match_text: Rgb(22, 24, 29)
+  search_match_bg: Rgb(255, 214, 102)
 light-daltonized
   accent: Rgb(0, 75, 180)
   heading: Rgb(27, 30, 36)
@@ -190,3 +196,5 @@ light-daltonized
   banner_fg: Rgb(247, 248, 250)
   banner_bg: Rgb(0, 75, 180)
   tool_frame: Rgb(186, 190, 200)
+  search_match_text: Rgb(27, 30, 36)
+  search_match_bg: Rgb(255, 220, 120)
