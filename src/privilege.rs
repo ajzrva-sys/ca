@@ -367,9 +367,9 @@ impl PreparedPrivilegeInvocation {
         })?;
         let program = program.canonicalize().map_err(|error| error.to_string())?;
         let helper = helper.canonicalize().map_err(|error| error.to_string())?;
-        let askpass = PathBuf::from(FIXED_ASKPASS_PATH)
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
+        // Keep the literal /bin/cat path. Canonicalizing follows the /bin -> usr/bin
+        // symlink on usrmerge hosts and no longer matches the fixed askpass contract.
+        let askpass = PathBuf::from(FIXED_ASKPASS_PATH);
         Self::finish(
             program.clone(),
             args,
