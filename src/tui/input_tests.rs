@@ -1002,8 +1002,8 @@ fn model_picker_opens_contextual_add_provider_and_edit_actions() {
 }
 
 #[test]
-fn advertised_ctrl_k_opens_picker_on_current_model_without_changing_composer() {
-    let mut state = state_with_input("keep this draft", "keep this draft".len());
+fn ctrl_l_opens_picker_and_ctrl_k_kills_to_the_line_end() {
+    let mut state = state_with_input("keep this draft", "keep ".len());
     state.model_list = vec![
         crate::app::ModelInfo {
             id: "first".into(),
@@ -1019,19 +1019,24 @@ fn advertised_ctrl_k_opens_picker_on_current_model_without_changing_composer() {
     state.current_model = Some(state.model_list[1].clone());
 
     press_ctrl(&mut state, 'k');
+    assert!(!state.model_picker_open);
+    assert_eq!(state.input, "keep ");
+    assert_eq!(state.input_cursor, "keep ".len());
 
+    press_ctrl(&mut state, 'l');
     assert!(state.model_picker_open);
     assert_eq!(state.selected_model_idx, 1);
-    assert_eq!(state.input, "keep this draft");
-    assert_eq!(state.input_cursor, "keep this draft".len());
+    assert_eq!(state.input, "keep ");
     assert!(state.model_catalog_refresh_requested);
 
     state.model_picker_open = false;
     state.vim_mode = true;
     state.vim_state = crate::app::VimMode::Normal;
-    press_ctrl(&mut state, 'k');
+    state.input = "keep this draft".into();
+    state.input_cursor = "keep ".len();
+    press_ctrl(&mut state, 'l');
     assert!(state.model_picker_open);
-    assert_eq!(state.selected_model_idx, 1);
+    assert_eq!(state.input, "keep this draft");
 }
 
 #[test]
@@ -3501,19 +3506,130 @@ fn change_review_opens_only_tracked_file_diffs() {
 }
 
 #[test]
-fn escape_returns_from_diff_before_closing_change_review() {
+fn escape_closes_working_tree_diff_review() {
     let mut state = state_with_input("", 0);
     state.change_review.open = true;
     state.change_review.mode = crate::changes::ChangeViewMode::Diff;
 
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.change_review.open);
+}
+
+#[test]
+fn commit_diff_escape_returns_to_the_file_list() {
+    let mut state = commit_review_state();
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
     press(&mut state, KeyCode::Esc);
     assert!(state.change_review.open);
     assert_eq!(
         state.change_review.mode,
         crate::changes::ChangeViewMode::List
     );
-    press(&mut state, KeyCode::Esc);
-    assert!(!state.change_review.open);
+    assert_eq!(state.input, "composer stays");
+}
+
+#[test]
+fn review_diff_jumps_hunks_files_and_marks_reviewed() {
+    const DIFF: &str = "@@ -1,3 +1,3 @@\n-a\n-b\n+c\n+d\n context\n@@ -20 +20 @@\n+z\n";
+    let mut state = state_with_input("", 0);
+    state.change_review.open = true;
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.diff_content = DIFF.into();
+    state.change_review.diff_path = Some("src/main.rs".into());
+    state.change_review.files = vec![
+        tracked_change("src/main.rs"),
+        tracked_change("notes/untracked-looking.txt"),
+        tracked_change("src/next.rs"),
+    ];
+    state.change_review.files[1].kind = crate::changes::ChangeKind::Untracked;
+    state.change_review.review_columns.set(100);
+
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.hunk_index, 1);
+    assert_eq!(state.change_review.scroll, 6);
+    press(&mut state, KeyCode::Char('['));
+    assert_eq!(state.change_review.hunk_index, 0);
+    assert_eq!(state.change_review.scroll, 0);
+
+    state.change_review.review_columns.set(110);
+    state.change_review.hunk_index = 0;
+    state.change_review.scroll = 0;
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.hunk_index, 1);
+    assert_eq!(state.change_review.scroll, 5);
+
+    state.diff_view = crate::ui_settings::DiffView::Unified;
+    state.change_review.review_columns.set(140);
+    state.change_review.hunk_index = 0;
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.scroll, 6);
+    state.diff_view = crate::ui_settings::DiffView::Split;
+    state.change_review.review_columns.set(40);
+    state.change_review.hunk_index = 0;
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.scroll, 5);
+
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.change_review.selected_index, 2);
+    assert!(matches!(
+        state.pending_input_action,
+        Some(crate::tui::commands::InputAction::OpenChangeDiff(ref file))
+            if file.path == std::path::Path::new("src/next.rs")
+    ));
+    state.pending_input_action = None;
+    press(&mut state, KeyCode::Char('p'));
+    assert_eq!(state.change_review.selected_index, 0);
+    assert!(matches!(
+        state.pending_input_action,
+        Some(crate::tui::commands::InputAction::OpenChangeDiff(ref file))
+            if file.path == std::path::Path::new("src/main.rs")
+    ));
+    state.pending_input_action = None;
+    press(&mut state, KeyCode::Char('p'));
+    assert!(state.pending_input_action.is_none());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("No earlier changed file")
+    );
+
+    press(&mut state, KeyCode::Char('m'));
+    assert!(state.change_review.reviewed_paths.contains("src/main.rs"));
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Reviewed src/main.rs")
+    );
+    press(&mut state, KeyCode::Char('m'));
+    assert!(!state.change_review.reviewed_paths.contains("src/main.rs"));
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Review mark cleared for src/main.rs")
+    );
+
+    state.change_review.mode = crate::changes::ChangeViewMode::List;
+    state.change_review.selected_index = 0;
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.change_review.selected_index, 1);
+    press(&mut state, KeyCode::Char('m'));
+    assert!(state
+        .change_review
+        .reviewed_paths
+        .contains("notes/untracked-looking.txt"));
+    press(&mut state, KeyCode::Char('p'));
+    assert_eq!(state.change_review.selected_index, 0);
+}
+
+fn tracked_change(path: &str) -> crate::changes::ChangeFile {
+    crate::changes::ChangeFile {
+        path: path.into(),
+        old_path: None,
+        kind: crate::changes::ChangeKind::Modified,
+        conflicted: false,
+        staged: false,
+        unstaged: true,
+        additions: Some(1),
+        deletions: Some(1),
+        state_fingerprint: "tracked".into(),
+    }
 }
 
 fn commit_review_state() -> AppState {
@@ -4224,6 +4340,92 @@ fn vim_ascii_word_motion_is_unchanged() {
     assert!(text.is_char_boundary(state.input_cursor));
 }
 
+#[test]
+fn vim_visual_operators_counts_objects_and_dot_repeat() {
+    let mut state = state_with_input("hello world", 0);
+    enable_vim_normal(&mut state);
+    press(&mut state, KeyCode::Char('d'));
+    press(&mut state, KeyCode::Char('w'));
+    assert_eq!(state.input, "world");
+    press(&mut state, KeyCode::Char('.'));
+    assert_eq!(state.input, "");
+
+    let mut counted = state_with_input("one two three", 0);
+    enable_vim_normal(&mut counted);
+    for key in ['d', '2', 'w'] {
+        press(&mut counted, KeyCode::Char(key));
+    }
+    assert_eq!(counted.input, "three");
+
+    let mut visual = state_with_input("abcdef", 0);
+    enable_vim_normal(&mut visual);
+    press(&mut visual, KeyCode::Char('v'));
+    assert_eq!(visual.vim_state, crate::app::VimMode::Visual);
+    press(&mut visual, KeyCode::Char('l'));
+    press(&mut visual, KeyCode::Char('l'));
+    press(&mut visual, KeyCode::Char('d'));
+    assert_eq!(visual.input, "def");
+    assert_eq!(visual.vim_state, crate::app::VimMode::Normal);
+
+    let mut lines = state_with_input("one\ntwo\nthree", 0);
+    enable_vim_normal(&mut lines);
+    press(&mut lines, KeyCode::Char('V'));
+    assert_eq!(lines.vim_state, crate::app::VimMode::VisualLine);
+    press(&mut lines, KeyCode::Char('j'));
+    press(&mut lines, KeyCode::Char('d'));
+    assert_eq!(lines.input, "three");
+
+    let mut quoted = state_with_input("pre \"inner\" post", 0);
+    enable_vim_normal(&mut quoted);
+    press(&mut quoted, KeyCode::Char('f'));
+    press(&mut quoted, KeyCode::Char('"'));
+    press(&mut quoted, KeyCode::Char('d'));
+    press(&mut quoted, KeyCode::Char('i'));
+    press(&mut quoted, KeyCode::Char('"'));
+    assert_eq!(quoted.input, "pre \"\" post");
+
+    let mut typed = state_with_input("xy", 0);
+    enable_vim_normal(&mut typed);
+    press(&mut typed, KeyCode::Char('i'));
+    assert_eq!(typed.vim_state, crate::app::VimMode::Insert);
+    press(&mut typed, KeyCode::Char('Q'));
+    press(&mut typed, KeyCode::Esc);
+    assert_eq!(typed.vim_state, crate::app::VimMode::Normal);
+    press(&mut typed, KeyCode::Char('.'));
+    assert_eq!(typed.input, "QQxy");
+}
+
+#[test]
+fn vim_ctrl_r_redoes_the_composer_and_stays_off_the_session_list() {
+    let mut state = state_with_input("hello", 0);
+    enable_vim_normal(&mut state);
+    press(&mut state, KeyCode::Char('x'));
+    assert_eq!(state.input, "ello");
+    press(&mut state, KeyCode::Char('u'));
+    assert_eq!(state.input, "hello");
+    press_ctrl(&mut state, 'r');
+    assert_eq!(state.input, "ello");
+    assert!(state.pending_input_action.is_none());
+}
+
+#[test]
+fn emacs_motion_chords_move_and_kill_without_opening_a_second_mode() {
+    let mut state = state_with_input("first\nsecond tail", "first\nsec".len());
+    press_ctrl(&mut state, 'a');
+    assert_eq!(state.input_cursor, 0);
+    press_ctrl(&mut state, 'e');
+    assert_eq!(state.input_cursor, state.input.len());
+    state.input_cursor = "first\nse".len();
+    press_ctrl(&mut state, 'k');
+    assert_eq!(state.input, "first\nse");
+    press_ctrl(&mut state, 'u');
+    assert_eq!(state.input, "first\n");
+    state.input_cursor = state.input.len();
+    press_ctrl(&mut state, 'w');
+    assert_eq!(state.input, "");
+    assert_ne!(state.vim_state, crate::app::VimMode::Visual);
+}
+
 /// Characterization: a mixed Unicode editing sequence through production
 /// handle_event never leaves input_cursor on an invalid UTF-8 boundary.
 #[test]
@@ -4573,7 +4775,7 @@ fn ctrl_w_with_interior_emoji_byte_cursor_normalizes_and_does_not_panic() {
 
 #[test]
 fn typed_keymap_dispatches_custom_one_and_default_two_stroke_without_shadowing_sessions() {
-    let mut state = state_with_input("draft", 5);
+    let mut state = state_with_input("draft more", "draft".len());
     let mut configured = crate::keymap::KeymapConfig::new();
     configured.insert(
         "model_picker".into(),
@@ -4581,12 +4783,9 @@ fn typed_keymap_dispatches_custom_one_and_default_two_stroke_without_shadowing_s
     );
     state.keymap = crate::keymap::Keymap::from_config(&configured).unwrap();
 
-    assert!(!handle_event(
-        &mut state,
-        &Event::Key(KeyCode::Char('k'), KeyModifiers::CONTROL),
-        "/tmp/ca-keymap-test"
-    ));
+    press_ctrl(&mut state, 'k');
     assert!(!state.model_picker_open);
+    assert_eq!(state.input, "draft");
     press_ctrl(&mut state, 'm');
     assert!(state.model_picker_open);
     press(&mut state, KeyCode::Esc);
@@ -5624,4 +5823,98 @@ fn child_approval_card_yields_to_the_main_approval_queue() {
         KeyCode::Char('y'),
         KeyModifiers::NONE
     ));
+}
+
+fn transcript_message(role: crate::app::Role, content: &str) -> crate::app::Message {
+    crate::app::Message {
+        role,
+        content: content.into(),
+        retrieved_spans: None,
+        tool_calls: None,
+        thinking: None,
+        response_items: Vec::new(),
+        timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    }
+}
+
+fn settled_transcript(state: &AppState) -> String {
+    let _ = crate::tui::test_support::render_to_text(state, 80, 24);
+    crate::tui::test_support::render_to_text(state, 80, 24)
+}
+
+#[test]
+fn transcript_search_types_a_query_then_steps_matches_and_scrolls() {
+    let mut state = state_with_input("draft", 5);
+    state.viewport_width = 80;
+    state.viewport_height = 24;
+    state.messages.push(transcript_message(
+        crate::app::Role::Assistant,
+        "NEEDLEHEAD",
+    ));
+    for index in 0..28 {
+        state.messages.push(transcript_message(
+            crate::app::Role::User,
+            &format!("note {index}"),
+        ));
+    }
+    state.messages.push(transcript_message(
+        crate::app::Role::Assistant,
+        "NEEDLETAIL",
+    ));
+
+    press_ctrl(&mut state, 'f');
+    assert!(state.transcript_search.is_some());
+    assert_eq!(state.input, "draft");
+    press(&mut state, KeyCode::Char('x'));
+    press(&mut state, KeyCode::Backspace);
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "");
+
+    for character in ['n', 'e', 'e', 'd', 'l', 'e'] {
+        press(&mut state, KeyCode::Char(character));
+    }
+    let search = state.transcript_search.as_ref().unwrap();
+    assert_eq!(search.query, "needle");
+    assert!(!search.navigating);
+    assert_eq!(search.current, 0);
+    assert_eq!(state.input, "draft");
+    let head = settled_transcript(&state);
+    assert!(head.contains("NEEDLEHEAD"), "{head}");
+    assert!(head.contains("search needle"), "{head}");
+    assert!(head.contains("Esc close"), "{head}");
+    assert!(!head.contains("NEEDLETAIL"), "{head}");
+    let head_offset = state.transcript_scroll.bottom_offset();
+    assert!(head_offset > 0, "head offset {head_offset}");
+
+    press(&mut state, KeyCode::Enter);
+    let search = state.transcript_search.as_ref().unwrap();
+    assert!(search.navigating);
+    assert_eq!(search.current, 1);
+    let tail = settled_transcript(&state);
+    assert!(tail.contains("NEEDLETAIL"), "{tail}");
+    assert!(!tail.contains("NEEDLEHEAD"), "{tail}");
+    assert!(state.transcript_scroll.bottom_offset() < head_offset);
+
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.transcript_search.as_ref().unwrap().current, 0);
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "needle");
+    let back = settled_transcript(&state);
+    assert!(back.contains("NEEDLEHEAD"), "{back}");
+
+    press_with_modifiers(&mut state, KeyCode::Enter, KeyModifiers::SHIFT);
+    assert_eq!(state.transcript_search.as_ref().unwrap().current, 1);
+    press_with_modifiers(&mut state, KeyCode::Char('N'), KeyModifiers::SHIFT);
+    assert_eq!(state.transcript_search.as_ref().unwrap().current, 0);
+
+    press(&mut state, KeyCode::Esc);
+    assert!(state.transcript_search.is_none());
+    assert_eq!(state.input, "draft");
+}
+
+#[test]
+fn transcript_search_ctrl_c_still_quits() {
+    let mut state = state_with_input("draft", 5);
+    press_ctrl(&mut state, 'f');
+    press_ctrl(&mut state, 'c');
+    assert!(state.should_quit);
+    assert_eq!(state.input, "draft");
 }

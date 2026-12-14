@@ -180,7 +180,7 @@ pub fn handle_event(state: &mut crate::app::AppState, event: &Event, cwd: &str) 
     let kind = match event {
         Event::Key(KeyCode::Char(_), modifiers)
             if (*modifiers == KeyModifiers::NONE || *modifiers == KeyModifiers::SHIFT)
-                && !(state.vim_mode && state.vim_state == crate::app::VimMode::Normal) =>
+                && !(state.vim_mode && state.vim_state != crate::app::VimMode::Insert) =>
         {
             crate::tui::composer::EditKind::Typing
         }
@@ -339,6 +339,10 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
         }
     }
     if let Event::Paste(pasted) = event {
+        if state.transcript_search.is_some() {
+            insert_transcript_search_text(state, pasted);
+            return true;
+        }
         if state.plan_workflow_graph.is_some() && !state.model_picker_open && !state.pager_open {
             return true;
         }
@@ -453,6 +457,9 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
             }
             if state.history_search.is_some() {
                 return handle_history_search(state, *code);
+            }
+            if state.transcript_search.is_some() {
+                return handle_transcript_search(state, *code, *mods);
             }
             if state.prompt_stash.is_some() {
                 return handle_prompt_stash(state, *code);
@@ -658,6 +665,13 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     }
                 };
             }
+            if state.vim_mode
+                && state.vim_state != crate::app::VimMode::Insert
+                && *mods == KeyModifiers::CONTROL
+                && *code == KeyCode::Char('r')
+            {
+                return handle_vim(state, *code, *mods);
+            }
             if *mods == KeyModifiers::CONTROL && *code == KeyCode::Char('r') {
                 queue_previous_sessions(state);
                 return true;
@@ -729,9 +743,8 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     return true;
                 }
             }
-            // Vim mode: normal mode intercepts keypresses
-            if state.vim_mode && state.vim_state == crate::app::VimMode::Normal {
-                return handle_vim_normal(state, *code);
+            if state.vim_mode && state.vim_state != crate::app::VimMode::Insert {
+                return handle_vim(state, *code, *mods);
             }
             match (*mods, *code) {
                 (KeyModifiers::NONE, KeyCode::Char('?')) if state.input.is_empty() => {
@@ -849,18 +862,6 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     refresh_inline_completion(state);
                     true
                 }
-                (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
-                    delete_previous_word(state);
-                    true
-                }
-                (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
-                    state.input.clear();
-                    state.input_cursor = 0;
-                    state.composer_ui.clear_for_new_draft();
-                    state.composer_attachments.clear();
-                    state.pasted_images.clear();
-                    true
-                }
                 (modifiers, KeyCode::Char('v')) if is_clipboard_paste(modifiers) => {
                     paste_clipboard(state);
                     true
@@ -908,11 +909,6 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     state.composer_ui.preferred_column = None;
                     true
                 }
-                (KeyModifiers::CONTROL, KeyCode::Char('a')) => {
-                    state.input_cursor = 0;
-                    state.composer_ui.preferred_column = None;
-                    true
-                }
                 (KeyModifiers::NONE, KeyCode::End) => {
                     state.input_cursor =
                         crate::tui::composer::hard_line_bounds(&state.input, state.input_cursor)
@@ -920,13 +916,9 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                     state.composer_ui.preferred_column = None;
                     true
                 }
-                (KeyModifiers::CONTROL, KeyCode::Char('e')) => {
-                    state.input_cursor = state.input.len();
-                    state.composer_ui.preferred_column = None;
-                    true
-                }
                 (KeyModifiers::NONE, KeyCode::Esc) => {
                     if state.vim_mode && state.vim_state == crate::app::VimMode::Insert {
+                        state.vim_editor.finish_insert(&state.input);
                         state.vim_state = crate::app::VimMode::Normal;
                         state.status_message = Some("-- NORMAL --".into());
                         true
@@ -3932,6 +3924,7 @@ fn dispatch_key_action(state: &mut crate::app::AppState, action: crate::keymap::
             }
         }
         KeyAction::HistorySearch => open_history_search(state, String::new()),
+        KeyAction::TranscriptSearch => open_transcript_search(state),
         KeyAction::StashDraft => {
             if state.input.trim().is_empty() {
                 state.status_message = Some("Nothing to stash".into());
@@ -4034,6 +4027,17 @@ fn dispatch_key_action(state: &mut crate::app::AppState, action: crate::keymap::
         KeyAction::ClosePane => {
             state.pane_request = Some(crate::panes::PaneRequest::Close);
         }
+        KeyAction::ComposerDraftStart => {
+            state.input_cursor = 0;
+            state.composer_ui.preferred_column = None;
+        }
+        KeyAction::ComposerDraftEnd => {
+            state.input_cursor = state.input.len();
+            state.composer_ui.preferred_column = None;
+        }
+        KeyAction::ComposerKillWord => delete_previous_word(state),
+        KeyAction::ComposerKillToStart => delete_to_hard_line_start(state),
+        KeyAction::ComposerKillToEnd => delete_to_hard_line_end(state),
     }
 }
 
@@ -4416,6 +4420,247 @@ pub fn open_keymap_hub(state: &mut crate::app::AppState, filter: String) {
         error: None,
         notice: None,
     });
+}
+
+fn open_transcript_search(state: &mut crate::app::AppState) {
+    if state.transcript_search.is_some() {
+        return;
+    }
+    state.pending_key_chord = None;
+    let scroll_epoch = state
+        .transcript_scroll
+        .applied_search_epoch()
+        .wrapping_add(1);
+    state.transcript_search = Some(crate::app::TranscriptSearchState {
+        query: String::new(),
+        cursor: 0,
+        current: 0,
+        navigating: false,
+        scroll_epoch,
+    });
+}
+
+fn transcript_search_cursor(query: &str, cursor: usize) -> usize {
+    let cursor = cursor.min(query.len());
+    if query.is_char_boundary(cursor) {
+        cursor
+    } else {
+        query.floor_char_boundary(cursor)
+    }
+}
+
+fn mark_transcript_query_edited(state: &mut crate::app::AppState) {
+    if let Some(search) = state.transcript_search.as_mut() {
+        search.navigating = false;
+        search.current = 0;
+        search.scroll_epoch = search.scroll_epoch.wrapping_add(1);
+    }
+    focus_transcript_search(state);
+}
+
+fn focus_transcript_search(state: &mut crate::app::AppState) {
+    let Some(query) = state
+        .transcript_search
+        .as_ref()
+        .map(|search| search.query.clone())
+    else {
+        return;
+    };
+    let current = state
+        .transcript_search
+        .as_ref()
+        .map(|search| search.current)
+        .unwrap_or(0);
+    let lines = crate::tui::render::transcript_search_lines(state);
+    let matches = crate::tui::transcript::find_transcript_matches(&lines, &query);
+    if matches.is_empty() {
+        return;
+    }
+    let current = current % matches.len();
+    if let Some(search) = state.transcript_search.as_mut() {
+        search.current = current;
+    }
+    let line = matches[current].line;
+    let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+    let rows = state.transcript_scroll.viewport_rows();
+    state
+        .transcript_scroll
+        .reveal_search_line(line, total, rows);
+}
+
+fn step_transcript_search(state: &mut crate::app::AppState, forward: bool) {
+    let Some(query) = state
+        .transcript_search
+        .as_ref()
+        .map(|search| search.query.clone())
+    else {
+        return;
+    };
+    let current = state
+        .transcript_search
+        .as_ref()
+        .map(|search| search.current)
+        .unwrap_or(0);
+    let lines = crate::tui::render::transcript_search_lines(state);
+    let matches = crate::tui::transcript::find_transcript_matches(&lines, &query);
+    let line = {
+        let Some(search) = state.transcript_search.as_mut() else {
+            return;
+        };
+        search.scroll_epoch = search.scroll_epoch.wrapping_add(1);
+        if matches.is_empty() {
+            return;
+        }
+        search.navigating = true;
+        let next = if forward {
+            (current + 1) % matches.len()
+        } else {
+            (current + matches.len() - 1) % matches.len()
+        };
+        search.current = next;
+        matches[next].line
+    };
+    let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+    let rows = state.transcript_scroll.viewport_rows();
+    state
+        .transcript_scroll
+        .reveal_search_line(line, total, rows);
+}
+
+fn insert_transcript_search_text(state: &mut crate::app::AppState, text: &str) {
+    let changed = {
+        let Some(search) = state.transcript_search.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        for character in text.chars().filter(|character| !character.is_control()) {
+            if search.query.chars().count() >= 256 {
+                break;
+            }
+            let cursor = transcript_search_cursor(&search.query, search.cursor);
+            search.query.insert(cursor, character);
+            search.cursor = cursor + character.len_utf8();
+            changed = true;
+        }
+        changed
+    };
+    if changed {
+        mark_transcript_query_edited(state);
+    }
+}
+
+fn insert_transcript_search_char(state: &mut crate::app::AppState, character: char) {
+    insert_transcript_search_text(state, &character.to_string());
+}
+
+fn delete_transcript_search_char(state: &mut crate::app::AppState, backward: bool) {
+    let changed = {
+        let Some(search) = state.transcript_search.as_mut() else {
+            return;
+        };
+        let cursor = transcript_search_cursor(&search.query, search.cursor);
+        search.cursor = cursor;
+        if backward {
+            if cursor == 0 {
+                return;
+            }
+            let previous = search.query[..cursor]
+                .char_indices()
+                .next_back()
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            search.query.replace_range(previous..cursor, "");
+            search.cursor = previous;
+        } else if cursor >= search.query.len() {
+            return;
+        } else {
+            let next = search.query[cursor..]
+                .chars()
+                .next()
+                .map(|character| cursor + character.len_utf8())
+                .unwrap_or(cursor);
+            search.query.replace_range(cursor..next, "");
+        }
+        true
+    };
+    if changed {
+        mark_transcript_query_edited(state);
+    }
+}
+
+fn move_transcript_search_cursor(state: &mut crate::app::AppState, forward: bool) {
+    let Some(search) = state.transcript_search.as_mut() else {
+        return;
+    };
+    let cursor = transcript_search_cursor(&search.query, search.cursor);
+    if forward {
+        search.cursor = search.query[cursor..]
+            .chars()
+            .next()
+            .map(|character| cursor + character.len_utf8())
+            .unwrap_or(cursor);
+    } else {
+        search.cursor = search.query[..cursor]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+    }
+}
+
+fn handle_transcript_search(
+    state: &mut crate::app::AppState,
+    code: KeyCode,
+    mods: KeyModifiers,
+) -> bool {
+    if mods == KeyModifiers::CONTROL && matches!(code, KeyCode::Char('c' | 'C')) {
+        state.pending_key_chord = None;
+        state.should_quit = true;
+        return true;
+    }
+    if code == KeyCode::Esc && mods.is_empty() {
+        state.transcript_search = None;
+        return true;
+    }
+    let navigating = state
+        .transcript_search
+        .as_ref()
+        .is_some_and(|search| search.navigating);
+    let shift = mods.contains(KeyModifiers::SHIFT)
+        && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match code {
+        KeyCode::Enter if mods.is_empty() || shift => step_transcript_search(state, !shift),
+        KeyCode::Backspace if mods.is_empty() => delete_transcript_search_char(state, true),
+        KeyCode::Delete if mods.is_empty() => delete_transcript_search_char(state, false),
+        KeyCode::Left if mods.is_empty() => move_transcript_search_cursor(state, false),
+        KeyCode::Right if mods.is_empty() => move_transcript_search_cursor(state, true),
+        KeyCode::Home if mods.is_empty() => {
+            if let Some(search) = state.transcript_search.as_mut() {
+                search.cursor = 0;
+            }
+        }
+        KeyCode::End if mods.is_empty() => {
+            if let Some(search) = state.transcript_search.as_mut() {
+                search.cursor = search.query.len();
+            }
+        }
+        KeyCode::Char(character)
+            if !character.is_control()
+                && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            let next = character == 'n' && mods.is_empty();
+            let previous = matches!(character, 'n' | 'N') && (shift || character == 'N');
+            if navigating && next && !previous {
+                step_transcript_search(state, true);
+            } else if navigating && previous {
+                step_transcript_search(state, false);
+            } else {
+                insert_transcript_search_char(state, character);
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 pub fn open_history_search(state: &mut crate::app::AppState, filter: String) {
@@ -4889,77 +5134,10 @@ fn previous_char_boundary(text: &str, cursor: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// Find the byte index of the start of the next word from `cursor`.
-/// Skips current non-whitespace word, then skips whitespace.
-/// Uses Unicode `char::is_whitespace` classification and scalar boundaries.
-fn next_word_boundary(text: &str, cursor: usize) -> usize {
-    let cursor = floor_char_boundary(text, cursor);
-    // Phase 1: skip current non-whitespace word
-    let after_word = {
-        let mut pos = cursor;
-        while pos < text.len() {
-            let next = next_char_boundary(text, pos);
-            if text[pos..next]
-                .chars()
-                .next()
-                .is_none_or(|c| c.is_whitespace())
-            {
-                break;
-            }
-            pos = next;
-        }
-        pos
-    };
-    // Phase 2: skip whitespace
-    let mut pos = after_word;
-    while pos < text.len() {
-        let next = next_char_boundary(text, pos);
-        if !text[pos..next]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace())
-        {
-            break;
-        }
-        pos = next;
-    }
-    pos
-}
-
 /// Find the byte index of the start of the previous word from `cursor`.
 /// Skips trailing Unicode whitespace, then skips back over a non-whitespace word.
 fn previous_word_boundary(text: &str, cursor: usize) -> usize {
-    let cursor = floor_char_boundary(text, cursor);
-    // Phase 1: skip trailing whitespace
-    let after_ws = {
-        let mut pos = cursor;
-        while pos > 0 {
-            let prev = previous_char_boundary(text, pos);
-            if !text[prev..pos]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_whitespace())
-            {
-                break;
-            }
-            pos = prev;
-        }
-        pos
-    };
-    // Phase 2: skip back over the word (non-whitespace scalars)
-    let mut pos = after_ws;
-    while pos > 0 {
-        let prev = previous_char_boundary(text, pos);
-        if text[prev..pos]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace())
-        {
-            break;
-        }
-        pos = prev;
-    }
-    pos
+    crate::tui::vim::previous_word_boundary(text, cursor)
 }
 
 /// Find the byte index at the end of the next word from `cursor`.
@@ -5277,6 +5455,18 @@ fn delete_to_hard_line_start(state: &mut crate::app::AppState) {
     delete_composer_range(state, boundary..cursor);
 }
 
+fn delete_to_hard_line_end(state: &mut crate::app::AppState) {
+    let cursor = crate::tui::composer::normalize_boundary(&state.input, state.input_cursor);
+    let bounds = crate::tui::composer::hard_line_bounds(&state.input, cursor);
+    if cursor < bounds.end {
+        delete_composer_range(state, cursor..bounds.end);
+        return;
+    }
+    if bounds.end < state.input.len() && state.input.as_bytes().get(bounds.end) == Some(&b'\n') {
+        delete_composer_range(state, bounds.end..bounds.end + 1);
+    }
+}
+
 /// Pure predicate: should `@` open the file picker?
 /// Returns true when input is empty, cursor is at start, or the Unicode
 /// scalar immediately before cursor is whitespace.
@@ -5443,6 +5633,10 @@ fn decode_dropped_path(value: &str) -> String {
 }
 
 fn composer_move_vertical(state: &mut crate::app::AppState, direction: i8) -> bool {
+    composer_move_rows(state, direction, true)
+}
+
+fn composer_move_rows(state: &mut crate::app::AppState, direction: i8, history: bool) -> bool {
     let layout = crate::tui::composer::ComposerLayout::new(
         &state.input,
         state.input_cursor,
@@ -5454,6 +5648,9 @@ fn composer_move_vertical(state: &mut crate::app::AppState, direction: i8) -> bo
         return true;
     }
     state.composer_ui.preferred_column = None;
+    if !history {
+        return false;
+    }
     if direction < 0 {
         history_up(state)
     } else {
@@ -8196,6 +8393,59 @@ fn handle_queue_view(
     true
 }
 
+fn review_motion_key(modifiers: KeyModifiers) -> bool {
+    !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+fn mark_change_reviewed(state: &mut crate::app::AppState) {
+    if let Some((path, marked)) = state.change_review.toggle_review_mark() {
+        state.status_message = Some(if marked {
+            format!("Reviewed {path}")
+        } else {
+            format!("Review mark cleared for {path}")
+        });
+    }
+}
+
+fn open_adjacent_review_file(state: &mut crate::app::AppState, later: bool) {
+    let Some(index) = state
+        .change_review
+        .adjacent_tracked_index(if later { 1 } else { -1 })
+    else {
+        state.status_message = Some(
+            if later {
+                "No later changed file"
+            } else {
+                "No earlier changed file"
+            }
+            .into(),
+        );
+        return;
+    };
+    state.change_review.selected_index = index;
+    state.change_review.hunk_index = 0;
+    state.change_review.scroll = 0;
+    let file = state.change_review.files[index].clone();
+    state.pending_input_action = Some(crate::tui::commands::InputAction::OpenChangeDiff(file));
+}
+
+fn jump_review_hunk(state: &mut crate::app::AppState, later: bool) {
+    let columns = state.change_review.columns_for_layout(state.viewport_width);
+    let split = state.diff_view.split(columns);
+    let offsets = crate::changes::hunk_scroll_offsets(&state.change_review.diff_content, split);
+    if offsets.is_empty() {
+        return;
+    }
+    let current = state.change_review.hunk_index.min(offsets.len() - 1);
+    let next = if later {
+        (current + 1).min(offsets.len() - 1)
+    } else {
+        current.saturating_sub(1)
+    };
+    state.change_review.hunk_index = next;
+    state.change_review.scroll = offsets[next];
+}
+
 fn handle_change_review(
     state: &mut crate::app::AppState,
     code: KeyCode,
@@ -8231,9 +8481,29 @@ fn handle_change_review(
                     state.change_review.selected_index += 1;
                 }
             }
+            KeyCode::Char('n')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                if state.change_review.selected_index + 1 < state.change_review.files.len() {
+                    state.change_review.selected_index += 1;
+                }
+            }
+            KeyCode::Char('p')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                state.change_review.selected_index =
+                    state.change_review.selected_index.saturating_sub(1);
+            }
+            KeyCode::Char('m')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                mark_change_reviewed(state);
+            }
             KeyCode::Enter => {
                 if let Some(file) = selected_file(state) {
                     if file.is_tracked() {
+                        state.change_review.hunk_index = 0;
+                        state.change_review.scroll = 0;
                         state.pending_input_action =
                             Some(crate::tui::commands::InputAction::OpenChangeDiff(file));
                     } else {
@@ -8271,9 +8541,37 @@ fn handle_change_review(
             _ => {}
         },
         ChangeViewMode::Diff => match code {
+            KeyCode::Esc if !state.change_review.is_commit() => {
+                state.change_review.open = false;
+            }
             KeyCode::Esc | KeyCode::Char('q') => {
                 state.change_review.mode = ChangeViewMode::List;
                 state.change_review.scroll = 0;
+            }
+            KeyCode::Char('[')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                jump_review_hunk(state, false);
+            }
+            KeyCode::Char(']')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                jump_review_hunk(state, true);
+            }
+            KeyCode::Char('n')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                open_adjacent_review_file(state, true);
+            }
+            KeyCode::Char('p')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                open_adjacent_review_file(state, false);
+            }
+            KeyCode::Char('m')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                mark_change_reviewed(state);
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 state.change_review.scroll = state.change_review.scroll.saturating_sub(1);
@@ -8825,17 +9123,43 @@ fn handle_theme_manager(
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> bool {
+    if state.theme_manager.is_none() {
+        return false;
+    }
+    if state
+        .theme_manager
+        .as_ref()
+        .is_some_and(|manager| manager.busy)
+    {
+        return true;
+    }
+    let filtered_len = state
+        .theme_manager
+        .as_ref()
+        .map(|manager| manager.filtered_rows(&state.user_themes.themes).len())
+        .unwrap_or(0);
+    let choice = state
+        .theme_manager
+        .as_ref()
+        .and_then(|manager| manager.selected_theme(&state.user_themes.themes));
+    let file_error = match &choice {
+        Some(crate::ui_settings::ThemeChoice::User { id, .. }) => state
+            .user_themes
+            .themes
+            .iter()
+            .find(|theme| &theme.id == id)
+            .and_then(|theme| theme.error.clone()),
+        _ => None,
+    };
     let Some(manager) = state.theme_manager.as_mut() else {
         return false;
     };
-    if manager.busy {
-        return true;
-    }
-    let filtered_len = manager.filtered_themes().len();
     match (modifiers, code) {
         (_, KeyCode::Esc) => state.theme_manager = None,
         (_, KeyCode::Enter) => {
-            if let Some(theme) = manager.selected_theme() {
+            if let Some(error) = file_error {
+                manager.error = Some(error);
+            } else if let Some(theme) = choice {
                 if state.run_capabilities.config_writes {
                     manager.busy = true;
                     manager.error = None;
@@ -10100,7 +10424,9 @@ fn apply_config_save(
                 Some(crate::tui::commands::InputAction::SaveSandboxMode(mode));
         }
         crate::app::ConfigHubAction::ThemeSave(theme) => {
-            state.pending_input_action = Some(crate::tui::commands::InputAction::SaveTheme(theme));
+            state.pending_input_action = Some(crate::tui::commands::InputAction::SaveTheme(
+                crate::ui_settings::ThemeChoice::Builtin(theme),
+            ));
         }
         crate::app::ConfigHubAction::CompactSave(enabled) => {
             state.pending_input_action =
@@ -12082,99 +12408,88 @@ fn handle_trace_delete_confirmation(state: &mut crate::app::AppState, code: KeyC
     true
 }
 
-fn handle_vim_normal(state: &mut crate::app::AppState, code: KeyCode) -> bool {
-    use crate::app::VimMode;
-    match code {
-        KeyCode::Char('i') => {
-            state.vim_state = VimMode::Insert;
-            state.status_message = Some("-- INSERT --".into());
-            true
-        }
-        KeyCode::Char('a') => {
-            state.vim_state = VimMode::Insert;
-            state.input_cursor = state
-                .composer_ui
-                .next_boundary(&state.input, state.input_cursor);
-            state.composer_ui.preferred_column = None;
-            state.status_message = Some("-- INSERT --".into());
-            true
-        }
-        KeyCode::Char('h') => {
-            if state.input_cursor > 0 {
-                state.input_cursor = state
-                    .composer_ui
-                    .previous_boundary(&state.input, state.input_cursor);
+fn handle_vim(state: &mut crate::app::AppState, code: KeyCode, modifiers: KeyModifiers) -> bool {
+    let mode = state.vim_state;
+    let cursor = state.input_cursor;
+    let outcome = crate::tui::vim::handle(
+        &mut state.vim_editor,
+        mode,
+        &state.input,
+        cursor,
+        code,
+        modifiers,
+    );
+    if let Some(replacement) = outcome.replacement.as_ref() {
+        apply_vim_replacement(state, replacement);
+    } else if let Some(vertical) = outcome.vertical {
+        for _ in 0..vertical.count {
+            if !composer_move_rows(state, vertical.direction, vertical.history) {
+                break;
             }
-            state.composer_ui.preferred_column = None;
-            true
         }
-        KeyCode::Char('l') => {
-            if state.input_cursor < state.input.len() {
-                state.input_cursor = state
-                    .composer_ui
-                    .next_boundary(&state.input, state.input_cursor);
-            }
-            state.composer_ui.preferred_column = None;
-            true
-        }
-        KeyCode::Char('j') => composer_move_vertical(state, 1),
-        KeyCode::Char('k') => composer_move_vertical(state, -1),
-        KeyCode::Char('0') => {
-            state.input_cursor =
-                crate::tui::composer::hard_line_bounds(&state.input, state.input_cursor).start;
-            state.composer_ui.preferred_column = None;
-            true
-        }
-        KeyCode::Char('$') => {
-            state.input_cursor =
-                crate::tui::composer::hard_line_bounds(&state.input, state.input_cursor).end;
-            state.composer_ui.preferred_column = None;
-            true
-        }
-        KeyCode::Char('x') => {
-            delete_current_char(state);
-            true
-        }
-        KeyCode::Char('d') => {
-            state.input.clear();
-            state.input_cursor = 0;
-            state.composer_ui.clear_for_new_draft();
-            true
-        }
-        KeyCode::Char('w') => {
-            state.input_cursor = next_word_boundary(&state.input, state.input_cursor);
-            true
-        }
-        KeyCode::Char('b') => {
-            state.input_cursor = previous_word_boundary(&state.input, state.input_cursor);
-            true
-        }
-        KeyCode::Char('p') => {
-            if !state.yank_buffer.is_empty() {
-                state.input_cursor =
-                    crate::tui::composer::normalize_boundary(&state.input, state.input_cursor);
-                state.composer_ui.apply_edit(
-                    state.input_cursor..state.input_cursor,
-                    state.yank_buffer.len(),
-                );
-                state
-                    .input
-                    .insert_str(state.input_cursor, &state.yank_buffer.clone());
-                state.input_cursor += state.yank_buffer.len();
-            }
-            true
-        }
-        KeyCode::Char('u') => {
-            state.undo_composer();
-            true
-        }
-        KeyCode::Char('y') => {
-            state.yank_buffer = state.input.clone();
-            state.status_message = Some("Yanked".into());
-            true
-        }
-        _ => false,
+    } else if let Some(next) = outcome.cursor {
+        state.input_cursor = next.min(state.input.len());
     }
+    state.input_cursor = crate::tui::composer::normalize_boundary(&state.input, state.input_cursor);
+    if outcome.clear_column {
+        state.composer_ui.preferred_column = None;
+    }
+    if let Some(yank) = outcome.yank {
+        state.yank_buffer = yank;
+    }
+    state.vim_state = outcome.mode;
+    if let Some(status) = outcome.status {
+        state.status_message = Some(status);
+    }
+    for _ in 0..outcome.undo {
+        state.undo_composer();
+    }
+    for _ in 0..outcome.redo {
+        state.redo_composer();
+    }
+    true
+}
+
+fn apply_vim_replacement(
+    state: &mut crate::app::AppState,
+    replacement: &crate::tui::vim::VimReplacement,
+) {
+    let start = crate::tui::composer::normalize_boundary(&state.input, replacement.start);
+    let mut end =
+        crate::tui::composer::normalize_boundary(&state.input, replacement.end.max(start));
+    if end < start {
+        end = start;
+    }
+    let range = expand_deletion_to_atomic_elements(state, start..end);
+    let expanded = range.start != start || range.end != end;
+    if range.start < range.end {
+        remove_images_in_range(state, &range);
+        let deleted = state.input[range.clone()].to_string();
+        state
+            .composer_ui
+            .apply_edit(range.clone(), replacement.text.len());
+        state.input.replace_range(range.clone(), &replacement.text);
+        if !deleted.is_empty() {
+            state.kill_ring.insert(0, deleted);
+            state.kill_ring.truncate(10);
+            state.kill_ring_idx = None;
+        }
+    } else if !replacement.text.is_empty() {
+        state
+            .composer_ui
+            .apply_edit(range.start..range.start, replacement.text.len());
+        state.input.insert_str(range.start, &replacement.text);
+    }
+    state
+        .composer_attachments
+        .retain(|attachment| attachment.is_referenced_by(&state.input));
+    renumber_image_chips(state);
+    let cursor = if expanded {
+        range.start + replacement.text.len()
+    } else {
+        replacement.cursor
+    };
+    state.input_cursor = cursor.min(state.input.len());
 }
 
 fn update_ghost(state: &mut crate::app::AppState) {
@@ -14215,7 +14530,9 @@ mod ui_manager_input_tests {
         let mut state = crate::app::AppState::default();
         state.run_capabilities.config_writes = writes;
         state.theme_manager = Some(crate::app::ThemeManagerState {
-            saved_theme: crate::ui_settings::UiTheme::Default,
+            saved_theme: crate::ui_settings::ThemeChoice::Builtin(
+                crate::ui_settings::UiTheme::Default,
+            ),
             selected_idx: 0,
             filter: String::new(),
             busy: false,
@@ -14266,8 +14583,14 @@ mod ui_manager_input_tests {
         handle_event(&mut state, &Event::Paste("amb".into()), "/tmp");
         assert_eq!(state.input, "composer stays");
         assert_eq!(
-            state.theme_manager.as_ref().unwrap().selected_theme(),
-            Some(crate::ui_settings::UiTheme::Amber)
+            state
+                .theme_manager
+                .as_ref()
+                .unwrap()
+                .selected_theme(&state.user_themes.themes),
+            Some(crate::ui_settings::ThemeChoice::Builtin(
+                crate::ui_settings::UiTheme::Amber
+            ))
         );
         handle_event(
             &mut state,
@@ -14287,7 +14610,7 @@ mod ui_manager_input_tests {
         assert_eq!(
             state.pending_input_action,
             Some(crate::tui::commands::InputAction::SaveTheme(
-                crate::ui_settings::UiTheme::Amber
+                crate::ui_settings::ThemeChoice::Builtin(crate::ui_settings::UiTheme::Amber)
             ))
         );
         assert!(state.theme_manager.as_ref().unwrap().busy);
@@ -14310,6 +14633,70 @@ mod ui_manager_input_tests {
             .as_deref()
             .unwrap()
             .contains("bare"));
+    }
+
+    #[test]
+    fn user_theme_enter_saves_the_file_and_a_rejected_file_does_not() {
+        let mut state = theme_state(true);
+        state
+            .user_themes
+            .themes
+            .push(crate::ui_settings::UserThemeFile {
+                id: "dusk".into(),
+                origin: crate::ui_settings::UserThemeOrigin::Config,
+                path: std::path::PathBuf::from("dusk.json"),
+                base: crate::ui_settings::UiTheme::Ocean,
+                overrides: vec![(
+                    crate::ui_settings::ThemeColorSlot::Accent,
+                    crate::ui_settings::ThemeColor::Rgb(1, 2, 3),
+                )],
+                syntax_theme: None,
+                error: None,
+            });
+        state.theme_manager.as_mut().unwrap().selected_idx = 7;
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/tmp",
+        );
+        assert_eq!(
+            state.pending_input_action,
+            Some(crate::tui::commands::InputAction::SaveTheme(
+                crate::ui_settings::ThemeChoice::User {
+                    id: "dusk".into(),
+                    base: crate::ui_settings::UiTheme::Ocean,
+                }
+            ))
+        );
+
+        let mut rejected = theme_state(true);
+        rejected
+            .user_themes
+            .themes
+            .push(crate::ui_settings::UserThemeFile {
+                id: "dusk".into(),
+                origin: crate::ui_settings::UserThemeOrigin::Project,
+                path: std::path::PathBuf::from("dusk.json"),
+                base: crate::ui_settings::UiTheme::Amber,
+                overrides: Vec::new(),
+                syntax_theme: None,
+                error: Some("unknown theme key `background`".into()),
+            });
+        rejected.theme_manager.as_mut().unwrap().selected_idx = 7;
+        handle_event(
+            &mut rejected,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/tmp",
+        );
+        assert!(rejected.pending_input_action.is_none());
+        assert!(rejected
+            .theme_manager
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("unknown theme key `background`"));
     }
 
     #[test]

@@ -1,0 +1,59 @@
+---
+source: src/tui/render_tests.rs
+expression: "wide_narrow(render_to_text(&dalton, 100, 30), render_to_text(&dalton, 60, 24))"
+---
+
+
+
+
+
+
+                  ┌ Theme ───────────────────────────────────────────────────────┐
+                  │> dalton                                                      │
+                  │Highlight previews immediately; Enter persists.               │
+                  │ Dark Dalton                                                  │
+                  │ Light Dalton  preview                                        │
+                  │                                                              │
+                  │                                                              │
+                  │                                                              │
+                  │                                                              │
+                  │                                                              │
+                  │                                                              │
+                  │                                                              │
+                  │                                                              │
+                  │                                                              │
+                  │Enter save · Esc restore · ↑↓ navigate · type to filter       │
+                  │Dalton themes keep diffs distinct without red versus green    │
+                  │                                                              │
+                  └──────────────────────────────────────────────────────────────┘
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask anything…                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history
+-- narrow --
+
+
+
+ ┌ Theme ─────────────────────────────────────────────────┐
+ │> dalton                                                │
+ │Highlight previews immediately; Enter persists.         │
+ │ Dark Dalton                                            │
+ │ Light Dalton  preview                                  │
+ │                                                        │
+ │                                                        │
+ │                                                        │
+ │                                                        │
+ │                                                        │
+ │                                                        │
+ │                                                        │
+ │                                                        │
+ │                                                        │
+ │Enter save · Esc restore · ↑↓ navigate · type to filter │
+ │Dalton themes keep diffs distinct without red versus gre│
+╭│                                                        │╮
+│└────────────────────────────────────────────────────────┘│
+╰──────────────────────────────────────────────────────────╯
+ca · model auto
+/ commands · Ctrl+\ dashboard · ↑ history

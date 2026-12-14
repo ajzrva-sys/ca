@@ -20,8 +20,10 @@ expression: "wide_narrow(render_to_text(&failure, 100, 30),\nrender_to_text(&fai
                   │ Catppuccin Mocha                                             │
                   │ Catppuccin Latte                                             │
                   │ Terminal                                                     │
-                  │                                                              │
-                  │                                                              │
+                  │ Dark ANSI                                                    │
+                  │ Light ANSI                                                   │
+                  │ Dark Dalton                                                  │
+                  │ Light Dalton                                                 │
                   │Enter save · Esc restore · ↑↓ navigate · type to filter       │
                   │Could not save theme: read-only profile file                  │
                   │                                                              │
@@ -48,8 +50,10 @@ ca · model auto
  │ Catppuccin Mocha                                       │
  │ Catppuccin Latte                                       │
  │ Terminal                                               │
- │                                                        │
- │                                                        │
+ │ Dark ANSI                                              │
+ │ Light ANSI                                             │
+ │ Dark Dalton                                            │
+ │ Light Dalton                                           │
  │Enter save · Esc restore · ↑↓ navigate · type to filter │
  │Could not save theme: read-only profile file            │
 ╭│                                                        │╮

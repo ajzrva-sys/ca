@@ -20,8 +20,10 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
                   │ Catppuccin Mocha                                             │
                   │ Catppuccin Latte                                             │
                   │ Terminal                                                     │
-                  │                                                              │
-                  │                                                              │
+                  │ Dark ANSI                                                    │
+                  │ Light ANSI                                                   │
+                  │ Dark Dalton                                                  │
+                  │ Light Dalton                                                 │
                   │Enter save · Esc restore · ↑↓ navigate · type to filter       │
                   │Highlighting Amber previews the palette                       │
                   │                                                              │
@@ -48,8 +50,10 @@ ca · model auto
  │ Catppuccin Mocha                                       │
  │ Catppuccin Latte                                       │
  │ Terminal                                               │
- │                                                        │
- │                                                        │
+ │ Dark ANSI                                              │
+ │ Light ANSI                                             │
+ │ Dark Dalton                                            │
+ │ Light Dalton                                           │
  │Enter save · Esc restore · ↑↓ navigate · type to filter │
  │Highlighting Amber previews the palette                 │
 ╭│                                                        │╮

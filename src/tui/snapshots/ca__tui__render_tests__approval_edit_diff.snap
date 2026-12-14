@@ -1,0 +1,59 @@
+---
+source: src/tui/render_tests.rs
+expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state, 60, 24))"
+---
+
+ › Rename the binding
+
+
+
+
+
+
+
+┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
+│  Approve tool [1/1] — edit_file                                                                  │
+│    Reason: workspace write                                                                       │
+│    @@ src/lib.rs @@                                                                              │
+│    -let value = old_name;                                                                        │
+│    +let value = new_name;                                                                        │
+│    ▸ 1  run once  [y]                                                                            │
+│      2  grant this file for this run  [g]                                                        │
+│      3  this tool always  [s]                                                                    │
+│      4  this path always  [p]                                                                    │
+│      5  edit the command  [e]                                                                    │
+│      6  yolo, stop asking  [a]                                                                   │
+│      7  always deny  [x]                                                                         │
+│      8  deny  [n]                                                                                │
+│    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny · v more                                │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask anything…                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ca · model auto · 1 messages
+Enter confirm “run once” · ↑↓ select · 1-8 pick · Esc deny
+-- narrow --
+
+ › Rename the binding
+
+┌ Approval ────────────────────────────────────────────────┐
+│  Approve tool [1/1] — edit_file                          │
+│    Reason: workspace write                               │
+│    @@ src/lib.rs @@                                      │
+│    -let value = old_name;                                │
+│    +let value = new_name;                                │
+│    ▸ 1  run once  [y]                                    │
+│      2  grant this file for this run  [g]                │
+│      3  this tool always  [s]                            │
+│      4  this path always  [p]                            │
+│      5  edit the command  [e]                            │
+│      6  yolo, stop asking  [a]                           │
+│      7  always deny  [x]                                 │
+│      8  deny  [n]                                        │
+│    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny…│
+└──────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────╮
+│› Ask anything…                                           │
+╰──────────────────────────────────────────────────────────╯
+ca · model auto · 1 messages
+Enter confirm “run once” · ↑↓ select · 1-8 pick · Esc deny
