@@ -90,6 +90,27 @@ impl NotificationStyle {
     }
 }
 
+/// When to emit OSC 9;4 progress while a turn is running.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalProgressMode {
+    /// Emit only on ConEmu, Windows Terminal, Ghostty 1.2+, and iTerm2 3.6.6+.
+    #[default]
+    Auto,
+    /// Emit on this terminal even when it was not detected.
+    On,
+    /// Never emit progress or title markers.
+    Off,
+}
+
+fn terminal_progress_is_auto(mode: &TerminalProgressMode) -> bool {
+    *mode == TerminalProgressMode::Auto
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseMode {
@@ -457,6 +478,12 @@ pub struct UiConfig {
     pub theme: UiTheme,
     #[serde(default)]
     pub notification: NotificationStyle,
+    /// OSC 9;4 tab progress. `auto` emits only on terminals that support it.
+    #[serde(default, skip_serializing_if = "terminal_progress_is_auto")]
+    pub terminal_progress: TerminalProgressMode,
+    /// Add working, waiting, and done to the terminal title.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal_progress_title: bool,
     #[serde(default)]
     pub status_indicators: bool,
     #[serde(default)]
@@ -496,6 +523,8 @@ impl Default for UiConfig {
         Self {
             theme: UiTheme::default(),
             notification: NotificationStyle::default(),
+            terminal_progress: TerminalProgressMode::default(),
+            terminal_progress_title: false,
             status_indicators: false,
             mouse: MouseMode::default(),
             statusline: StatuslineConfig::default(),
@@ -527,6 +556,8 @@ impl std::fmt::Debug for UiConfig {
             .debug_struct("UiConfig")
             .field("theme", &self.theme)
             .field("notification", &self.notification)
+            .field("terminal_progress", &self.terminal_progress)
+            .field("terminal_progress_title", &self.terminal_progress_title)
             .field("status_indicators", &self.status_indicators)
             .field("mouse", &self.mouse)
             .field("statusline", &self.statusline)
@@ -830,6 +861,8 @@ mod tests {
         let config = UiConfig::default();
         assert_eq!(config.theme, UiTheme::Default);
         assert_eq!(config.notification, NotificationStyle::Off);
+        assert_eq!(config.terminal_progress, TerminalProgressMode::Auto);
+        assert!(!config.terminal_progress_title);
         assert!(!config.status_indicators);
         assert!(!config.filter_preview);
         assert!(!config.line_numbers);
@@ -888,6 +921,22 @@ fields = ["generation_speed", "sitting_cost"]
             Some(format!("\u{1b}Ptmux;\u{1b}{plain}\u{1b}\\"))
         );
         assert_eq!(notification_sequence(NotificationStyle::Off, false), None);
+    }
+
+    #[test]
+    fn terminal_progress_config_accepts_auto_on_and_off() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert_eq!(missing.terminal_progress, TerminalProgressMode::Auto);
+        assert!(!missing.terminal_progress_title);
+        let enabled: UiConfig =
+            toml::from_str("terminal_progress = \"on\"\nterminal_progress_title = true\n").unwrap();
+        assert_eq!(enabled.terminal_progress, TerminalProgressMode::On);
+        assert!(enabled.terminal_progress_title);
+        let disabled: UiConfig = toml::from_str("terminal_progress = \"off\"\n").unwrap();
+        assert_eq!(disabled.terminal_progress, TerminalProgressMode::Off);
+        assert!(toml::from_str::<UiConfig>("terminal_progress = \"maybe\"\n").is_err());
+        assert!(!enabled.is_default());
+        assert!(missing.is_default());
     }
 
     #[test]
