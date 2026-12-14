@@ -2189,7 +2189,7 @@ fields = ["generation_speed", "sitting_cost"]
                 (ThemeColorSlot::Text, ThemeColor::Reset),
             ]
         );
-        assert_eq!(ThemeColorSlot::ALL.len(), 46);
+        assert_eq!(ThemeColorSlot::ALL.len(), 56);
         assert!(ThemeColorSlot::parse("not_a_slot").is_none());
     }
 
