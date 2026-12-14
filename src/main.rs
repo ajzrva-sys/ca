@@ -268,6 +268,7 @@ mod tui;
 mod turn_choice;
 mod turn_journal;
 mod turn_ledger;
+mod turn_receipt;
 mod turn_recovery;
 mod ui_settings;
 mod undo;
@@ -13046,6 +13047,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 meter_usage.as_ref(),
                                                 meter_elapsed,
                                                 has_tools,
+                                            );
+                                            crate::turn_receipt::note_completed_response(
+                                                &mut state,
+                                                meter_usage.as_ref(),
                                             );
 
                                             if session_title_task_handle.is_none()
@@ -36798,6 +36803,7 @@ fn start_llm_turn(
     if new_user_turn {
         state.empty_reply_retried = false;
         state.direct_check_asked = false;
+        crate::turn_receipt::clear(state);
         state.turn_code_edits.clear();
         state.turn_has_direct_check = false;
         state.repetition_generation = None;
