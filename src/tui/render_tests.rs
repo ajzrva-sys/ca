@@ -12816,9 +12816,7 @@ fn ansi_and_daltonized_theme_snapshots() {
     let _color = crate::tui::render::ForceColorGuard::new();
     let mut ansi = themed_state(crate::ui_settings::UiTheme::Default);
     ansi.theme_manager = Some(crate::app::ThemeManagerState {
-        saved_theme: crate::ui_settings::ThemeChoice::Builtin(
-            crate::ui_settings::UiTheme::Default,
-        ),
+        saved_theme: crate::ui_settings::ThemeChoice::Builtin(crate::ui_settings::UiTheme::Default),
         selected_idx: 0,
         filter: "ansi".into(),
         busy: false,
@@ -12836,9 +12834,7 @@ fn ansi_and_daltonized_theme_snapshots() {
 
     let mut dalton = themed_state(crate::ui_settings::UiTheme::Default);
     dalton.theme_manager = Some(crate::app::ThemeManagerState {
-        saved_theme: crate::ui_settings::ThemeChoice::Builtin(
-            crate::ui_settings::UiTheme::Default,
-        ),
+        saved_theme: crate::ui_settings::ThemeChoice::Builtin(crate::ui_settings::UiTheme::Default),
         selected_idx: 1,
         filter: "dalton".into(),
         busy: false,
@@ -12905,8 +12901,8 @@ fn user_theme_preview_uses_overrides_and_rejection_uses_the_base() {
             id: "dusk".into(),
             base: crate::ui_settings::UiTheme::Ocean,
         },
-        selected_idx: 7,
-        filter: String::new(),
+        selected_idx: 0,
+        filter: "dusk".into(),
         busy: false,
         notice: None,
         error: None,
