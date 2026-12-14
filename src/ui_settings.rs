@@ -23,10 +23,20 @@ pub enum UiTheme {
     RosePine,
     /// No filled background. Body text and borders use the terminal default.
     Terminal,
+    /// Dark surfaces drawn with the terminal's own 16 colors.
+    DarkAnsi,
+    /// Light surfaces drawn with the terminal's own 16 colors.
+    LightAnsi,
+    /// Dark palette whose diffs and approval states stay distinct for
+    /// red-green color blindness.
+    DarkDaltonized,
+    /// Light palette whose diffs and approval states stay distinct for
+    /// red-green color blindness.
+    LightDaltonized,
 }
 
 impl UiTheme {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::Default,
         Self::Ocean,
         Self::Amber,
@@ -34,6 +44,10 @@ impl UiTheme {
         Self::Mono,
         Self::RosePine,
         Self::Terminal,
+        Self::DarkAnsi,
+        Self::LightAnsi,
+        Self::DarkDaltonized,
+        Self::LightDaltonized,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -45,6 +59,10 @@ impl UiTheme {
             Self::Mono => "Mono",
             Self::RosePine => "Rose Pine",
             Self::Terminal => "Terminal",
+            Self::DarkAnsi => "Dark ANSI",
+            Self::LightAnsi => "Light ANSI",
+            Self::DarkDaltonized => "Dark Dalton",
+            Self::LightDaltonized => "Light Dalton",
         }
     }
 
@@ -57,6 +75,10 @@ impl UiTheme {
             Self::Mono => "mono",
             Self::RosePine => "rose-pine",
             Self::Terminal => "terminal",
+            Self::DarkAnsi => "dark-ansi",
+            Self::LightAnsi => "light-ansi",
+            Self::DarkDaltonized => "dark-daltonized",
+            Self::LightDaltonized => "light-daltonized",
         }
     }
 }
@@ -560,6 +582,9 @@ pub struct UiConfig {
     pub setting_descriptions: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub screen_reader: bool,
+    /// `auto` follows `COLORTERM` and `TERM`. An explicit value forces that depth.
+    #[serde(default)]
+    pub color_depth: crate::terminal_awareness::ColorDepthSetting,
 }
 
 impl Default for UiConfig {
@@ -586,6 +611,7 @@ impl Default for UiConfig {
             scrollbar: ScrollbarConfig::default(),
             setting_descriptions: true,
             screen_reader: false,
+            color_depth: crate::terminal_awareness::ColorDepthSetting::Auto,
         }
     }
 }
@@ -927,6 +953,10 @@ mod tests {
         let hidden: UiConfig = toml::from_str("setting_descriptions = false").unwrap();
         assert!(!hidden.setting_descriptions);
         assert_eq!(config.mouse, MouseMode::Scroll);
+        assert_eq!(
+            config.color_depth,
+            crate::terminal_awareness::ColorDepthSetting::Auto
+        );
         assert_eq!(config.statusline.fields, default_status_fields());
         assert!(!config.statusline.custom_enabled);
         assert!(!config.transcript.timestamps);
@@ -1061,6 +1091,36 @@ fields = ["generation_speed", "sitting_cost"]
         assert!(toml::from_str::<UiConfig>("terminal_progress = \"maybe\"\n").is_err());
         assert!(!enabled.is_default());
         assert!(missing.is_default());
+    }
+
+    #[test]
+    fn color_depth_and_ansi_themes_parse_from_config() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            missing.color_depth,
+            crate::terminal_awareness::ColorDepthSetting::Auto
+        );
+        let depth: UiConfig = toml::from_str("color_depth = \"ansi256\"\n").unwrap();
+        assert_eq!(
+            depth.color_depth,
+            crate::terminal_awareness::ColorDepthSetting::Ansi256
+        );
+        let forced: UiConfig = toml::from_str("color_depth = \"24bit\"\n").unwrap();
+        assert_eq!(
+            forced.color_depth,
+            crate::terminal_awareness::ColorDepthSetting::Truecolor
+        );
+        for (value, theme) in [
+            ("dark-ansi", UiTheme::DarkAnsi),
+            ("light-ansi", UiTheme::LightAnsi),
+            ("dark-daltonized", UiTheme::DarkDaltonized),
+            ("light-daltonized", UiTheme::LightDaltonized),
+        ] {
+            let parsed: UiConfig = toml::from_str(&format!("theme = \"{value}\"\n")).unwrap();
+            assert_eq!(parsed.theme, theme);
+            assert_eq!(theme.config_value(), value);
+            assert!(theme.label().len() <= 12, "{}", theme.label());
+        }
     }
 
     #[test]

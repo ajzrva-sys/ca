@@ -16,5 +16,13 @@ RosePine id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(196, 167, 231)
 RosePine name Worker Rgb(224, 160, 210)
 Terminal id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Magenta
 Terminal name Worker LightMagenta
+DarkAnsi id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Magenta
+DarkAnsi name Worker LightMagenta
+LightAnsi id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Magenta
+LightAnsi name Worker LightMagenta
+DarkDaltonized id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(186, 146, 255)
+DarkDaltonized name Worker Rgb(255, 180, 140)
+LightDaltonized id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(100, 40, 170)
+LightDaltonized name Worker Rgb(90, 50, 0)
 Light id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(160, 30, 70)
 Light name Worker Rgb(110, 40, 130)

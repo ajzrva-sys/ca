@@ -819,6 +819,7 @@ fn snapshot(
         command_presentations,
         file_activity_presentations,
         terminal_appearance,
+        color_depth,
         keymap,
         cwd,
         screen_reader

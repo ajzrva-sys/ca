@@ -3061,6 +3061,7 @@ pub struct AppState {
     pub terminal_refresh_requested: bool,
     pub ui_theme: crate::ui_settings::UiTheme,
     pub screen_reader: bool,
+    pub color_depth: crate::terminal_awareness::ColorDepth,
     pub terminal_theme_auto: bool,
     pub terminal_appearance: Option<crate::terminal_awareness::TerminalAppearance>,
     pub theme_sync_requested: bool,
@@ -3399,6 +3400,7 @@ impl AppState {
         pane.vim_mode = self.vim_mode;
         pane.ui_theme = self.ui_theme;
         pane.screen_reader = self.screen_reader;
+        pane.color_depth = self.color_depth;
         pane.terminal_theme_auto = self.terminal_theme_auto;
         pane.terminal_appearance = self.terminal_appearance;
         pane.terminal_focused = self.terminal_focused;
@@ -3836,6 +3838,7 @@ impl AppState {
             terminal_refresh_requested: false,
             ui_theme: crate::ui_settings::UiTheme::Default,
             screen_reader: false,
+            color_depth: crate::terminal_awareness::ColorDepth::TrueColor,
             terminal_theme_auto: true,
             terminal_appearance: None,
             theme_sync_requested: false,

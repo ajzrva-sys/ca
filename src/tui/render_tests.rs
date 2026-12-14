@@ -12161,6 +12161,412 @@ fn theme_no_match_busy_and_failure_snapshots() {
     );
 }
 
+fn themed_state(theme: crate::ui_settings::UiTheme) -> AppState {
+    let mut state = test_state();
+    state.terminal_theme_auto = false;
+    state.ui_theme = theme;
+    state.color_depth = crate::terminal_awareness::ColorDepth::TrueColor;
+    state
+}
+
+fn palette_slot(palette: &crate::tui::render::ThemePalette, name: &str) -> Color {
+    palette
+        .color_slots()
+        .into_iter()
+        .find(|(slot, _)| *slot == name)
+        .unwrap_or_else(|| panic!("missing palette slot {name}"))
+        .1
+}
+
+fn is_named_ansi16(color: Color) -> bool {
+    matches!(
+        color,
+        Color::Black
+            | Color::Red
+            | Color::Green
+            | Color::Yellow
+            | Color::Blue
+            | Color::Magenta
+            | Color::Cyan
+            | Color::Gray
+            | Color::DarkGray
+            | Color::LightRed
+            | Color::LightGreen
+            | Color::LightYellow
+            | Color::LightBlue
+            | Color::LightMagenta
+            | Color::LightCyan
+            | Color::White
+    )
+}
+
+fn relative_luminance(color: (u8, u8, u8)) -> f64 {
+    let channel = |value: u8| {
+        let scaled = f64::from(value) / 255.0;
+        if scaled <= 0.04045 {
+            scaled / 12.92
+        } else {
+            ((scaled + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.0) + 0.7152 * channel(color.1) + 0.0722 * channel(color.2)
+}
+
+fn contrast_ratio(left: (u8, u8, u8), right: (u8, u8, u8)) -> f64 {
+    let left = relative_luminance(left);
+    let right = relative_luminance(right);
+    let (high, low) = if left > right {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    (high + 0.05) / (low + 0.05)
+}
+
+fn rgb_of(color: Color) -> (u8, u8, u8) {
+    match color {
+        Color::Rgb(red, green, blue) => (red, green, blue),
+        other => panic!("expected an rgb color, got {other:?}"),
+    }
+}
+
+fn simulate_cvd(color: (u8, u8, u8), matrix: [[f64; 3]; 3]) -> (u8, u8, u8) {
+    let linear = [
+        {
+            let scaled = f64::from(color.0) / 255.0;
+            if scaled <= 0.04045 {
+                scaled / 12.92
+            } else {
+                ((scaled + 0.055) / 1.055).powf(2.4)
+            }
+        },
+        {
+            let scaled = f64::from(color.1) / 255.0;
+            if scaled <= 0.04045 {
+                scaled / 12.92
+            } else {
+                ((scaled + 0.055) / 1.055).powf(2.4)
+            }
+        },
+        {
+            let scaled = f64::from(color.2) / 255.0;
+            if scaled <= 0.04045 {
+                scaled / 12.92
+            } else {
+                ((scaled + 0.055) / 1.055).powf(2.4)
+            }
+        },
+    ];
+    let mixed = [
+        matrix[0][0] * linear[0] + matrix[0][1] * linear[1] + matrix[0][2] * linear[2],
+        matrix[1][0] * linear[0] + matrix[1][1] * linear[1] + matrix[1][2] * linear[2],
+        matrix[2][0] * linear[0] + matrix[2][1] * linear[1] + matrix[2][2] * linear[2],
+    ];
+    let encode = |value: f64| {
+        let value = value.max(0.0);
+        let encoded = if value <= 0.0031308 {
+            12.92 * value
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    (encode(mixed[0]), encode(mixed[1]), encode(mixed[2]))
+}
+
+fn color_distance(left: (u8, u8, u8), right: (u8, u8, u8)) -> f64 {
+    let red = f64::from(left.0) - f64::from(right.0);
+    let green = f64::from(left.1) - f64::from(right.1);
+    let blue = f64::from(left.2) - f64::from(right.2);
+    (red * red + green * green + blue * blue).sqrt()
+}
+
+#[test]
+fn rgb_palettes_downsample_when_truecolor_is_unavailable() {
+    let _color = crate::tui::render::ForceColorGuard::new();
+    let mut state = themed_state(crate::ui_settings::UiTheme::Default);
+    let full = crate::tui::render::palette(&state);
+    assert_eq!(full.accent, Color::Rgb(189, 147, 249));
+    assert_eq!(full.surface, Color::Rgb(17, 17, 17));
+
+    state.color_depth = crate::terminal_awareness::ColorDepth::Ansi256;
+    let indexed = crate::tui::render::palette(&state);
+    assert_eq!(indexed.surface, Color::Indexed(233));
+    assert!(matches!(indexed.accent, Color::Indexed(_)));
+    assert!(
+        indexed
+            .color_slots()
+            .iter()
+            .all(|(_, color)| !matches!(color, Color::Rgb(_, _, _))),
+        "256-color palette still contains Rgb"
+    );
+
+    state.color_depth = crate::terminal_awareness::ColorDepth::Ansi16;
+    let ansi = crate::tui::render::palette(&state);
+    assert_eq!(ansi.surface, Color::Black);
+    assert!(
+        ansi.color_slots()
+            .iter()
+            .all(|(_, color)| is_named_ansi16(*color)),
+        "16-color palette must use named ANSI colors: {:?}",
+        ansi.color_slots()
+            .iter()
+            .filter(|(_, color)| !is_named_ansi16(*color))
+            .collect::<Vec<_>>()
+    );
+
+    state.ui_theme = crate::ui_settings::UiTheme::DarkAnsi;
+    let ansi_theme = crate::tui::render::palette(&state);
+    state.color_depth = crate::terminal_awareness::ColorDepth::TrueColor;
+    assert_eq!(ansi_theme, crate::tui::render::palette(&state));
+    state.color_depth = crate::terminal_awareness::ColorDepth::Ansi256;
+    assert_eq!(ansi_theme, crate::tui::render::palette(&state));
+
+    let mut light = themed_state(crate::ui_settings::UiTheme::Default);
+    light.terminal_theme_auto = true;
+    light.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+    light.color_depth = crate::terminal_awareness::ColorDepth::Ansi16;
+    let automatic = crate::tui::render::palette(&light);
+    assert!(
+        automatic
+            .color_slots()
+            .iter()
+            .all(|(_, color)| is_named_ansi16(*color) || *color == Color::Reset),
+        "automatic light palette leaked truecolor: {:?}",
+        automatic
+            .color_slots()
+            .iter()
+            .filter(|(_, color)| !is_named_ansi16(*color) && *color != Color::Reset)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn ansi_themes_use_only_the_terminal_16_colors() {
+    let _color = crate::tui::render::ForceColorGuard::new();
+    for (theme, surface) in [
+        (crate::ui_settings::UiTheme::DarkAnsi, Color::Black),
+        (crate::ui_settings::UiTheme::LightAnsi, Color::White),
+    ] {
+        let state = themed_state(theme);
+        let palette = crate::tui::render::palette(&state);
+        assert_eq!(palette.surface, surface);
+        assert!(
+            palette
+                .color_slots()
+                .iter()
+                .all(|(_, color)| is_named_ansi16(*color)),
+            "{theme:?} uses a non-ANSI color: {:?}",
+            palette
+                .color_slots()
+                .iter()
+                .filter(|(_, color)| !is_named_ansi16(*color))
+                .collect::<Vec<_>>()
+        );
+        let insert = palette_slot(&palette, "diff_insert_fg");
+        let delete = palette_slot(&palette, "diff_delete_fg");
+        let insert_bg = palette_slot(&palette, "diff_insert_bg");
+        let delete_bg = palette_slot(&palette, "diff_delete_bg");
+        assert!(
+            insert != delete || insert_bg != delete_bg,
+            "{theme:?} diffs are not distinct"
+        );
+        let pending = palette_slot(&palette, "approval_pending");
+        let accept = palette_slot(&palette, "approval_accept");
+        let deny = palette_slot(&palette, "approval_deny");
+        assert_ne!(pending, accept, "{theme:?}");
+        assert_ne!(pending, deny, "{theme:?}");
+        assert_ne!(accept, deny, "{theme:?}");
+        let (_, buffer) = rendered_frame(&state, 80, 24);
+        assert_eq!(buffer[(79, 23)].bg, surface);
+    }
+}
+
+#[test]
+fn daltonized_themes_keep_diff_and_approval_colors_distinct() {
+    let _color = crate::tui::render::ForceColorGuard::new();
+    const PROTAN: [[f64; 3]; 3] = [
+        [0.152286, 1.052583, -0.204868],
+        [0.114503, 0.786281, 0.099216],
+        [-0.003882, -0.048116, 1.051998],
+    ];
+    const DEUTAN: [[f64; 3]; 3] = [
+        [0.367322, 0.860646, -0.227968],
+        [0.280085, 0.672501, 0.047413],
+        [-0.011820, 0.042940, 0.968881],
+    ];
+    const TRITAN: [[f64; 3]; 3] = [
+        [1.255528, -0.076749, -0.178779],
+        [-0.078411, 0.930809, 0.147602],
+        [0.004733, 0.691367, 0.303900],
+    ];
+    for theme in [
+        crate::ui_settings::UiTheme::DarkDaltonized,
+        crate::ui_settings::UiTheme::LightDaltonized,
+    ] {
+        let mut state = themed_state(theme);
+        let palette = crate::tui::render::palette(&state);
+        let surface = rgb_of(palette.surface);
+        for name in [
+            "text",
+            "muted",
+            "accent",
+            "warning",
+            "error",
+            "success",
+            "approval_pending",
+            "approval_accept",
+            "approval_deny",
+        ] {
+            let ratio = contrast_ratio(rgb_of(palette_slot(&palette, name)), surface);
+            assert!(
+                ratio >= 4.5,
+                "{theme:?} {name} contrast {ratio:.2} is below 4.5:1"
+            );
+        }
+        let accent_ratio =
+            contrast_ratio(rgb_of(palette.accent_foreground), rgb_of(palette.accent));
+        assert!(
+            accent_ratio >= 4.5,
+            "{theme:?} accent foreground contrast {accent_ratio:.2}"
+        );
+        for (foreground, background) in [
+            ("diff_insert_fg", "diff_insert_bg"),
+            ("diff_delete_fg", "diff_delete_bg"),
+        ] {
+            let ratio = contrast_ratio(
+                rgb_of(palette_slot(&palette, foreground)),
+                rgb_of(palette_slot(&palette, background)),
+            );
+            assert!(
+                ratio >= 4.5,
+                "{theme:?} {foreground} on {background} contrast {ratio:.2}"
+            );
+        }
+        let pending = rgb_of(palette_slot(&palette, "approval_pending"));
+        let accept = rgb_of(palette_slot(&palette, "approval_accept"));
+        let deny = rgb_of(palette_slot(&palette, "approval_deny"));
+        let insert = rgb_of(palette_slot(&palette, "diff_insert_fg"));
+        let delete = rgb_of(palette_slot(&palette, "diff_delete_fg"));
+        for (left_name, left, right_name, right) in [
+            ("pending", pending, "accept", accept),
+            ("pending", pending, "deny", deny),
+            ("accept", accept, "deny", deny),
+            ("insert", insert, "delete", delete),
+        ] {
+            for (kind, matrix) in [
+                ("full", None),
+                ("protan", Some(PROTAN)),
+                ("deutan", Some(DEUTAN)),
+                ("tritan", Some(TRITAN)),
+            ] {
+                let (left, right) = match matrix {
+                    None => (left, right),
+                    Some(matrix) => (simulate_cvd(left, matrix), simulate_cvd(right, matrix)),
+                };
+                let distance = color_distance(left, right);
+                assert!(
+                    distance >= 40.0,
+                    "{theme:?} {left_name}/{right_name} {kind} distance {distance:.1}"
+                );
+            }
+        }
+        for depth in [
+            crate::terminal_awareness::ColorDepth::Ansi256,
+            crate::terminal_awareness::ColorDepth::Ansi16,
+        ] {
+            state.color_depth = depth;
+            let reduced = crate::tui::render::palette(&state);
+            assert_ne!(
+                palette_slot(&reduced, "approval_accept"),
+                palette_slot(&reduced, "approval_deny"),
+                "{theme:?} {depth:?} approval"
+            );
+            assert_ne!(
+                palette_slot(&reduced, "approval_pending"),
+                palette_slot(&reduced, "approval_accept"),
+                "{theme:?} {depth:?} pending/accept"
+            );
+            assert_ne!(
+                palette_slot(&reduced, "approval_pending"),
+                palette_slot(&reduced, "approval_deny"),
+                "{theme:?} {depth:?} pending/deny"
+            );
+            assert_ne!(
+                palette_slot(&reduced, "diff_insert_fg"),
+                palette_slot(&reduced, "diff_delete_fg"),
+                "{theme:?} {depth:?} diff"
+            );
+            assert!(reduced
+                .color_slots()
+                .iter()
+                .all(|(_, color)| !matches!(color, Color::Rgb(_, _, _))));
+        }
+    }
+}
+
+fn palette_dump(theme: crate::ui_settings::UiTheme) -> String {
+    let state = themed_state(theme);
+    let palette = crate::tui::render::palette(&state);
+    let mut lines = vec![theme.config_value().to_string()];
+    for (name, color) in palette.color_slots() {
+        lines.push(format!("  {name}: {color:?}"));
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn ansi_and_daltonized_theme_snapshots() {
+    let _color = crate::tui::render::ForceColorGuard::new();
+    let mut ansi = themed_state(crate::ui_settings::UiTheme::Default);
+    ansi.theme_manager = Some(crate::app::ThemeManagerState {
+        saved_theme: crate::ui_settings::UiTheme::Default,
+        selected_idx: 0,
+        filter: "ansi".into(),
+        busy: false,
+        notice: Some("ANSI themes use the terminal palette".into()),
+        error: None,
+    });
+    ansi.run_capabilities.config_writes = true;
+    insta::assert_snapshot!(
+        "ansi_theme_picker",
+        wide_narrow(
+            render_to_text(&ansi, 100, 30),
+            render_to_text(&ansi, 60, 24)
+        )
+    );
+
+    let mut dalton = themed_state(crate::ui_settings::UiTheme::Default);
+    dalton.theme_manager = Some(crate::app::ThemeManagerState {
+        saved_theme: crate::ui_settings::UiTheme::Default,
+        selected_idx: 1,
+        filter: "dalton".into(),
+        busy: false,
+        notice: Some("Dalton themes keep diffs distinct without red versus green".into()),
+        error: None,
+    });
+    dalton.run_capabilities.config_writes = true;
+    insta::assert_snapshot!(
+        "daltonized_theme_picker",
+        wide_narrow(
+            render_to_text(&dalton, 100, 30),
+            render_to_text(&dalton, 60, 24)
+        )
+    );
+
+    let dump = [
+        crate::ui_settings::UiTheme::DarkAnsi,
+        crate::ui_settings::UiTheme::LightAnsi,
+        crate::ui_settings::UiTheme::DarkDaltonized,
+        crate::ui_settings::UiTheme::LightDaltonized,
+    ]
+    .into_iter()
+    .map(palette_dump)
+    .collect::<Vec<_>>()
+    .join("\n");
+    insta::assert_snapshot!("ansi_and_daltonized_palettes", dump);
+}
+
 fn copy_picker_render_state(parts: bool) -> AppState {
     let mut state = test_state();
     state.copy_picker = Some(crate::app::CopyPickerState {

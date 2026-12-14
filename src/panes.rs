@@ -353,6 +353,7 @@ fn sync_process_services(source: &AppState, target: &mut AppState) {
     target.provider_trace = source.provider_trace.clone();
     target.ui_theme = source.ui_theme;
     target.screen_reader = source.screen_reader;
+    target.color_depth = source.color_depth;
     target.terminal_theme_auto = source.terminal_theme_auto;
     target.terminal_appearance = source.terminal_appearance;
     target.terminal_focused = source.terminal_focused;
