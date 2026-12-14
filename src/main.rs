@@ -268,6 +268,7 @@ mod tui;
 mod turn_choice;
 mod turn_journal;
 mod turn_ledger;
+mod turn_receipt;
 mod turn_recovery;
 mod ui_settings;
 mod undo;
@@ -5133,6 +5134,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     state.ui_compact_mode = config.ui.compact_mode;
     state.task_filter_preview_enabled = config.ui.filter_preview;
     state.show_line_numbers = config.ui.line_numbers;
+    state.max_prose_width = config.ui.max_prose_width;
     state.show_thinking = config.ui.show_thinking;
     state.show_setting_descriptions = config.ui.setting_descriptions;
     state.vim_mode = config.ui.vim_mode;
@@ -5585,6 +5587,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     }
 
     let mut tui = tui::event::Tui::new(state.mouse_mode)?;
+    tui.set_terminal_progress(
+        config.ui.terminal_progress,
+        config.ui.terminal_progress_title,
+    );
     tui.set_screen_reader(state.screen_reader);
     debug_assert_eq!(tui.screen_reader_enabled(), state.screen_reader);
     if let Some(warning) = tui.mouse_capture_warning() {
@@ -13049,6 +13055,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 meter_usage.as_ref(),
                                                 meter_elapsed,
                                                 has_tools,
+                                            );
+                                            crate::turn_receipt::note_completed_response(
+                                                &mut state,
+                                                meter_usage.as_ref(),
                                             );
 
                                             if session_title_task_handle.is_none()
@@ -36801,6 +36811,7 @@ fn start_llm_turn(
     if new_user_turn {
         state.empty_reply_retried = false;
         state.direct_check_asked = false;
+        crate::turn_receipt::clear(state);
         state.turn_code_edits.clear();
         state.turn_has_direct_check = false;
         state.repetition_generation = None;

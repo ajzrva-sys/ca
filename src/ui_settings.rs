@@ -90,6 +90,27 @@ impl NotificationStyle {
     }
 }
 
+/// When to emit OSC 9;4 progress while a turn is running.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalProgressMode {
+    /// Emit only on ConEmu, Windows Terminal, Ghostty 1.2+, and iTerm2 3.6.6+.
+    #[default]
+    Auto,
+    /// Emit on this terminal even when it was not detected.
+    On,
+    /// Never emit progress or title markers.
+    Off,
+}
+
+fn terminal_progress_is_auto(mode: &TerminalProgressMode) -> bool {
+    *mode == TerminalProgressMode::Auto
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseMode {
@@ -482,6 +503,12 @@ pub struct UiConfig {
     pub theme: UiTheme,
     #[serde(default)]
     pub notification: NotificationStyle,
+    /// OSC 9;4 tab progress. `auto` emits only on terminals that support it.
+    #[serde(default, skip_serializing_if = "terminal_progress_is_auto")]
+    pub terminal_progress: TerminalProgressMode,
+    /// Add working, waiting, and done to the terminal title.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal_progress_title: bool,
     #[serde(default)]
     pub status_indicators: bool,
     #[serde(default)]
@@ -499,6 +526,11 @@ pub struct UiConfig {
     pub filter_preview: bool,
     #[serde(default)]
     pub line_numbers: bool,
+    /// `[ui] max_prose_width`. Unset wraps assistant prose at the terminal width.
+    /// A column count wraps that prose on a wider terminal. Code blocks, tables,
+    /// and fenced diffs keep the full width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prose_width: Option<u16>,
     #[serde(default)]
     pub show_thinking: bool,
     #[serde(default)]
@@ -523,6 +555,8 @@ impl Default for UiConfig {
         Self {
             theme: UiTheme::default(),
             notification: NotificationStyle::default(),
+            terminal_progress: TerminalProgressMode::default(),
+            terminal_progress_title: false,
             status_indicators: false,
             mouse: MouseMode::default(),
             statusline: StatuslineConfig::default(),
@@ -531,6 +565,7 @@ impl Default for UiConfig {
             compact_mode: false,
             filter_preview: false,
             line_numbers: false,
+            max_prose_width: None,
             show_thinking: false,
             vim_mode: false,
             blocks: BlockStyleConfig::default(),
@@ -555,6 +590,8 @@ impl std::fmt::Debug for UiConfig {
             .debug_struct("UiConfig")
             .field("theme", &self.theme)
             .field("notification", &self.notification)
+            .field("terminal_progress", &self.terminal_progress)
+            .field("terminal_progress_title", &self.terminal_progress_title)
             .field("status_indicators", &self.status_indicators)
             .field("screen_reader", &self.screen_reader)
             .field("mouse", &self.mouse)
@@ -597,6 +634,9 @@ impl UiConfig {
         if self.statusline.custom_enabled && self.statusline.custom_command.is_none() {
             return Err(UiConfigError::MissingCustomCommand);
         }
+        if self.max_prose_width == Some(0) {
+            return Err(UiConfigError::InvalidProseWidth);
+        }
         Ok(())
     }
 }
@@ -611,6 +651,8 @@ pub enum UiConfigError {
     InvalidCustomCommand,
     #[error("custom status command cannot be enabled until a command is configured")]
     MissingCustomCommand,
+    #[error("max prose width must be at least 1 column")]
+    InvalidProseWidth,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -859,6 +901,8 @@ mod tests {
         let config = UiConfig::default();
         assert_eq!(config.theme, UiTheme::Default);
         assert_eq!(config.notification, NotificationStyle::Off);
+        assert_eq!(config.terminal_progress, TerminalProgressMode::Auto);
+        assert!(!config.terminal_progress_title);
         assert!(!config.status_indicators);
         assert!(!config.filter_preview);
         assert!(!config.line_numbers);
@@ -918,6 +962,42 @@ fields = ["generation_speed", "sitting_cost"]
             Some(format!("\u{1b}Ptmux;\u{1b}{plain}\u{1b}\\"))
         );
         assert_eq!(notification_sequence(NotificationStyle::Off, false), None);
+    }
+
+    #[test]
+    fn max_prose_width_is_unset_until_a_column_count_is_configured() {
+        let config = UiConfig::default();
+        assert_eq!(config.max_prose_width, None);
+        assert!(config.is_default());
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert_eq!(missing.max_prose_width, None);
+        let set: UiConfig = toml::from_str("max_prose_width = 100\n").unwrap();
+        assert_eq!(set.max_prose_width, Some(100));
+        assert!(set.validate().is_ok());
+        assert!(!set.is_default());
+        let mut themed = UiConfig::default();
+        themed.compact_mode = true;
+        let stored = toml::to_string(&themed).unwrap();
+        assert!(!stored.contains("max_prose_width"));
+        let mut zero = UiConfig::default();
+        zero.max_prose_width = Some(0);
+        assert_eq!(zero.validate(), Err(UiConfigError::InvalidProseWidth));
+    }
+
+    #[test]
+    fn terminal_progress_config_accepts_auto_on_and_off() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert_eq!(missing.terminal_progress, TerminalProgressMode::Auto);
+        assert!(!missing.terminal_progress_title);
+        let enabled: UiConfig =
+            toml::from_str("terminal_progress = \"on\"\nterminal_progress_title = true\n").unwrap();
+        assert_eq!(enabled.terminal_progress, TerminalProgressMode::On);
+        assert!(enabled.terminal_progress_title);
+        let disabled: UiConfig = toml::from_str("terminal_progress = \"off\"\n").unwrap();
+        assert_eq!(disabled.terminal_progress, TerminalProgressMode::Off);
+        assert!(toml::from_str::<UiConfig>("terminal_progress = \"maybe\"\n").is_err());
+        assert!(!enabled.is_default());
+        assert!(missing.is_default());
     }
 
     #[test]
