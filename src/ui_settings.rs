@@ -474,6 +474,11 @@ pub struct UiConfig {
     pub filter_preview: bool,
     #[serde(default)]
     pub line_numbers: bool,
+    /// `[ui] max_prose_width`. Unset wraps assistant prose at the terminal width.
+    /// A column count wraps that prose on a wider terminal. Code blocks, tables,
+    /// and fenced diffs keep the full width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prose_width: Option<u16>,
     #[serde(default)]
     pub show_thinking: bool,
     #[serde(default)]
@@ -504,6 +509,7 @@ impl Default for UiConfig {
             compact_mode: false,
             filter_preview: false,
             line_numbers: false,
+            max_prose_width: None,
             show_thinking: false,
             vim_mode: false,
             blocks: BlockStyleConfig::default(),
@@ -568,6 +574,9 @@ impl UiConfig {
         if self.statusline.custom_enabled && self.statusline.custom_command.is_none() {
             return Err(UiConfigError::MissingCustomCommand);
         }
+        if self.max_prose_width == Some(0) {
+            return Err(UiConfigError::InvalidProseWidth);
+        }
         Ok(())
     }
 }
@@ -582,6 +591,8 @@ pub enum UiConfigError {
     InvalidCustomCommand,
     #[error("custom status command cannot be enabled until a command is configured")]
     MissingCustomCommand,
+    #[error("max prose width must be at least 1 column")]
+    InvalidProseWidth,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -888,6 +899,26 @@ fields = ["generation_speed", "sitting_cost"]
             Some(format!("\u{1b}Ptmux;\u{1b}{plain}\u{1b}\\"))
         );
         assert_eq!(notification_sequence(NotificationStyle::Off, false), None);
+    }
+
+    #[test]
+    fn max_prose_width_is_unset_until_a_column_count_is_configured() {
+        let config = UiConfig::default();
+        assert_eq!(config.max_prose_width, None);
+        assert!(config.is_default());
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert_eq!(missing.max_prose_width, None);
+        let set: UiConfig = toml::from_str("max_prose_width = 100\n").unwrap();
+        assert_eq!(set.max_prose_width, Some(100));
+        assert!(set.validate().is_ok());
+        assert!(!set.is_default());
+        let mut themed = UiConfig::default();
+        themed.compact_mode = true;
+        let stored = toml::to_string(&themed).unwrap();
+        assert!(!stored.contains("max_prose_width"));
+        let mut zero = UiConfig::default();
+        zero.max_prose_width = Some(0);
+        assert_eq!(zero.validate(), Err(UiConfigError::InvalidProseWidth));
     }
 
     #[test]

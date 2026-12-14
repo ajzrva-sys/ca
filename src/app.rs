@@ -2869,6 +2869,7 @@ pub struct AppState {
     pub project_init_generation: u64,
     pub yank_buffer: String,
     pub show_line_numbers: bool,
+    pub max_prose_width: Option<u16>,
     pub ghost_text: Option<String>,
     pub interaction: Option<crate::interaction::InteractionState>,
     pub pending_privilege_secret: Option<crate::privilege::PendingPrivilegeSecret>,
@@ -3375,6 +3376,7 @@ impl AppState {
         pane.worktree_store = self.worktree_store.clone();
         pane.provider_trace = self.provider_trace.clone();
         pane.show_line_numbers = self.show_line_numbers;
+        pane.max_prose_width = self.max_prose_width;
         pane.show_thinking = self.show_thinking;
         pane.show_setting_descriptions = self.show_setting_descriptions;
         pane.show_transcript_timestamps = self.show_transcript_timestamps;
@@ -3637,6 +3639,7 @@ impl AppState {
             project_init_generation: 0,
             yank_buffer: String::new(),
             show_line_numbers: false,
+            max_prose_width: None,
             ghost_text: None,
             interaction: None,
             pending_privilege_secret: None,

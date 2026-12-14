@@ -7024,6 +7024,7 @@ fn conversation_content(
                         width.saturating_sub(2),
                         state.show_line_numbers,
                         palette(state),
+                        state.max_prose_width,
                     );
                     links.extend(rendered.links);
                     lines.extend(rendered.lines);
@@ -7211,6 +7212,7 @@ fn conversation_content(
                 width.saturating_sub(2),
                 state.show_line_numbers,
                 palette(state),
+                state.max_prose_width,
             );
             links.extend(rendered.links);
             let mut rendered = rendered.lines;
@@ -9809,7 +9811,7 @@ fn render_safe_markdown(
     line_numbers: bool,
     theme: ThemePalette,
 ) -> Vec<Line<'static>> {
-    render_safe_markdown_document(input, width, line_numbers, theme).lines
+    render_safe_markdown_document(input, width, line_numbers, theme, None).lines
 }
 
 fn render_safe_markdown_document(
@@ -9817,8 +9819,11 @@ fn render_safe_markdown_document(
     width: u16,
     line_numbers: bool,
     theme: ThemePalette,
+    prose_width: Option<u16>,
 ) -> crate::markdown::MarkdownDocument {
-    if let Some(cached) = transcript_cache::memo_document(input, width, line_numbers, theme) {
+    if let Some(cached) =
+        transcript_cache::memo_document(input, width, line_numbers, theme, prose_width)
+    {
         return cached;
     }
     let safe = crate::terminal_text::sanitize_terminal_text(input);
@@ -9827,6 +9832,7 @@ fn render_safe_markdown_document(
         width,
         line_numbers,
         markdown_palette(theme),
+        prose_width,
     );
     let document = crate::markdown::MarkdownDocument {
         lines: rendered
@@ -9843,7 +9849,7 @@ fn render_safe_markdown_document(
             .collect(),
         links: rendered.links,
     };
-    transcript_cache::memo_insert(input, width, line_numbers, theme, &document);
+    transcript_cache::memo_insert(input, width, line_numbers, theme, prose_width, &document);
     document
 }
 
@@ -14071,6 +14077,7 @@ fn render_plan_reader(frame: &mut ratatui::Frame, area: Rect, state: &AppState) 
         content_area.width.max(1),
         false,
         palette(state),
+        None,
     );
     let paragraph = Paragraph::new(rendered.lines).wrap(Wrap { trim: false });
     let total = paragraph.line_count(content_area.width.max(1));
