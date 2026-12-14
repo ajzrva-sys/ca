@@ -12391,7 +12391,8 @@ fn theme_preview_and_bare_snapshots() {
 fn theme_catppuccin_picker_snapshots() {
     let mut state = theme_render_state(true);
     let manager = state.theme_manager.as_mut().unwrap();
-    manager.saved_theme = crate::ui_settings::UiTheme::CatppuccinMocha;
+    manager.saved_theme =
+        crate::ui_settings::ThemeChoice::Builtin(crate::ui_settings::UiTheme::CatppuccinMocha);
     manager.filter = "catppuccin".into();
     manager.selected_idx = 1;
     manager.notice = Some("Highlighting Catppuccin Latte previews the palette".into());
