@@ -17805,7 +17805,7 @@ mod syntax_theme_tests {
     use super::*;
 
     fn fence_color(state: &AppState, source: &str, needle: &str) -> Vec<ratatui::style::Color> {
-        render_safe_markdown(source, 80, false, palette(state))
+        render_safe_markdown(source, 80, false, palette(state), true)
             .into_iter()
             .filter(|line| {
                 line.spans
