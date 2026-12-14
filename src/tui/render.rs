@@ -67,7 +67,273 @@ pub(super) struct ThemePalette {
     banner_bg: Color,
     // Tool / activity frames
     tool_frame: Color,
+    pub(super) search_match_text: Color,
+    pub(super) search_match_bg: Color,
+    /// Eight hues for running children. A uniform list means Mono or `NO_COLOR`.
+    pub(super) categorical: [Color; CHILD_ACCENT_COUNT],
     syntax_theme: Option<&'static str>,
+}
+
+pub(super) const CHILD_ACCENT_COUNT: usize = 8;
+
+const MONO_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [Color::White; CHILD_ACCENT_COUNT];
+
+const DEFAULT_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(232, 185, 69),
+    Color::Rgb(173, 127, 255),
+    Color::Rgb(244, 107, 147),
+    Color::Rgb(86, 190, 208),
+    Color::Rgb(118, 199, 127),
+    Color::Rgb(239, 146, 74),
+    Color::Rgb(137, 183, 235),
+    Color::Rgb(214, 153, 235),
+];
+
+const OCEAN_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(113, 183, 255),
+    Color::Rgb(144, 221, 181),
+    Color::Rgb(255, 196, 120),
+    Color::Rgb(255, 140, 170),
+    Color::Rgb(186, 154, 255),
+    Color::Rgb(120, 220, 230),
+    Color::Rgb(255, 160, 110),
+    Color::Rgb(230, 230, 140),
+];
+
+const AMBER_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(255, 184, 77),
+    Color::Rgb(126, 211, 91),
+    Color::Rgb(120, 180, 255),
+    Color::Rgb(255, 120, 140),
+    Color::Rgb(190, 150, 255),
+    Color::Rgb(90, 200, 200),
+    Color::Rgb(255, 140, 70),
+    Color::Rgb(230, 210, 120),
+];
+
+const MIMOCODE_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(255, 106, 0),
+    Color::Rgb(137, 147, 255),
+    Color::Rgb(194, 226, 164),
+    Color::Rgb(255, 91, 95),
+    Color::Rgb(255, 194, 35),
+    Color::Rgb(120, 210, 220),
+    Color::Rgb(220, 140, 255),
+    Color::Rgb(255, 160, 120),
+];
+
+const ROSE_PINE_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(235, 111, 146),
+    Color::Rgb(246, 193, 119),
+    Color::Rgb(156, 207, 216),
+    Color::Rgb(196, 167, 231),
+    Color::Rgb(166, 218, 149),
+    Color::Rgb(235, 188, 186),
+    Color::Rgb(62, 180, 200),
+    Color::Rgb(224, 160, 210),
+];
+
+const TERMINAL_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Blue,
+    Color::Green,
+    Color::Cyan,
+    Color::Magenta,
+    Color::LightBlue,
+    Color::LightGreen,
+    Color::LightCyan,
+    Color::LightMagenta,
+];
+
+const LIGHT_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(0, 90, 180),
+    Color::Rgb(0, 120, 70),
+    Color::Rgb(160, 80, 0),
+    Color::Rgb(160, 30, 70),
+    Color::Rgb(90, 50, 160),
+    Color::Rgb(0, 110, 130),
+    Color::Rgb(170, 60, 10),
+    Color::Rgb(110, 40, 130),
+];
+
+pub(super) fn child_accent_index(key: &str) -> usize {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in key.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (hash as usize) % CHILD_ACCENT_COUNT
+}
+
+pub(super) fn child_accent_key(
+    id: Option<crate::agent::subagent::AgentId>,
+    name: Option<&str>,
+) -> String {
+    if let Some(id) = id {
+        return id.to_string();
+    }
+    let name = name.unwrap_or("").trim();
+    if name.is_empty() { "agent" } else { name }.to_string()
+}
+
+pub(super) fn child_accent(theme: &ThemePalette, key: &str) -> Color {
+    theme.categorical[child_accent_index(key)]
+}
+
+fn categorical_accents(theme: &ThemePalette) -> bool {
+    let first = theme.categorical[0];
+    theme
+        .categorical
+        .iter()
+        .skip(1)
+        .any(|color| *color != first)
+}
+
+fn active_child_color(
+    theme: &ThemePalette,
+    id: Option<crate::agent::subagent::AgentId>,
+    name: Option<&str>,
+) -> Option<Color> {
+    categorical_accents(theme).then(|| child_accent(theme, &child_accent_key(id, name)))
+}
+
+fn split_cells_owned(value: &str, width: usize) -> (String, String) {
+    if width == 0 {
+        return (String::new(), value.to_string());
+    }
+    let mut cells = 0;
+    for (index, character) in value.char_indices() {
+        let next = cells + unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        if next > width {
+            return (value[..index].to_string(), value[index..].to_string());
+        }
+        cells = next;
+    }
+    (value.to_string(), String::new())
+}
+
+impl ThemePalette {
+    fn map_colors(self, map: impl Fn(Color) -> Color) -> Self {
+        let categorical = self.categorical.map(&map);
+        let syntax_theme = self.syntax_theme;
+        let mut colors = self.color_slots().map(|(_, color)| color);
+        for color in &mut colors {
+            *color = map(*color);
+        }
+        let mut palette = Self::from_colors(colors);
+        palette.categorical = categorical;
+        palette.syntax_theme = syntax_theme;
+        palette
+    }
+
+    pub(super) fn color_slots(&self) -> [(&'static str, Color); 48] {
+        [
+            ("accent", self.accent),
+            ("heading", self.heading),
+            ("heading_text", self.heading_text),
+            ("link", self.link),
+            ("plan", self.plan),
+            ("text", self.text),
+            ("accent_foreground", self.accent_foreground),
+            ("title_hint_background", self.title_hint_background),
+            ("surface", self.surface),
+            ("code_background", self.code_background),
+            ("border", self.border),
+            ("muted", self.muted),
+            ("strong", self.strong),
+            ("warning", self.warning),
+            ("error", self.error),
+            ("success", self.success),
+            ("diff_insert_fg", self.diff_insert_fg),
+            ("diff_insert_bg", self.diff_insert_bg),
+            ("diff_delete_fg", self.diff_delete_fg),
+            ("diff_delete_bg", self.diff_delete_bg),
+            ("diff_hunk_fg", self.diff_hunk_fg),
+            ("diff_file_header_fg", self.diff_file_header_fg),
+            ("paste_fg", self.paste_fg),
+            ("paste_bg", self.paste_bg),
+            ("md_h1", self.md_h1),
+            ("md_h2", self.md_h2),
+            ("md_h3", self.md_h3),
+            ("md_h4", self.md_h4),
+            ("md_h5", self.md_h5),
+            ("md_h6", self.md_h6),
+            ("state_needs_input", self.state_needs_input),
+            ("state_completed", self.state_completed),
+            ("state_failed", self.state_failed),
+            ("state_blocked", self.state_blocked),
+            ("state_idle", self.state_idle),
+            ("state_working", self.state_working),
+            ("scrollbar_fg", self.scrollbar_fg),
+            ("scrollbar_bg", self.scrollbar_bg),
+            ("selection_border", self.selection_border),
+            ("hover_border", self.hover_border),
+            ("approval_pending", self.approval_pending),
+            ("approval_accept", self.approval_accept),
+            ("approval_deny", self.approval_deny),
+            ("banner_fg", self.banner_fg),
+            ("banner_bg", self.banner_bg),
+            ("tool_frame", self.tool_frame),
+            ("search_match_text", self.search_match_text),
+            ("search_match_bg", self.search_match_bg),
+        ]
+    }
+
+    fn from_colors(colors: [Color; 48]) -> Self {
+        let [accent, heading, heading_text, link, plan, text, accent_foreground, title_hint_background, surface, code_background, border, muted, strong, warning, error, success, diff_insert_fg, diff_insert_bg, diff_delete_fg, diff_delete_bg, diff_hunk_fg, diff_file_header_fg, paste_fg, paste_bg, md_h1, md_h2, md_h3, md_h4, md_h5, md_h6, state_needs_input, state_completed, state_failed, state_blocked, state_idle, state_working, scrollbar_fg, scrollbar_bg, selection_border, hover_border, approval_pending, approval_accept, approval_deny, banner_fg, banner_bg, tool_frame, search_match_text, search_match_bg] =
+            colors;
+        Self {
+            accent,
+            heading,
+            heading_text,
+            link,
+            plan,
+            text,
+            accent_foreground,
+            title_hint_background,
+            surface,
+            code_background,
+            border,
+            muted,
+            strong,
+            warning,
+            error,
+            success,
+            diff_insert_fg,
+            diff_insert_bg,
+            diff_delete_fg,
+            diff_delete_bg,
+            diff_hunk_fg,
+            diff_file_header_fg,
+            paste_fg,
+            paste_bg,
+            md_h1,
+            md_h2,
+            md_h3,
+            md_h4,
+            md_h5,
+            md_h6,
+            state_needs_input,
+            state_completed,
+            state_failed,
+            state_blocked,
+            state_idle,
+            state_working,
+            scrollbar_fg,
+            scrollbar_bg,
+            selection_border,
+            hover_border,
+            approval_pending,
+            approval_accept,
+            approval_deny,
+            banner_fg,
+            banner_bg,
+            tool_frame,
+            search_match_text,
+            search_match_bg,
+            categorical: MONO_CHILD_ACCENTS,
+            syntax_theme: None,
+        }
+    }
 }
 
 fn active_theme(state: &AppState) -> crate::ui_settings::UiTheme {
@@ -130,12 +396,95 @@ fn mono_palette() -> ThemePalette {
         banner_fg: Color::Black,
         banner_bg: Color::White,
         tool_frame: Color::Gray,
+        search_match_text: Color::Black,
+        search_match_bg: Color::White,
+        categorical: MONO_CHILD_ACCENTS,
         syntax_theme: None,
     }
 }
 
 pub(super) fn palette(state: &AppState) -> ThemePalette {
-    if std::env::var_os("NO_COLOR").is_some() {
+    quantize_palette(base_palette(state), state.color_depth)
+}
+
+fn quantize_palette(
+    palette: ThemePalette,
+    depth: crate::terminal_awareness::ColorDepth,
+) -> ThemePalette {
+    if depth == crate::terminal_awareness::ColorDepth::TrueColor {
+        return palette;
+    }
+    palette.map_colors(|color| quantize_color(color, depth))
+}
+
+fn quantize_color(color: Color, depth: crate::terminal_awareness::ColorDepth) -> Color {
+    let Color::Rgb(red, green, blue) = color else {
+        return color;
+    };
+    match crate::terminal_awareness::quantize_rgb(red, green, blue, depth) {
+        crate::terminal_awareness::QuantizedColor::Rgb(red, green, blue) => {
+            Color::Rgb(red, green, blue)
+        }
+        crate::terminal_awareness::QuantizedColor::Indexed(index) => Color::Indexed(index),
+        crate::terminal_awareness::QuantizedColor::Ansi(index) => ansi16_named(index),
+    }
+}
+
+fn ansi16_named(index: u8) -> Color {
+    const NAMED: [Color; 16] = [
+        Color::Black,
+        Color::Red,
+        Color::Green,
+        Color::Yellow,
+        Color::Blue,
+        Color::Magenta,
+        Color::Cyan,
+        Color::Gray,
+        Color::DarkGray,
+        Color::LightRed,
+        Color::LightGreen,
+        Color::LightYellow,
+        Color::LightBlue,
+        Color::LightMagenta,
+        Color::LightCyan,
+        Color::White,
+    ];
+    NAMED.get(index as usize).copied().unwrap_or(Color::Gray)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_COLOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) struct ForceColorGuard;
+
+#[cfg(test)]
+impl ForceColorGuard {
+    pub(super) fn new() -> Self {
+        FORCE_COLOR.with(|cell| cell.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceColorGuard {
+    fn drop(&mut self) {
+        FORCE_COLOR.with(|cell| cell.set(false));
+    }
+}
+
+fn no_color_enabled() -> bool {
+    #[cfg(test)]
+    if FORCE_COLOR.with(|cell| cell.get()) {
+        return false;
+    }
+    std::env::var_os("NO_COLOR").is_some()
+}
+
+fn base_palette(state: &AppState) -> ThemePalette {
+    if no_color_enabled() {
         return mono_palette();
     }
     let theme = active_theme(state);
@@ -190,6 +539,9 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: FILTER_BANNER_FG,
             banner_bg: FILTER_BANNER_BG,
             tool_frame: Color::DarkGray,
+            search_match_text: Color::Black,
+            search_match_bg: Color::Rgb(255, 214, 64),
+            categorical: LIGHT_CHILD_ACCENTS,
             syntax_theme: None,
         };
         colors.syntax_theme = crate::markdown::effective_syntax_theme(
@@ -247,6 +599,9 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: FILTER_BANNER_FG,
             banner_bg: FILTER_BANNER_BG,
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Rgb(17, 17, 17),
+            search_match_bg: Color::Rgb(214, 168, 48),
+            categorical: DEFAULT_CHILD_ACCENTS,
             syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Ocean => ThemePalette {
@@ -296,6 +651,9 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(82, 165, 255),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Black,
+            search_match_bg: Color::Rgb(255, 207, 112),
+            categorical: OCEAN_CHILD_ACCENTS,
             syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Amber => ThemePalette {
@@ -345,6 +703,9 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(200, 150, 80),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Rgb(38, 31, 20),
+            search_match_bg: Color::Rgb(255, 211, 92),
+            categorical: AMBER_CHILD_ACCENTS,
             syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Mimocode => ThemePalette {
@@ -394,6 +755,9 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(189, 147, 249),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Black,
+            search_match_bg: Color::Rgb(255, 194, 35),
+            categorical: MIMOCODE_CHILD_ACCENTS,
             syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Mono => ThemePalette {
@@ -443,6 +807,9 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::White,
             tool_frame: Color::Gray,
+            search_match_text: Color::Black,
+            search_match_bg: Color::White,
+            categorical: MONO_CHILD_ACCENTS,
             syntax_theme: None,
         },
         crate::ui_settings::UiTheme::RosePine => ThemePalette {
@@ -492,6 +859,9 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(140, 120, 180),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Rgb(34, 33, 48),
+            search_match_bg: Color::Rgb(246, 193, 119),
+            categorical: ROSE_PINE_CHILD_ACCENTS,
             syntax_theme: None,
         },
         crate::ui_settings::UiTheme::Terminal => ThemePalette {
@@ -541,8 +911,15 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Cyan,
             tool_frame: Color::DarkGray,
+            search_match_text: Color::Black,
+            search_match_bg: Color::Yellow,
+            categorical: TERMINAL_CHILD_ACCENTS,
             syntax_theme: None,
         },
+        crate::ui_settings::UiTheme::DarkAnsi => dark_ansi_palette(),
+        crate::ui_settings::UiTheme::LightAnsi => light_ansi_palette(),
+        crate::ui_settings::UiTheme::DarkDaltonized => dark_daltonized_palette(),
+        crate::ui_settings::UiTheme::LightDaltonized => light_daltonized_palette(),
     };
     colors.syntax_theme = crate::markdown::effective_syntax_theme(
         theme != crate::ui_settings::UiTheme::Mono,
@@ -550,6 +927,248 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
         state.code_theme.as_deref(),
     );
     colors
+}
+
+const DARK_DALTON_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(100, 140, 255),
+    Color::Rgb(255, 160, 40),
+    Color::Rgb(255, 214, 102),
+    Color::Rgb(186, 146, 255),
+    Color::Rgb(120, 200, 255),
+    Color::Rgb(255, 120, 80),
+    Color::Rgb(180, 180, 255),
+    Color::Rgb(255, 180, 140),
+];
+
+const LIGHT_DALTON_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(0, 75, 180),
+    Color::Rgb(150, 20, 0),
+    Color::Rgb(135, 105, 0),
+    Color::Rgb(100, 40, 170),
+    Color::Rgb(0, 90, 140),
+    Color::Rgb(170, 60, 10),
+    Color::Rgb(70, 70, 160),
+    Color::Rgb(90, 50, 0),
+];
+
+fn dark_ansi_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::LightCyan,
+        heading: Color::White,
+        heading_text: Color::White,
+        link: Color::LightBlue,
+        plan: Color::LightGreen,
+        text: Color::Gray,
+        accent_foreground: Color::Black,
+        title_hint_background: Color::DarkGray,
+        surface: Color::Black,
+        code_background: Color::Black,
+        border: Color::DarkGray,
+        muted: Color::DarkGray,
+        strong: Color::White,
+        warning: Color::Yellow,
+        error: Color::LightRed,
+        success: Color::LightGreen,
+        diff_insert_fg: Color::Black,
+        diff_insert_bg: Color::Green,
+        diff_delete_fg: Color::Black,
+        diff_delete_bg: Color::Red,
+        diff_hunk_fg: Color::LightCyan,
+        diff_file_header_fg: Color::White,
+        paste_fg: Color::Gray,
+        paste_bg: Color::DarkGray,
+        md_h1: Color::White,
+        md_h2: Color::LightCyan,
+        md_h3: Color::LightBlue,
+        md_h4: Color::LightBlue,
+        md_h5: Color::DarkGray,
+        md_h6: Color::DarkGray,
+        state_needs_input: Color::Yellow,
+        state_completed: Color::LightGreen,
+        state_failed: Color::LightRed,
+        state_blocked: Color::Yellow,
+        state_idle: Color::DarkGray,
+        state_working: Color::LightCyan,
+        scrollbar_fg: Color::DarkGray,
+        scrollbar_bg: Color::Black,
+        selection_border: Color::LightCyan,
+        hover_border: Color::Gray,
+        approval_pending: Color::Yellow,
+        approval_accept: Color::LightGreen,
+        approval_deny: Color::LightRed,
+        banner_fg: Color::Black,
+        banner_bg: Color::LightCyan,
+        tool_frame: Color::DarkGray,
+        search_match_text: Color::Black,
+        search_match_bg: Color::Yellow,
+        categorical: TERMINAL_CHILD_ACCENTS,
+        syntax_theme: None,
+    }
+}
+
+fn light_ansi_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::Blue,
+        heading: Color::Blue,
+        heading_text: Color::Black,
+        link: Color::Blue,
+        plan: Color::Green,
+        text: Color::Black,
+        accent_foreground: Color::White,
+        title_hint_background: Color::Gray,
+        surface: Color::White,
+        code_background: Color::Gray,
+        border: Color::DarkGray,
+        muted: Color::DarkGray,
+        strong: Color::Black,
+        warning: Color::Yellow,
+        error: Color::Red,
+        success: Color::Green,
+        diff_insert_fg: Color::Black,
+        diff_insert_bg: Color::Green,
+        diff_delete_fg: Color::White,
+        diff_delete_bg: Color::Red,
+        diff_hunk_fg: Color::Blue,
+        diff_file_header_fg: Color::Black,
+        paste_fg: Color::Black,
+        paste_bg: Color::Gray,
+        md_h1: Color::Blue,
+        md_h2: Color::Blue,
+        md_h3: Color::Magenta,
+        md_h4: Color::Magenta,
+        md_h5: Color::DarkGray,
+        md_h6: Color::DarkGray,
+        state_needs_input: Color::Yellow,
+        state_completed: Color::Green,
+        state_failed: Color::Red,
+        state_blocked: Color::Yellow,
+        state_idle: Color::DarkGray,
+        state_working: Color::Blue,
+        scrollbar_fg: Color::DarkGray,
+        scrollbar_bg: Color::White,
+        selection_border: Color::Blue,
+        hover_border: Color::DarkGray,
+        approval_pending: Color::Yellow,
+        approval_accept: Color::Green,
+        approval_deny: Color::Red,
+        banner_fg: Color::White,
+        banner_bg: Color::Blue,
+        tool_frame: Color::DarkGray,
+        search_match_text: Color::Black,
+        search_match_bg: Color::Yellow,
+        categorical: TERMINAL_CHILD_ACCENTS,
+        syntax_theme: None,
+    }
+}
+
+fn dark_daltonized_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::Rgb(100, 140, 255),
+        heading: Color::Rgb(244, 246, 248),
+        heading_text: Color::Rgb(244, 246, 248),
+        link: Color::Rgb(100, 140, 255),
+        plan: Color::Rgb(186, 146, 255),
+        text: Color::Rgb(244, 246, 248),
+        accent_foreground: Color::Rgb(22, 24, 29),
+        title_hint_background: Color::Rgb(40, 44, 56),
+        surface: Color::Rgb(22, 24, 29),
+        code_background: Color::Rgb(30, 33, 42),
+        border: Color::Rgb(86, 92, 108),
+        muted: Color::Rgb(174, 178, 188),
+        strong: Color::Rgb(255, 214, 102),
+        warning: Color::Rgb(245, 200, 40),
+        error: Color::Rgb(255, 100, 50),
+        success: Color::Rgb(100, 140, 255),
+        diff_insert_fg: Color::Rgb(120, 160, 255),
+        diff_insert_bg: Color::Rgb(20, 36, 88),
+        diff_delete_fg: Color::Rgb(255, 100, 50),
+        diff_delete_bg: Color::Rgb(60, 20, 8),
+        diff_hunk_fg: Color::Rgb(100, 140, 255),
+        diff_file_header_fg: Color::Rgb(244, 246, 248),
+        paste_fg: Color::Rgb(244, 246, 248),
+        paste_bg: Color::Rgb(36, 40, 64),
+        md_h1: Color::Rgb(244, 246, 248),
+        md_h2: Color::Rgb(244, 246, 248),
+        md_h3: Color::Rgb(100, 140, 255),
+        md_h4: Color::Rgb(100, 140, 255),
+        md_h5: Color::Rgb(174, 178, 188),
+        md_h6: Color::Rgb(174, 178, 188),
+        state_needs_input: Color::Rgb(245, 200, 40),
+        state_completed: Color::Rgb(100, 140, 255),
+        state_failed: Color::Rgb(255, 100, 50),
+        state_blocked: Color::Rgb(245, 200, 40),
+        state_idle: Color::Rgb(174, 178, 188),
+        state_working: Color::Rgb(100, 140, 255),
+        scrollbar_fg: Color::Rgb(86, 92, 108),
+        scrollbar_bg: Color::Rgb(22, 24, 29),
+        selection_border: Color::Rgb(100, 140, 255),
+        hover_border: Color::Rgb(174, 178, 188),
+        approval_pending: Color::Rgb(245, 200, 40),
+        approval_accept: Color::Rgb(100, 140, 255),
+        approval_deny: Color::Rgb(255, 100, 50),
+        banner_fg: Color::Rgb(22, 24, 29),
+        banner_bg: Color::Rgb(100, 140, 255),
+        tool_frame: Color::Rgb(86, 92, 108),
+        search_match_text: Color::Rgb(22, 24, 29),
+        search_match_bg: Color::Rgb(255, 214, 102),
+        categorical: DARK_DALTON_CHILD_ACCENTS,
+        syntax_theme: None,
+    }
+}
+
+fn light_daltonized_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::Rgb(0, 75, 180),
+        heading: Color::Rgb(27, 30, 36),
+        heading_text: Color::Rgb(27, 30, 36),
+        link: Color::Rgb(0, 75, 180),
+        plan: Color::Rgb(100, 40, 170),
+        text: Color::Rgb(27, 30, 36),
+        accent_foreground: Color::Rgb(247, 248, 250),
+        title_hint_background: Color::Rgb(230, 233, 240),
+        surface: Color::Rgb(247, 248, 250),
+        code_background: Color::Rgb(236, 239, 244),
+        border: Color::Rgb(186, 190, 200),
+        muted: Color::Rgb(80, 86, 99),
+        strong: Color::Rgb(27, 30, 36),
+        warning: Color::Rgb(135, 105, 0),
+        error: Color::Rgb(150, 20, 0),
+        success: Color::Rgb(0, 75, 180),
+        diff_insert_fg: Color::Rgb(0, 75, 180),
+        diff_insert_bg: Color::Rgb(214, 228, 250),
+        diff_delete_fg: Color::Rgb(150, 20, 0),
+        diff_delete_bg: Color::Rgb(252, 226, 214),
+        diff_hunk_fg: Color::Rgb(0, 75, 180),
+        diff_file_header_fg: Color::Rgb(27, 30, 36),
+        paste_fg: Color::Rgb(27, 30, 36),
+        paste_bg: Color::Rgb(230, 233, 240),
+        md_h1: Color::Rgb(27, 30, 36),
+        md_h2: Color::Rgb(27, 30, 36),
+        md_h3: Color::Rgb(0, 75, 180),
+        md_h4: Color::Rgb(0, 75, 180),
+        md_h5: Color::Rgb(80, 86, 99),
+        md_h6: Color::Rgb(80, 86, 99),
+        state_needs_input: Color::Rgb(135, 105, 0),
+        state_completed: Color::Rgb(0, 75, 180),
+        state_failed: Color::Rgb(150, 20, 0),
+        state_blocked: Color::Rgb(135, 105, 0),
+        state_idle: Color::Rgb(80, 86, 99),
+        state_working: Color::Rgb(0, 75, 180),
+        scrollbar_fg: Color::Rgb(140, 146, 160),
+        scrollbar_bg: Color::Rgb(247, 248, 250),
+        selection_border: Color::Rgb(0, 75, 180),
+        hover_border: Color::Rgb(80, 86, 99),
+        approval_pending: Color::Rgb(135, 105, 0),
+        approval_accept: Color::Rgb(0, 75, 180),
+        approval_deny: Color::Rgb(150, 20, 0),
+        banner_fg: Color::Rgb(247, 248, 250),
+        banner_bg: Color::Rgb(0, 75, 180),
+        tool_frame: Color::Rgb(186, 190, 200),
+        search_match_text: Color::Rgb(27, 30, 36),
+        search_match_bg: Color::Rgb(255, 220, 120),
+        categorical: LIGHT_DALTON_CHILD_ACCENTS,
+        syntax_theme: None,
+    }
 }
 
 fn painted(fg: Color, bg: Color) -> Style {
@@ -572,6 +1191,7 @@ fn markdown_palette(theme: ThemePalette) -> markdown::MarkdownPalette {
         muted: theme.muted,
         border: theme.border,
         code_background: theme.code_background,
+        syntax_highlighting: true,
         md_h1: theme.md_h1,
         md_h2: theme.md_h2,
         md_h3: theme.md_h3,
@@ -587,6 +1207,7 @@ pub fn theme_accent_rgb(state: &AppState) -> (u8, u8, u8) {
     let accent = palette(state).accent;
     match accent {
         Color::Rgb(r, g, b) => (r, g, b),
+        Color::Indexed(index) => crate::terminal_awareness::xterm_rgb(index),
         Color::Cyan => (0, 255, 255),
         Color::Blue => (0, 0, 255),
         Color::White => (255, 255, 255),
@@ -1023,12 +1644,27 @@ fn render_pane(
     };
     let mut browser_rows = if browser_card.visible() { 6 } else { 0 };
     let approval_card = pin_card_height(state, area.width) > 0;
-    let mut card_rows = if approval_card {
-        pin_card_height(state, area.width)
+    let group_rows = if approval_card {
+        0
     } else {
         group_feed_card_height(state, area.width)
     };
-    let chrome = |input, identity, card, browser| input + key_rows + identity + card + browser + 1;
+    let receipt_rows = if approval_card || group_rows > 0 || state.turn_lifecycle.is_active() {
+        0
+    } else {
+        turn_receipt_card_height(state, area.width)
+    };
+    let mut card_rows = if approval_card {
+        pin_card_height(state, area.width)
+    } else if group_rows > 0 {
+        group_rows
+    } else {
+        receipt_rows
+    };
+    let search_rows = u16::from(state.transcript_search.is_some());
+    let chrome = |input, identity, card, browser| {
+        input + key_rows + identity + card + browser + search_rows + 1
+    };
     if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
         identity_rows = 0;
     }
@@ -1043,21 +1679,31 @@ fn render_pane(
     if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
         input_height = area
             .height
-            .saturating_sub(key_rows + identity_rows + card_rows + browser_rows + 1);
+            .saturating_sub(key_rows + identity_rows + card_rows + browser_rows + search_rows + 1);
     }
     let notice_rows = status_notice_rows(state, area.width);
     let activity_rows = background_activity_rows(
         state,
         area.height.saturating_sub(
-            input_height + key_rows + identity_rows + card_rows + browser_rows + notice_rows + 1,
+            input_height
+                + key_rows
+                + identity_rows
+                + card_rows
+                + browser_rows
+                + notice_rows
+                + search_rows
+                + 1,
         ),
     );
 
-    let mut constraints = vec![
-        Constraint::Min(1),                // conversation
-        Constraint::Length(notice_rows),   // status notice, above the composer
-        Constraint::Length(activity_rows), // activity strip
-    ];
+    let mut constraints = vec![Constraint::Min(1)];
+    if search_rows > 0 {
+        constraints.push(Constraint::Length(search_rows));
+    }
+    constraints.extend([
+        Constraint::Length(notice_rows),
+        Constraint::Length(activity_rows),
+    ]);
     if browser_rows > 0 {
         constraints.push(Constraint::Length(browser_rows));
     }
@@ -1074,6 +1720,13 @@ fn render_pane(
     let mut next = 0;
     let conversation = chunks[next];
     next += 1;
+    let search_bar = if search_rows > 0 {
+        let area = chunks[next];
+        next += 1;
+        Some(area)
+    } else {
+        None
+    };
     let notice = chunks[next];
     next += 1;
     let activity = chunks[next];
@@ -1094,6 +1747,9 @@ fn render_pane(
     let keys = chunks[next];
 
     let transcript_top = render_conversation(frame, conversation, state, focused);
+    if let Some(area) = search_bar {
+        render_transcript_search_bar(frame, area, state);
+    }
     render_toast(frame, notice, state);
     render_background_activity(frame, activity, state);
     if let Some(area) = browser_area {
@@ -1101,8 +1757,10 @@ fn render_pane(
     }
     if approval_card {
         render_pin_card(frame, pinned, state);
-    } else {
+    } else if group_rows > 0 {
         render_group_feed_card(frame, pinned, state);
+    } else if receipt_rows > 0 {
+        render_turn_receipt_card(frame, pinned, state);
     }
     render_input(frame, input, state, focused);
     render_identity(frame, identity, state);
@@ -1113,6 +1771,7 @@ fn render_pane(
         u32::from(transcript_top),
     );
     state.transcript_scroll.render_selection(frame.buffer_mut());
+    paint_transcript_search(frame, conversation, state);
 
     if !focused {
         state.transcript_scroll.clear_activity_hit_targets();
@@ -5258,11 +5917,48 @@ fn context_meter(state: &AppState) -> Option<String> {
     ))
 }
 
-fn identity_line(state: &AppState) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatuslineTone {
+    Muted,
+    Warning,
+    Error,
+}
+
+struct StatuslineText {
+    text: String,
+    tone: StatuslineTone,
+}
+
+fn context_percent_tone(percent: u16) -> StatuslineTone {
+    if percent >= 95 {
+        StatuslineTone::Error
+    } else if percent >= 80 {
+        StatuslineTone::Warning
+    } else {
+        StatuslineTone::Muted
+    }
+}
+
+fn statusline_tone_color(tone: StatuslineTone, theme: &ThemePalette) -> Color {
+    match tone {
+        StatuslineTone::Muted => theme.muted,
+        StatuslineTone::Warning => theme.warning,
+        StatuslineTone::Error => theme.error,
+    }
+}
+
+fn push_identity(parts: &mut Vec<(String, StatuslineTone)>, text: String, tone: StatuslineTone) {
+    let text = crate::terminal_text::sanitize_terminal_text(&text);
+    if !text.is_empty() {
+        parts.push((text, tone));
+    }
+}
+
+fn identity_segments(state: &AppState) -> Vec<(String, StatuslineTone)> {
     let mut parts = Vec::new();
     let workspace = workspace_basename(&state.cwd);
     if !workspace.is_empty() {
-        parts.push(workspace);
+        push_identity(&mut parts, workspace, StatuslineTone::Muted);
     }
     let model = state
         .current_model
@@ -5272,24 +5968,30 @@ fn identity_line(state: &AppState) -> String {
     let model = state
         .reasoning_effort
         .map_or_else(|| model.to_string(), |effort| format!("{model} ({effort})"));
-    parts.push(format!("model {model}"));
+    push_identity(&mut parts, format!("model {model}"), StatuslineTone::Muted);
     if let Some(context) = context_meter(state) {
-        parts.push(context);
+        push_identity(&mut parts, context, StatuslineTone::Muted);
     }
     if state.turn_lifecycle.phase == crate::activity::ActivityPhase::Paused {
-        parts.push(
+        push_identity(
+            &mut parts,
             state
                 .status_message
                 .as_deref()
                 .filter(|message| message.starts_with("Paused"))
                 .unwrap_or("Paused")
                 .to_string(),
+            StatuslineTone::Muted,
         );
     } else {
         match state.approval {
             crate::app::ApprovalMode::Allowlist => {}
-            crate::app::ApprovalMode::AutoReview => parts.push("auto-review".into()),
-            crate::app::ApprovalMode::RunEverything => parts.push("yolo".into()),
+            crate::app::ApprovalMode::AutoReview => {
+                push_identity(&mut parts, "auto-review".into(), StatuslineTone::Muted);
+            }
+            crate::app::ApprovalMode::RunEverything => {
+                push_identity(&mut parts, "yolo".into(), StatuslineTone::Muted);
+            }
         }
     }
     for field in &state.statusline_fields {
@@ -5302,11 +6004,13 @@ fn identity_line(state: &AppState) -> String {
             _ => statusline_field_value(state, field, false),
         };
         if let Some(value) = value {
-            parts.push(value);
+            push_identity(&mut parts, value.text, value.tone);
         }
     }
-    parts.extend(identity_operational_details(state));
-    crate::terminal_text::sanitize_terminal_text(&parts.join(" · "))
+    for detail in identity_operational_details(state) {
+        push_identity(&mut parts, detail, StatuslineTone::Muted);
+    }
+    parts
 }
 
 fn identity_operational_details(state: &AppState) -> Vec<String> {
@@ -5364,11 +6068,29 @@ fn render_identity(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
         return;
     }
     let theme = palette(state);
-    let text = crate::tui::selection::truncate_cells(&identity_line(state), area.width as usize);
-    frame.render_widget(
-        Paragraph::new(Span::styled(text, Style::default().fg(theme.muted))),
-        area,
-    );
+    let segments = identity_segments(state);
+    let full = segments
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let shown = crate::tui::selection::truncate_cells(&full, area.width as usize);
+    let line = if shown == full {
+        let mut spans = Vec::with_capacity(segments.len().saturating_mul(2));
+        for (index, (text, tone)) in segments.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+            }
+            spans.push(Span::styled(
+                text,
+                Style::default().fg(statusline_tone_color(tone, &theme)),
+            ));
+        }
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled(shown, Style::default().fg(theme.muted)))
+    };
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn running_key_line(state: &AppState) -> Option<String> {
@@ -5997,18 +6719,31 @@ fn render_exploration_group(
     width: u16,
     expanded: bool,
     theme: &ThemePalette,
-    now: chrono::DateTime<chrono::Utc>,
+    clock: MotionClock,
+    screen_reader: bool,
 ) {
     let (label, icon, style) = if group.calls.iter().any(|call| call.is_active()) {
-        ("Exploring…", "⟳", Style::default().fg(theme.state_working))
+        (
+            "Exploring…",
+            if screen_reader {
+                "running"
+            } else {
+                working_mark(clock.reduced_motion)
+            },
+            Style::default().fg(theme.state_working),
+        )
     } else if group.calls.iter().any(|call| call.is_error()) {
         (
             "Explored with errors",
-            "✗",
+            if screen_reader { "failed" } else { "✗" },
             Style::default().fg(theme.error),
         )
     } else {
-        ("Explored", "✓", Style::default().fg(theme.success))
+        (
+            "Explored",
+            if screen_reader { "accepted" } else { "✓" },
+            Style::default().fg(theme.success),
+        )
     };
     lines.push(Line::from(vec![
         Span::raw("  "),
@@ -6021,9 +6756,15 @@ fn render_exploration_group(
         for call in &group.calls {
             match call {
                 ExplorationCallRef::Complete(call) => {
-                    render_tool_call(lines, call, width, true, None, theme, now)
+                    render_tool_call(lines, call, width, true, None, theme, clock, screen_reader)
                 }
-                ExplorationCallRef::Partial(call) => render_partial_tool_call(lines, call, theme),
+                ExplorationCallRef::Partial(call) => render_partial_tool_call(
+                    lines,
+                    call,
+                    theme,
+                    screen_reader,
+                    clock.reduced_motion,
+                ),
             }
         }
     } else {
@@ -6338,9 +7079,17 @@ fn render_activity_group(
     let style_theme = palette(state);
     let style = activity_header_style(group, style_theme);
     let icon = if group.calls.iter().any(|call| call.is_error()) {
-        "✗"
+        if state.screen_reader {
+            "failed"
+        } else {
+            "✗"
+        }
     } else if group.calls.iter().any(|call| call.is_active()) {
-        "⟳"
+        if state.screen_reader {
+            "running"
+        } else {
+            working_mark(state.reduced_motion)
+        }
     } else if group
         .calls
         .iter()
@@ -6402,13 +7151,20 @@ fn render_partial_tool_call(
     lines: &mut Vec<Line<'static>>,
     call: &PartialToolCall,
     theme: &ThemePalette,
+    screen_reader: bool,
+    reduced_motion: bool,
 ) {
     let Some(name) = call.name.as_deref() else {
         return;
     };
+    let mark = if screen_reader {
+        "running"
+    } else {
+        working_mark(reduced_motion)
+    };
     lines.push(Line::from(vec![
         Span::raw("  "),
-        Span::styled("⟳ ", Style::default().fg(theme.state_working)),
+        Span::styled(format!("{mark} "), Style::default().fg(theme.state_working)),
         Span::styled(
             crate::terminal_text::sanitize_terminal_text(tool_display_name(name)),
             Style::default().fg(theme.muted),
@@ -6445,10 +7201,77 @@ fn tool_display_arguments(name: &str, arguments: &str) -> String {
     crate::terminal_text::sanitize_terminal_text(arguments)
 }
 
-fn running_spinner_glyph(now: chrono::DateTime<chrono::Utc>) -> char {
-    const FRAMES: [char; 4] = ['⠋', '⠙', '⠹', '⠸'];
-    let index = ((now.timestamp_subsec_millis() / 180) % FRAMES.len() as u32) as usize;
-    FRAMES[index]
+fn tool_output_is_denial(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("denied by user") || lower.contains("tool denied")
+}
+
+fn tool_screen_reader_word(status: &ToolStatus, output: Option<&str>) -> &'static str {
+    match status {
+        ToolStatus::Pending => "pending",
+        ToolStatus::Running => "running",
+        ToolStatus::Done => "accepted",
+        ToolStatus::Error => {
+            if output.is_some_and(tool_output_is_denial) {
+                "denied"
+            } else {
+                "failed"
+            }
+        }
+    }
+}
+
+fn screen_reader_line(state: &AppState, selected: bool, text: &str, word: &str) -> String {
+    if !state.screen_reader {
+        return text.to_string();
+    }
+    let body = if selected {
+        crate::ui_settings::screen_reader_selection(text)
+    } else {
+        text.to_string()
+    };
+    format!("{body} · {word}")
+}
+
+fn approval_choice_word(action: crate::app::ApprovalAction) -> &'static str {
+    if action.is_allow() {
+        "accepted"
+    } else {
+        "denied"
+    }
+}
+
+const STILL_WORKING: char = '●';
+
+#[derive(Clone, Copy)]
+struct MotionClock {
+    now: chrono::DateTime<chrono::Utc>,
+    reduced_motion: bool,
+}
+
+fn motion_clock(state: &AppState) -> MotionClock {
+    MotionClock {
+        now: state.agent_activity_now,
+        reduced_motion: state.reduced_motion,
+    }
+}
+
+fn working_mark(reduced_motion: bool) -> &'static str {
+    if reduced_motion {
+        "●"
+    } else {
+        "⟳"
+    }
+}
+
+fn running_spinner_glyph(now: chrono::DateTime<chrono::Utc>, reduced_motion: bool) -> char {
+    if reduced_motion {
+        STILL_WORKING
+    } else {
+        const FRAMES: [char; 4] = ['⠋', '⠙', '⠹', '⠸'];
+        let index = ((now.timestamp_subsec_millis() / 180) % FRAMES.len() as u32) as usize;
+        FRAMES[index]
+    }
 }
 
 fn tool_elapsed_label(call: &ToolCall, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
@@ -6467,7 +7290,8 @@ fn render_tool_call(
     expanded: bool,
     semantic: Option<&crate::command_output::SemanticPresentation>,
     theme: &ThemePalette,
-    now: chrono::DateTime<chrono::Utc>,
+    clock: MotionClock,
+    screen_reader: bool,
 ) {
     if matches!(
         call.name.as_str(),
@@ -6475,24 +7299,38 @@ fn render_tool_call(
     ) && call.status == ToolStatus::Done
         && !expanded
     {
+        let mark = if screen_reader { "accepted" } else { "✓" };
         lines.push(Line::from(Span::styled(
             if call.name == "configure_agent_graph" {
-                "  ✓ Task graph configured"
+                format!("  {mark} Task graph configured")
             } else {
-                "  ✓ Plan updated"
+                format!("  {mark} Plan updated")
             },
             Style::default().fg(theme.accent),
         )));
         return;
     }
-    let (icon, style) = match call.status {
-        ToolStatus::Done => ("✓".to_string(), Style::default().fg(theme.success)),
-        ToolStatus::Error => ("✗".to_string(), Style::default().fg(theme.error)),
-        ToolStatus::Running => (
-            running_spinner_glyph(now).to_string(),
-            Style::default().fg(theme.state_working),
-        ),
-        ToolStatus::Pending => ("⋯".to_string(), Style::default().fg(theme.muted)),
+    let (icon, style) = if screen_reader {
+        let style = match &call.status {
+            ToolStatus::Done => Style::default().fg(theme.success),
+            ToolStatus::Error => Style::default().fg(theme.error),
+            ToolStatus::Running => Style::default().fg(theme.state_working),
+            ToolStatus::Pending => Style::default().fg(theme.muted),
+        };
+        (
+            tool_screen_reader_word(&call.status, call.output.as_deref()).to_string(),
+            style,
+        )
+    } else {
+        match call.status {
+            ToolStatus::Done => ("✓".to_string(), Style::default().fg(theme.success)),
+            ToolStatus::Error => ("✗".to_string(), Style::default().fg(theme.error)),
+            ToolStatus::Running => (
+                running_spinner_glyph(clock.now, clock.reduced_motion).to_string(),
+                Style::default().fg(theme.state_working),
+            ),
+            ToolStatus::Pending => ("⋯".to_string(), Style::default().fg(theme.muted)),
+        }
     };
     let mut spans = vec![
         Span::raw("  "),
@@ -6511,7 +7349,7 @@ fn render_tool_call(
             Style::default().fg(theme.muted),
         ),
     ];
-    if let Some(elapsed) = tool_elapsed_label(call, now) {
+    if let Some(elapsed) = tool_elapsed_label(call, clock.now) {
         spans.push(Span::styled(
             format!(" · {elapsed}"),
             Style::default().fg(theme.state_working),
@@ -6532,13 +7370,15 @@ fn render_identical_spawn_failure_group(
     area_width: u16,
     expanded: bool,
     theme: &ThemePalette,
+    screen_reader: bool,
 ) {
     let Some(first) = calls.first() else {
         return;
     };
+    let mark = if screen_reader { "failed" } else { "✗" };
     lines.push(Line::from(vec![
         Span::raw("  "),
-        Span::styled("✗ ", Style::default().fg(theme.error)),
+        Span::styled(format!("{mark} "), Style::default().fg(theme.error)),
         Span::styled("spawn_agent", Style::default().fg(theme.accent)),
         Span::styled(
             format!(
@@ -6759,6 +7599,14 @@ fn highlight_selection(
     let color = palette(state).selection_border;
     for span in &mut line.spans {
         span.style = span.style.fg(color).add_modifier(Modifier::BOLD);
+    }
+    if state.screen_reader {
+        line.spans.insert(
+            0,
+            Span::raw(crate::ui_settings::SCREEN_READER_SELECTION_OPEN),
+        );
+        line.spans
+            .push(Span::raw(crate::ui_settings::SCREEN_READER_SELECTION_CLOSE));
     }
 }
 
@@ -7048,6 +7896,8 @@ fn conversation_content(
                         width.saturating_sub(2),
                         state.show_line_numbers,
                         palette(state),
+                        !state.screen_reader,
+                        state.max_prose_width,
                     );
                     links.extend(rendered.links);
                     lines.extend(rendered.lines);
@@ -7073,6 +7923,7 @@ fn conversation_content(
                                 width,
                                 expanded,
                                 &palette(state),
+                                state.screen_reader,
                             );
                             remember_block(
                                 &mut blocks,
@@ -7114,7 +7965,8 @@ fn conversation_content(
                                     width,
                                     expanded,
                                     &palette(state),
-                                    state.agent_activity_now,
+                                    motion_clock(state),
+                                    state.screen_reader,
                                 );
                                 remember_block(
                                     &mut blocks,
@@ -7131,7 +7983,8 @@ fn conversation_content(
                                     false,
                                     None,
                                     &palette(state),
-                                    state.agent_activity_now,
+                                    motion_clock(state),
+                                    state.screen_reader,
                                 );
                                 remember_block(
                                     &mut blocks,
@@ -7151,7 +8004,8 @@ fn conversation_content(
                                 expanded,
                                 state.command_presentations.get(&tc.id),
                                 &palette(state),
-                                state.agent_activity_now,
+                                motion_clock(state),
+                                state.screen_reader,
                             );
                             remember_block(
                                 &mut blocks,
@@ -7235,6 +8089,8 @@ fn conversation_content(
                 width.saturating_sub(2),
                 state.show_line_numbers,
                 palette(state),
+                !state.screen_reader,
+                state.max_prose_width,
             );
             links.extend(rendered.links);
             let mut rendered = rendered.lines;
@@ -7260,7 +8116,11 @@ fn conversation_content(
             );
         } else if streaming.tool_calls.is_empty() {
             lines.push(Line::from(Span::styled(
-                "⟳ Thinking…",
+                if state.screen_reader {
+                    "Thinking…".to_string()
+                } else {
+                    format!("{} Thinking…", working_mark(state.reduced_motion))
+                },
                 Style::default().fg(palette(state).muted),
             )));
         }
@@ -7287,13 +8147,26 @@ fn conversation_content(
                         width,
                         expanded,
                         &palette(state),
-                        state.agent_activity_now,
+                        motion_clock(state),
+                        state.screen_reader,
                     );
                 } else if !exploration_members.contains(id) {
-                    render_partial_tool_call(&mut lines, ptc, &palette(state));
+                    render_partial_tool_call(
+                        &mut lines,
+                        ptc,
+                        &palette(state),
+                        state.screen_reader,
+                        state.reduced_motion,
+                    );
                 }
             } else {
-                render_partial_tool_call(&mut lines, ptc, &palette(state));
+                render_partial_tool_call(
+                    &mut lines,
+                    ptc,
+                    &palette(state),
+                    state.screen_reader,
+                    state.reduced_motion,
+                );
             }
         }
         if let Some(turn_id) = state.active_agent_turn_id {
@@ -7394,14 +8267,35 @@ fn child_approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec
         return Vec::new();
     };
     let theme = palette(state);
-    let mut body = vec![
+    let name = crate::terminal_text::sanitize_terminal_text(&request.label);
+    let title = if state.screen_reader {
         Line::from(Span::styled(
-            format!(
-                "  Approve subagent — {}",
-                crate::terminal_text::sanitize_terminal_text(&request.label)
+            screen_reader_line(
+                state,
+                false,
+                &format!("  Approve subagent — {name}"),
+                "pending",
             ),
             Style::default().fg(theme.approval_pending),
-        )),
+        ))
+    } else if let Some(color) =
+        active_child_color(&theme, Some(request.agent_id), Some(request.label.as_str()))
+    {
+        Line::from(vec![
+            Span::styled(
+                "  Approve subagent — ".to_string(),
+                Style::default().fg(theme.approval_pending),
+            ),
+            Span::styled(name, Style::default().fg(color)),
+        ])
+    } else {
+        Line::from(Span::styled(
+            format!("  Approve subagent — {name}"),
+            Style::default().fg(theme.approval_pending),
+        ))
+    };
+    let mut body = vec![
+        title,
         Line::from(Span::styled(
             fit_approval_row(
                 "    ",
@@ -7415,11 +8309,16 @@ fn child_approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec
     let selected = state.child_approval_card.selected_index();
     for (index, action) in rows.iter().enumerate() {
         let marker = if index == selected { "▸ " } else { "  " };
-        let row = format!(
-            "{marker}{}  {}  [{}]",
-            index + 1,
-            action.label(),
-            action.key()
+        let row = screen_reader_line(
+            state,
+            index == selected,
+            &format!(
+                "{marker}{}  {}  [{}]",
+                index + 1,
+                action.label(),
+                action.key()
+            ),
+            approval_choice_word(*action),
         );
         let foreground = if index == selected {
             if action.is_allow() {
@@ -7460,8 +8359,10 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
         state.approval_queue.progress()
     };
     let n = resolved + 1; // current item is 1-indexed
-    lines.push(Line::from(vec![Span::styled(
-        format!(
+    let title = screen_reader_line(
+        state,
+        false,
+        &format!(
             "  Approve {} [{}/{}] — {}",
             if pa.tool_name == "run_command" {
                 "command"
@@ -7472,6 +8373,10 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
             total,
             pa.tool_name
         ),
+        "pending",
+    );
+    lines.push(Line::from(vec![Span::styled(
+        title,
         Style::default().fg(palette(state).approval_pending),
     )]));
     if let Some(privilege) = state.manual_resolutions.current_privilege() {
@@ -7504,11 +8409,11 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
             state,
             vec![
                 Span::styled(
-                    "  [y] authorize once  ",
+                    screen_reader_line(state, false, "  [y] authorize once  ", "accepted"),
                     Style::default().fg(palette(state).approval_accept),
                 ),
                 Span::styled(
-                    "[n/Esc] deny",
+                    screen_reader_line(state, false, "[n/Esc] deny", "denied"),
                     Style::default().fg(palette(state).approval_deny),
                 ),
             ],
@@ -7543,11 +8448,11 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
             state,
             vec![
                 Span::styled(
-                    "  [y] send exactly once  ",
+                    screen_reader_line(state, false, "  [y] send exactly once  ", "accepted"),
                     Style::default().fg(palette(state).approval_accept),
                 ),
                 Span::styled(
-                    "[n/Esc] deny",
+                    screen_reader_line(state, false, "[n/Esc] deny", "denied"),
                     Style::default().fg(palette(state).approval_deny),
                 ),
             ],
@@ -7594,7 +8499,12 @@ fn approval_row_lines(state: &AppState, width: u16, scope: &str) -> Vec<Line<'st
             } else {
                 action.label().to_string()
             };
-            let row = format!("{marker}{}  {label}  [{}]", index + 1, action.key());
+            let row = screen_reader_line(
+                state,
+                index == selected,
+                &format!("{marker}{}  {label}  [{}]", index + 1, action.key()),
+                approval_choice_word(*action),
+            );
             let foreground = if index == selected {
                 if action.is_allow() {
                     theme.approval_accept
@@ -7630,6 +8540,143 @@ fn approval_row_lines(state: &AppState, width: u16, scope: &str) -> Vec<Line<'st
         Style::default().fg(theme.muted),
     )));
     lines
+}
+
+pub(crate) fn transcript_search_lines(state: &AppState) -> Vec<String> {
+    transcript_search_lines_at(state, state.viewport_width)
+}
+
+pub(crate) fn transcript_search_lines_at(state: &AppState, width: u16) -> Vec<String> {
+    conversation_content(state, width.max(1), true, true, None)
+        .lines
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .into_iter()
+                .map(|span| span.content.into_owned())
+                .collect()
+        })
+        .collect()
+}
+
+pub(super) fn note_transcript_search(state: &AppState, rows: &[(String, u32)], viewport_rows: u16) {
+    let Some(search) = state.transcript_search.as_ref() else {
+        return;
+    };
+    if search.scroll_epoch == state.transcript_scroll.applied_search_epoch() {
+        return;
+    }
+    let current = search.current;
+    let query = search.query.clone();
+    state
+        .transcript_scroll
+        .set_applied_search_epoch(search.scroll_epoch);
+    let lines = rows
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>();
+    let matches = crate::tui::transcript::find_transcript_matches(&lines, &query);
+    let current = if matches.is_empty() {
+        0
+    } else {
+        current % matches.len()
+    };
+    state
+        .transcript_scroll
+        .set_search_matches(matches.len(), current);
+    if let Some(hit) = matches.get(current) {
+        let visual = rows
+            .get(usize::try_from(hit.line).unwrap_or(usize::MAX))
+            .map(|(_, visual)| *visual)
+            .unwrap_or(hit.line);
+        state
+            .transcript_scroll
+            .reveal_visual_row(visual, viewport_rows);
+    }
+}
+
+fn render_transcript_search_bar(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let Some(search) = state.transcript_search.as_ref() else {
+        return;
+    };
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let theme = palette(state);
+    let tally = if search.query.trim().is_empty() {
+        "type a query".to_string()
+    } else if state.transcript_scroll.search_match_count() == 0 {
+        "no matches".to_string()
+    } else {
+        format!(
+            "{}/{}",
+            state.transcript_scroll.search_match_current() + 1,
+            state.transcript_scroll.search_match_count()
+        )
+    };
+    let hint = if search.navigating {
+        "n/Enter next · N/Shift+Enter previous · Esc close"
+    } else {
+        "Enter next · Shift+Enter previous · Esc close"
+    };
+    let query = crate::terminal_text::sanitize_terminal_text(&search.query);
+    let label = format!(" search {query}  {tally}  {hint}");
+    let text = crate::tui::selection::truncate_cells(&label, usize::from(area.width));
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            text,
+            painted(theme.text, theme.title_hint_background),
+        )),
+        area,
+    );
+}
+
+fn paint_transcript_search(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let Some(search) = state.transcript_search.as_ref() else {
+        return;
+    };
+    let needle = crate::tui::transcript::folded_chars(search.query.trim());
+    if needle.is_empty() || area.is_empty() {
+        return;
+    }
+    let theme = palette(state);
+    let style = Style::default()
+        .fg(theme.search_match_text)
+        .bg(theme.search_match_bg);
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        let mut row = Vec::new();
+        for x in area.left()..area.right() {
+            let symbol = buffer[(x, y)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            row.push((x, symbol.to_string()));
+        }
+        let mut folded = Vec::new();
+        for (cell_index, (_, symbol)) in row.iter().enumerate() {
+            for ch in symbol.chars().flat_map(char::to_lowercase) {
+                folded.push((cell_index, ch));
+            }
+        }
+        let mut offset = 0;
+        while offset + needle.len() <= folded.len() {
+            let matched = folded[offset..offset + needle.len()]
+                .iter()
+                .zip(needle.iter())
+                .all(|((_, hay), needle)| hay == needle);
+            if matched {
+                let start = folded[offset].0;
+                let end = folded[offset + needle.len() - 1].0;
+                for (x, _) in row.iter().take(end + 1).skip(start) {
+                    buffer[(*x, y)].set_style(style);
+                }
+                offset += needle.len();
+            } else {
+                offset += 1;
+            }
+        }
+    }
 }
 
 pub(crate) fn privacy_safe_transcript_text(state: &AppState, width: u16) -> String {
@@ -8367,6 +9414,9 @@ fn render_agent_activity_group<'a>(
     for row in &rows {
         let selected = focus.and_then(|focus| focus.selected_agent) == Some(row.id);
         let icon = agent_worker_icon(row.id);
+        let identity = active_child_color(&theme, Some(row.id), row.role.as_deref());
+        let icon_color = identity.unwrap_or(icon.color);
+        let role_color = identity.unwrap_or(theme.accent);
         let marker = if selected { "›" } else { " " };
         let role = crate::tui::selection::truncate_cells(
             &crate::terminal_text::sanitize_terminal_text(row.role.as_deref().unwrap_or("Agent")),
@@ -8431,10 +9481,10 @@ fn render_agent_activity_group<'a>(
             " ".repeat((width as usize).saturating_sub(left_width + middle_used + right_width + 1));
         lines.push(Line::from(vec![
             Span::styled(format!(" {marker}"), Style::default().fg(theme.accent)),
-            Span::styled(icon.glyph, Style::default().fg(icon.color)),
+            Span::styled(icon.glyph, Style::default().fg(icon_color)),
             Span::styled(
                 format!(" {role} "),
-                Style::default().fg(theme.accent).add_modifier(if selected {
+                Style::default().fg(role_color).add_modifier(if selected {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
@@ -8450,16 +9500,17 @@ fn render_agent_activity_group<'a>(
         ]));
         if row.status.terminal() {
             if let Some(summary) = row.summary.as_deref() {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "      ↳ {}",
-                        crate::tui::selection::truncate_cells(
-                            &crate::terminal_text::sanitize_terminal_text(summary),
-                            width.saturating_sub(8) as usize
-                        )
+                let summary = crate::tui::selection::truncate_cells(
+                    &crate::terminal_text::sanitize_terminal_text(summary),
+                    width.saturating_sub(8) as usize,
+                );
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "      ↳ ",
+                        Style::default().fg(identity.unwrap_or(theme.muted)),
                     ),
-                    Style::default().fg(theme.muted),
-                )));
+                    Span::styled(summary, Style::default().fg(theme.muted)),
+                ]));
             }
         }
     }
@@ -8502,14 +9553,16 @@ fn render_agent_activity_detail<'a>(
 ) {
     let body_width = width.saturating_sub(10) as usize;
     let id = row.id.to_string();
-    lines.push(Line::from(Span::styled(
-        format!(
-            "      status: {} · id: {}",
-            agent_status_label(&row.status),
-            &id[..8]
+    let short = id[..8].to_string();
+    let id_color =
+        active_child_color(&theme, Some(row.id), row.role.as_deref()).unwrap_or(theme.text);
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("      status: {} · id: ", agent_status_label(&row.status)),
+            Style::default().fg(theme.text),
         ),
-        Style::default().fg(theme.text),
-    )));
+        Span::styled(short, Style::default().fg(id_color)),
+    ]));
     let route = activity_route_label(row.provider.as_deref(), row.model.as_deref());
     if !route.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -8768,18 +9821,14 @@ fn render_background_activity(frame: &mut ratatui::Frame, area: Rect, state: &Ap
     let children = live_child_agents(state);
     let child_rows = (children.len() as u16).min(area.height);
     if child_rows > 0 {
+        let theme = palette(state);
         let lines = children
             .iter()
             .take(child_rows as usize)
-            .map(|agent| {
-                Line::from(crate::tui::selection::truncate_cells(
-                    &live_child_dock_line(state, agent),
-                    area.width as usize,
-                ))
-            })
+            .map(|agent| live_child_dock_rendered(state, agent, &theme, area.width))
             .collect::<Vec<_>>();
         frame.render_widget(
-            Paragraph::new(lines).style(Style::default().fg(palette(state).text)),
+            Paragraph::new(lines).style(Style::default().fg(theme.text)),
             Rect {
                 height: child_rows,
                 ..area
@@ -8889,6 +9938,33 @@ fn render_background_activity(frame: &mut ratatui::Frame, area: Rect, state: &Ap
             .style(Style::default().fg(palette(state).muted)),
         area,
     );
+}
+
+fn live_child_dock_rendered(
+    state: &AppState,
+    agent: &crate::agent::subagent::AgentActivitySnapshot,
+    theme: &ThemePalette,
+    width: u16,
+) -> Line<'static> {
+    let full = live_child_dock_line(state, agent);
+    let shown = crate::tui::selection::truncate_cells(&full, usize::from(width));
+    let Some(color) = active_child_color(theme, Some(agent.id), agent.role.as_deref()) else {
+        return Line::from(shown);
+    };
+    let selected = state
+        .agent_activity_focus
+        .as_ref()
+        .and_then(|focus| focus.selected_agent)
+        == Some(agent.id);
+    let marker = if selected { "›" } else { " " };
+    let label = format!(" {marker}{}", dock_task_label(agent));
+    let label_cells = unicode_width::UnicodeWidthStr::width(label.as_str());
+    let (head, tail) = split_cells_owned(&shown, label_cells);
+    let mut spans = vec![Span::styled(head, Style::default().fg(color))];
+    if !tail.is_empty() {
+        spans.push(Span::styled(tail, Style::default().fg(theme.text)));
+    }
+    Line::from(spans)
 }
 
 fn live_child_dock_line(
@@ -9505,53 +10581,75 @@ fn statusline_field_value(
     state: &AppState,
     field: &crate::ui_settings::StatusField,
     include_hints: bool,
-) -> Option<String> {
-    let value = match field {
-        crate::ui_settings::StatusField::Messages => {
-            (!state.messages.is_empty()).then(|| format!("{} messages", state.messages.len()))
-        }
+) -> Option<StatuslineText> {
+    let muted = StatuslineTone::Muted;
+    let (value, tone) = match field {
+        crate::ui_settings::StatusField::Messages => (!state.messages.is_empty())
+            .then(|| format!("{} messages", state.messages.len()))
+            .map(|text| (text, muted)),
         crate::ui_settings::StatusField::Tokens => {
             let total = state.token_count.0.saturating_add(state.token_count.1);
             if total == 0 {
                 None
             } else if total >= 1_000 {
-                Some(format!("{:.1}k tokens", total as f32 / 1_000.0))
+                Some((format!("{:.1}k tokens", total as f32 / 1_000.0), muted))
             } else {
-                Some(format!("{total} tokens"))
+                Some((format!("{total} tokens"), muted))
             }
+        }
+        crate::ui_settings::StatusField::ContextPercent => {
+            let percent = crate::tui::dashboard::context_window_percent(
+                state.current_context_tokens,
+                state.current_context_window_tokens,
+            )?;
+            Some((format!("{percent}% context"), context_percent_tone(percent)))
         }
         crate::ui_settings::StatusField::Model => state
             .current_model
             .as_ref()
-            .map(|model| format!("model {}", model.display_name)),
+            .map(|model| (format!("model {}", model.display_name), muted)),
         crate::ui_settings::StatusField::Profile => {
-            Some(format!("profile {}", state.active_profile.label()))
+            Some((format!("profile {}", state.active_profile.label()), muted))
         }
-        crate::ui_settings::StatusField::Mode => {
-            Some(format!("mode {}", state.mode.status_label(&state.approval)))
-        }
+        crate::ui_settings::StatusField::Mode => Some((
+            format!("mode {}", state.mode.status_label(&state.approval)),
+            muted,
+        )),
         crate::ui_settings::StatusField::Workspace => std::path::Path::new(&state.cwd)
             .file_name()
-            .map(|name| format!("workspace {}", name.to_string_lossy())),
+            .map(|name| (format!("workspace {}", name.to_string_lossy()), muted)),
         crate::ui_settings::StatusField::GitBranch => state
             .attached_worktree
             .as_ref()
             .map(|record| record.branch.clone())
             .or_else(|| state.status_git_branch.clone())
-            .map(|branch| format!("branch {branch}")),
+            .map(|branch| (format!("branch {branch}"), muted)),
         crate::ui_settings::StatusField::GenerationSpeed => state
             .latest_generation_speed_tenths
-            .map(|tenths| format!("{}.{:01} tok/s", tenths / 10, tenths % 10)),
-        crate::ui_settings::StatusField::SittingCost => Some(state.sitting_cost.compact_label()),
-        crate::ui_settings::StatusField::Custom => state.status_command.output.clone(),
-        crate::ui_settings::StatusField::SendHint if include_hints => Some("Enter send".into()),
-        crate::ui_settings::StatusField::HistoryHint if include_hints => Some("↑↓ history".into()),
-        crate::ui_settings::StatusField::CommandsHint if include_hints => Some("/ commands".into()),
+            .map(|tenths| (format!("{}.{:01} tok/s", tenths / 10, tenths % 10), muted)),
+        crate::ui_settings::StatusField::SittingCost => {
+            Some((state.sitting_cost.compact_label(), muted))
+        }
+        crate::ui_settings::StatusField::Custom => state
+            .status_command
+            .output
+            .clone()
+            .map(|text| (text, muted)),
+        crate::ui_settings::StatusField::SendHint if include_hints => {
+            Some(("Enter send".into(), muted))
+        }
+        crate::ui_settings::StatusField::HistoryHint if include_hints => {
+            Some(("↑↓ history".into(), muted))
+        }
+        crate::ui_settings::StatusField::CommandsHint if include_hints => {
+            Some(("/ commands".into(), muted))
+        }
         crate::ui_settings::StatusField::SendHint
         | crate::ui_settings::StatusField::HistoryHint
         | crate::ui_settings::StatusField::CommandsHint => None,
     }?;
-    (!value.is_empty()).then(|| crate::terminal_text::sanitize_terminal_text(&value))
+    let value = crate::terminal_text::sanitize_terminal_text(&value);
+    (!value.is_empty()).then_some(StatuslineText { text: value, tone })
 }
 
 fn suggestion_overlay_open(state: &AppState) -> bool {
@@ -9759,7 +10857,7 @@ fn render_reasoning_block<'a>(
             .add_modifier(Modifier::BOLD),
     )));
     if expanded {
-        for line in render_safe_markdown(&safe, width.saturating_sub(2), false, theme) {
+        for line in render_safe_markdown(&safe, width.saturating_sub(2), false, theme, true) {
             lines.push(Line::from(
                 line.spans
                     .into_iter()
@@ -9832,8 +10930,10 @@ fn render_safe_markdown(
     width: u16,
     line_numbers: bool,
     theme: ThemePalette,
+    syntax_highlighting: bool,
 ) -> Vec<Line<'static>> {
-    render_safe_markdown_document(input, width, line_numbers, theme).lines
+    render_safe_markdown_document(input, width, line_numbers, theme, syntax_highlighting, None)
+        .lines
 }
 
 fn render_safe_markdown_document(
@@ -9841,16 +10941,28 @@ fn render_safe_markdown_document(
     width: u16,
     line_numbers: bool,
     theme: ThemePalette,
+    syntax_highlighting: bool,
+    prose_width: Option<u16>,
 ) -> crate::markdown::MarkdownDocument {
-    if let Some(cached) = transcript_cache::memo_document(input, width, line_numbers, theme) {
+    if let Some(cached) = transcript_cache::memo_document(
+        input,
+        width,
+        line_numbers,
+        syntax_highlighting,
+        theme,
+        prose_width,
+    ) {
         return cached;
     }
     let safe = crate::terminal_text::sanitize_terminal_text(input);
+    let mut palette = markdown_palette(theme);
+    palette.syntax_highlighting = syntax_highlighting;
     let rendered = markdown::render_markdown_document_with_palette(
         &safe,
         width,
         line_numbers,
-        markdown_palette(theme),
+        palette,
+        prose_width,
     );
     let document = crate::markdown::MarkdownDocument {
         lines: rendered
@@ -9867,7 +10979,15 @@ fn render_safe_markdown_document(
             .collect(),
         links: rendered.links,
     };
-    transcript_cache::memo_insert(input, width, line_numbers, theme, &document);
+    transcript_cache::memo_insert(
+        input,
+        width,
+        line_numbers,
+        syntax_highlighting,
+        theme,
+        prose_width,
+        &document,
+    );
     document
 }
 
@@ -13378,6 +14498,46 @@ fn group_feed_title(group: &crate::agent::group::AgentGroupWire) -> String {
     title
 }
 
+fn push_labeled_rows(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    width: usize,
+    label_cells: usize,
+    label_color: Option<Color>,
+    body_color: Color,
+) {
+    let mut remaining = label_cells;
+    for row in crate::tui::output_layout::wrap_cells(text, width) {
+        let Some(color) = label_color else {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(body_color),
+            )));
+            continue;
+        };
+        if remaining == 0 {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(body_color),
+            )));
+            continue;
+        }
+        let row_cells = unicode_width::UnicodeWidthStr::width(row.as_str());
+        if row_cells <= remaining {
+            remaining = remaining.saturating_sub(row_cells);
+            lines.push(Line::from(Span::styled(row, Style::default().fg(color))));
+            continue;
+        }
+        let (head, tail) = split_cells_owned(&row, remaining);
+        remaining = 0;
+        let mut spans = vec![Span::styled(head, Style::default().fg(color))];
+        if !tail.is_empty() {
+            spans.push(Span::styled(tail, Style::default().fg(body_color)));
+        }
+        lines.push(Line::from(spans));
+    }
+}
+
 fn group_feed_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<'static>> {
     let Some(group) = watched_group(state) else {
         return Vec::new();
@@ -13413,13 +14573,10 @@ fn group_feed_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Lin
             prefix.push_str(&id);
         }
         prefix.push_str("  ");
+        let label_cells = unicode_width::UnicodeWidthStr::width(prefix.as_str());
         let text = format!("{prefix}{}", entry.body);
-        for row in crate::tui::output_layout::wrap_cells(&text, inner) {
-            lines.push(Line::from(Span::styled(
-                row,
-                Style::default().fg(theme.text),
-            )));
-        }
+        let color = active_child_color(&theme, entry.author.agent_id, entry.author.role.as_deref());
+        push_labeled_rows(&mut lines, &text, inner, label_cells, color, theme.text);
     }
     if lines.len() > budget {
         lines.drain(0..lines.len() - budget);
@@ -13434,6 +14591,66 @@ fn group_feed_card_height(state: &AppState, width: u16) -> u16 {
     } else {
         (count as u16).saturating_add(2).clamp(3, 10)
     }
+}
+
+fn turn_receipt_card_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
+    if state.turn_lifecycle.is_active() {
+        return Vec::new();
+    }
+    let Some(receipt) = state.turn_receipt.as_ref() else {
+        return Vec::new();
+    };
+    let view = crate::turn_receipt::view(&state.messages, receipt);
+    if !view.visible() {
+        return Vec::new();
+    }
+    let theme = palette(state);
+    let inner = usize::from(width.saturating_sub(2)).max(1);
+    let mut lines = Vec::new();
+    for text in view.lines() {
+        for row in crate::tui::output_layout::wrap_cells(&text, inner) {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(theme.text),
+            )));
+            if lines.len() == 6 {
+                return lines;
+            }
+        }
+    }
+    lines
+}
+
+fn turn_receipt_card_height(state: &AppState, width: u16) -> u16 {
+    let count = turn_receipt_card_lines(state, width).len();
+    if count == 0 {
+        0
+    } else {
+        (count as u16).saturating_add(2).clamp(3, 8)
+    }
+}
+
+fn render_turn_receipt_card(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let lines = turn_receipt_card_lines(state, area.width);
+    if lines.is_empty() {
+        return;
+    }
+    let theme = palette(state);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" Turn receipt ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.border)),
+            )
+            .wrap(Wrap { trim: false })
+            .style(painted(theme.text, theme.surface)),
+        area,
+    );
 }
 
 fn render_group_feed_card(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
@@ -14095,6 +15312,8 @@ fn render_plan_reader(frame: &mut ratatui::Frame, area: Rect, state: &AppState) 
         content_area.width.max(1),
         false,
         palette(state),
+        !state.screen_reader,
+        None,
     );
     let paragraph = Paragraph::new(rendered.lines).wrap(Wrap { trim: false });
     let total = paragraph.line_count(content_area.width.max(1));
@@ -14496,10 +15715,195 @@ fn render_path_completion(frame: &mut ratatui::Frame, area: Rect, state: &AppSta
     frame.render_widget(Paragraph::new(lines).block(block), pa);
 }
 
+fn diff_text_style(theme: &ThemePalette, line: &str) -> Style {
+    if line.starts_with("+++") || line.starts_with("---") {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else if line.starts_with('+') {
+        Style::default().fg(theme.success)
+    } else if line.starts_with('-') {
+        Style::default().fg(theme.error)
+    } else if line.starts_with("@@") {
+        Style::default().fg(theme.accent)
+    } else if line == "Staged changes" || line == "Unstaged changes" {
+        Style::default()
+            .fg(theme.warning)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text)
+    }
+}
+
+fn review_kind_style(
+    theme: &ThemePalette,
+    kind: crate::changes::ReviewDiffKind,
+    line: &str,
+    current: bool,
+) -> Style {
+    use crate::changes::ReviewDiffKind;
+    let mut style = match kind {
+        ReviewDiffKind::Hunk => Style::default().fg(theme.accent),
+        ReviewDiffKind::Delete => Style::default().fg(theme.error),
+        ReviewDiffKind::Insert => Style::default().fg(theme.success),
+        ReviewDiffKind::Meta
+            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") =>
+        {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        }
+        ReviewDiffKind::Meta if line == "Staged changes" || line == "Unstaged changes" => {
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD)
+        }
+        ReviewDiffKind::Meta | ReviewDiffKind::Context | ReviewDiffKind::Empty => {
+            Style::default().fg(theme.text)
+        }
+    };
+    if current {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    style
+}
+
+fn fit_display_width(text: &str, width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if width == 0 {
+        return String::new();
+    }
+    let current = UnicodeWidthStr::width(text);
+    if current <= width {
+        let mut out = text.to_string();
+        out.extend(std::iter::repeat_n(' ', width - current));
+        return out;
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = width.saturating_sub(1);
+    for character in text.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + character_width > limit {
+            break;
+        }
+        out.push(character);
+        used += character_width;
+    }
+    out.push('…');
+    let painted = UnicodeWidthStr::width(out.as_str());
+    if painted < width {
+        out.extend(std::iter::repeat_n(' ', width - painted));
+    }
+    out
+}
+
+fn inspect_diff_title(state: &AppState) -> String {
+    let review = &state.change_review;
+    let total = review.files.len();
+    let position = if total == 0 {
+        String::new()
+    } else {
+        let index = review.selected_index.min(total - 1) + 1;
+        format!(" · {index}/{total}")
+    };
+    let path = review.diff_path.as_deref().unwrap_or("tracked file");
+    let reviewed = if review.selected_is_reviewed() {
+        " · reviewed"
+    } else {
+        ""
+    };
+    format!(" Working tree changes{position} · {path}{reviewed} ")
+}
+
+fn inspect_diff_hint(hunk_index: usize, hunk_count: usize) -> String {
+    if hunk_count == 0 {
+        "n/p files · m reviewed · ↑↓ scroll · Esc close".to_string()
+    } else {
+        let current = hunk_index.min(hunk_count - 1) + 1;
+        format!("hunk {current}/{hunk_count} · [ ] hunks · n/p files · m reviewed · Esc close")
+    }
+}
+
+fn current_hunk_index(offsets: &[u16], hunk_index: usize) -> usize {
+    if offsets.is_empty() {
+        0
+    } else {
+        hunk_index.min(offsets.len() - 1)
+    }
+}
+
+fn render_inspect_diff(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let theme = palette(state);
+    let split = state
+        .diff_view
+        .split(state.change_review.review_columns.get());
+    let offsets = crate::changes::hunk_scroll_offsets(&state.change_review.diff_content, split);
+    let hunk_index = current_hunk_index(&offsets, state.change_review.hunk_index);
+    let current_offset = offsets.get(hunk_index).copied();
+    let lines = if split {
+        let width = usize::from(area.width);
+        let left_width = width.saturating_sub(1) / 2;
+        let right_width = width.saturating_sub(1 + left_width);
+        crate::changes::review_diff_rows(&state.change_review.diff_content, true)
+            .into_iter()
+            .map(|row| {
+                let current = row.hunk_header && row.hunk == Some(hunk_index);
+                if let Some(right) = row.right {
+                    let left_style = review_kind_style(&theme, row.left_kind, &row.left, current);
+                    let right_style = review_kind_style(&theme, row.right_kind, &right, current);
+                    Line::from(vec![
+                        Span::styled(fit_display_width(&row.left, left_width), left_style),
+                        Span::styled("│", Style::default().fg(theme.muted)),
+                        Span::styled(fit_display_width(&right, right_width), right_style),
+                    ])
+                } else {
+                    let style = review_kind_style(&theme, row.left_kind, &row.left, current);
+                    let shown = if current {
+                        format!("▸ {}", row.left)
+                    } else {
+                        row.left
+                    };
+                    Line::from(Span::styled(shown, style))
+                }
+            })
+            .collect::<Vec<_>>()
+    } else {
+        state
+            .change_review
+            .diff_content
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let current = current_offset == Some(u16::try_from(index).unwrap_or(u16::MAX));
+                let shown = if current {
+                    format!("▸ {line}")
+                } else {
+                    line.to_string()
+                };
+                let mut style = diff_text_style(&theme, line);
+                if current {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                Line::from(Span::styled(shown, style))
+            })
+            .collect::<Vec<_>>()
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .scroll((state.change_review.scroll, 0))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     let theme = palette(state);
     use crate::changes::{ChangeReviewPurpose, ChangeViewMode, GitReviewOperation};
 
+    if area.width > 0 {
+        state.change_review.review_columns.set(area.width);
+    }
     frame.render_widget(Clear, area);
     let title_prefix = match state.change_review.purpose {
         ChangeReviewPurpose::Inspect => "Working tree changes",
@@ -14507,6 +15911,7 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
     };
     let title = match state.change_review.mode {
         ChangeViewMode::List => format!(" {title_prefix} "),
+        ChangeViewMode::Diff if !state.change_review.is_commit() => inspect_diff_title(state),
         ChangeViewMode::Diff => format!(
             " {title_prefix} · {} ",
             state
@@ -14647,12 +16052,23 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
                                 _ if file.is_tracked() => "  binary".into(),
                                 _ => String::new(),
                             };
+                            let reviewed = if !state.change_review.is_commit()
+                                && state
+                                    .change_review
+                                    .reviewed_paths
+                                    .contains(&file.display_path())
+                            {
+                                "  reviewed"
+                            } else {
+                                ""
+                            };
                             let line = format!(
-                                " {}  {:<17} {}{}",
+                                " {}  {:<17} {}{}{}",
                                 file.marker(),
                                 file.location_label(),
                                 path,
-                                counts
+                                counts,
+                                reviewed
                             );
                             let style = if index == selected {
                                 Style::default()
@@ -14667,30 +16083,19 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
                     frame.render_widget(List::new(items), chunks[1]);
                 }
             }
+            ChangeViewMode::Diff if !state.change_review.is_commit() => {
+                render_inspect_diff(frame, chunks[1], state);
+            }
             ChangeViewMode::Diff => {
                 let lines = state
                     .change_review
                     .diff_content
                     .lines()
                     .map(|line| {
-                        let style = if line.starts_with("+++") || line.starts_with("---") {
-                            Style::default()
-                                .fg(theme.accent)
-                                .add_modifier(Modifier::BOLD)
-                        } else if line.starts_with('+') {
-                            Style::default().fg(theme.success)
-                        } else if line.starts_with('-') {
-                            Style::default().fg(theme.error)
-                        } else if line.starts_with("@@") {
-                            Style::default().fg(theme.accent)
-                        } else if line == "Staged changes" || line == "Unstaged changes" {
-                            Style::default()
-                                .fg(theme.warning)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(theme.text)
-                        };
-                        Line::from(Span::styled(line.to_string(), style))
+                        Line::from(Span::styled(
+                            line.to_string(),
+                            diff_text_style(&theme, line),
+                        ))
                     })
                     .collect::<Vec<_>>();
                 frame.render_widget(
@@ -14802,15 +16207,27 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
         }
     }
 
+    let inspect_hint = if state.change_review.mode == ChangeViewMode::Diff
+        && !state.change_review.is_commit()
+    {
+        let split = state
+            .diff_view
+            .split(state.change_review.review_columns.get());
+        let offsets = crate::changes::hunk_scroll_offsets(&state.change_review.diff_content, split);
+        let index = current_hunk_index(&offsets, state.change_review.hunk_index);
+        Some(inspect_diff_hint(index, offsets.len()))
+    } else {
+        None
+    };
     let hint = match state.change_review.mode {
         ChangeViewMode::List if state.change_review.is_commit() => {
             "↑↓ select · Enter diff · s stage · u unstage · c commit · r refresh · Esc close"
         }
-        ChangeViewMode::List => "↑↓ select · Enter open tracked diff · Esc close",
+        ChangeViewMode::List => "↑↓ · Enter diff · n/p files · m reviewed · Esc close",
         ChangeViewMode::Diff if state.change_review.is_commit() => {
             "↑↓/Pg scroll · s stage · u unstage · c commit · Esc list"
         }
-        ChangeViewMode::Diff => "↑↓/PgUp/PgDn scroll · Esc return to file list",
+        ChangeViewMode::Diff => inspect_hint.as_deref().unwrap_or(""),
         ChangeViewMode::Subject => "Enter review commit · Esc return to file list",
         ChangeViewMode::Confirm => "←/→ choose · ↑↓/Pg scroll · Enter select · Esc edit subject",
     };

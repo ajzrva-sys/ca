@@ -3501,19 +3501,130 @@ fn change_review_opens_only_tracked_file_diffs() {
 }
 
 #[test]
-fn escape_returns_from_diff_before_closing_change_review() {
+fn escape_closes_working_tree_diff_review() {
     let mut state = state_with_input("", 0);
     state.change_review.open = true;
     state.change_review.mode = crate::changes::ChangeViewMode::Diff;
 
+    press(&mut state, KeyCode::Esc);
+    assert!(!state.change_review.open);
+}
+
+#[test]
+fn commit_diff_escape_returns_to_the_file_list() {
+    let mut state = commit_review_state();
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
     press(&mut state, KeyCode::Esc);
     assert!(state.change_review.open);
     assert_eq!(
         state.change_review.mode,
         crate::changes::ChangeViewMode::List
     );
-    press(&mut state, KeyCode::Esc);
-    assert!(!state.change_review.open);
+    assert_eq!(state.input, "composer stays");
+}
+
+#[test]
+fn review_diff_jumps_hunks_files_and_marks_reviewed() {
+    const DIFF: &str = "@@ -1,3 +1,3 @@\n-a\n-b\n+c\n+d\n context\n@@ -20 +20 @@\n+z\n";
+    let mut state = state_with_input("", 0);
+    state.change_review.open = true;
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.diff_content = DIFF.into();
+    state.change_review.diff_path = Some("src/main.rs".into());
+    state.change_review.files = vec![
+        tracked_change("src/main.rs"),
+        tracked_change("notes/untracked-looking.txt"),
+        tracked_change("src/next.rs"),
+    ];
+    state.change_review.files[1].kind = crate::changes::ChangeKind::Untracked;
+    state.change_review.review_columns.set(100);
+
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.hunk_index, 1);
+    assert_eq!(state.change_review.scroll, 6);
+    press(&mut state, KeyCode::Char('['));
+    assert_eq!(state.change_review.hunk_index, 0);
+    assert_eq!(state.change_review.scroll, 0);
+
+    state.change_review.review_columns.set(110);
+    state.change_review.hunk_index = 0;
+    state.change_review.scroll = 0;
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.hunk_index, 1);
+    assert_eq!(state.change_review.scroll, 5);
+
+    state.diff_view = crate::ui_settings::DiffView::Unified;
+    state.change_review.review_columns.set(140);
+    state.change_review.hunk_index = 0;
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.scroll, 6);
+    state.diff_view = crate::ui_settings::DiffView::Split;
+    state.change_review.review_columns.set(40);
+    state.change_review.hunk_index = 0;
+    press(&mut state, KeyCode::Char(']'));
+    assert_eq!(state.change_review.scroll, 5);
+
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.change_review.selected_index, 2);
+    assert!(matches!(
+        state.pending_input_action,
+        Some(crate::tui::commands::InputAction::OpenChangeDiff(ref file))
+            if file.path == std::path::Path::new("src/next.rs")
+    ));
+    state.pending_input_action = None;
+    press(&mut state, KeyCode::Char('p'));
+    assert_eq!(state.change_review.selected_index, 0);
+    assert!(matches!(
+        state.pending_input_action,
+        Some(crate::tui::commands::InputAction::OpenChangeDiff(ref file))
+            if file.path == std::path::Path::new("src/main.rs")
+    ));
+    state.pending_input_action = None;
+    press(&mut state, KeyCode::Char('p'));
+    assert!(state.pending_input_action.is_none());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("No earlier changed file")
+    );
+
+    press(&mut state, KeyCode::Char('m'));
+    assert!(state.change_review.reviewed_paths.contains("src/main.rs"));
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Reviewed src/main.rs")
+    );
+    press(&mut state, KeyCode::Char('m'));
+    assert!(!state.change_review.reviewed_paths.contains("src/main.rs"));
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Review mark cleared for src/main.rs")
+    );
+
+    state.change_review.mode = crate::changes::ChangeViewMode::List;
+    state.change_review.selected_index = 0;
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.change_review.selected_index, 1);
+    press(&mut state, KeyCode::Char('m'));
+    assert!(state
+        .change_review
+        .reviewed_paths
+        .contains("notes/untracked-looking.txt"));
+    press(&mut state, KeyCode::Char('p'));
+    assert_eq!(state.change_review.selected_index, 0);
+}
+
+fn tracked_change(path: &str) -> crate::changes::ChangeFile {
+    crate::changes::ChangeFile {
+        path: path.into(),
+        old_path: None,
+        kind: crate::changes::ChangeKind::Modified,
+        conflicted: false,
+        staged: false,
+        unstaged: true,
+        additions: Some(1),
+        deletions: Some(1),
+        state_fingerprint: "tracked".into(),
+    }
 }
 
 fn commit_review_state() -> AppState {
@@ -5624,4 +5735,98 @@ fn child_approval_card_yields_to_the_main_approval_queue() {
         KeyCode::Char('y'),
         KeyModifiers::NONE
     ));
+}
+
+fn transcript_message(role: crate::app::Role, content: &str) -> crate::app::Message {
+    crate::app::Message {
+        role,
+        content: content.into(),
+        retrieved_spans: None,
+        tool_calls: None,
+        thinking: None,
+        response_items: Vec::new(),
+        timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    }
+}
+
+fn settled_transcript(state: &AppState) -> String {
+    let _ = crate::tui::test_support::render_to_text(state, 80, 24);
+    crate::tui::test_support::render_to_text(state, 80, 24)
+}
+
+#[test]
+fn transcript_search_types_a_query_then_steps_matches_and_scrolls() {
+    let mut state = state_with_input("draft", 5);
+    state.viewport_width = 80;
+    state.viewport_height = 24;
+    state.messages.push(transcript_message(
+        crate::app::Role::Assistant,
+        "NEEDLEHEAD",
+    ));
+    for index in 0..28 {
+        state.messages.push(transcript_message(
+            crate::app::Role::User,
+            &format!("note {index}"),
+        ));
+    }
+    state.messages.push(transcript_message(
+        crate::app::Role::Assistant,
+        "NEEDLETAIL",
+    ));
+
+    press_ctrl(&mut state, 'f');
+    assert!(state.transcript_search.is_some());
+    assert_eq!(state.input, "draft");
+    press(&mut state, KeyCode::Char('x'));
+    press(&mut state, KeyCode::Backspace);
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "");
+
+    for character in ['n', 'e', 'e', 'd', 'l', 'e'] {
+        press(&mut state, KeyCode::Char(character));
+    }
+    let search = state.transcript_search.as_ref().unwrap();
+    assert_eq!(search.query, "needle");
+    assert!(!search.navigating);
+    assert_eq!(search.current, 0);
+    assert_eq!(state.input, "draft");
+    let head = settled_transcript(&state);
+    assert!(head.contains("NEEDLEHEAD"), "{head}");
+    assert!(head.contains("search needle"), "{head}");
+    assert!(head.contains("Esc close"), "{head}");
+    assert!(!head.contains("NEEDLETAIL"), "{head}");
+    let head_offset = state.transcript_scroll.bottom_offset();
+    assert!(head_offset > 0, "head offset {head_offset}");
+
+    press(&mut state, KeyCode::Enter);
+    let search = state.transcript_search.as_ref().unwrap();
+    assert!(search.navigating);
+    assert_eq!(search.current, 1);
+    let tail = settled_transcript(&state);
+    assert!(tail.contains("NEEDLETAIL"), "{tail}");
+    assert!(!tail.contains("NEEDLEHEAD"), "{tail}");
+    assert!(state.transcript_scroll.bottom_offset() < head_offset);
+
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(state.transcript_search.as_ref().unwrap().current, 0);
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "needle");
+    let back = settled_transcript(&state);
+    assert!(back.contains("NEEDLEHEAD"), "{back}");
+
+    press_with_modifiers(&mut state, KeyCode::Enter, KeyModifiers::SHIFT);
+    assert_eq!(state.transcript_search.as_ref().unwrap().current, 1);
+    press_with_modifiers(&mut state, KeyCode::Char('N'), KeyModifiers::SHIFT);
+    assert_eq!(state.transcript_search.as_ref().unwrap().current, 0);
+
+    press(&mut state, KeyCode::Esc);
+    assert!(state.transcript_search.is_none());
+    assert_eq!(state.input, "draft");
+}
+
+#[test]
+fn transcript_search_ctrl_c_still_quits() {
+    let mut state = state_with_input("draft", 5);
+    press_ctrl(&mut state, 'f');
+    press_ctrl(&mut state, 'c');
+    assert!(state.should_quit);
+    assert_eq!(state.input, "draft");
 }
