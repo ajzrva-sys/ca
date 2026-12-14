@@ -14716,7 +14716,8 @@ mod ui_manager_input_tests {
                 syntax_theme: None,
                 error: None,
             });
-        state.theme_manager.as_mut().unwrap().selected_idx = 7;
+        state.theme_manager.as_mut().unwrap().filter = "dusk".into();
+        state.theme_manager.as_mut().unwrap().selected_idx = 0;
         handle_event(
             &mut state,
             &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
@@ -14745,7 +14746,8 @@ mod ui_manager_input_tests {
                 syntax_theme: None,
                 error: Some("unknown theme key `background`".into()),
             });
-        rejected.theme_manager.as_mut().unwrap().selected_idx = 7;
+        rejected.theme_manager.as_mut().unwrap().filter = "dusk".into();
+        rejected.theme_manager.as_mut().unwrap().selected_idx = 0;
         handle_event(
             &mut rejected,
             &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
