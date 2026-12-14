@@ -1329,6 +1329,128 @@ fn group_feed_card_snapshots() {
 }
 
 #[test]
+fn turn_receipt_card_snapshots() {
+    let mut state = test_state();
+    let idle = render_to_text(&state, 100, 30);
+    assert!(!idle.contains("Turn receipt"), "{idle}");
+    state.messages = vec![
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::User,
+            content: "fix the retry".into(),
+            tool_calls: None,
+            thinking: None,
+            response_items: Vec::new(),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+                .unwrap()
+                .to_utc(),
+        },
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "updated the client".into(),
+            tool_calls: Some(vec![
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "edit".into(),
+                    name: "edit_file".into(),
+                    arguments: r#"{"path":"src/client.rs","old_string":"a","new_string":"b"}"#
+                        .into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: ToolStatus::Done,
+                    output: Some("edited".into()),
+                    started_at: None,
+                },
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "cmd".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"printf failed"}"#.into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: ToolStatus::Error,
+                    output: Some("exit code: 7\nstderr:\nfailed".into()),
+                    started_at: None,
+                },
+            ]),
+            thinking: None,
+            response_items: Vec::new(),
+            timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:01Z")
+                .unwrap()
+                .to_utc(),
+        },
+    ];
+    crate::turn_receipt::note_completed_response(
+        &mut state,
+        Some(&crate::agent::stream::UsageInfo {
+            prompt_tokens: 1_200,
+            completion_tokens: 30,
+            total_tokens: 1_230,
+            cached_prompt_tokens: Some(400),
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            response_metadata: None,
+            cache_usage_override: None,
+        }),
+    );
+    assert_eq!(state.messages.len(), 2);
+    assert!(!state.messages[1].content.contains("Turn receipt"));
+    state.turn_lifecycle.begin();
+    let busy = render_to_text(&state, 100, 30);
+    assert!(!busy.contains("Turn receipt"), "{busy}");
+    state.turn_lifecycle.complete();
+    let wide = render_to_text(&state, 100, 30);
+    let narrow = render_to_text(&state, 48, 24);
+    assert!(wide.contains("Turn receipt"), "{wide}");
+    assert!(wide.contains("src/client.rs"), "{wide}");
+    assert!(wide.contains("exit 7"), "{wide}");
+    assert!(wide.contains("context 1200"), "{wide}");
+    assert!(wide.contains("cached 400"), "{wide}");
+    assert!(wide.contains("Shell edits are on /diff"), "{wide}");
+    assert!(narrow.contains("Turn receipt"), "{narrow}");
+    insta::assert_snapshot!("turn_receipt_card", wide_narrow(wide, narrow));
+
+    state.agent_groups = vec![crate::agent::group::AgentGroupWire {
+        schema: "ca.agent-group.v1".into(),
+        id: crate::agent::group::AgentGroupId(uuid::Uuid::from_u128(9)),
+        label: "lane".into(),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-12-08T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        created_by: None,
+        dropped_oldest: 0,
+        integrity_mismatch: false,
+        entries_sha256: "ab".into(),
+        entries: vec![group_feed_entry(
+            1,
+            "2026-12-08T15:04:01Z",
+            crate::agent::group::GroupEntryKind::Message,
+            "Reviewer",
+            "3f2a1b0c-1111-4111-8111-111111111111",
+            None,
+            "shared the fixture",
+        )],
+    }];
+    let grouped = render_to_text(&state, 100, 30);
+    assert!(grouped.contains("Group feed"), "{grouped}");
+    assert!(!grouped.contains("Turn receipt"), "{grouped}");
+
+    state.agent_groups.clear();
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"true"}"#.into(),
+        tool_id: "call-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let approval = render_to_text(&state, 100, 30);
+    assert!(approval.contains("Approval"), "{approval}");
+    assert!(!approval.contains("Turn receipt"), "{approval}");
+}
+
+#[test]
 fn approval_card_says_a_draft_stays_typeable() {
     let mut state = test_state();
     state.input = "~/projectsv".into();
@@ -14068,6 +14190,69 @@ fn google_vertex_setup_fields_are_readable_at_wide_and_narrow_sizes() {
     }
 }
 
+fn context_percent_color(state: &AppState, needle: &str) -> Color {
+    let (_, buffer) = rendered_frame(state, 100, 30);
+    let width = buffer.area.width as usize;
+    let height = buffer.area.height as usize;
+    for row in 0..height {
+        let mut text = String::new();
+        let mut starts = Vec::new();
+        for column in 0..width {
+            let symbol = buffer[(column as u16, row as u16)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            starts.push((text.len(), column));
+            text.push_str(symbol);
+        }
+        if let Some(index) = text.find(needle) {
+            let column = starts
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= index)
+                .map(|(_, column)| *column)
+                .unwrap_or(0);
+            return buffer[(column as u16, row as u16)].fg;
+        }
+    }
+    panic!("identity line missing {needle}");
+}
+
+#[test]
+fn context_percent_statusline_omits_an_unknown_window_and_shifts_color() {
+    let mut state = test_state();
+    state.statusline_fields = vec![crate::ui_settings::StatusField::ContextPercent];
+    state.current_context_tokens = 80;
+    state.current_context_window_tokens = None;
+    let hidden = render_to_text(&state, 100, 30);
+    assert!(!hidden.contains("% context"), "{hidden}");
+    state.current_context_window_tokens = Some(0);
+    let zero_window = render_to_text(&state, 100, 30);
+    assert!(!zero_window.contains("% context"), "{zero_window}");
+
+    state.current_context_tokens = 79;
+    state.current_context_window_tokens = Some(100);
+    let calm = render_to_text(&state, 100, 30);
+    assert!(calm.contains("79% context"), "{calm}");
+    let theme = crate::tui::render::palette(&state);
+    assert_eq!(context_percent_color(&state, "79% context"), theme.muted);
+
+    state.current_context_tokens = 80;
+    let warning = render_to_text(&state, 100, 30);
+    assert!(warning.contains("80% context"), "{warning}");
+    assert_eq!(context_percent_color(&state, "80% context"), theme.warning);
+
+    state.current_context_tokens = 95;
+    let full = render_to_text(&state, 100, 30);
+    assert!(full.contains("95% context"), "{full}");
+    assert_eq!(context_percent_color(&state, "95% context"), theme.error);
+
+    state.current_context_tokens = 229;
+    let over = render_to_text(&state, 100, 30);
+    assert!(over.contains("229% context"), "{over}");
+    assert_eq!(context_percent_color(&state, "229% context"), theme.error);
+}
+
 #[test]
 fn unknown_generation_speed_is_omitted_from_statusline() {
     let mut state = test_state();
@@ -14150,6 +14335,99 @@ fn running_tool_shows_elapsed_and_spinner() {
         text.contains('⠋') || text.contains('⠙') || text.contains('⠹') || text.contains('⠸'),
         "expected spinner frame:\n{text}"
     );
+}
+
+fn running_lookup(started: chrono::DateTime<chrono::Utc>) -> Message {
+    Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Read a bounded section and report what remains.".into(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "call-elapsed".into(),
+            name: "lookup_thing".into(),
+            arguments: r#"{"q":"x"}"#.into(),
+            status: ToolStatus::Running,
+            output: Some("matching lines…".into()),
+            started_at: Some(started),
+        }]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    }
+}
+
+#[test]
+fn reduced_motion_renders_static_working_indicators() {
+    let early = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let later = early + chrono::Duration::milliseconds(540);
+    let mut state = test_state();
+    state.agent_activity_now = early;
+    state
+        .messages
+        .push(running_lookup(early - chrono::Duration::seconds(12)));
+    state.streaming = Some(StreamingState {
+        provider_text: Default::default(),
+        content: String::new(),
+        tool_calls: vec![PartialToolCall {
+            index: 0,
+            id: Some("partial-lookup".into()),
+            name: Some("lookup_thing".into()),
+            arguments: "{}".into(),
+        }],
+        thinking: None,
+        response_items: Vec::new(),
+        last_usage: None,
+        usage_handle: crate::usage::UsageHandle::test_handle(),
+        reasoning_started_at: None,
+        reasoning_duration: None,
+        generation_started_at: None,
+    });
+
+    let moving_early = render_to_text(&state, 100, 30);
+    state.agent_activity_now = later;
+    state.transcript_cache.invalidate();
+    let moving_later = render_to_text(&state, 100, 30);
+    assert!(
+        moving_early.contains('⠋') && moving_later.contains('⠸'),
+        "spinner should advance:\n{moving_early}\n{moving_later}"
+    );
+    assert!(
+        moving_early.contains('⟳'),
+        "partial tool keeps the spinner mark:\n{moving_early}"
+    );
+
+    state.reduced_motion = true;
+    state.agent_activity_now = early;
+    state.streaming.as_mut().unwrap().tool_calls.clear();
+    state.transcript_cache.invalidate();
+    let still_early = render_to_text(&state, 100, 30);
+    state.agent_activity_now = later;
+    state.transcript_cache.invalidate();
+    let still_later = render_to_text(&state, 100, 30);
+    let still_marks = |text: &str| {
+        text.lines()
+            .filter(|line| line.contains("lookup_thing") || line.contains("Thinking"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(still_marks(&still_early), still_marks(&still_later));
+    assert!(
+        still_early.contains('●'),
+        "expected a static working mark:\n{still_early}"
+    );
+    assert!(
+        still_early.contains("● Thinking…"),
+        "thinking stays a static mark:\n{still_early}"
+    );
+    for frame in ['⠋', '⠙', '⠹', '⠸', '⟳'] {
+        assert!(
+            !still_early.contains(frame),
+            "reduced motion still drew {frame}:\n{still_early}"
+        );
+    }
 }
 
 #[test]
@@ -14474,4 +14752,172 @@ fn idle_browser_card_does_not_change_the_composer() {
         "{screen}"
     );
     assert!(!screen.contains("local Chrome"), "{screen}");
+}
+
+fn screen_reader_call(id: &str, name: &str, status: ToolStatus, output: Option<&str>) -> ToolCall {
+    ToolCall {
+        observation: None,
+        output_source: None,
+        arguments_retrieved_spans: Vec::new(),
+        id: id.into(),
+        name: name.into(),
+        arguments: "{}".into(),
+        status,
+        output: output.map(str::to_string),
+        started_at: None,
+    }
+}
+
+#[test]
+fn screen_reader_approval_card_writes_pending_accepted_and_denied() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"cargo test"}"#.into(),
+        tool_id: "call-approval".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    let text = render_to_text(&state, 120, 36);
+    assert!(text.contains("· pending"), "{text}");
+    assert!(text.contains("· accepted"), "{text}");
+    assert!(text.contains("· denied"), "{text}");
+    assert!(text.contains('⟦') && text.contains('⟧'), "{text}");
+    state.screen_reader = false;
+    let plain = render_to_text(&state, 120, 36);
+    assert!(!plain.contains('⟦'), "{plain}");
+    assert!(!plain.contains("· pending"), "{plain}");
+
+    let mut privilege = privilege_approval_state();
+    privilege.screen_reader = true;
+    let privileged = render_to_text(&privilege, 120, 40);
+    assert!(privileged.contains("· pending"), "{privileged}");
+    assert!(privileged.contains("· accepted"), "{privileged}");
+    assert!(privileged.contains("· denied"), "{privileged}");
+}
+
+#[test]
+fn screen_reader_tool_states_are_words_and_spinners_are_static() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.composer_focus = crate::app::ComposerFocus::Scrollback;
+    state.transcript_selection = 0;
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Visible selection line\n\n```rust\nfn answer() -> i32 { 1 }\n```\n".into(),
+        tool_calls: Some(vec![
+            screen_reader_call("pending-call", "wait_tool", ToolStatus::Pending, None),
+            screen_reader_call("running-call", "spin_tool", ToolStatus::Running, None),
+            screen_reader_call("done-call", "done_tool", ToolStatus::Done, Some("ok")),
+            screen_reader_call(
+                "deny-call",
+                "deny_tool",
+                ToolStatus::Error,
+                Some("Tool denied by user"),
+            ),
+            screen_reader_call(
+                "fail-call",
+                "fail_tool",
+                ToolStatus::Error,
+                Some("permission denied"),
+            ),
+            screen_reader_call("explore-call", "read_file", ToolStatus::Running, None),
+        ]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let text = render_to_text(&state, 120, 40);
+    assert!(text.contains("⟦Visible selection line⟧"), "{text}");
+    assert!(text.contains("fn answer"), "{text}");
+    assert!(text.contains("pending wait_tool"), "{text}");
+    assert!(text.contains("running spin_tool"), "{text}");
+    assert!(text.contains("accepted done_tool"), "{text}");
+    assert!(text.contains("denied deny_tool"), "{text}");
+    assert!(text.contains("failed fail_tool"), "{text}");
+    assert!(text.contains("running Exploring"), "{text}");
+    assert!(!text.contains('⟳'), "{text}");
+    assert!(!text.contains('⠋'), "{text}");
+    assert!(!text.contains('⠙'), "{text}");
+    assert!(!text.contains('⠹'), "{text}");
+    assert!(!text.contains('⠸'), "{text}");
+
+    state.screen_reader = false;
+    state.composer_focus = crate::app::ComposerFocus::Composer;
+    let plain = render_to_text(&state, 120, 40);
+    assert!(!plain.contains('⟦'), "{plain}");
+    assert!(
+        plain.contains('⠋') || plain.contains('⠙') || plain.contains('⠹') || plain.contains('⠸'),
+        "{plain}"
+    );
+    assert!(plain.contains('⟳'), "{plain}");
+
+    let mut thinking = test_state();
+    thinking.screen_reader = true;
+    thinking.streaming = Some(StreamingState {
+        provider_text: Default::default(),
+        content: String::new(),
+        tool_calls: Vec::new(),
+        thinking: None,
+        response_items: Vec::new(),
+        last_usage: None,
+        usage_handle: crate::usage::UsageHandle::test_handle(),
+        reasoning_started_at: None,
+        reasoning_duration: None,
+        generation_started_at: None,
+    });
+    let idle = render_to_text(&thinking, 80, 24);
+    assert!(idle.contains("Thinking…"), "{idle}");
+    assert!(!idle.contains('⟳'), "{idle}");
+}
+
+#[test]
+fn transcript_search_paints_match_colors_from_the_palette() {
+    let mut state = test_state();
+    state.viewport_width = 80;
+    state.viewport_height = 24;
+    state.messages.push(Message {
+        role: Role::Assistant,
+        content: "alpha NEEDLE omega".into(),
+        retrieved_spans: None,
+        tool_calls: None,
+        thinking: None,
+        response_items: Vec::new(),
+        timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    });
+    state.transcript_search = Some(crate::app::TranscriptSearchState {
+        query: "needle".into(),
+        cursor: "needle".len(),
+        current: 0,
+        navigating: false,
+        scroll_epoch: 1,
+    });
+    let _ = render_to_text(&state, 80, 24);
+    let screen = render_to_text(&state, 80, 24);
+    assert!(screen.contains("NEEDLE"), "{screen}");
+    assert!(screen.contains("search needle"), "{screen}");
+    assert!(screen.contains("1/1"), "{screen}");
+    let (_, buffer) = rendered_frame(&state, 80, 24);
+    let theme = crate::tui::render::palette(&state);
+    let mut painted = 0;
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width.saturating_sub(5) {
+            let symbols: String = (0..6)
+                .map(|offset| buffer[(x + offset, y)].symbol().to_string())
+                .collect();
+            if symbols != "NEEDLE" {
+                continue;
+            }
+            for offset in 0..6 {
+                let cell = &buffer[(x + offset, y)];
+                assert_eq!(cell.bg, theme.search_match_bg, "{screen}");
+                assert_eq!(cell.fg, theme.search_match_text, "{screen}");
+                painted += 1;
+            }
+        }
+    }
+    assert_eq!(painted, 6, "{screen}");
 }

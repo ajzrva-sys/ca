@@ -25,27 +25,20 @@ struct Key {
     density: crate::tui::transcript::TranscriptDensity,
     expanded_runs: Vec<String>,
     user_prompt_scroll: Vec<(usize, usize)>,
-    flags: (bool, bool, bool, bool),
+    flags: (bool, bool, bool, bool, bool, bool),
+    prose_width: Option<u16>,
     annotations: (usize, usize, usize),
     history: Option<crate::app::SessionHistoryState>,
     agent_focus: Option<crate::app::AgentActivityFocusState>,
     agent_clock: Option<i64>,
     window_start: usize,
     scrollback_selection: Option<usize>,
+    searching: bool,
 }
 
 impl Key {
     fn for_state(state: &AppState, width: u16, height: u16, focused: bool) -> Self {
-        let last_user = state
-            .messages
-            .iter()
-            .rposition(|message| message.role == Role::User);
-        let window = transcript_message_window(
-            state.messages.len(),
-            height,
-            state.transcript_scroll.bottom_offset(),
-            last_user,
-        );
+        let window = laid_out_message_window(state, height);
         Self {
             revision: state.transcript_cache.revision.get(),
             identity: (state.pane_id, state.current_session.as_ref().map(|s| s.id)),
@@ -84,7 +77,10 @@ impl Key {
                 state.show_line_numbers,
                 state.show_transcript_timestamps,
                 state.show_assistant_footers,
+                state.screen_reader,
+                state.reduced_motion,
             ),
+            prose_width: state.max_prose_width,
             annotations: (
                 state.transcript_annotations.len(),
                 state.transcript_agent_summaries.len(),
@@ -107,6 +103,7 @@ impl Key {
             window_start: window.start,
             scrollback_selection: (state.composer_focus == crate::app::ComposerFocus::Scrollback)
                 .then_some(state.transcript_selection),
+            searching: state.transcript_search.is_some(),
         }
     }
 
@@ -116,12 +113,29 @@ impl Key {
             && self.theme == next.theme
             && self.focused == next.focused
             && self.flags == next.flags
+            && self.prose_width == next.prose_width
             && self.expanded == next.expanded
             && self.density == next.density
             && self.expanded_runs == next.expanded_runs
             && self.window_start == next.window_start
             && self.scrollback_selection == next.scrollback_selection
+            && self.searching == next.searching
     }
+}
+
+fn laid_out_message_window(state: &AppState, height: u16) -> std::ops::Range<usize> {
+    if state.transcript_search.is_some() {
+        return 0..state.messages.len();
+    }
+    transcript_message_window(
+        state.messages.len(),
+        height,
+        state.transcript_scroll.bottom_offset(),
+        state
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::User),
+    )
 }
 
 #[derive(Debug)]
@@ -306,6 +320,23 @@ impl Layout {
             layout.bytes -= layout.blocks.remove(&id).unwrap().bytes;
         }
         layout
+    }
+
+    fn search_rows(&self) -> Option<Vec<(String, u32)>> {
+        let count = self.starts.len().saturating_sub(1);
+        let mut rows = Vec::with_capacity(count);
+        for index in 0..count {
+            let block = self.blocks.get(&(index / BLOCK_LINES))?;
+            let line = block.lines.get(index % BLOCK_LINES)?;
+            let text = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            let visual = self.starts.get(index).copied().unwrap_or(0);
+            rows.push((text, visual));
+        }
+        Some(rows)
     }
 
     fn rows(&self) -> u16 {
@@ -504,6 +535,7 @@ impl TranscriptCache {
         if area.is_empty() {
             return 0;
         }
+        state.transcript_scroll.note_viewport(area.height);
         self.maintain();
         let key = Key::for_state(state, area.width, area.height, focused);
         let mut inner = self.inner.borrow_mut();
@@ -690,6 +722,22 @@ impl TranscriptCache {
             state
                 .transcript_scroll
                 .set_content_lines(layout.content_lines);
+            let pending_search = state.transcript_search.as_ref().is_some_and(|search| {
+                search.scroll_epoch != state.transcript_scroll.applied_search_epoch()
+            });
+            if pending_search {
+                if let Some(rows) = layout.search_rows() {
+                    super::note_transcript_search(state, &rows, area.height);
+                } else {
+                    let lines = super::transcript_search_lines_at(state, area.width);
+                    let rows = lines
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, text)| (text, u32::try_from(index).unwrap_or(u32::MAX)))
+                        .collect::<Vec<_>>();
+                    super::note_transcript_search(state, &rows, area.height);
+                }
+            }
             if state.terminal_hyperlinks_supported {
                 apply_hyperlinks(frame.buffer_mut(), area, &layout.links, &state.workspace);
             }
@@ -730,15 +778,7 @@ fn snapshot(
     focused: bool,
     viewport_rows: u16,
 ) -> impl FnOnce() -> ConversationContent + Send + 'static {
-    let window = transcript_message_window(
-        state.messages.len(),
-        viewport_rows,
-        state.transcript_scroll.bottom_offset(),
-        state
-            .messages
-            .iter()
-            .rposition(|message| message.role == Role::User),
-    );
+    let window = laid_out_message_window(state, viewport_rows);
     let theme = active_theme(state);
     let auto = state.theme_manager.is_none() && state.terminal_theme_auto;
     macro_rules! capture {
@@ -769,6 +809,8 @@ fn snapshot(
         show_line_numbers,
         show_transcript_timestamps,
         show_assistant_footers,
+        max_prose_width,
+        reduced_motion,
         expanded_blocks,
         composer_focus,
         transcript_selection,
@@ -778,7 +820,8 @@ fn snapshot(
         file_activity_presentations,
         terminal_appearance,
         keymap,
-        cwd
+        cwd,
+        screen_reader
     )
 }
 
@@ -787,7 +830,9 @@ struct MemoKey {
     text: [u8; 32],
     width: u16,
     numbers: bool,
+    syntax: bool,
     theme: ThemePalette,
+    prose_width: Option<u16>,
 }
 
 #[derive(Debug, Default)]
@@ -835,13 +880,22 @@ fn with_memo<T>(memo: MemoContext, operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
-fn memo_key(input: &str, width: u16, numbers: bool, theme: ThemePalette) -> MemoKey {
+fn memo_key(
+    input: &str,
+    width: u16,
+    numbers: bool,
+    syntax: bool,
+    theme: ThemePalette,
+    prose_width: Option<u16>,
+) -> MemoKey {
     use sha2::{Digest, Sha256};
     MemoKey {
         text: Sha256::digest(input.as_bytes()).into(),
         width,
         numbers,
+        syntax,
         theme,
+        prose_width,
     }
 }
 
@@ -849,13 +903,15 @@ pub(super) fn memo_document(
     input: &str,
     width: u16,
     numbers: bool,
+    syntax: bool,
     theme: ThemePalette,
+    prose_width: Option<u16>,
 ) -> Option<crate::markdown::MarkdownDocument> {
     let memo = ACTIVE_MEMO.with(|slot| slot.borrow().clone())?;
     if !memo.valid() {
         return None;
     }
-    let key = memo_key(input, width, numbers, theme);
+    let key = memo_key(input, width, numbers, syntax, theme, prose_width);
     let mut memo = memo.memo.lock().unwrap_or_else(|p| p.into_inner());
     memo.reclaim();
     memo.clock = memo.clock.saturating_add(1);
@@ -871,7 +927,9 @@ pub(super) fn memo_insert(
     input: &str,
     width: u16,
     numbers: bool,
+    syntax: bool,
     theme: ThemePalette,
+    prose_width: Option<u16>,
     doc: &crate::markdown::MarkdownDocument,
 ) {
     let Some(memo) = ACTIVE_MEMO.with(|slot| slot.borrow().clone()) else {
@@ -889,7 +947,7 @@ pub(super) fn memo_insert(
     if bytes > PAYLOAD_BUDGET {
         return;
     }
-    let key = memo_key(input, width, numbers, theme);
+    let key = memo_key(input, width, numbers, syntax, theme, prose_width);
     let Ok(mut guard) = memo.memo.try_lock() else {
         return;
     };
@@ -1229,7 +1287,9 @@ mod tests {
             links: Vec::new(),
         };
         let theme = palette(&crate::tui::test_support::test_state());
-        with_memo(stale, || memo_insert("late worker", 80, false, theme, &doc));
+        with_memo(stale, || {
+            memo_insert("late worker", 80, false, true, theme, None, &doc)
+        });
         assert!(cache.memo.lock().unwrap().documents.is_empty());
     }
     #[test]
@@ -1437,6 +1497,45 @@ mod tests {
             state.transcript_scroll.bottom_offset(),
             requested,
             "a pending layout rebuild must not reset the scroll offset to the bottom"
+        );
+    }
+
+    #[test]
+    fn max_prose_width_wraps_assistant_prose_and_keeps_fenced_code() {
+        use crate::app::{Message, Role};
+        let sentence = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+        let code = "x".repeat(30);
+        let body = format!("{sentence}\n\n```\n{code}\n```\n");
+        let message = |content: String| Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content,
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            response_items: Vec::new(),
+        };
+        let mut wrapped = crate::tui::test_support::test_state();
+        wrapped.max_prose_width = Some(24);
+        wrapped.messages.push(message(body.clone()));
+        let screen = crate::tui::test_support::render_to_text(&wrapped, 100, 40);
+        assert!(screen.contains(&code), "{screen}");
+        assert!(
+            screen.lines().any(|line| line.contains("alpha"))
+                && screen.lines().any(|line| line.contains("juliet"))
+                && screen
+                    .lines()
+                    .all(|line| !(line.contains("alpha") && line.contains("juliet"))),
+            "{screen}"
+        );
+        let mut full = crate::tui::test_support::test_state();
+        full.messages.push(message(body));
+        let screen = crate::tui::test_support::render_to_text(&full, 100, 40);
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains("alpha") && line.contains("juliet")),
+            "{screen}"
         );
     }
 }

@@ -67,6 +67,8 @@ pub(super) struct ThemePalette {
     banner_bg: Color,
     // Tool / activity frames
     tool_frame: Color,
+    pub(super) search_match_text: Color,
+    pub(super) search_match_bg: Color,
     /// Eight hues for running children. A uniform list means Mono or `NO_COLOR`.
     pub(super) categorical: [Color; CHILD_ACCENT_COUNT],
 }
@@ -268,6 +270,8 @@ fn mono_palette() -> ThemePalette {
         banner_fg: Color::Black,
         banner_bg: Color::White,
         tool_frame: Color::Gray,
+        search_match_text: Color::Black,
+        search_match_bg: Color::White,
         categorical: MONO_CHILD_ACCENTS,
     }
 }
@@ -327,6 +331,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: FILTER_BANNER_FG,
             banner_bg: FILTER_BANNER_BG,
             tool_frame: Color::DarkGray,
+            search_match_text: Color::Black,
+            search_match_bg: Color::Rgb(255, 214, 64),
             categorical: LIGHT_CHILD_ACCENTS,
         };
     }
@@ -378,6 +384,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: FILTER_BANNER_FG,
             banner_bg: FILTER_BANNER_BG,
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Rgb(17, 17, 17),
+            search_match_bg: Color::Rgb(214, 168, 48),
             categorical: DEFAULT_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Ocean => ThemePalette {
@@ -427,6 +435,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(82, 165, 255),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Black,
+            search_match_bg: Color::Rgb(255, 207, 112),
             categorical: OCEAN_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Amber => ThemePalette {
@@ -476,6 +486,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(200, 150, 80),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Rgb(38, 31, 20),
+            search_match_bg: Color::Rgb(255, 211, 92),
             categorical: AMBER_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Mimocode => ThemePalette {
@@ -525,6 +537,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(189, 147, 249),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Black,
+            search_match_bg: Color::Rgb(255, 194, 35),
             categorical: MIMOCODE_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Mono => ThemePalette {
@@ -574,6 +588,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::White,
             tool_frame: Color::Gray,
+            search_match_text: Color::Black,
+            search_match_bg: Color::White,
             categorical: MONO_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::RosePine => ThemePalette {
@@ -623,6 +639,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Rgb(140, 120, 180),
             tool_frame: Color::Rgb(83, 83, 89),
+            search_match_text: Color::Rgb(34, 33, 48),
+            search_match_bg: Color::Rgb(246, 193, 119),
             categorical: ROSE_PINE_CHILD_ACCENTS,
         },
         crate::ui_settings::UiTheme::Terminal => ThemePalette {
@@ -672,6 +690,8 @@ pub(super) fn palette(state: &AppState) -> ThemePalette {
             banner_fg: Color::Black,
             banner_bg: Color::Cyan,
             tool_frame: Color::DarkGray,
+            search_match_text: Color::Black,
+            search_match_bg: Color::Yellow,
             categorical: TERMINAL_CHILD_ACCENTS,
         },
     }
@@ -697,6 +717,7 @@ fn markdown_palette(theme: ThemePalette) -> markdown::MarkdownPalette {
         muted: theme.muted,
         border: theme.border,
         code_background: theme.code_background,
+        syntax_highlighting: true,
         md_h1: theme.md_h1,
         md_h2: theme.md_h2,
         md_h3: theme.md_h3,
@@ -1147,12 +1168,27 @@ fn render_pane(
     };
     let mut browser_rows = if browser_card.visible() { 6 } else { 0 };
     let approval_card = pin_card_height(state, area.width) > 0;
-    let mut card_rows = if approval_card {
-        pin_card_height(state, area.width)
+    let group_rows = if approval_card {
+        0
     } else {
         group_feed_card_height(state, area.width)
     };
-    let chrome = |input, identity, card, browser| input + key_rows + identity + card + browser + 1;
+    let receipt_rows = if approval_card || group_rows > 0 || state.turn_lifecycle.is_active() {
+        0
+    } else {
+        turn_receipt_card_height(state, area.width)
+    };
+    let mut card_rows = if approval_card {
+        pin_card_height(state, area.width)
+    } else if group_rows > 0 {
+        group_rows
+    } else {
+        receipt_rows
+    };
+    let search_rows = u16::from(state.transcript_search.is_some());
+    let chrome = |input, identity, card, browser| {
+        input + key_rows + identity + card + browser + search_rows + 1
+    };
     if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
         identity_rows = 0;
     }
@@ -1167,21 +1203,31 @@ fn render_pane(
     if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
         input_height = area
             .height
-            .saturating_sub(key_rows + identity_rows + card_rows + browser_rows + 1);
+            .saturating_sub(key_rows + identity_rows + card_rows + browser_rows + search_rows + 1);
     }
     let notice_rows = status_notice_rows(state, area.width);
     let activity_rows = background_activity_rows(
         state,
         area.height.saturating_sub(
-            input_height + key_rows + identity_rows + card_rows + browser_rows + notice_rows + 1,
+            input_height
+                + key_rows
+                + identity_rows
+                + card_rows
+                + browser_rows
+                + notice_rows
+                + search_rows
+                + 1,
         ),
     );
 
-    let mut constraints = vec![
-        Constraint::Min(1),                // conversation
-        Constraint::Length(notice_rows),   // status notice, above the composer
-        Constraint::Length(activity_rows), // activity strip
-    ];
+    let mut constraints = vec![Constraint::Min(1)];
+    if search_rows > 0 {
+        constraints.push(Constraint::Length(search_rows));
+    }
+    constraints.extend([
+        Constraint::Length(notice_rows),
+        Constraint::Length(activity_rows),
+    ]);
     if browser_rows > 0 {
         constraints.push(Constraint::Length(browser_rows));
     }
@@ -1198,6 +1244,13 @@ fn render_pane(
     let mut next = 0;
     let conversation = chunks[next];
     next += 1;
+    let search_bar = if search_rows > 0 {
+        let area = chunks[next];
+        next += 1;
+        Some(area)
+    } else {
+        None
+    };
     let notice = chunks[next];
     next += 1;
     let activity = chunks[next];
@@ -1218,6 +1271,9 @@ fn render_pane(
     let keys = chunks[next];
 
     let transcript_top = render_conversation(frame, conversation, state, focused);
+    if let Some(area) = search_bar {
+        render_transcript_search_bar(frame, area, state);
+    }
     render_toast(frame, notice, state);
     render_background_activity(frame, activity, state);
     if let Some(area) = browser_area {
@@ -1225,8 +1281,10 @@ fn render_pane(
     }
     if approval_card {
         render_pin_card(frame, pinned, state);
-    } else {
+    } else if group_rows > 0 {
         render_group_feed_card(frame, pinned, state);
+    } else if receipt_rows > 0 {
+        render_turn_receipt_card(frame, pinned, state);
     }
     render_input(frame, input, state, focused);
     render_identity(frame, identity, state);
@@ -1237,6 +1295,7 @@ fn render_pane(
         u32::from(transcript_top),
     );
     state.transcript_scroll.render_selection(frame.buffer_mut());
+    paint_transcript_search(frame, conversation, state);
 
     if !focused {
         state.transcript_scroll.clear_activity_hit_targets();
@@ -5382,11 +5441,48 @@ fn context_meter(state: &AppState) -> Option<String> {
     ))
 }
 
-fn identity_line(state: &AppState) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatuslineTone {
+    Muted,
+    Warning,
+    Error,
+}
+
+struct StatuslineText {
+    text: String,
+    tone: StatuslineTone,
+}
+
+fn context_percent_tone(percent: u16) -> StatuslineTone {
+    if percent >= 95 {
+        StatuslineTone::Error
+    } else if percent >= 80 {
+        StatuslineTone::Warning
+    } else {
+        StatuslineTone::Muted
+    }
+}
+
+fn statusline_tone_color(tone: StatuslineTone, theme: &ThemePalette) -> Color {
+    match tone {
+        StatuslineTone::Muted => theme.muted,
+        StatuslineTone::Warning => theme.warning,
+        StatuslineTone::Error => theme.error,
+    }
+}
+
+fn push_identity(parts: &mut Vec<(String, StatuslineTone)>, text: String, tone: StatuslineTone) {
+    let text = crate::terminal_text::sanitize_terminal_text(&text);
+    if !text.is_empty() {
+        parts.push((text, tone));
+    }
+}
+
+fn identity_segments(state: &AppState) -> Vec<(String, StatuslineTone)> {
     let mut parts = Vec::new();
     let workspace = workspace_basename(&state.cwd);
     if !workspace.is_empty() {
-        parts.push(workspace);
+        push_identity(&mut parts, workspace, StatuslineTone::Muted);
     }
     let model = state
         .current_model
@@ -5396,24 +5492,30 @@ fn identity_line(state: &AppState) -> String {
     let model = state
         .reasoning_effort
         .map_or_else(|| model.to_string(), |effort| format!("{model} ({effort})"));
-    parts.push(format!("model {model}"));
+    push_identity(&mut parts, format!("model {model}"), StatuslineTone::Muted);
     if let Some(context) = context_meter(state) {
-        parts.push(context);
+        push_identity(&mut parts, context, StatuslineTone::Muted);
     }
     if state.turn_lifecycle.phase == crate::activity::ActivityPhase::Paused {
-        parts.push(
+        push_identity(
+            &mut parts,
             state
                 .status_message
                 .as_deref()
                 .filter(|message| message.starts_with("Paused"))
                 .unwrap_or("Paused")
                 .to_string(),
+            StatuslineTone::Muted,
         );
     } else {
         match state.approval {
             crate::app::ApprovalMode::Allowlist => {}
-            crate::app::ApprovalMode::AutoReview => parts.push("auto-review".into()),
-            crate::app::ApprovalMode::RunEverything => parts.push("yolo".into()),
+            crate::app::ApprovalMode::AutoReview => {
+                push_identity(&mut parts, "auto-review".into(), StatuslineTone::Muted);
+            }
+            crate::app::ApprovalMode::RunEverything => {
+                push_identity(&mut parts, "yolo".into(), StatuslineTone::Muted);
+            }
         }
     }
     for field in &state.statusline_fields {
@@ -5426,11 +5528,13 @@ fn identity_line(state: &AppState) -> String {
             _ => statusline_field_value(state, field, false),
         };
         if let Some(value) = value {
-            parts.push(value);
+            push_identity(&mut parts, value.text, value.tone);
         }
     }
-    parts.extend(identity_operational_details(state));
-    crate::terminal_text::sanitize_terminal_text(&parts.join(" · "))
+    for detail in identity_operational_details(state) {
+        push_identity(&mut parts, detail, StatuslineTone::Muted);
+    }
+    parts
 }
 
 fn identity_operational_details(state: &AppState) -> Vec<String> {
@@ -5488,11 +5592,29 @@ fn render_identity(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
         return;
     }
     let theme = palette(state);
-    let text = crate::tui::selection::truncate_cells(&identity_line(state), area.width as usize);
-    frame.render_widget(
-        Paragraph::new(Span::styled(text, Style::default().fg(theme.muted))),
-        area,
-    );
+    let segments = identity_segments(state);
+    let full = segments
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let shown = crate::tui::selection::truncate_cells(&full, area.width as usize);
+    let line = if shown == full {
+        let mut spans = Vec::with_capacity(segments.len().saturating_mul(2));
+        for (index, (text, tone)) in segments.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+            }
+            spans.push(Span::styled(
+                text,
+                Style::default().fg(statusline_tone_color(tone, &theme)),
+            ));
+        }
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled(shown, Style::default().fg(theme.muted)))
+    };
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn running_key_line(state: &AppState) -> Option<String> {
@@ -6121,18 +6243,31 @@ fn render_exploration_group(
     width: u16,
     expanded: bool,
     theme: &ThemePalette,
-    now: chrono::DateTime<chrono::Utc>,
+    clock: MotionClock,
+    screen_reader: bool,
 ) {
     let (label, icon, style) = if group.calls.iter().any(|call| call.is_active()) {
-        ("Exploring…", "⟳", Style::default().fg(theme.state_working))
+        (
+            "Exploring…",
+            if screen_reader {
+                "running"
+            } else {
+                working_mark(clock.reduced_motion)
+            },
+            Style::default().fg(theme.state_working),
+        )
     } else if group.calls.iter().any(|call| call.is_error()) {
         (
             "Explored with errors",
-            "✗",
+            if screen_reader { "failed" } else { "✗" },
             Style::default().fg(theme.error),
         )
     } else {
-        ("Explored", "✓", Style::default().fg(theme.success))
+        (
+            "Explored",
+            if screen_reader { "accepted" } else { "✓" },
+            Style::default().fg(theme.success),
+        )
     };
     lines.push(Line::from(vec![
         Span::raw("  "),
@@ -6145,9 +6280,15 @@ fn render_exploration_group(
         for call in &group.calls {
             match call {
                 ExplorationCallRef::Complete(call) => {
-                    render_tool_call(lines, call, width, true, None, theme, now)
+                    render_tool_call(lines, call, width, true, None, theme, clock, screen_reader)
                 }
-                ExplorationCallRef::Partial(call) => render_partial_tool_call(lines, call, theme),
+                ExplorationCallRef::Partial(call) => render_partial_tool_call(
+                    lines,
+                    call,
+                    theme,
+                    screen_reader,
+                    clock.reduced_motion,
+                ),
             }
         }
     } else {
@@ -6462,9 +6603,17 @@ fn render_activity_group(
     let style_theme = palette(state);
     let style = activity_header_style(group, style_theme);
     let icon = if group.calls.iter().any(|call| call.is_error()) {
-        "✗"
+        if state.screen_reader {
+            "failed"
+        } else {
+            "✗"
+        }
     } else if group.calls.iter().any(|call| call.is_active()) {
-        "⟳"
+        if state.screen_reader {
+            "running"
+        } else {
+            working_mark(state.reduced_motion)
+        }
     } else if group
         .calls
         .iter()
@@ -6526,13 +6675,20 @@ fn render_partial_tool_call(
     lines: &mut Vec<Line<'static>>,
     call: &PartialToolCall,
     theme: &ThemePalette,
+    screen_reader: bool,
+    reduced_motion: bool,
 ) {
     let Some(name) = call.name.as_deref() else {
         return;
     };
+    let mark = if screen_reader {
+        "running"
+    } else {
+        working_mark(reduced_motion)
+    };
     lines.push(Line::from(vec![
         Span::raw("  "),
-        Span::styled("⟳ ", Style::default().fg(theme.state_working)),
+        Span::styled(format!("{mark} "), Style::default().fg(theme.state_working)),
         Span::styled(
             crate::terminal_text::sanitize_terminal_text(tool_display_name(name)),
             Style::default().fg(theme.muted),
@@ -6569,10 +6725,77 @@ fn tool_display_arguments(name: &str, arguments: &str) -> String {
     crate::terminal_text::sanitize_terminal_text(arguments)
 }
 
-fn running_spinner_glyph(now: chrono::DateTime<chrono::Utc>) -> char {
-    const FRAMES: [char; 4] = ['⠋', '⠙', '⠹', '⠸'];
-    let index = ((now.timestamp_subsec_millis() / 180) % FRAMES.len() as u32) as usize;
-    FRAMES[index]
+fn tool_output_is_denial(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("denied by user") || lower.contains("tool denied")
+}
+
+fn tool_screen_reader_word(status: &ToolStatus, output: Option<&str>) -> &'static str {
+    match status {
+        ToolStatus::Pending => "pending",
+        ToolStatus::Running => "running",
+        ToolStatus::Done => "accepted",
+        ToolStatus::Error => {
+            if output.is_some_and(tool_output_is_denial) {
+                "denied"
+            } else {
+                "failed"
+            }
+        }
+    }
+}
+
+fn screen_reader_line(state: &AppState, selected: bool, text: &str, word: &str) -> String {
+    if !state.screen_reader {
+        return text.to_string();
+    }
+    let body = if selected {
+        crate::ui_settings::screen_reader_selection(text)
+    } else {
+        text.to_string()
+    };
+    format!("{body} · {word}")
+}
+
+fn approval_choice_word(action: crate::app::ApprovalAction) -> &'static str {
+    if action.is_allow() {
+        "accepted"
+    } else {
+        "denied"
+    }
+}
+
+const STILL_WORKING: char = '●';
+
+#[derive(Clone, Copy)]
+struct MotionClock {
+    now: chrono::DateTime<chrono::Utc>,
+    reduced_motion: bool,
+}
+
+fn motion_clock(state: &AppState) -> MotionClock {
+    MotionClock {
+        now: state.agent_activity_now,
+        reduced_motion: state.reduced_motion,
+    }
+}
+
+fn working_mark(reduced_motion: bool) -> &'static str {
+    if reduced_motion {
+        "●"
+    } else {
+        "⟳"
+    }
+}
+
+fn running_spinner_glyph(now: chrono::DateTime<chrono::Utc>, reduced_motion: bool) -> char {
+    if reduced_motion {
+        STILL_WORKING
+    } else {
+        const FRAMES: [char; 4] = ['⠋', '⠙', '⠹', '⠸'];
+        let index = ((now.timestamp_subsec_millis() / 180) % FRAMES.len() as u32) as usize;
+        FRAMES[index]
+    }
 }
 
 fn tool_elapsed_label(call: &ToolCall, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
@@ -6591,7 +6814,8 @@ fn render_tool_call(
     expanded: bool,
     semantic: Option<&crate::command_output::SemanticPresentation>,
     theme: &ThemePalette,
-    now: chrono::DateTime<chrono::Utc>,
+    clock: MotionClock,
+    screen_reader: bool,
 ) {
     if matches!(
         call.name.as_str(),
@@ -6599,24 +6823,38 @@ fn render_tool_call(
     ) && call.status == ToolStatus::Done
         && !expanded
     {
+        let mark = if screen_reader { "accepted" } else { "✓" };
         lines.push(Line::from(Span::styled(
             if call.name == "configure_agent_graph" {
-                "  ✓ Task graph configured"
+                format!("  {mark} Task graph configured")
             } else {
-                "  ✓ Plan updated"
+                format!("  {mark} Plan updated")
             },
             Style::default().fg(theme.accent),
         )));
         return;
     }
-    let (icon, style) = match call.status {
-        ToolStatus::Done => ("✓".to_string(), Style::default().fg(theme.success)),
-        ToolStatus::Error => ("✗".to_string(), Style::default().fg(theme.error)),
-        ToolStatus::Running => (
-            running_spinner_glyph(now).to_string(),
-            Style::default().fg(theme.state_working),
-        ),
-        ToolStatus::Pending => ("⋯".to_string(), Style::default().fg(theme.muted)),
+    let (icon, style) = if screen_reader {
+        let style = match &call.status {
+            ToolStatus::Done => Style::default().fg(theme.success),
+            ToolStatus::Error => Style::default().fg(theme.error),
+            ToolStatus::Running => Style::default().fg(theme.state_working),
+            ToolStatus::Pending => Style::default().fg(theme.muted),
+        };
+        (
+            tool_screen_reader_word(&call.status, call.output.as_deref()).to_string(),
+            style,
+        )
+    } else {
+        match call.status {
+            ToolStatus::Done => ("✓".to_string(), Style::default().fg(theme.success)),
+            ToolStatus::Error => ("✗".to_string(), Style::default().fg(theme.error)),
+            ToolStatus::Running => (
+                running_spinner_glyph(clock.now, clock.reduced_motion).to_string(),
+                Style::default().fg(theme.state_working),
+            ),
+            ToolStatus::Pending => ("⋯".to_string(), Style::default().fg(theme.muted)),
+        }
     };
     let mut spans = vec![
         Span::raw("  "),
@@ -6635,7 +6873,7 @@ fn render_tool_call(
             Style::default().fg(theme.muted),
         ),
     ];
-    if let Some(elapsed) = tool_elapsed_label(call, now) {
+    if let Some(elapsed) = tool_elapsed_label(call, clock.now) {
         spans.push(Span::styled(
             format!(" · {elapsed}"),
             Style::default().fg(theme.state_working),
@@ -6656,13 +6894,15 @@ fn render_identical_spawn_failure_group(
     area_width: u16,
     expanded: bool,
     theme: &ThemePalette,
+    screen_reader: bool,
 ) {
     let Some(first) = calls.first() else {
         return;
     };
+    let mark = if screen_reader { "failed" } else { "✗" };
     lines.push(Line::from(vec![
         Span::raw("  "),
-        Span::styled("✗ ", Style::default().fg(theme.error)),
+        Span::styled(format!("{mark} "), Style::default().fg(theme.error)),
         Span::styled("spawn_agent", Style::default().fg(theme.accent)),
         Span::styled(
             format!(
@@ -6883,6 +7123,14 @@ fn highlight_selection(
     let color = palette(state).selection_border;
     for span in &mut line.spans {
         span.style = span.style.fg(color).add_modifier(Modifier::BOLD);
+    }
+    if state.screen_reader {
+        line.spans.insert(
+            0,
+            Span::raw(crate::ui_settings::SCREEN_READER_SELECTION_OPEN),
+        );
+        line.spans
+            .push(Span::raw(crate::ui_settings::SCREEN_READER_SELECTION_CLOSE));
     }
 }
 
@@ -7172,6 +7420,8 @@ fn conversation_content(
                         width.saturating_sub(2),
                         state.show_line_numbers,
                         palette(state),
+                        !state.screen_reader,
+                        state.max_prose_width,
                     );
                     links.extend(rendered.links);
                     lines.extend(rendered.lines);
@@ -7197,6 +7447,7 @@ fn conversation_content(
                                 width,
                                 expanded,
                                 &palette(state),
+                                state.screen_reader,
                             );
                             remember_block(
                                 &mut blocks,
@@ -7238,7 +7489,8 @@ fn conversation_content(
                                     width,
                                     expanded,
                                     &palette(state),
-                                    state.agent_activity_now,
+                                    motion_clock(state),
+                                    state.screen_reader,
                                 );
                                 remember_block(
                                     &mut blocks,
@@ -7255,7 +7507,8 @@ fn conversation_content(
                                     false,
                                     None,
                                     &palette(state),
-                                    state.agent_activity_now,
+                                    motion_clock(state),
+                                    state.screen_reader,
                                 );
                                 remember_block(
                                     &mut blocks,
@@ -7275,7 +7528,8 @@ fn conversation_content(
                                 expanded,
                                 state.command_presentations.get(&tc.id),
                                 &palette(state),
-                                state.agent_activity_now,
+                                motion_clock(state),
+                                state.screen_reader,
                             );
                             remember_block(
                                 &mut blocks,
@@ -7359,6 +7613,8 @@ fn conversation_content(
                 width.saturating_sub(2),
                 state.show_line_numbers,
                 palette(state),
+                !state.screen_reader,
+                state.max_prose_width,
             );
             links.extend(rendered.links);
             let mut rendered = rendered.lines;
@@ -7384,7 +7640,11 @@ fn conversation_content(
             );
         } else if streaming.tool_calls.is_empty() {
             lines.push(Line::from(Span::styled(
-                "⟳ Thinking…",
+                if state.screen_reader {
+                    "Thinking…".to_string()
+                } else {
+                    format!("{} Thinking…", working_mark(state.reduced_motion))
+                },
                 Style::default().fg(palette(state).muted),
             )));
         }
@@ -7411,13 +7671,26 @@ fn conversation_content(
                         width,
                         expanded,
                         &palette(state),
-                        state.agent_activity_now,
+                        motion_clock(state),
+                        state.screen_reader,
                     );
                 } else if !exploration_members.contains(id) {
-                    render_partial_tool_call(&mut lines, ptc, &palette(state));
+                    render_partial_tool_call(
+                        &mut lines,
+                        ptc,
+                        &palette(state),
+                        state.screen_reader,
+                        state.reduced_motion,
+                    );
                 }
             } else {
-                render_partial_tool_call(&mut lines, ptc, &palette(state));
+                render_partial_tool_call(
+                    &mut lines,
+                    ptc,
+                    &palette(state),
+                    state.screen_reader,
+                    state.reduced_motion,
+                );
             }
         }
         if let Some(turn_id) = state.active_agent_turn_id {
@@ -7519,7 +7792,17 @@ fn child_approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec
     };
     let theme = palette(state);
     let name = crate::terminal_text::sanitize_terminal_text(&request.label);
-    let title = if let Some(color) =
+    let title = if state.screen_reader {
+        Line::from(Span::styled(
+            screen_reader_line(
+                state,
+                false,
+                &format!("  Approve subagent — {name}"),
+                "pending",
+            ),
+            Style::default().fg(theme.approval_pending),
+        ))
+    } else if let Some(color) =
         active_child_color(&theme, Some(request.agent_id), Some(request.label.as_str()))
     {
         Line::from(vec![
@@ -7550,11 +7833,16 @@ fn child_approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec
     let selected = state.child_approval_card.selected_index();
     for (index, action) in rows.iter().enumerate() {
         let marker = if index == selected { "▸ " } else { "  " };
-        let row = format!(
-            "{marker}{}  {}  [{}]",
-            index + 1,
-            action.label(),
-            action.key()
+        let row = screen_reader_line(
+            state,
+            index == selected,
+            &format!(
+                "{marker}{}  {}  [{}]",
+                index + 1,
+                action.label(),
+                action.key()
+            ),
+            approval_choice_word(*action),
         );
         let foreground = if index == selected {
             if action.is_allow() {
@@ -7595,8 +7883,10 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
         state.approval_queue.progress()
     };
     let n = resolved + 1; // current item is 1-indexed
-    lines.push(Line::from(vec![Span::styled(
-        format!(
+    let title = screen_reader_line(
+        state,
+        false,
+        &format!(
             "  Approve {} [{}/{}] — {}",
             if pa.tool_name == "run_command" {
                 "command"
@@ -7607,6 +7897,10 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
             total,
             pa.tool_name
         ),
+        "pending",
+    );
+    lines.push(Line::from(vec![Span::styled(
+        title,
         Style::default().fg(palette(state).approval_pending),
     )]));
     if let Some(privilege) = state.manual_resolutions.current_privilege() {
@@ -7639,11 +7933,11 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
             state,
             vec![
                 Span::styled(
-                    "  [y] authorize once  ",
+                    screen_reader_line(state, false, "  [y] authorize once  ", "accepted"),
                     Style::default().fg(palette(state).approval_accept),
                 ),
                 Span::styled(
-                    "[n/Esc] deny",
+                    screen_reader_line(state, false, "[n/Esc] deny", "denied"),
                     Style::default().fg(palette(state).approval_deny),
                 ),
             ],
@@ -7678,11 +7972,11 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
             state,
             vec![
                 Span::styled(
-                    "  [y] send exactly once  ",
+                    screen_reader_line(state, false, "  [y] send exactly once  ", "accepted"),
                     Style::default().fg(palette(state).approval_accept),
                 ),
                 Span::styled(
-                    "[n/Esc] deny",
+                    screen_reader_line(state, false, "[n/Esc] deny", "denied"),
                     Style::default().fg(palette(state).approval_deny),
                 ),
             ],
@@ -7729,7 +8023,12 @@ fn approval_row_lines(state: &AppState, width: u16, scope: &str) -> Vec<Line<'st
             } else {
                 action.label().to_string()
             };
-            let row = format!("{marker}{}  {label}  [{}]", index + 1, action.key());
+            let row = screen_reader_line(
+                state,
+                index == selected,
+                &format!("{marker}{}  {label}  [{}]", index + 1, action.key()),
+                approval_choice_word(*action),
+            );
             let foreground = if index == selected {
                 if action.is_allow() {
                     theme.approval_accept
@@ -7765,6 +8064,143 @@ fn approval_row_lines(state: &AppState, width: u16, scope: &str) -> Vec<Line<'st
         Style::default().fg(theme.muted),
     )));
     lines
+}
+
+pub(crate) fn transcript_search_lines(state: &AppState) -> Vec<String> {
+    transcript_search_lines_at(state, state.viewport_width)
+}
+
+pub(crate) fn transcript_search_lines_at(state: &AppState, width: u16) -> Vec<String> {
+    conversation_content(state, width.max(1), true, true, None)
+        .lines
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .into_iter()
+                .map(|span| span.content.into_owned())
+                .collect()
+        })
+        .collect()
+}
+
+pub(super) fn note_transcript_search(state: &AppState, rows: &[(String, u32)], viewport_rows: u16) {
+    let Some(search) = state.transcript_search.as_ref() else {
+        return;
+    };
+    if search.scroll_epoch == state.transcript_scroll.applied_search_epoch() {
+        return;
+    }
+    let current = search.current;
+    let query = search.query.clone();
+    state
+        .transcript_scroll
+        .set_applied_search_epoch(search.scroll_epoch);
+    let lines = rows
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>();
+    let matches = crate::tui::transcript::find_transcript_matches(&lines, &query);
+    let current = if matches.is_empty() {
+        0
+    } else {
+        current % matches.len()
+    };
+    state
+        .transcript_scroll
+        .set_search_matches(matches.len(), current);
+    if let Some(hit) = matches.get(current) {
+        let visual = rows
+            .get(usize::try_from(hit.line).unwrap_or(usize::MAX))
+            .map(|(_, visual)| *visual)
+            .unwrap_or(hit.line);
+        state
+            .transcript_scroll
+            .reveal_visual_row(visual, viewport_rows);
+    }
+}
+
+fn render_transcript_search_bar(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let Some(search) = state.transcript_search.as_ref() else {
+        return;
+    };
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let theme = palette(state);
+    let tally = if search.query.trim().is_empty() {
+        "type a query".to_string()
+    } else if state.transcript_scroll.search_match_count() == 0 {
+        "no matches".to_string()
+    } else {
+        format!(
+            "{}/{}",
+            state.transcript_scroll.search_match_current() + 1,
+            state.transcript_scroll.search_match_count()
+        )
+    };
+    let hint = if search.navigating {
+        "n/Enter next · N/Shift+Enter previous · Esc close"
+    } else {
+        "Enter next · Shift+Enter previous · Esc close"
+    };
+    let query = crate::terminal_text::sanitize_terminal_text(&search.query);
+    let label = format!(" search {query}  {tally}  {hint}");
+    let text = crate::tui::selection::truncate_cells(&label, usize::from(area.width));
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            text,
+            painted(theme.text, theme.title_hint_background),
+        )),
+        area,
+    );
+}
+
+fn paint_transcript_search(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let Some(search) = state.transcript_search.as_ref() else {
+        return;
+    };
+    let needle = crate::tui::transcript::folded_chars(search.query.trim());
+    if needle.is_empty() || area.is_empty() {
+        return;
+    }
+    let theme = palette(state);
+    let style = Style::default()
+        .fg(theme.search_match_text)
+        .bg(theme.search_match_bg);
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        let mut row = Vec::new();
+        for x in area.left()..area.right() {
+            let symbol = buffer[(x, y)].symbol();
+            if symbol.is_empty() {
+                continue;
+            }
+            row.push((x, symbol.to_string()));
+        }
+        let mut folded = Vec::new();
+        for (cell_index, (_, symbol)) in row.iter().enumerate() {
+            for ch in symbol.chars().flat_map(char::to_lowercase) {
+                folded.push((cell_index, ch));
+            }
+        }
+        let mut offset = 0;
+        while offset + needle.len() <= folded.len() {
+            let matched = folded[offset..offset + needle.len()]
+                .iter()
+                .zip(needle.iter())
+                .all(|((_, hay), needle)| hay == needle);
+            if matched {
+                let start = folded[offset].0;
+                let end = folded[offset + needle.len() - 1].0;
+                for (x, _) in row.iter().take(end + 1).skip(start) {
+                    buffer[(*x, y)].set_style(style);
+                }
+                offset += needle.len();
+            } else {
+                offset += 1;
+            }
+        }
+    }
 }
 
 pub(crate) fn privacy_safe_transcript_text(state: &AppState, width: u16) -> String {
@@ -9669,53 +10105,75 @@ fn statusline_field_value(
     state: &AppState,
     field: &crate::ui_settings::StatusField,
     include_hints: bool,
-) -> Option<String> {
-    let value = match field {
-        crate::ui_settings::StatusField::Messages => {
-            (!state.messages.is_empty()).then(|| format!("{} messages", state.messages.len()))
-        }
+) -> Option<StatuslineText> {
+    let muted = StatuslineTone::Muted;
+    let (value, tone) = match field {
+        crate::ui_settings::StatusField::Messages => (!state.messages.is_empty())
+            .then(|| format!("{} messages", state.messages.len()))
+            .map(|text| (text, muted)),
         crate::ui_settings::StatusField::Tokens => {
             let total = state.token_count.0.saturating_add(state.token_count.1);
             if total == 0 {
                 None
             } else if total >= 1_000 {
-                Some(format!("{:.1}k tokens", total as f32 / 1_000.0))
+                Some((format!("{:.1}k tokens", total as f32 / 1_000.0), muted))
             } else {
-                Some(format!("{total} tokens"))
+                Some((format!("{total} tokens"), muted))
             }
+        }
+        crate::ui_settings::StatusField::ContextPercent => {
+            let percent = crate::tui::dashboard::context_window_percent(
+                state.current_context_tokens,
+                state.current_context_window_tokens,
+            )?;
+            Some((format!("{percent}% context"), context_percent_tone(percent)))
         }
         crate::ui_settings::StatusField::Model => state
             .current_model
             .as_ref()
-            .map(|model| format!("model {}", model.display_name)),
+            .map(|model| (format!("model {}", model.display_name), muted)),
         crate::ui_settings::StatusField::Profile => {
-            Some(format!("profile {}", state.active_profile.label()))
+            Some((format!("profile {}", state.active_profile.label()), muted))
         }
-        crate::ui_settings::StatusField::Mode => {
-            Some(format!("mode {}", state.mode.status_label(&state.approval)))
-        }
+        crate::ui_settings::StatusField::Mode => Some((
+            format!("mode {}", state.mode.status_label(&state.approval)),
+            muted,
+        )),
         crate::ui_settings::StatusField::Workspace => std::path::Path::new(&state.cwd)
             .file_name()
-            .map(|name| format!("workspace {}", name.to_string_lossy())),
+            .map(|name| (format!("workspace {}", name.to_string_lossy()), muted)),
         crate::ui_settings::StatusField::GitBranch => state
             .attached_worktree
             .as_ref()
             .map(|record| record.branch.clone())
             .or_else(|| state.status_git_branch.clone())
-            .map(|branch| format!("branch {branch}")),
+            .map(|branch| (format!("branch {branch}"), muted)),
         crate::ui_settings::StatusField::GenerationSpeed => state
             .latest_generation_speed_tenths
-            .map(|tenths| format!("{}.{:01} tok/s", tenths / 10, tenths % 10)),
-        crate::ui_settings::StatusField::SittingCost => Some(state.sitting_cost.compact_label()),
-        crate::ui_settings::StatusField::Custom => state.status_command.output.clone(),
-        crate::ui_settings::StatusField::SendHint if include_hints => Some("Enter send".into()),
-        crate::ui_settings::StatusField::HistoryHint if include_hints => Some("↑↓ history".into()),
-        crate::ui_settings::StatusField::CommandsHint if include_hints => Some("/ commands".into()),
+            .map(|tenths| (format!("{}.{:01} tok/s", tenths / 10, tenths % 10), muted)),
+        crate::ui_settings::StatusField::SittingCost => {
+            Some((state.sitting_cost.compact_label(), muted))
+        }
+        crate::ui_settings::StatusField::Custom => state
+            .status_command
+            .output
+            .clone()
+            .map(|text| (text, muted)),
+        crate::ui_settings::StatusField::SendHint if include_hints => {
+            Some(("Enter send".into(), muted))
+        }
+        crate::ui_settings::StatusField::HistoryHint if include_hints => {
+            Some(("↑↓ history".into(), muted))
+        }
+        crate::ui_settings::StatusField::CommandsHint if include_hints => {
+            Some(("/ commands".into(), muted))
+        }
         crate::ui_settings::StatusField::SendHint
         | crate::ui_settings::StatusField::HistoryHint
         | crate::ui_settings::StatusField::CommandsHint => None,
     }?;
-    (!value.is_empty()).then(|| crate::terminal_text::sanitize_terminal_text(&value))
+    let value = crate::terminal_text::sanitize_terminal_text(&value);
+    (!value.is_empty()).then_some(StatuslineText { text: value, tone })
 }
 
 fn suggestion_overlay_open(state: &AppState) -> bool {
@@ -9923,7 +10381,7 @@ fn render_reasoning_block<'a>(
             .add_modifier(Modifier::BOLD),
     )));
     if expanded {
-        for line in render_safe_markdown(&safe, width.saturating_sub(2), false, theme) {
+        for line in render_safe_markdown(&safe, width.saturating_sub(2), false, theme, true) {
             lines.push(Line::from(
                 line.spans
                     .into_iter()
@@ -9996,8 +10454,10 @@ fn render_safe_markdown(
     width: u16,
     line_numbers: bool,
     theme: ThemePalette,
+    syntax_highlighting: bool,
 ) -> Vec<Line<'static>> {
-    render_safe_markdown_document(input, width, line_numbers, theme).lines
+    render_safe_markdown_document(input, width, line_numbers, theme, syntax_highlighting, None)
+        .lines
 }
 
 fn render_safe_markdown_document(
@@ -10005,16 +10465,28 @@ fn render_safe_markdown_document(
     width: u16,
     line_numbers: bool,
     theme: ThemePalette,
+    syntax_highlighting: bool,
+    prose_width: Option<u16>,
 ) -> crate::markdown::MarkdownDocument {
-    if let Some(cached) = transcript_cache::memo_document(input, width, line_numbers, theme) {
+    if let Some(cached) = transcript_cache::memo_document(
+        input,
+        width,
+        line_numbers,
+        syntax_highlighting,
+        theme,
+        prose_width,
+    ) {
         return cached;
     }
     let safe = crate::terminal_text::sanitize_terminal_text(input);
+    let mut palette = markdown_palette(theme);
+    palette.syntax_highlighting = syntax_highlighting;
     let rendered = markdown::render_markdown_document_with_palette(
         &safe,
         width,
         line_numbers,
-        markdown_palette(theme),
+        palette,
+        prose_width,
     );
     let document = crate::markdown::MarkdownDocument {
         lines: rendered
@@ -10031,7 +10503,15 @@ fn render_safe_markdown_document(
             .collect(),
         links: rendered.links,
     };
-    transcript_cache::memo_insert(input, width, line_numbers, theme, &document);
+    transcript_cache::memo_insert(
+        input,
+        width,
+        line_numbers,
+        syntax_highlighting,
+        theme,
+        prose_width,
+        &document,
+    );
     document
 }
 
@@ -13637,6 +14117,66 @@ fn group_feed_card_height(state: &AppState, width: u16) -> u16 {
     }
 }
 
+fn turn_receipt_card_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
+    if state.turn_lifecycle.is_active() {
+        return Vec::new();
+    }
+    let Some(receipt) = state.turn_receipt.as_ref() else {
+        return Vec::new();
+    };
+    let view = crate::turn_receipt::view(&state.messages, receipt);
+    if !view.visible() {
+        return Vec::new();
+    }
+    let theme = palette(state);
+    let inner = usize::from(width.saturating_sub(2)).max(1);
+    let mut lines = Vec::new();
+    for text in view.lines() {
+        for row in crate::tui::output_layout::wrap_cells(&text, inner) {
+            lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(theme.text),
+            )));
+            if lines.len() == 6 {
+                return lines;
+            }
+        }
+    }
+    lines
+}
+
+fn turn_receipt_card_height(state: &AppState, width: u16) -> u16 {
+    let count = turn_receipt_card_lines(state, width).len();
+    if count == 0 {
+        0
+    } else {
+        (count as u16).saturating_add(2).clamp(3, 8)
+    }
+}
+
+fn render_turn_receipt_card(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let lines = turn_receipt_card_lines(state, area.width);
+    if lines.is_empty() {
+        return;
+    }
+    let theme = palette(state);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" Turn receipt ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.border)),
+            )
+            .wrap(Wrap { trim: false })
+            .style(painted(theme.text, theme.surface)),
+        area,
+    );
+}
+
 fn render_group_feed_card(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -14296,6 +14836,8 @@ fn render_plan_reader(frame: &mut ratatui::Frame, area: Rect, state: &AppState) 
         content_area.width.max(1),
         false,
         palette(state),
+        !state.screen_reader,
+        None,
     );
     let paragraph = Paragraph::new(rendered.lines).wrap(Wrap { trim: false });
     let total = paragraph.line_count(content_area.width.max(1));

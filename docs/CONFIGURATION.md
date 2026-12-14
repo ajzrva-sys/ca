@@ -273,6 +273,38 @@ model cannot edit that line. It is not part of the cached system prefix.
 Compaction may summarize older lines with the rest of the history. The newest
 line is appended again after the next finished reply.
 
+## Terminal progress
+
+While a turn is running, ca can mark the terminal tab with OSC 9;4 so an
+unfocused tab shows that work is in progress. `auto` (the default) emits that
+sequence only for ConEmu, Windows Terminal, Ghostty 1.2 or newer, and iTerm2
+3.6.6 or newer. `on` emits it on the current terminal. `off` emits nothing. A
+running turn uses the indeterminate state, an approval prompt uses the paused
+state when the terminal supports it, and idle clears the indicator. The same
+sequence is repeated about once a second so terminals that hide a stale report
+keep it visible. Inside tmux or screen it is wrapped the same way as an OSC 9
+notification.
+
+`terminal_progress_title` adds `working`, `waiting`, or `done` to the terminal
+title through the same sanitizer as other titles. It stays off unless set. The
+sandboxed status command is unchanged.
+
+```toml
+[ui]
+terminal_progress = "auto"
+terminal_progress_title = false
+```
+
+## Screen reader
+
+`[ui] screen_reader` defaults to false. `CA_SCREEN_READER` overrides it.
+`1`, `true`, `yes`, `on`, and any other set value turn the mode on. `0`,
+`false`, `no`, and `off` turn it off. The mode drops syntax color, writes
+approval and tool state as the words pending, accepted, denied, and failed,
+wraps a selection that would otherwise be only a color in `⟦ ⟧`, and replaces
+spinners with static text. It still enters the alternate screen. Staying in
+the terminal's normal scrollback is a follow-up.
+
 ## Local browser
 
 `~/.config/ca/browser.toml` may set `cdp_url` to a literal loopback address such as `http://127.0.0.1:9222` or `ws://127.0.0.1:9222/devtools/page/...`. `CA_BROWSER_CDP_URL` overrides that file. Hostnames, including `localhost`, and any non-loopback address are refused. When no endpoint is configured, `ca` attaches to a user-started Chrome debugging port recorded in `DevToolsActivePort` under the Chrome or Chromium profile, still on `127.0.0.1` only. Otherwise it launches an ephemeral Chromium. `/browser take` pauses model browser actions until `/browser release`. Saved logins stay in `browser_vault`.
