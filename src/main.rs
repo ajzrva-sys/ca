@@ -5586,6 +5586,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     }
 
     let mut tui = tui::event::Tui::new(state.mouse_mode)?;
+    tui.set_terminal_progress(
+        config.ui.terminal_progress,
+        config.ui.terminal_progress_title,
+    );
     if let Some(warning) = tui.mouse_capture_warning() {
         state.status_message = Some(warning.to_string());
     }
