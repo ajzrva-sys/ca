@@ -3053,6 +3053,8 @@ pub struct AppState {
     pub terminal_focused: bool,
     pub terminal_hyperlinks_supported: bool,
     pub status_indicators_enabled: bool,
+    /// Spinners stay on one glyph and ticks do not redraw only to advance frames.
+    pub reduced_motion: bool,
     pub notification_style: crate::ui_settings::NotificationStyle,
     pub mouse_mode: crate::ui_settings::MouseMode,
     pub ui_compact_mode: bool,
@@ -3386,6 +3388,7 @@ impl AppState {
         pane.terminal_focused = self.terminal_focused;
         pane.terminal_hyperlinks_supported = self.terminal_hyperlinks_supported;
         pane.status_indicators_enabled = self.status_indicators_enabled;
+        pane.reduced_motion = self.reduced_motion;
         pane.notification_style = self.notification_style;
         pane.mouse_mode = self.mouse_mode;
         pane.command_output_policy = self.command_output_policy;
@@ -3819,6 +3822,7 @@ impl AppState {
             terminal_focused: true,
             terminal_hyperlinks_supported: false,
             status_indicators_enabled: false,
+            reduced_motion: false,
             notification_style: crate::ui_settings::NotificationStyle::Off,
             mouse_mode: crate::ui_settings::MouseMode::Scroll,
             ui_compact_mode: false,

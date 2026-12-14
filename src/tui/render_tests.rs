@@ -13770,6 +13770,99 @@ fn running_tool_shows_elapsed_and_spinner() {
     );
 }
 
+fn running_lookup(started: chrono::DateTime<chrono::Utc>) -> Message {
+    Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Read a bounded section and report what remains.".into(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "call-elapsed".into(),
+            name: "lookup_thing".into(),
+            arguments: r#"{"q":"x"}"#.into(),
+            status: ToolStatus::Running,
+            output: Some("matching lines…".into()),
+            started_at: Some(started),
+        }]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    }
+}
+
+#[test]
+fn reduced_motion_renders_static_working_indicators() {
+    let early = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let later = early + chrono::Duration::milliseconds(540);
+    let mut state = test_state();
+    state.agent_activity_now = early;
+    state
+        .messages
+        .push(running_lookup(early - chrono::Duration::seconds(12)));
+    state.streaming = Some(StreamingState {
+        provider_text: Default::default(),
+        content: String::new(),
+        tool_calls: vec![PartialToolCall {
+            index: 0,
+            id: Some("partial-lookup".into()),
+            name: Some("lookup_thing".into()),
+            arguments: "{}".into(),
+        }],
+        thinking: None,
+        response_items: Vec::new(),
+        last_usage: None,
+        usage_handle: crate::usage::UsageHandle::test_handle(),
+        reasoning_started_at: None,
+        reasoning_duration: None,
+        generation_started_at: None,
+    });
+
+    let moving_early = render_to_text(&state, 100, 30);
+    state.agent_activity_now = later;
+    state.transcript_cache.invalidate();
+    let moving_later = render_to_text(&state, 100, 30);
+    assert!(
+        moving_early.contains('⠋') && moving_later.contains('⠸'),
+        "spinner should advance:\n{moving_early}\n{moving_later}"
+    );
+    assert!(
+        moving_early.contains('⟳'),
+        "partial tool keeps the spinner mark:\n{moving_early}"
+    );
+
+    state.reduced_motion = true;
+    state.agent_activity_now = early;
+    state.streaming.as_mut().unwrap().tool_calls.clear();
+    state.transcript_cache.invalidate();
+    let still_early = render_to_text(&state, 100, 30);
+    state.agent_activity_now = later;
+    state.transcript_cache.invalidate();
+    let still_later = render_to_text(&state, 100, 30);
+    let still_marks = |text: &str| {
+        text.lines()
+            .filter(|line| line.contains("lookup_thing") || line.contains("Thinking"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(still_marks(&still_early), still_marks(&still_later));
+    assert!(
+        still_early.contains('●'),
+        "expected a static working mark:\n{still_early}"
+    );
+    assert!(
+        still_early.contains("● Thinking…"),
+        "thinking stays a static mark:\n{still_early}"
+    );
+    for frame in ['⠋', '⠙', '⠹', '⠸', '⟳'] {
+        assert!(
+            !still_early.contains(frame),
+            "reduced motion still drew {frame}:\n{still_early}"
+        );
+    }
+}
+
 #[test]
 fn private_move_second_pending_progress_replaces_first_with_long_history() {
     for width in [140, 60] {

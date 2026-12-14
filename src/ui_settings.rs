@@ -274,12 +274,23 @@ impl std::fmt::Debug for StatuslineConfig {
 pub struct AnimationConfig {
     #[serde(default = "default_animation_fps")]
     pub fps: u8,
+    /// Static working marks, and no redraw whose only purpose is an animation frame.
+    #[serde(default)]
+    pub reduced_motion: bool,
+}
+
+impl AnimationConfig {
+    /// `fps = 0` is the same switch as `reduced_motion`.
+    pub const fn motion_reduced(self) -> bool {
+        self.reduced_motion || self.fps == 0
+    }
 }
 
 impl Default for AnimationConfig {
     fn default() -> Self {
         Self {
             fps: default_animation_fps(),
+            reduced_motion: false,
         }
     }
 }
@@ -846,6 +857,30 @@ mod tests {
         assert!(!config.transcript.timestamps);
         assert!(!config.transcript.assistant_footers);
         assert!(config.validate().is_ok());
+        assert!(!config.animation.motion_reduced());
+        assert_eq!(config.animation.fps, 30);
+    }
+
+    #[test]
+    fn reduced_motion_defaults_off_and_fps_zero_is_equivalent() {
+        let missing: UiConfig = toml::from_str("").unwrap();
+        assert!(!missing.animation.reduced_motion);
+        assert_eq!(missing.animation.fps, 30);
+        assert!(!missing.animation.motion_reduced());
+
+        let flagged: UiConfig = toml::from_str("[animation]\nreduced_motion = true\n").unwrap();
+        assert!(flagged.animation.reduced_motion);
+        assert_eq!(flagged.animation.fps, 30);
+        assert!(flagged.animation.motion_reduced());
+
+        let zero_fps: UiConfig = toml::from_str("[animation]\nfps = 0\n").unwrap();
+        assert!(!zero_fps.animation.reduced_motion);
+        assert!(zero_fps.animation.motion_reduced());
+
+        let both_off: UiConfig =
+            toml::from_str("[animation]\nfps = 30\nreduced_motion = false\n").unwrap();
+        assert!(!both_off.animation.motion_reduced());
+        assert!(both_off.validate().is_ok());
     }
 
     #[test]

@@ -4788,10 +4788,17 @@ fn create_tui_agent_manager(
 
 /// Spinner frames advance every 180 ms. A running turn does not need a full
 /// redraw on every 50 ms tick; token events still draw immediately.
+/// Reduced motion, including `animation.fps = 0`, keeps one static indicator
+/// and does not redraw for those frames.
 const TURN_ANIMATION_FRAME: std::time::Duration = std::time::Duration::from_millis(180);
 
-fn turn_animation_due(last: std::time::Instant, now: std::time::Instant, animating: bool) -> bool {
-    animating && now.saturating_duration_since(last) >= TURN_ANIMATION_FRAME
+fn turn_animation_due(
+    last: std::time::Instant,
+    now: std::time::Instant,
+    animating: bool,
+    reduced_motion: bool,
+) -> bool {
+    animating && !reduced_motion && now.saturating_duration_since(last) >= TURN_ANIMATION_FRAME
 }
 
 fn note_animation_frame(state: &mut AppState, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -4821,17 +4828,37 @@ mod turn_animation_frame {
         assert!(!turn_animation_due(
             start,
             start + std::time::Duration::from_millis(50),
-            true
+            true,
+            false
         ));
         assert!(turn_animation_due(
             start,
             start + std::time::Duration::from_millis(180),
-            true
+            true,
+            false
         ));
         assert!(!turn_animation_due(
             start,
             start + std::time::Duration::from_millis(500),
+            false,
             false
+        ));
+    }
+
+    #[test]
+    fn reduced_motion_does_not_schedule_animation_frames() {
+        let start = std::time::Instant::now();
+        assert!(!turn_animation_due(
+            start,
+            start + std::time::Duration::from_millis(180),
+            true,
+            true
+        ));
+        assert!(!turn_animation_due(
+            start,
+            start + std::time::Duration::from_secs(5),
+            true,
+            true
         ));
     }
 
@@ -5126,6 +5153,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     state.ui_theme = config.ui.theme;
     state.terminal_theme_auto = !config_store.ui_theme_is_explicit().unwrap_or(true);
     state.status_indicators_enabled = config.ui.status_indicators;
+    state.reduced_motion = config.ui.animation.motion_reduced();
     state.terminal_hyperlinks_supported = crate::terminal_awareness::supports_osc8();
     state.notification_style = config.ui.notification;
     state.mouse_mode = config.ui.mouse;
@@ -11771,6 +11799,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         last_turn_animation,
                                         std::time::Instant::now(),
                                         animating,
+                                        state.reduced_motion,
                                     );
                                 if !matches!(event, tui::Event::Tick)
                                     || cursor_before_tick != state.cursor_blink_visible

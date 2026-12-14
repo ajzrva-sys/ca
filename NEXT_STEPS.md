@@ -1,5 +1,11 @@
 # Next steps
 
+## TUI-14: Reduced motion
+
+Status: Done
+
+`[ui.animation] reduced_motion = true` and `fps = 0` freeze working marks and skip animation-frame redraws. The plan is [tui-14-reduced-motion](docs/exec-plans/completed/tui-14-reduced-motion.md). This is not the queue.
+
 ## SES-292: In-flight turn journal
 
 Status: ACTIVE
