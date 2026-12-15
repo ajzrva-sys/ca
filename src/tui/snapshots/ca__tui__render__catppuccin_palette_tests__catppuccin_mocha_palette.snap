@@ -1,5 +1,6 @@
 ---
 source: src/tui/render.rs
+assertion_line: 19245
 expression: mocha
 ---
 ThemePalette {
@@ -232,5 +233,60 @@ ThemePalette {
         88,
         91,
         112,
+    ),
+    search_match_text: Rgb(
+        30,
+        30,
+        46,
+    ),
+    search_match_bg: Rgb(
+        249,
+        226,
+        175,
+    ),
+    categorical: [
+        Rgb(
+            203,
+            166,
+            247,
+        ),
+        Rgb(
+            137,
+            180,
+            250,
+        ),
+        Rgb(
+            166,
+            227,
+            161,
+        ),
+        Rgb(
+            250,
+            179,
+            135,
+        ),
+        Rgb(
+            249,
+            226,
+            175,
+        ),
+        Rgb(
+            243,
+            139,
+            168,
+        ),
+        Rgb(
+            137,
+            220,
+            235,
+        ),
+        Rgb(
+            180,
+            190,
+            254,
+        ),
+    ],
+    syntax_theme: Some(
+        "base16-mocha.dark",
     ),
 }

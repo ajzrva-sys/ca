@@ -1,5 +1,6 @@
 ---
 source: src/tui/render.rs
+assertion_line: 19246
 expression: latte
 ---
 ThemePalette {
@@ -232,5 +233,60 @@ ThemePalette {
         172,
         176,
         190,
+    ),
+    search_match_text: Rgb(
+        76,
+        79,
+        105,
+    ),
+    search_match_bg: Rgb(
+        223,
+        142,
+        29,
+    ),
+    categorical: [
+        Rgb(
+            136,
+            57,
+            239,
+        ),
+        Rgb(
+            30,
+            102,
+            245,
+        ),
+        Rgb(
+            64,
+            160,
+            43,
+        ),
+        Rgb(
+            254,
+            100,
+            11,
+        ),
+        Rgb(
+            223,
+            142,
+            29,
+        ),
+        Rgb(
+            210,
+            15,
+            57,
+        ),
+        Rgb(
+            4,
+            165,
+            229,
+        ),
+        Rgb(
+            114,
+            135,
+            253,
+        ),
+    ],
+    syntax_theme: Some(
+        "InspiredGitHub",
     ),
 }
