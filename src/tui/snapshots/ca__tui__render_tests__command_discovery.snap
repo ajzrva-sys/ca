@@ -1,5 +1,6 @@
 ---
 source: src/tui/render_tests.rs
+assertion_line: 8340
 expression: "wide_narrow(render_to_text(&discovery, 100, 30),\nrender_to_text(&discovery, 60, 24))"
 ---
 
@@ -16,12 +17,12 @@ expression: "wide_narrow(render_to_text(&discovery, 100, 30),\nrender_to_text(&d
 
 
 
-  ┌ Commands 1/117 ──────────────────────────────────────────────────────────────────────────────┐
+  ┌ Commands 1/118 ──────────────────────────────────────────────────────────────────────────────┐
   │▸ /model [model-id] [--once]     Switch model                                                 │
   │  /sessions [session-id]         Browse and continue previous sessions                        │
   │  /dashboard                     Open the agent dashboard                                     │
   │  /permissions [filter|why]      Inspect permission rules and recent decisions                │
-  │  /diff                          Review working-tree changes                                  │
+  │  /diff                          Review working-tree diffs unified or side by side            │
   │  /review [working|base <branch>|commit <sha>|custom <instructions>|converge [--ack-unpriced] │
   │[SCOPE]]                                                                                      │
   │    Run a fresh-context model review or explicit dual-route convergence                       │
@@ -41,7 +42,7 @@ ca · model auto
 
 
 
-  ┌ Commands 1/117 ──────────────────────────────────────┐
+  ┌ Commands 1/118 ──────────────────────────────────────┐
   │▸ /model [model-id] [--once]                          │
   │    Switch model                                      │
   │  /sessions [session-id]                              │
@@ -51,7 +52,7 @@ ca · model auto
   │  /permissions [filter|why]                           │
   │    Inspect permission rules and recent decisions     │
   │  /diff                                               │
-  │    Review working-tree changes                       │
+  │    Review working-tree diffs unified or side by side │
 ╭─└ ↑↓ select · Tab complete · Enter choose · Esc dismiss┘─╮
 │› /                                                       │
 ╰──────────────────────────────────────────────────────────╯
