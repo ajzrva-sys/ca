@@ -1,5 +1,6 @@
 ---
 source: src/tui/render_tests.rs
+assertion_line: 12440
 expression: "wide_narrow(render_to_text(&busy, 100, 30), render_to_text(&busy, 60, 24))"
 ---
 
@@ -22,8 +23,6 @@ expression: "wide_narrow(render_to_text(&busy, 100, 30), render_to_text(&busy, 6
                   │ Terminal                                                     │
                   │ Dark ANSI                                                    │
                   │ Light ANSI                                                   │
-                  │ Dark Dalton                                                  │
-                  │ Light Dalton                                                 │
                   │Saving… controls locked                                       │
                   │                                                              │
                   │                                                              │
@@ -52,8 +51,6 @@ ca · model auto
  │ Terminal                                               │
  │ Dark ANSI                                              │
  │ Light ANSI                                             │
- │ Dark Dalton                                            │
- │ Light Dalton                                           │
  │Saving… controls locked                                 │
  │                                                        │
 ╭│                                                        │╮
