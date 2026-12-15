@@ -14,6 +14,10 @@ Mono id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa White
 Mono name Worker White
 RosePine id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(196, 167, 231)
 RosePine name Worker Rgb(224, 160, 210)
+CatppuccinMocha id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(250, 179, 135)
+CatppuccinMocha name Worker Rgb(180, 190, 254)
+CatppuccinLatte id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Rgb(254, 100, 11)
+CatppuccinLatte name Worker Rgb(114, 135, 253)
 Terminal id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Magenta
 Terminal name Worker LightMagenta
 DarkAnsi id aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa Magenta

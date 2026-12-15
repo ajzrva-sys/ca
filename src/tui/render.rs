@@ -435,6 +435,138 @@ fn mono_palette() -> ThemePalette {
     }
 }
 
+const MOCHA_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(203, 166, 247),
+    Color::Rgb(137, 180, 250),
+    Color::Rgb(166, 227, 161),
+    Color::Rgb(250, 179, 135),
+    Color::Rgb(249, 226, 175),
+    Color::Rgb(243, 139, 168),
+    Color::Rgb(137, 220, 235),
+    Color::Rgb(180, 190, 254),
+];
+
+const LATTE_CHILD_ACCENTS: [Color; CHILD_ACCENT_COUNT] = [
+    Color::Rgb(136, 57, 239),
+    Color::Rgb(30, 102, 245),
+    Color::Rgb(64, 160, 43),
+    Color::Rgb(254, 100, 11),
+    Color::Rgb(223, 142, 29),
+    Color::Rgb(210, 15, 57),
+    Color::Rgb(4, 165, 229),
+    Color::Rgb(114, 135, 253),
+];
+
+fn catppuccin_mocha_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::Rgb(203, 166, 247),
+        heading: Color::Rgb(180, 190, 254),
+        heading_text: Color::Rgb(205, 214, 244),
+        link: Color::Rgb(137, 180, 250),
+        plan: Color::Rgb(166, 227, 161),
+        text: Color::Rgb(205, 214, 244),
+        accent_foreground: Color::Rgb(30, 30, 46),
+        title_hint_background: Color::Rgb(49, 50, 68),
+        surface: Color::Rgb(30, 30, 46),
+        code_background: Color::Rgb(24, 24, 37),
+        border: Color::Rgb(108, 112, 134),
+        muted: Color::Rgb(127, 132, 156),
+        strong: Color::Rgb(250, 179, 135),
+        warning: Color::Rgb(249, 226, 175),
+        error: Color::Rgb(243, 139, 168),
+        success: Color::Rgb(166, 227, 161),
+        diff_insert_fg: Color::Rgb(166, 227, 161),
+        diff_insert_bg: Color::Rgb(49, 50, 68),
+        diff_delete_fg: Color::Rgb(243, 139, 168),
+        diff_delete_bg: Color::Rgb(69, 71, 90),
+        diff_hunk_fg: Color::Rgb(250, 179, 135),
+        diff_file_header_fg: Color::Rgb(137, 180, 250),
+        paste_fg: Color::Rgb(205, 214, 244),
+        paste_bg: Color::Rgb(49, 50, 68),
+        md_h1: Color::Rgb(243, 139, 168),
+        md_h2: Color::Rgb(250, 179, 135),
+        md_h3: Color::Rgb(249, 226, 175),
+        md_h4: Color::Rgb(166, 227, 161),
+        md_h5: Color::Rgb(116, 199, 236),
+        md_h6: Color::Rgb(180, 190, 254),
+        state_needs_input: Color::Rgb(249, 226, 175),
+        state_completed: Color::Rgb(166, 227, 161),
+        state_failed: Color::Rgb(243, 139, 168),
+        state_blocked: Color::Rgb(250, 179, 135),
+        state_idle: Color::Rgb(127, 132, 156),
+        state_working: Color::Rgb(137, 180, 250),
+        scrollbar_fg: Color::Rgb(108, 112, 134),
+        scrollbar_bg: Color::Rgb(24, 24, 37),
+        selection_border: Color::Rgb(180, 190, 254),
+        hover_border: Color::Rgb(137, 220, 235),
+        approval_pending: Color::Rgb(249, 226, 175),
+        approval_accept: Color::Rgb(166, 227, 161),
+        approval_deny: Color::Rgb(243, 139, 168),
+        banner_fg: Color::Rgb(30, 30, 46),
+        banner_bg: Color::Rgb(203, 166, 247),
+        tool_frame: Color::Rgb(88, 91, 112),
+        search_match_text: Color::Rgb(30, 30, 46),
+        search_match_bg: Color::Rgb(249, 226, 175),
+        categorical: MOCHA_CHILD_ACCENTS,
+        syntax_theme: Some("base16-mocha.dark"),
+    }
+}
+
+fn catppuccin_latte_palette() -> ThemePalette {
+    ThemePalette {
+        accent: Color::Rgb(136, 57, 239),
+        heading: Color::Rgb(114, 135, 253),
+        heading_text: Color::Rgb(76, 79, 105),
+        link: Color::Rgb(30, 102, 245),
+        plan: Color::Rgb(64, 160, 43),
+        text: Color::Rgb(76, 79, 105),
+        accent_foreground: Color::Rgb(239, 241, 245),
+        title_hint_background: Color::Rgb(204, 208, 218),
+        surface: Color::Rgb(239, 241, 245),
+        code_background: Color::Rgb(230, 233, 239),
+        border: Color::Rgb(156, 160, 176),
+        muted: Color::Rgb(140, 143, 161),
+        strong: Color::Rgb(254, 100, 11),
+        warning: Color::Rgb(223, 142, 29),
+        error: Color::Rgb(210, 15, 57),
+        success: Color::Rgb(64, 160, 43),
+        diff_insert_fg: Color::Rgb(64, 160, 43),
+        diff_insert_bg: Color::Rgb(204, 208, 218),
+        diff_delete_fg: Color::Rgb(210, 15, 57),
+        diff_delete_bg: Color::Rgb(188, 192, 204),
+        diff_hunk_fg: Color::Rgb(254, 100, 11),
+        diff_file_header_fg: Color::Rgb(30, 102, 245),
+        paste_fg: Color::Rgb(76, 79, 105),
+        paste_bg: Color::Rgb(204, 208, 218),
+        md_h1: Color::Rgb(210, 15, 57),
+        md_h2: Color::Rgb(254, 100, 11),
+        md_h3: Color::Rgb(223, 142, 29),
+        md_h4: Color::Rgb(64, 160, 43),
+        md_h5: Color::Rgb(32, 159, 181),
+        md_h6: Color::Rgb(114, 135, 253),
+        state_needs_input: Color::Rgb(223, 142, 29),
+        state_completed: Color::Rgb(64, 160, 43),
+        state_failed: Color::Rgb(210, 15, 57),
+        state_blocked: Color::Rgb(254, 100, 11),
+        state_idle: Color::Rgb(140, 143, 161),
+        state_working: Color::Rgb(30, 102, 245),
+        scrollbar_fg: Color::Rgb(156, 160, 176),
+        scrollbar_bg: Color::Rgb(230, 233, 239),
+        selection_border: Color::Rgb(114, 135, 253),
+        hover_border: Color::Rgb(4, 165, 229),
+        approval_pending: Color::Rgb(223, 142, 29),
+        approval_accept: Color::Rgb(64, 160, 43),
+        approval_deny: Color::Rgb(210, 15, 57),
+        banner_fg: Color::Rgb(239, 241, 245),
+        banner_bg: Color::Rgb(136, 57, 239),
+        tool_frame: Color::Rgb(172, 176, 190),
+        search_match_text: Color::Rgb(76, 79, 105),
+        search_match_bg: Color::Rgb(223, 142, 29),
+        categorical: LATTE_CHILD_ACCENTS,
+        syntax_theme: Some("InspiredGitHub"),
+    }
+}
+
 pub(super) fn palette(state: &AppState) -> ThemePalette {
     let mut palette = base_palette(state);
     if let Some(theme) = active_user_theme_file(state) {
@@ -904,6 +1036,8 @@ fn base_palette(state: &AppState) -> ThemePalette {
             categorical: ROSE_PINE_CHILD_ACCENTS,
             syntax_theme: None,
         },
+        crate::ui_settings::UiTheme::CatppuccinMocha => catppuccin_mocha_palette(),
+        crate::ui_settings::UiTheme::CatppuccinLatte => catppuccin_latte_palette(),
         crate::ui_settings::UiTheme::Terminal => ThemePalette {
             accent: Color::Cyan,
             heading: Color::Cyan,
@@ -18922,5 +19056,193 @@ mod diff_highlight_tests {
         let plain_text = plain.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(plain_text.contains("src/bar.rs"), "{plain_text}");
         assert!(!plain_text.contains("@@"), "{plain_text}");
+    }
+}
+
+#[cfg(test)]
+mod catppuccin_palette_tests {
+    use super::*;
+
+    const MOCHA: [(u8, u8, u8); 26] = [
+        (245, 224, 220),
+        (242, 205, 205),
+        (245, 194, 231),
+        (203, 166, 247),
+        (243, 139, 168),
+        (235, 160, 172),
+        (250, 179, 135),
+        (249, 226, 175),
+        (166, 227, 161),
+        (148, 226, 213),
+        (137, 220, 235),
+        (116, 199, 236),
+        (137, 180, 250),
+        (180, 190, 254),
+        (205, 214, 244),
+        (186, 194, 222),
+        (166, 173, 200),
+        (147, 153, 178),
+        (127, 132, 156),
+        (108, 112, 134),
+        (88, 91, 112),
+        (69, 71, 90),
+        (49, 50, 68),
+        (30, 30, 46),
+        (24, 24, 37),
+        (17, 17, 27),
+    ];
+
+    const LATTE: [(u8, u8, u8); 26] = [
+        (220, 138, 120),
+        (221, 120, 120),
+        (234, 118, 203),
+        (136, 57, 239),
+        (210, 15, 57),
+        (230, 69, 83),
+        (254, 100, 11),
+        (223, 142, 29),
+        (64, 160, 43),
+        (23, 146, 153),
+        (4, 165, 229),
+        (32, 159, 181),
+        (30, 102, 245),
+        (114, 135, 253),
+        (76, 79, 105),
+        (92, 95, 119),
+        (108, 111, 133),
+        (124, 127, 147),
+        (140, 143, 161),
+        (156, 160, 176),
+        (172, 176, 190),
+        (188, 192, 204),
+        (204, 208, 218),
+        (239, 241, 245),
+        (230, 233, 239),
+        (220, 224, 232),
+    ];
+
+    fn rgb_of(color: Color) -> (u8, u8, u8) {
+        match color {
+            Color::Rgb(red, green, blue) => (red, green, blue),
+            other => panic!("catppuccin slot is not an rgb palette color: {other:?}"),
+        }
+    }
+
+    fn slots(palette: &ThemePalette) -> [(&'static str, (u8, u8, u8)); 46] {
+        [
+            ("accent", rgb_of(palette.accent)),
+            ("heading", rgb_of(palette.heading)),
+            ("heading_text", rgb_of(palette.heading_text)),
+            ("link", rgb_of(palette.link)),
+            ("plan", rgb_of(palette.plan)),
+            ("text", rgb_of(palette.text)),
+            ("accent_foreground", rgb_of(palette.accent_foreground)),
+            (
+                "title_hint_background",
+                rgb_of(palette.title_hint_background),
+            ),
+            ("surface", rgb_of(palette.surface)),
+            ("code_background", rgb_of(palette.code_background)),
+            ("border", rgb_of(palette.border)),
+            ("muted", rgb_of(palette.muted)),
+            ("strong", rgb_of(palette.strong)),
+            ("warning", rgb_of(palette.warning)),
+            ("error", rgb_of(palette.error)),
+            ("success", rgb_of(palette.success)),
+            ("diff_insert_fg", rgb_of(palette.diff_insert_fg)),
+            ("diff_insert_bg", rgb_of(palette.diff_insert_bg)),
+            ("diff_delete_fg", rgb_of(palette.diff_delete_fg)),
+            ("diff_delete_bg", rgb_of(palette.diff_delete_bg)),
+            ("diff_hunk_fg", rgb_of(palette.diff_hunk_fg)),
+            ("diff_file_header_fg", rgb_of(palette.diff_file_header_fg)),
+            ("paste_fg", rgb_of(palette.paste_fg)),
+            ("paste_bg", rgb_of(palette.paste_bg)),
+            ("md_h1", rgb_of(palette.md_h1)),
+            ("md_h2", rgb_of(palette.md_h2)),
+            ("md_h3", rgb_of(palette.md_h3)),
+            ("md_h4", rgb_of(palette.md_h4)),
+            ("md_h5", rgb_of(palette.md_h5)),
+            ("md_h6", rgb_of(palette.md_h6)),
+            ("state_needs_input", rgb_of(palette.state_needs_input)),
+            ("state_completed", rgb_of(palette.state_completed)),
+            ("state_failed", rgb_of(palette.state_failed)),
+            ("state_blocked", rgb_of(palette.state_blocked)),
+            ("state_idle", rgb_of(palette.state_idle)),
+            ("state_working", rgb_of(palette.state_working)),
+            ("scrollbar_fg", rgb_of(palette.scrollbar_fg)),
+            ("scrollbar_bg", rgb_of(palette.scrollbar_bg)),
+            ("selection_border", rgb_of(palette.selection_border)),
+            ("hover_border", rgb_of(palette.hover_border)),
+            ("approval_pending", rgb_of(palette.approval_pending)),
+            ("approval_accept", rgb_of(palette.approval_accept)),
+            ("approval_deny", rgb_of(palette.approval_deny)),
+            ("banner_fg", rgb_of(palette.banner_fg)),
+            ("banner_bg", rgb_of(palette.banner_bg)),
+            ("tool_frame", rgb_of(palette.tool_frame)),
+        ]
+    }
+
+    fn assert_official(name: &str, palette: &ThemePalette, official: &[(u8, u8, u8)]) {
+        assert_eq!(official.len(), 26, "{name}");
+        for (field, rgb) in slots(palette) {
+            assert!(
+                official.contains(&rgb),
+                "{name} {field} {rgb:?} is outside the official Catppuccin palette"
+            );
+        }
+        assert_ne!(palette.diff_insert_bg, palette.diff_delete_bg, "{name}");
+        assert_ne!(palette.diff_insert_fg, palette.diff_insert_bg, "{name}");
+        assert_ne!(palette.diff_delete_fg, palette.diff_delete_bg, "{name}");
+    }
+
+    #[test]
+    fn catppuccin_palettes_use_official_colors() {
+        let mocha = catppuccin_mocha_palette();
+        let latte = catppuccin_latte_palette();
+        assert_official("mocha", &mocha, &MOCHA);
+        assert_official("latte", &latte, &LATTE);
+        assert_ne!(mocha, latte);
+        assert_eq!(mocha.surface, Color::Rgb(30, 30, 46));
+        assert_eq!(mocha.accent, Color::Rgb(203, 166, 247));
+        assert_eq!(mocha.text, Color::Rgb(205, 214, 244));
+        assert_eq!(mocha.diff_insert_fg, Color::Rgb(166, 227, 161));
+        assert_eq!(mocha.diff_insert_bg, Color::Rgb(49, 50, 68));
+        assert_eq!(mocha.diff_delete_fg, Color::Rgb(243, 139, 168));
+        assert_eq!(mocha.diff_delete_bg, Color::Rgb(69, 71, 90));
+        assert_eq!(latte.surface, Color::Rgb(239, 241, 245));
+        assert_eq!(latte.accent, Color::Rgb(136, 57, 239));
+        assert_eq!(latte.text, Color::Rgb(76, 79, 105));
+        assert_eq!(latte.diff_insert_fg, Color::Rgb(64, 160, 43));
+        assert_eq!(latte.diff_insert_bg, Color::Rgb(204, 208, 218));
+        assert_eq!(latte.diff_delete_fg, Color::Rgb(210, 15, 57));
+        assert_eq!(latte.diff_delete_bg, Color::Rgb(188, 192, 204));
+
+        let mut mocha_state = crate::tui::test_support::test_state();
+        mocha_state.ui_theme = crate::ui_settings::UiTheme::CatppuccinMocha;
+        mocha_state.terminal_appearance = None;
+        assert_eq!(palette(&mocha_state), mocha);
+        let mut latte_state = crate::tui::test_support::test_state();
+        latte_state.ui_theme = crate::ui_settings::UiTheme::CatppuccinLatte;
+        latte_state.terminal_appearance = None;
+        assert_eq!(palette(&latte_state), latte);
+
+        let mut preview = crate::tui::test_support::test_state();
+        preview.ui_theme = crate::ui_settings::UiTheme::Default;
+        preview.terminal_theme_auto = true;
+        preview.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+        preview.theme_manager = Some(crate::app::ThemeManagerState {
+            saved_theme: crate::ui_settings::ThemeChoice::Builtin(
+                crate::ui_settings::UiTheme::CatppuccinMocha,
+            ),
+            selected_idx: 0,
+            filter: "latte".into(),
+            busy: false,
+            notice: None,
+            error: None,
+        });
+        assert_eq!(palette(&preview), latte);
+
+        insta::assert_debug_snapshot!("catppuccin_mocha_palette", mocha);
+        insta::assert_debug_snapshot!("catppuccin_latte_palette", latte);
     }
 }

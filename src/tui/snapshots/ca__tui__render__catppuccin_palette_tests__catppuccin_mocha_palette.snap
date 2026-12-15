@@ -1,0 +1,292 @@
+---
+source: src/tui/render.rs
+assertion_line: 19245
+expression: mocha
+---
+ThemePalette {
+    accent: Rgb(
+        203,
+        166,
+        247,
+    ),
+    heading: Rgb(
+        180,
+        190,
+        254,
+    ),
+    heading_text: Rgb(
+        205,
+        214,
+        244,
+    ),
+    link: Rgb(
+        137,
+        180,
+        250,
+    ),
+    plan: Rgb(
+        166,
+        227,
+        161,
+    ),
+    text: Rgb(
+        205,
+        214,
+        244,
+    ),
+    accent_foreground: Rgb(
+        30,
+        30,
+        46,
+    ),
+    title_hint_background: Rgb(
+        49,
+        50,
+        68,
+    ),
+    surface: Rgb(
+        30,
+        30,
+        46,
+    ),
+    code_background: Rgb(
+        24,
+        24,
+        37,
+    ),
+    border: Rgb(
+        108,
+        112,
+        134,
+    ),
+    muted: Rgb(
+        127,
+        132,
+        156,
+    ),
+    strong: Rgb(
+        250,
+        179,
+        135,
+    ),
+    warning: Rgb(
+        249,
+        226,
+        175,
+    ),
+    error: Rgb(
+        243,
+        139,
+        168,
+    ),
+    success: Rgb(
+        166,
+        227,
+        161,
+    ),
+    diff_insert_fg: Rgb(
+        166,
+        227,
+        161,
+    ),
+    diff_insert_bg: Rgb(
+        49,
+        50,
+        68,
+    ),
+    diff_delete_fg: Rgb(
+        243,
+        139,
+        168,
+    ),
+    diff_delete_bg: Rgb(
+        69,
+        71,
+        90,
+    ),
+    diff_hunk_fg: Rgb(
+        250,
+        179,
+        135,
+    ),
+    diff_file_header_fg: Rgb(
+        137,
+        180,
+        250,
+    ),
+    paste_fg: Rgb(
+        205,
+        214,
+        244,
+    ),
+    paste_bg: Rgb(
+        49,
+        50,
+        68,
+    ),
+    md_h1: Rgb(
+        243,
+        139,
+        168,
+    ),
+    md_h2: Rgb(
+        250,
+        179,
+        135,
+    ),
+    md_h3: Rgb(
+        249,
+        226,
+        175,
+    ),
+    md_h4: Rgb(
+        166,
+        227,
+        161,
+    ),
+    md_h5: Rgb(
+        116,
+        199,
+        236,
+    ),
+    md_h6: Rgb(
+        180,
+        190,
+        254,
+    ),
+    state_needs_input: Rgb(
+        249,
+        226,
+        175,
+    ),
+    state_completed: Rgb(
+        166,
+        227,
+        161,
+    ),
+    state_failed: Rgb(
+        243,
+        139,
+        168,
+    ),
+    state_blocked: Rgb(
+        250,
+        179,
+        135,
+    ),
+    state_idle: Rgb(
+        127,
+        132,
+        156,
+    ),
+    state_working: Rgb(
+        137,
+        180,
+        250,
+    ),
+    scrollbar_fg: Rgb(
+        108,
+        112,
+        134,
+    ),
+    scrollbar_bg: Rgb(
+        24,
+        24,
+        37,
+    ),
+    selection_border: Rgb(
+        180,
+        190,
+        254,
+    ),
+    hover_border: Rgb(
+        137,
+        220,
+        235,
+    ),
+    approval_pending: Rgb(
+        249,
+        226,
+        175,
+    ),
+    approval_accept: Rgb(
+        166,
+        227,
+        161,
+    ),
+    approval_deny: Rgb(
+        243,
+        139,
+        168,
+    ),
+    banner_fg: Rgb(
+        30,
+        30,
+        46,
+    ),
+    banner_bg: Rgb(
+        203,
+        166,
+        247,
+    ),
+    tool_frame: Rgb(
+        88,
+        91,
+        112,
+    ),
+    search_match_text: Rgb(
+        30,
+        30,
+        46,
+    ),
+    search_match_bg: Rgb(
+        249,
+        226,
+        175,
+    ),
+    categorical: [
+        Rgb(
+            203,
+            166,
+            247,
+        ),
+        Rgb(
+            137,
+            180,
+            250,
+        ),
+        Rgb(
+            166,
+            227,
+            161,
+        ),
+        Rgb(
+            250,
+            179,
+            135,
+        ),
+        Rgb(
+            249,
+            226,
+            175,
+        ),
+        Rgb(
+            243,
+            139,
+            168,
+        ),
+        Rgb(
+            137,
+            220,
+            235,
+        ),
+        Rgb(
+            180,
+            190,
+            254,
+        ),
+    ],
+    syntax_theme: Some(
+        "base16-mocha.dark",
+    ),
+}

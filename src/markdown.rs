@@ -767,7 +767,8 @@ pub fn syntax_theme_for_ui_theme(theme: crate::ui_settings::UiTheme) -> Option<&
         UiTheme::RosePine | UiTheme::Terminal | UiTheme::DarkAnsi | UiTheme::DarkDaltonized => {
             Some("Solarized (dark)")
         }
-        UiTheme::LightAnsi => Some("InspiredGitHub"),
+        UiTheme::CatppuccinMocha => Some("base16-mocha.dark"),
+        UiTheme::LightAnsi | UiTheme::CatppuccinLatte => Some("InspiredGitHub"),
         UiTheme::LightDaltonized => Some("Solarized (light)"),
     }
 }

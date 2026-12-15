@@ -5098,11 +5098,20 @@ fn dashboard_uses_selected_theme_and_reversible_preview() {
         (crate::ui_settings::UiTheme::Ocean, Color::Rgb(18, 34, 48)),
         (crate::ui_settings::UiTheme::Amber, Color::Rgb(38, 31, 20)),
         (crate::ui_settings::UiTheme::Mono, Color::Black),
+        (
+            crate::ui_settings::UiTheme::CatppuccinMocha,
+            Color::Rgb(30, 30, 46),
+        ),
+        (
+            crate::ui_settings::UiTheme::CatppuccinLatte,
+            Color::Rgb(239, 241, 245),
+        ),
     ] {
         state.ui_theme = theme;
         let (_, buffer) = rendered_frame(&state, 100, 30);
         assert_eq!(buffer[(0, 0)].bg, background);
     }
+    state.ui_theme = crate::ui_settings::UiTheme::Mono;
     state.theme_manager = Some(crate::app::ThemeManagerState {
         selected_idx: crate::ui_settings::UiTheme::ALL
             .iter()
@@ -12374,6 +12383,39 @@ fn theme_preview_and_bare_snapshots() {
         wide_narrow(
             render_to_text(&bare, 100, 30),
             render_to_text(&bare, 60, 24)
+        )
+    );
+}
+
+#[test]
+fn theme_catppuccin_picker_snapshots() {
+    let mut state = theme_render_state(true);
+    let manager = state.theme_manager.as_mut().unwrap();
+    manager.saved_theme =
+        crate::ui_settings::ThemeChoice::Builtin(crate::ui_settings::UiTheme::CatppuccinMocha);
+    manager.filter = "catppuccin".into();
+    manager.selected_idx = 1;
+    manager.notice = Some("Highlighting Catppuccin Latte previews the palette".into());
+    let (_, latte) = rendered_frame(&state, 100, 30);
+    assert_eq!(latte[(0, 0)].bg, Color::Rgb(239, 241, 245));
+    insta::assert_snapshot!(
+        "theme_catppuccin",
+        wide_narrow(
+            render_to_text(&state, 100, 30),
+            render_to_text(&state, 60, 24)
+        )
+    );
+
+    state.theme_manager.as_mut().unwrap().selected_idx = 0;
+    state.theme_manager.as_mut().unwrap().notice =
+        Some("Highlighting Catppuccin Mocha previews the palette".into());
+    let (_, mocha) = rendered_frame(&state, 100, 30);
+    assert_eq!(mocha[(0, 0)].bg, Color::Rgb(30, 30, 46));
+    insta::assert_snapshot!(
+        "theme_catppuccin_mocha",
+        wide_narrow(
+            render_to_text(&state, 100, 30),
+            render_to_text(&state, 60, 24)
         )
     );
 }

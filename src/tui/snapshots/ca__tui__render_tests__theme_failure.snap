@@ -17,6 +17,8 @@ expression: "wide_narrow(render_to_text(&failure, 100, 30),\nrender_to_text(&fai
                   │ Mimocode                                                     │
                   │ Mono                                                         │
                   │ Rose Pine                                                    │
+                  │ Catppuccin Mocha                                             │
+                  │ Catppuccin Latte                                             │
                   │ Terminal                                                     │
                   │ Dark ANSI                                                    │
                   │ Light ANSI                                                   │
@@ -45,6 +47,8 @@ ca · model auto
  │ Mimocode                                               │
  │ Mono                                                   │
  │ Rose Pine                                              │
+ │ Catppuccin Mocha                                       │
+ │ Catppuccin Latte                                       │
  │ Terminal                                               │
  │ Dark ANSI                                              │
  │ Light ANSI                                             │
