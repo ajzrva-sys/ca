@@ -46,9 +46,9 @@ pub(super) struct ThemePalette {
     md_h5: Color,
     md_h6: Color,
     // Semantic state colors
-    state_needs_input: Color,
+    pub(super) state_needs_input: Color,
     state_completed: Color,
-    state_failed: Color,
+    pub(super) state_failed: Color,
     state_blocked: Color,
     pub(super) state_idle: Color,
     pub(super) state_working: Color,

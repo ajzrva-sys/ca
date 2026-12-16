@@ -1,5 +1,10 @@
 # Next steps
 
+## Dashboard attention sorting
+
+Status: Done
+The agent dashboard puts approvals, then questions, then failed runs first. `Ctrl+N` cycles that selection and does not approve anything. Saved sessions stay in their previous order because they do not store a last-run outcome. This is not the queue.
+
 ## OBS-339: Finished-turn receipt
 
 Status: Done
