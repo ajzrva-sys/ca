@@ -31,7 +31,7 @@ ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l]                               
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │> Dispatch a new agent                                                                            │
 └─────────────────────────────────────────────────────────────────────────────────Coder · allowlist┘
-Enter:collapse  |  Esc:New Agent  |  Ctrl+.:shortcuts
+Enter:collapse  |  Ctrl+N next attention  |  Esc:New Agent  |  Ctrl+.:shortcuts
 -- narrow --
 ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l] :: 1 working
  + New Agent   Open Previous /resume        Worktree Ctrl+w
@@ -56,4 +56,4 @@ ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l] :: 1 working
 ┌──│       Tab switch  |  ↑/↓ scroll  |  Esc close      │──┐
 │> └────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────Coder · allowlist┘
-Enter:collapse  |  Esc:New Agent  |  Ctrl+.:shortcuts
+Enter collapse · Ctrl+N next · Esc

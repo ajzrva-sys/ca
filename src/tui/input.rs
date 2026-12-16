@@ -676,6 +676,19 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
                 queue_previous_sessions(state);
                 return true;
             }
+            if *mods == KeyModifiers::CONTROL
+                && !mods.contains(KeyModifiers::ALT)
+                && matches!(*code, KeyCode::Char('n') | KeyCode::Char('N'))
+            {
+                let stroke = crate::keymap::KeyStroke::from_event(*code, *mods);
+                if matches!(
+                    state.keymap.resolve(stroke, None),
+                    crate::keymap::KeyResolution::NoMatch
+                ) {
+                    crate::tui::dashboard::jump_to_next_attention(state);
+                    return true;
+                }
+            }
             if *mods == KeyModifiers::NONE && *code == KeyCode::F(2) {
                 state.pending_input_action = Some(crate::tui::commands::InputAction::Command(
                     crate::tui::commands::CommandAction {
@@ -1335,6 +1348,7 @@ fn shortcut_help(state: &crate::app::AppState) -> String {
         "/ · @ · path          inline completion".into(),
         "Esc                   stop current turn / dismiss active popup".into(),
         "Ctrl+C                stop current turn, even with a popup open".into(),
+        "Ctrl+N                next session that needs attention".into(),
         "Shift+Tab             cycle Normal / Plan / Auto-review / Yolo".into(),
         String::new(),
         "Configured actions".into(),

@@ -25,6 +25,8 @@ struct DashboardColors {
     heading: Color,
     working: Color,
     idle: Color,
+    needs_input: Color,
+    failed: Color,
 }
 
 fn colors(state: &AppState) -> DashboardColors {
@@ -39,6 +41,8 @@ fn colors(state: &AppState) -> DashboardColors {
         heading: theme.heading,
         working: theme.state_working,
         idle: theme.state_idle,
+        needs_input: theme.state_needs_input,
+        failed: theme.state_failed,
     }
 }
 
@@ -150,10 +154,51 @@ pub enum DashboardGroup {
 impl DashboardGroup {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::NeedsInput => "Needs input",
+            Self::NeedsInput => "Needs attention",
             Self::Working => "Working",
             Self::Idle => "Idle",
             Self::Inactive => "Inactive",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionKind {
+    Approval,
+    Question,
+    Failed,
+}
+
+impl AttentionKind {
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Approval => 0,
+            Self::Question => 1,
+            Self::Failed => 2,
+        }
+    }
+
+    pub const fn marker(self) -> &'static str {
+        match self {
+            Self::Approval => "!",
+            Self::Question => "?",
+            Self::Failed => "×",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Approval => "Waiting for approval",
+            Self::Question => "Waiting for an answer",
+            Self::Failed => "Last run failed",
+        }
+    }
+
+    fn screen_reader_word(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Question => "question",
+            Self::Failed => "failed",
         }
     }
 }
@@ -201,6 +246,8 @@ pub struct DashboardRow {
     pub age: String,
     pub source: DashboardRowSource,
     pub preview: String,
+    pub attention: Option<AttentionKind>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,8 +389,11 @@ fn current_title(state: &AppState) -> String {
 }
 
 fn current_subtitle(state: &AppState) -> String {
-    if state.approval_queue.is_active() || state.interaction.is_some() {
-        return "Waiting for your input".into();
+    if state.approval_queue.current().is_some() {
+        return AttentionKind::Approval.label().into();
+    }
+    if state.interaction.is_some() {
+        return AttentionKind::Question.label().into();
     }
     if state.turn_lifecycle.is_active() || state.streaming.is_some() {
         return match state.turn_lifecycle.phase {
@@ -357,6 +407,9 @@ fn current_subtitle(state: &AppState) -> String {
             crate::activity::ActivityPhase::Idle => "Working…",
         }
         .into();
+    }
+    if state.turn_lifecycle.outcome == crate::activity::TurnOutcome::Failed {
+        return AttentionKind::Failed.label().into();
     }
     state
         .messages
@@ -401,11 +454,16 @@ pub fn build_rows(state: &AppState) -> Vec<DashboardRow> {
         {
             continue;
         }
-        let group = match entry.status {
-            LiveStatus::NeedsInput => DashboardGroup::NeedsInput,
-            LiveStatus::Working => DashboardGroup::Working,
-            LiveStatus::Stale | LiveStatus::Unavailable => DashboardGroup::Inactive,
-            _ => DashboardGroup::Idle,
+        let attention = attention_for_entry(state, &entry);
+        let group = if attention.is_some() {
+            DashboardGroup::NeedsInput
+        } else {
+            match entry.status {
+                LiveStatus::NeedsInput => DashboardGroup::NeedsInput,
+                LiveStatus::Working => DashboardGroup::Working,
+                LiveStatus::Stale | LiveStatus::Unavailable => DashboardGroup::Inactive,
+                _ => DashboardGroup::Idle,
+            }
         };
         let source = if entry.external {
             DashboardRowSource::External {
@@ -438,6 +496,8 @@ pub fn build_rows(state: &AppState) -> Vec<DashboardRow> {
             },
             subtitle: if current {
                 current_subtitle(state)
+            } else if let Some(kind) = attention {
+                kind.label().into()
             } else {
                 format!("Pane {} · {}", entry.identity.pane_id, entry.activity)
             },
@@ -445,6 +505,8 @@ pub fn build_rows(state: &AppState) -> Vec<DashboardRow> {
             age: format_age(entry.updated_at, now),
             source,
             preview: entry.preview,
+            attention,
+            updated_at: entry.updated_at,
         });
     }
     for summary in &state.session_list {
@@ -466,9 +528,89 @@ pub fn build_rows(state: &AppState) -> Vec<DashboardRow> {
                 storage_key: summary.storage_key.clone(),
             },
             preview: "Saved session · open to view the conversation".into(),
+            attention: None,
+            updated_at: summary.updated_at,
         });
     }
+    order_attention_rows(&mut rows);
     rows
+}
+
+fn pane_for_entry<'a>(
+    state: &'a AppState,
+    entry: &crate::dashboard_snapshot::DashboardEntry,
+) -> Option<&'a AppState> {
+    if entry.external || entry.identity.child_id.is_some() {
+        return None;
+    }
+    if let Some(deck) = &state.pane_deck {
+        deck.pane(state, crate::panes::PaneId::from(entry.identity.pane_id))
+    } else if state.pane_id.get() == entry.identity.pane_id {
+        Some(state)
+    } else {
+        None
+    }
+}
+
+fn attention_for_entry(
+    state: &AppState,
+    entry: &crate::dashboard_snapshot::DashboardEntry,
+) -> Option<AttentionKind> {
+    use crate::dashboard_snapshot::LiveStatus;
+    if entry.identity.child_id.is_some() || entry.external {
+        return match entry.status {
+            LiveStatus::NeedsInput if entry.identity.child_id.is_some() && !entry.external => {
+                Some(AttentionKind::Approval)
+            }
+            LiveStatus::NeedsInput => Some(AttentionKind::Question),
+            LiveStatus::Failed => Some(AttentionKind::Failed),
+            _ => None,
+        };
+    }
+    match entry.status {
+        LiveStatus::NeedsInput => Some(
+            if pane_for_entry(state, entry)
+                .is_some_and(|pane| pane.approval_queue.current().is_some())
+            {
+                AttentionKind::Approval
+            } else {
+                AttentionKind::Question
+            },
+        ),
+        LiveStatus::Failed => Some(AttentionKind::Failed),
+        _ => None,
+    }
+}
+
+fn order_attention_rows(rows: &mut [DashboardRow]) {
+    let slots: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.attention.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    if slots.len() < 2 {
+        return;
+    }
+    let mut ranked = slots.clone();
+    ranked.sort_by(|&left, &right| {
+        let (Some(left_kind), Some(right_kind)) = (rows[left].attention, rows[right].attention)
+        else {
+            return std::cmp::Ordering::Equal;
+        };
+        left_kind
+            .rank()
+            .cmp(&right_kind.rank())
+            .then(rows[left].updated_at.cmp(&rows[right].updated_at))
+            .then(left.cmp(&right))
+    });
+    let ordered: Vec<DashboardRow> = ranked
+        .into_iter()
+        .map(|index| rows[index].clone())
+        .collect();
+    for (slot, row) in slots.into_iter().zip(ordered) {
+        rows[slot] = row;
+    }
 }
 
 fn group_collapsed(state: &AppState, group: DashboardGroup) -> bool {
@@ -653,14 +795,21 @@ fn render_header(frame: &mut ratatui::Frame, area: Rect, state: &AppState, versi
         .iter()
         .filter(|row| row.group == DashboardGroup::Working)
         .count();
+    let attention = rows.iter().filter(|row| row.attention.is_some()).count();
     let left = format!(
         "{version_label} │ {}  [Choose Ctrl+l]",
         location_label(state)
     );
-    let right = if working == 0 {
-        String::new()
+    let right = match (attention, working) {
+        (0, 0) => String::new(),
+        (0, working) => format!(":: {working} working"),
+        (attention, 0) => format!("! {attention} attention"),
+        (attention, working) => format!("! {attention} attention  :: {working} working"),
+    };
+    let right_color = if attention == 0 {
+        theme.working
     } else {
-        format!(":: {working} working")
+        theme.needs_input
     };
     let left = truncate_cells(&left, area.width as usize);
     let right = truncate_cells(&right, area.width as usize);
@@ -672,7 +821,7 @@ fn render_header(frame: &mut ratatui::Frame, area: Rect, state: &AppState, versi
         Paragraph::new(Line::from(vec![
             Span::styled(left, Style::default().fg(theme.text)),
             Span::raw(" ".repeat(gap as usize)),
-            Span::styled(right, Style::default().fg(theme.working)),
+            Span::styled(right, Style::default().fg(right_color)),
         ])),
         area,
     );
@@ -812,17 +961,24 @@ fn render_roster_list(frame: &mut ratatui::Frame, area: Rect, state: &AppState) 
             } else {
                 state.dashboard.cursor == DashboardCursor::Row { group, index }
             };
-            let icon = match group {
-                DashboardGroup::NeedsInput => "!",
-                DashboardGroup::Working => "::",
-                DashboardGroup::Idle => "○",
-                DashboardGroup::Inactive => "◇",
-            };
-            let icon_color = match group {
-                DashboardGroup::NeedsInput => theme.accent,
-                DashboardGroup::Working => theme.working,
-                DashboardGroup::Idle => theme.idle,
-                DashboardGroup::Inactive => theme.muted,
+            let (icon, icon_color) = if let Some(kind) = row.attention {
+                let marker = if state.screen_reader {
+                    kind.screen_reader_word()
+                } else {
+                    kind.marker()
+                };
+                let color = match kind {
+                    AttentionKind::Failed => theme.failed,
+                    AttentionKind::Approval | AttentionKind::Question => theme.needs_input,
+                };
+                (marker, color)
+            } else {
+                match group {
+                    DashboardGroup::NeedsInput => ("!", theme.accent),
+                    DashboardGroup::Working => ("::", theme.working),
+                    DashboardGroup::Idle => ("○", theme.idle),
+                    DashboardGroup::Inactive => ("◇", theme.muted),
+                }
             };
             let prefix = if selected { "▌" } else { " " };
             let title = format!("{icon} {} · {}", row.title, row.workspace);
@@ -954,20 +1110,38 @@ fn render_dispatch(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     }
 }
 
+fn dashboard_footer(cursor: DashboardCursor, width: u16) -> &'static str {
+    let narrow = width < 90;
+    match (narrow, cursor) {
+        (false, DashboardCursor::Section(_)) => {
+            "Enter:collapse  |  Ctrl+N next attention  |  Esc:New Agent  |  Ctrl+.:shortcuts"
+        }
+        (false, DashboardCursor::Row { .. }) => {
+            "Enter:open  |  Ctrl+N next attention  |  Esc:New Agent  |  Ctrl+.:shortcuts"
+        }
+        (false, DashboardCursor::Worktree) => {
+            "Enter:toggle worktree  |  Ctrl+N next attention  |  Esc:New Agent  |  Ctrl+.:shortcuts"
+        }
+        (false, DashboardCursor::OpenPrevious) => {
+            "Enter:open previous  |  Ctrl+N next attention  |  Esc:New Agent  |  Ctrl+.:shortcuts"
+        }
+        (false, DashboardCursor::NewAgent) => {
+            "Enter:new session  |  Ctrl+N next attention  |  Esc:close  |  Ctrl+.:shortcuts"
+        }
+        (true, DashboardCursor::Section(_)) => "Enter collapse · Ctrl+N next · Esc",
+        (true, DashboardCursor::Row { .. }) => "Enter open · Ctrl+N next · Esc",
+        (true, DashboardCursor::Worktree) => "Enter worktree · Ctrl+N next · Esc",
+        (true, DashboardCursor::OpenPrevious) => "Enter previous · Ctrl+N next · Esc",
+        (true, DashboardCursor::NewAgent) => "Enter new · Ctrl+N next · Esc close",
+    }
+}
+
 fn render_footer(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     if area.height == 0 {
         return;
     }
     let theme = colors(state);
-    let text = match state.dashboard.cursor {
-        DashboardCursor::Section(_) => "Enter:collapse  |  Esc:New Agent  |  Ctrl+.:shortcuts",
-        DashboardCursor::Row { .. } => "Enter:open  |  Esc:New Agent  |  Ctrl+.:shortcuts",
-        DashboardCursor::Worktree => "Enter:toggle worktree  |  Esc:New Agent  |  Ctrl+.:shortcuts",
-        DashboardCursor::OpenPrevious => {
-            "Enter:open previous  |  Esc:New Agent  |  Ctrl+.:shortcuts"
-        }
-        DashboardCursor::NewAgent => "Enter:new session  |  Esc:close  |  Ctrl+.:shortcuts",
-    };
+    let text = dashboard_footer(state.dashboard.cursor, area.width);
     frame.render_widget(
         Paragraph::new(Span::styled(
             state.dashboard.presence_status.as_deref().unwrap_or(text),
@@ -1276,9 +1450,69 @@ fn dispatch_prompt(state: &mut AppState) {
     }
 }
 
+pub fn jump_to_next_attention(state: &mut AppState) {
+    let was_open = state.dashboard.open;
+    let rows = build_rows(state);
+    let attention: Vec<&DashboardRow> = rows.iter().filter(|row| row.attention.is_some()).collect();
+    if attention.is_empty() {
+        if !was_open {
+            open(state);
+        }
+        state.status_message = Some("No session needs attention".into());
+        return;
+    }
+    let current = if was_open {
+        if let Some(source) = &state.dashboard.selected_source {
+            attention.iter().position(|row| &row.source == source)
+        } else if let DashboardCursor::Row {
+            group: DashboardGroup::NeedsInput,
+            index,
+        } = state.dashboard.cursor
+        {
+            attention.get(index).map(|_| index)
+        } else {
+            None
+        }
+    } else {
+        attention
+            .iter()
+            .position(|row| matches!(row.source, DashboardRowSource::Current))
+    };
+    let next = current
+        .map(|index| (index + 1) % attention.len())
+        .unwrap_or(0);
+    let source = attention[next].source.clone();
+    let notice = format!(
+        "{} · {}",
+        attention[next].title,
+        attention[next]
+            .attention
+            .map(AttentionKind::label)
+            .unwrap_or("Needs attention")
+    );
+    if !was_open {
+        open(state);
+    }
+    set_group_collapsed(state, DashboardGroup::NeedsInput, false);
+    state.dashboard.list_focus = true;
+    state.dashboard.cursor = DashboardCursor::Row {
+        group: DashboardGroup::NeedsInput,
+        index: next,
+    };
+    state.dashboard.selected_source = Some(source);
+    state.status_message = Some(notice);
+}
+
 pub fn handle(state: &mut AppState, code: KeyCode, modifiers: KeyModifiers) -> bool {
     if state.usage_modal.is_some() {
         return handle_usage_modal(state, code, modifiers);
+    }
+    if modifiers.contains(KeyModifiers::CONTROL)
+        && !modifiers.contains(KeyModifiers::ALT)
+        && matches!(code, KeyCode::Char('n') | KeyCode::Char('N'))
+    {
+        jump_to_next_attention(state);
+        return true;
     }
     if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('\\')) {
         close(state);
@@ -1459,7 +1693,7 @@ mod tests {
         };
         state.dashboard.selected_source = Some(waiting.source.clone());
         let rendered = crate::tui::test_support::render_to_text(&state, 120, 40);
-        assert!(rendered.contains("Needs input"));
+        assert!(rendered.contains("Needs attention"));
         assert!(rendered.contains("Second pane preview"));
         assert_eq!(state.pane_deck.as_ref().unwrap().focused(), before_focus);
         activate_cursor(&mut state);
@@ -1626,5 +1860,307 @@ mod tests {
             limit_reset: None,
         };
         assert_eq!(modal.percent(), Some(229));
+    }
+
+    fn attention_clock() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    fn hours_before(hours: i64) -> DateTime<Utc> {
+        attention_clock() - chrono::Duration::hours(hours)
+    }
+
+    fn activity(
+        id: u128,
+        task: &str,
+        status: crate::agent::subagent::AgentStatus,
+        hours_ago: i64,
+    ) -> std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot> {
+        let when = hours_before(hours_ago);
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+            id: crate::agent::subagent::AgentId(uuid::Uuid::from_u128(id)),
+            parent_turn: uuid::Uuid::from_u128(1),
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status,
+            task: task.into(),
+            role: None,
+            model: None,
+            provider: None,
+            phase: crate::agent::subagent::AgentExecutionPhase::WaitingApproval,
+            current_action: None,
+            created_at: when,
+            updated_at: when,
+            result_summary: None,
+            recent_output: String::new(),
+            events: Vec::new(),
+        })
+    }
+
+    fn external_row(
+        id: u128,
+        title: &str,
+        status: crate::dashboard_snapshot::LiveStatus,
+        hours_ago: i64,
+    ) -> crate::dashboard_snapshot::DashboardEntry {
+        crate::dashboard_snapshot::DashboardEntry {
+            identity: crate::dashboard_snapshot::DashboardIdentity {
+                instance_id: uuid::Uuid::from_u128(id),
+                pane_id: u8::try_from(id).unwrap_or(9),
+                session_id: None,
+                child_id: None,
+            },
+            status,
+            title: title.into(),
+            workspace: "/workspace/ca".into(),
+            activity: status.label().into(),
+            preview: title.into(),
+            updated_at: hours_before(hours_ago),
+            parent_turn: None,
+            external: true,
+            counters: Default::default(),
+        }
+    }
+
+    fn titles_in(rows: &[DashboardRow], group: DashboardGroup) -> Vec<&str> {
+        rows.iter()
+            .filter(|row| row.group == group)
+            .map(|row| row.title.as_str())
+            .collect()
+    }
+
+    fn attention_roster() -> AppState {
+        use crate::agent::subagent::AgentStatus;
+        use crate::dashboard_snapshot::LiveStatus;
+        let mut state = test_state();
+        state.dashboard.now_override = Some(attention_clock());
+        state.session_name = "question-wait".into();
+        let mut session = crate::session::SessionV4::new(
+            "question-wait",
+            "/workspace/ca",
+            "local",
+            "coder",
+            Vec::new(),
+        );
+        session.updated_at = hours_before(2);
+        state.current_session = Some(session);
+        state.interaction = Some(crate::interaction::InteractionState::host(
+            crate::interaction::InteractionRequest::host_masked("Which file?", None),
+        ));
+        state.live_agent_activity = vec![
+            activity(11, "approval-old", AgentStatus::WaitingApproval, 4),
+            activity(12, "approval-new", AgentStatus::WaitingApproval, 3),
+            activity(13, "failed-old", AgentStatus::Failed, 5),
+            activity(14, "still-working", AgentStatus::Running, 10),
+        ];
+        state.dashboard.external_entries = vec![
+            external_row(21, "failed-new", LiveStatus::Failed, 1),
+            external_row(22, "external-working", LiveStatus::Working, 1),
+            external_row(23, "cancelled-run", LiveStatus::Cancelled, 8),
+        ];
+        state.session_list = vec![
+            summary("saved-newer", 31, 10),
+            summary("saved-older", 32, 5000),
+        ];
+        state
+    }
+
+    fn selected_title(state: &AppState) -> String {
+        let rows = build_rows(state);
+        row_for_cursor(&rows, state.dashboard.cursor)
+            .map(|row| row.title.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn attention_rows_lead_with_approvals_then_questions_then_failures() {
+        let state = attention_roster();
+        let rows = build_rows(&state);
+        let attention: Vec<&DashboardRow> = rows
+            .iter()
+            .filter(|row| row.group == DashboardGroup::NeedsInput)
+            .collect();
+        assert_eq!(
+            attention
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "approval-old",
+                "approval-new",
+                "question-wait",
+                "failed-old",
+                "failed-new"
+            ]
+        );
+        assert_eq!(
+            attention
+                .iter()
+                .map(|row| row.attention)
+                .collect::<Vec<_>>(),
+            vec![
+                Some(AttentionKind::Approval),
+                Some(AttentionKind::Approval),
+                Some(AttentionKind::Question),
+                Some(AttentionKind::Failed),
+                Some(AttentionKind::Failed),
+            ]
+        );
+        assert_eq!(
+            titles_in(&rows, DashboardGroup::Working),
+            vec!["still-working", "external-working"]
+        );
+        assert_eq!(
+            titles_in(&rows, DashboardGroup::Idle),
+            vec!["cancelled-run"]
+        );
+        assert_eq!(
+            titles_in(&rows, DashboardGroup::Inactive),
+            vec!["saved-newer", "saved-older"]
+        );
+        assert!(rows.iter().any(|row| {
+            row.title == "question-wait" && row.subtitle == "Waiting for an answer"
+        }));
+        assert!(rows
+            .iter()
+            .any(|row| row.title == "failed-old" && row.subtitle == "Last run failed"));
+    }
+
+    #[test]
+    fn approval_outranks_a_question_and_a_cancelled_run_stays_below() {
+        let mut waiting = test_state();
+        waiting.session_name = "both".into();
+        waiting
+            .approval_queue
+            .begin_batch(vec![crate::app::PendingApproval {
+                tool_name: "run_command".into(),
+                tool_args: r#"{"command":"true"}"#.into(),
+                tool_id: "call-approval".into(),
+                network_requested: false,
+                email_preview: None,
+                email_draft_ref: None,
+            }]);
+        waiting.interaction = Some(crate::interaction::InteractionState::host(
+            crate::interaction::InteractionRequest::host_masked("Which file?", None),
+        ));
+        waiting.turn_lifecycle.begin();
+        waiting.turn_lifecycle.fail();
+        let rows = build_rows(&waiting);
+        let attention: Vec<_> = rows.iter().filter(|row| row.attention.is_some()).collect();
+        assert_eq!(attention.len(), 1);
+        assert_eq!(attention[0].attention, Some(AttentionKind::Approval));
+        assert_eq!(attention[0].subtitle, "Waiting for approval");
+        assert!(waiting.approval_queue.current().is_some());
+
+        let mut cancelled = test_state();
+        cancelled.session_name = "cancelled-local".into();
+        cancelled.turn_lifecycle.begin();
+        cancelled.turn_lifecycle.cancel();
+        let rows = build_rows(&cancelled);
+        assert!(rows.iter().all(|row| row.attention.is_none()));
+        assert_eq!(rows[0].group, DashboardGroup::Idle);
+        assert_eq!(rows[0].title, "cancelled-local");
+    }
+
+    #[test]
+    fn attention_markers_and_count_follow_the_dashboard_style() {
+        let mut state = attention_roster();
+        open(&mut state);
+        state.dashboard.collapsed_needs_input = false;
+        let rendered = crate::tui::test_support::render_to_text(&state, 120, 40);
+        assert!(rendered.contains("Needs attention"), "{rendered}");
+        assert!(rendered.contains("! 5 attention"), "{rendered}");
+        assert!(rendered.contains("! approval-old"), "{rendered}");
+        assert!(rendered.contains("? question-wait"), "{rendered}");
+        assert!(rendered.contains("× failed-old"), "{rendered}");
+        assert!(rendered.contains("Ctrl+N"), "{rendered}");
+        state.screen_reader = true;
+        let spoken = crate::tui::test_support::render_to_text(&state, 120, 40);
+        assert!(spoken.contains("approval approval-old"), "{spoken}");
+        assert!(spoken.contains("question question-wait"), "{spoken}");
+        assert!(spoken.contains("failed failed-old"), "{spoken}");
+    }
+
+    #[test]
+    fn ctrl_n_cycles_attention_sessions_without_approving() {
+        let mut state = attention_roster();
+        let waiting = state
+            .live_agent_activity
+            .iter()
+            .filter(|agent| agent.status == crate::agent::subagent::AgentStatus::WaitingApproval)
+            .count();
+        crate::tui::input::handle_event(
+            &mut state,
+            &crate::tui::Event::Key(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            "/workspace/ca",
+        );
+        assert!(state.dashboard.open);
+        assert_eq!(selected_title(&state), "failed-old");
+        assert!(!state.dashboard.collapsed_needs_input);
+        for title in [
+            "failed-new",
+            "approval-old",
+            "approval-new",
+            "question-wait",
+            "failed-old",
+        ] {
+            handle(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL);
+            assert_eq!(selected_title(&state), title);
+        }
+        assert!(state.pane_request.is_none());
+        assert!(state.dashboard.pending_child_focus.is_none());
+        assert!(state.interaction.is_some());
+        assert!(!state.approval_queue.is_active());
+        assert_eq!(
+            state
+                .live_agent_activity
+                .iter()
+                .filter(|agent| {
+                    agent.status == crate::agent::subagent::AgentStatus::WaitingApproval
+                })
+                .count(),
+            waiting
+        );
+
+        open(&mut state);
+        state.dashboard.collapsed_needs_input = true;
+        handle(&mut state, KeyCode::Char('N'), KeyModifiers::CONTROL);
+        assert!(!state.dashboard.collapsed_needs_input);
+        assert_eq!(selected_title(&state), "approval-old");
+
+        let mut idle = test_state();
+        idle.dashboard.open = true;
+        idle.dashboard.cursor = DashboardCursor::NewAgent;
+        jump_to_next_attention(&mut idle);
+        assert_eq!(idle.dashboard.cursor, DashboardCursor::NewAgent);
+        assert_eq!(
+            idle.status_message.as_deref(),
+            Some("No session needs attention")
+        );
+    }
+
+    #[test]
+    fn a_configured_ctrl_n_binding_keeps_priority_outside_the_dashboard() {
+        let mut state = attention_roster();
+        let mut config = crate::keymap::KeymapConfig::new();
+        config.insert(
+            "open_editor".into(),
+            crate::keymap::KeyBindingConfig::One("ctrl+n".into()),
+        );
+        state.keymap = crate::keymap::Keymap::from_config(&config).unwrap();
+        crate::tui::input::handle_event(
+            &mut state,
+            &crate::tui::Event::Key(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            "/workspace/ca",
+        );
+        assert!(!state.dashboard.open);
+        assert!(matches!(
+            state.pending_input_action,
+            Some(crate::tui::commands::InputAction::OpenEditor)
+        ));
+        state.dashboard.open = true;
+        handle(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert_eq!(selected_title(&state), "approval-old");
     }
 }

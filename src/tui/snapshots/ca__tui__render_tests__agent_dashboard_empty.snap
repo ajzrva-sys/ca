@@ -31,7 +31,7 @@ ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l]
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │> Dispatch a new agent                                                                            │
 └─────────────────────────────────────────────────────────────────────────────────Coder · allowlist┘
-Enter:new session  |  Esc:close  |  Ctrl+.:shortcuts
+Enter:new session  |  Ctrl+N next attention  |  Esc:close  |  Ctrl+.:shortcuts
 -- narrow --
 ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l]
  + New Agent                                Worktree Ctrl+w
@@ -56,4 +56,4 @@ ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l]
 ┌──────────────────────────────────────────────────────────┐
 │> Dispatch a new agent                                    │
 └─────────────────────────────────────────Coder · allowlist┘
-Enter:new session  |  Esc:close  |  Ctrl+.:shortcuts
+Enter new · Ctrl+N next · Esc close
