@@ -26,6 +26,8 @@ struct Capture {
     roots: Vec<PathBuf>,
     files: Arc<BTreeMap<PathBuf, String>>,
     fingerprints: Arc<BTreeMap<PathBuf, Fingerprint>>,
+    cursor_files: Arc<BTreeMap<PathBuf, String>>,
+    cursor_fingerprints: Arc<BTreeMap<PathBuf, Fingerprint>>,
     started_at: chrono::DateTime<chrono::Utc>,
 }
 static CAPTURES: LazyLock<Mutex<BTreeMap<uuid::Uuid, Capture>>> =
@@ -34,6 +36,8 @@ static TURNS: LazyLock<Mutex<BTreeMap<uuid::Uuid, uuid::Uuid>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 type OwnerLocks = BTreeMap<uuid::Uuid, Weak<tokio::sync::Mutex<()>>>;
 static OWNER_LOCKS: LazyLock<Mutex<OwnerLocks>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static REMAINDER: LazyLock<Mutex<BTreeMap<uuid::Uuid, Vec<FileMutationBatchReceipt>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn owner_lock(owner: crate::jobs::JobOwner) -> Arc<tokio::sync::Mutex<()>> {
     let mut locks = OWNER_LOCKS
@@ -360,14 +364,186 @@ pub(crate) async fn begin(owner: crate::jobs::JobOwner, roots: &[PathBuf]) -> Re
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .entry(owner.run_id)
-        .or_insert(Capture {
-            turn,
-            roots,
-            files: Arc::new(snapshot.files),
-            fingerprints: Arc::new(snapshot.fingerprints),
-            started_at,
+        .or_insert_with(|| {
+            let files = Arc::new(snapshot.files);
+            let fingerprints = Arc::new(snapshot.fingerprints);
+            Capture {
+                turn,
+                roots,
+                cursor_files: Arc::clone(&files),
+                cursor_fingerprints: Arc::clone(&fingerprints),
+                files,
+                fingerprints,
+                started_at,
+            }
         });
     Ok(())
+}
+
+fn cursor_advanced(capture: &Capture) -> bool {
+    !Arc::ptr_eq(&capture.cursor_files, &capture.files)
+        || !Arc::ptr_eq(&capture.cursor_fingerprints, &capture.fingerprints)
+}
+
+async fn record_settled_remainder(
+    owner: crate::jobs::JobOwner,
+    capture: &Capture,
+) -> Result<(), String> {
+    if !cursor_advanced(capture) {
+        return Ok(());
+    }
+    let roots = capture.roots.clone();
+    let after = tokio::task::spawn_blocking(move || scan(&roots))
+        .await
+        .map_err(|_| "shell evidence worker stopped")??;
+    if let Some(batch) = shell_batch(&capture.cursor_files, &capture.cursor_fingerprints, &after)? {
+        push_remainder(owner, batch);
+    }
+    Ok(())
+}
+
+fn push_remainder(owner: crate::jobs::JobOwner, batch: FileMutationBatchReceipt) {
+    REMAINDER
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .entry(owner.run_id)
+        .or_default()
+        .push(batch);
+}
+
+pub(crate) fn take_shell_undo(owner: crate::jobs::JobOwner) -> Vec<FileMutationBatchReceipt> {
+    REMAINDER
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(&owner.run_id)
+        .unwrap_or_default()
+}
+
+fn shell_batch(
+    before_files: &BTreeMap<PathBuf, String>,
+    before_fingerprints: &BTreeMap<PathBuf, Fingerprint>,
+    after: &Snapshot,
+) -> Result<Option<FileMutationBatchReceipt>, String> {
+    let (mut receipts, mut not_undoable) = undo_delta(before_files, before_fingerprints, after);
+    if receipts.len() > crate::undo::MAX_MUTATION_BATCH_FILES {
+        not_undoable.extend(
+            receipts
+                .split_off(crate::undo::MAX_MUTATION_BATCH_FILES)
+                .into_iter()
+                .map(|receipt| receipt.path),
+        );
+    }
+    if receipts.is_empty() && not_undoable.is_empty() {
+        return Ok(None);
+    }
+    FileMutationBatchReceipt::command_undo(receipts, not_undoable).map(Some)
+}
+
+fn undo_delta(
+    before_files: &BTreeMap<PathBuf, String>,
+    before_fingerprints: &BTreeMap<PathBuf, Fingerprint>,
+    after: &Snapshot,
+) -> (Vec<FileMutationReceipt>, Vec<PathBuf>) {
+    let mut paths = before_fingerprints
+        .keys()
+        .chain(after.fingerprints.keys())
+        .chain(before_files.keys())
+        .chain(after.files.keys())
+        .cloned()
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    let mut receipts = Vec::new();
+    let mut not_undoable = Vec::new();
+    for path in paths {
+        let before_fp = before_fingerprints.get(&path);
+        let after_fp = after.fingerprints.get(&path);
+        let before_text = before_files.get(&path);
+        let after_text = after.files.get(&path);
+        if before_fp.is_some() && before_fp == after_fp {
+            if let (Some(before_text), Some(after_text)) = (before_text, after_text) {
+                if before_text != after_text {
+                    receipts.push(receipt(
+                        &path,
+                        FileState::Utf8(before_text.clone()),
+                        FileState::Utf8(after_text.clone()),
+                    ));
+                }
+            }
+            continue;
+        }
+        match (before_text, after_text) {
+            (Some(before_text), Some(after_text)) => {
+                if before_text != after_text {
+                    receipts.push(receipt(
+                        &path,
+                        FileState::Utf8(before_text.clone()),
+                        FileState::Utf8(after_text.clone()),
+                    ));
+                }
+            }
+            (None, Some(after_text)) if before_fp.is_none() => {
+                receipts.push(receipt(
+                    &path,
+                    FileState::Missing,
+                    FileState::Utf8(after_text.clone()),
+                ));
+            }
+            (None, Some(_)) => not_undoable.push(path),
+            (Some(before_text), None) if after_fp.is_none() => {
+                receipts.push(receipt(
+                    &path,
+                    FileState::Utf8(before_text.clone()),
+                    FileState::Missing,
+                ));
+            }
+            (Some(before_text), None) => match read_tracked_utf8(&path) {
+                Some(after_text) if after_text == *before_text => {}
+                Some(after_text) => receipts.push(receipt(
+                    &path,
+                    FileState::Utf8(before_text.clone()),
+                    FileState::Utf8(after_text),
+                )),
+                None => not_undoable.push(path),
+            },
+            (None, None)
+                if before_fp != after_fp && (before_fp.is_some() || after_fp.is_some()) =>
+            {
+                not_undoable.push(path);
+            }
+            (None, None) => {}
+        }
+    }
+    (receipts, not_undoable)
+}
+
+pub(crate) async fn settle_command(
+    owner: crate::jobs::JobOwner,
+) -> Result<Option<FileMutationBatchReceipt>, String> {
+    let lock = owner_lock(owner);
+    let _guard = lock.lock().await;
+    let Some(capture) = CAPTURES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&owner.run_id)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let roots = capture.roots.clone();
+    let after = tokio::task::spawn_blocking(move || scan(&roots))
+        .await
+        .map_err(|_| "shell evidence worker stopped")??;
+    let batch = shell_batch(&capture.cursor_files, &capture.cursor_fingerprints, &after)?;
+    if let Some(slot) = CAPTURES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get_mut(&owner.run_id)
+    {
+        slot.cursor_files = Arc::new(after.files);
+        slot.cursor_fingerprints = Arc::new(after.fingerprints);
+    }
+    Ok(batch)
 }
 pub(crate) async fn finish(
     owner: crate::jobs::JobOwner,
@@ -427,6 +603,7 @@ async fn finish_inner(
         // A new task can finish without admitting another shell call. Its
         // final barrier must settle earlier writers without claiming their edits.
         if consume {
+            record_settled_remainder(owner, &capture).await?;
             CAPTURES
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -438,6 +615,13 @@ async fn finish_inner(
     let after = tokio::task::spawn_blocking(move || scan(&roots))
         .await
         .map_err(|_| "shell evidence worker stopped")??;
+    if consume && cursor_advanced(&capture) {
+        if let Some(batch) =
+            shell_batch(&capture.cursor_files, &capture.cursor_fingerprints, &after)?
+        {
+            push_remainder(owner, batch);
+        }
+    }
     let receipts = diff(&capture, &after)?;
     let batches = receipts
         .chunks(crate::undo::MAX_MUTATION_BATCH_FILES)
@@ -751,5 +935,232 @@ mod tests {
                     && file.before == FileState::Utf8("before".into())
                     && file.after == FileState::Utf8("after".into())
             }));
+    }
+
+    fn shell_context(
+        root: &Path,
+        owner: crate::jobs::JobOwner,
+    ) -> crate::agent::registry::ToolContext {
+        crate::agent::registry::ToolContext {
+            recovery: None,
+            cwd: root.to_path_buf(),
+            timeout_secs: 10,
+            profile: crate::agent::registry::ToolProfile::Main,
+            workspace_roots: vec![root.to_path_buf()],
+            sandbox_mode: crate::sandbox::SandboxMode::PolicyOnly,
+            network_allowed: false,
+            job_owner: owner,
+            job_execution_policy: crate::jobs::JobExecutionPolicy::default(),
+        }
+    }
+
+    async fn run_shell(
+        context: &crate::agent::registry::ToolContext,
+        command: &str,
+    ) -> crate::agent::registry::ToolExecutionResult {
+        let result = crate::agent::tools::execute_tool_with_context(
+            "run_command",
+            &serde_json::json!({ "command": command }),
+            context,
+        )
+        .await;
+        assert!(result.is_success(), "{}", result.model_text());
+        result
+    }
+
+    fn apply_history(
+        stack: &mut crate::undo::UndoStack,
+        direction: crate::undo::UndoDirection,
+    ) -> Result<crate::undo::UndoOperation, String> {
+        let operation = stack.prepare(direction).expect("history entry");
+        let mut hunks = stack.hunk_attribution().clone();
+        crate::undo::perform_with_agent_hunks(&operation, &mut hunks)?;
+        assert!(stack.complete(&operation));
+        Ok(operation)
+    }
+
+    #[tokio::test]
+    async fn shell_undo_and_redo_edit_create_and_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let sample = root.path().join("sample.txt");
+        std::fs::write(&sample, "before\n").unwrap();
+        let owner = crate::jobs::JobOwner::new(None);
+        let context = shell_context(root.path(), owner);
+        let mut stack = crate::undo::UndoStack::new();
+
+        let edited = run_shell(&context, "printf 'after\\n' > sample.txt").await;
+        let edit = edited.mutation_batch().expect("edit receipt").clone();
+        assert_eq!(edit.action, "run_command");
+        assert!(edit.not_undoable.is_empty());
+        stack.record_shell_command(edit);
+
+        let created = run_shell(&context, "printf 'new\\n' > created.txt").await;
+        stack.record_shell_command(created.mutation_batch().expect("create receipt").clone());
+
+        let deleted = run_shell(&context, "rm sample.txt").await;
+        stack.record_shell_command(deleted.mutation_batch().expect("delete receipt").clone());
+        assert!(!sample.exists());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("created.txt")).unwrap(),
+            "new\n"
+        );
+
+        apply_history(&mut stack, crate::undo::UndoDirection::Undo).unwrap();
+        assert_eq!(std::fs::read_to_string(&sample).unwrap(), "after\n");
+        assert!(root.path().join("created.txt").is_file());
+
+        apply_history(&mut stack, crate::undo::UndoDirection::Undo).unwrap();
+        assert!(!root.path().join("created.txt").exists());
+        assert_eq!(std::fs::read_to_string(&sample).unwrap(), "after\n");
+
+        apply_history(&mut stack, crate::undo::UndoDirection::Undo).unwrap();
+        assert_eq!(std::fs::read_to_string(&sample).unwrap(), "before\n");
+        assert!(stack.is_empty());
+
+        apply_history(&mut stack, crate::undo::UndoDirection::Redo).unwrap();
+        assert_eq!(std::fs::read_to_string(&sample).unwrap(), "after\n");
+        apply_history(&mut stack, crate::undo::UndoDirection::Redo).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("created.txt")).unwrap(),
+            "new\n"
+        );
+        apply_history(&mut stack, crate::undo::UndoDirection::Redo).unwrap();
+        assert!(!sample.exists());
+        assert!(stack.redo_is_empty());
+        let _ = finish(owner).await;
+    }
+
+    #[tokio::test]
+    async fn shell_undo_refuses_a_later_external_change() {
+        let root = tempfile::tempdir().unwrap();
+        let sample = root.path().join("sample.txt");
+        std::fs::write(&sample, "before\n").unwrap();
+        let owner = crate::jobs::JobOwner::new(None);
+        let context = shell_context(root.path(), owner);
+        let edited = run_shell(&context, "printf 'agent\\n' > sample.txt").await;
+        let mut stack = crate::undo::UndoStack::new();
+        stack.record_shell_command(edited.mutation_batch().expect("edit receipt").clone());
+        std::fs::write(&sample, "external\n").unwrap();
+        let operation = stack.prepare(crate::undo::UndoDirection::Undo).unwrap();
+        let mut hunks = stack.hunk_attribution().clone();
+        let error = crate::undo::perform_with_agent_hunks(&operation, &mut hunks).unwrap_err();
+        assert!(error.contains("changed"), "{error}");
+        assert!(error.contains("history was preserved"), "{error}");
+        assert_eq!(std::fs::read_to_string(&sample).unwrap(), "external\n");
+        assert!(stack.prepare(crate::undo::UndoDirection::Undo).is_some());
+        assert!(stack.redo_is_empty());
+        let _ = finish(owner).await;
+    }
+
+    #[tokio::test]
+    async fn shell_undo_reports_oversize_fingerprint_as_not_undoable() {
+        let root = tempfile::tempdir().unwrap();
+        let oversized = root.path().join("oversized.txt");
+        let fingerprinted = root.path().join("fingerprinted.bin");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        std::fs::File::create(&fingerprinted)
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        let owner = crate::jobs::JobOwner::new(None);
+        let context = shell_context(root.path(), owner);
+        let command = r#"printf 'replaced\n' > oversized.txt; printf 'created\n' > marker.txt; python3 -c 'import os; os.truncate("fingerprinted.bin", 67108873)'"#;
+        let result = run_shell(&context, command).await;
+        let batch = result.mutation_batch().expect("shell undo").clone();
+        assert!(batch
+            .receipts()
+            .iter()
+            .any(|file| file.path.ends_with("marker.txt") && file.before == FileState::Missing));
+        assert!(batch.receipts().iter().all(|file| {
+            !file.path.ends_with("oversized.txt") && !file.path.ends_with("fingerprinted.bin")
+        }));
+        assert!(batch
+            .not_undoable
+            .iter()
+            .any(|path| path.ends_with("oversized.txt")));
+        assert!(batch
+            .not_undoable
+            .iter()
+            .any(|path| path.ends_with("fingerprinted.bin")));
+        let operation = crate::undo::UndoOperation {
+            direction: crate::undo::UndoDirection::Undo,
+            batch: batch.clone(),
+        };
+        assert!(
+            operation.summary().contains("not undoable"),
+            "{}",
+            operation.summary()
+        );
+        let mut stack = crate::undo::UndoStack::new();
+        stack.record_shell_command(batch);
+        apply_history(&mut stack, crate::undo::UndoDirection::Undo).unwrap();
+        assert!(!root.path().join("marker.txt").exists());
+        assert_eq!(std::fs::read_to_string(&oversized).unwrap(), "replaced\n");
+        assert_eq!(std::fs::metadata(&fingerprinted).unwrap().len(), 67_108_873);
+        let _ = finish(owner).await;
+    }
+
+    #[tokio::test]
+    async fn shell_undo_leaves_git_index_and_refs_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let sample = root.path().join("sample.txt");
+        std::fs::write(&sample, "one\n").unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=ca", "-c", "user.email=ca@example.com"])
+                .args(args)
+                .current_dir(root.path())
+                .env("GIT_AUTHOR_NAME", "ca")
+                .env("GIT_AUTHOR_EMAIL", "ca@example.com")
+                .env("GIT_COMMITTER_NAME", "ca")
+                .env("GIT_COMMITTER_EMAIL", "ca@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stderr),
+                args.join(" ")
+            );
+            output.stdout
+        };
+        git(&["init"]);
+        git(&["add", "sample.txt"]);
+        git(&["commit", "-m", "init"]);
+        let owner = crate::jobs::JobOwner::new(None);
+        let context = shell_context(root.path(), owner);
+        let edited = run_shell(
+            &context,
+            "printf 'two\\n' > sample.txt && git add sample.txt",
+        )
+        .await;
+        let head = git(&["rev-parse", "HEAD"]);
+        let cached = git(&["rev-parse", ":sample.txt"]);
+        let branch = String::from_utf8(git(&["branch", "--show-current"])).unwrap();
+        let ref_path = root.path().join(".git/refs/heads").join(branch.trim());
+        let index = std::fs::read(root.path().join(".git/index")).unwrap();
+        let head_file = std::fs::read(root.path().join(".git/HEAD")).unwrap();
+        let ref_bytes = std::fs::read(&ref_path).ok();
+        let show_ref = git(&["show-ref"]);
+        let mut stack = crate::undo::UndoStack::new();
+        stack.record_shell_command(edited.mutation_batch().expect("edit receipt").clone());
+        apply_history(&mut stack, crate::undo::UndoDirection::Undo).unwrap();
+        assert_eq!(std::fs::read_to_string(&sample).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read(root.path().join(".git/index")).unwrap(),
+            index
+        );
+        assert_eq!(
+            std::fs::read(root.path().join(".git/HEAD")).unwrap(),
+            head_file
+        );
+        assert_eq!(std::fs::read(&ref_path).ok(), ref_bytes);
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&["rev-parse", ":sample.txt"]), cached);
+        assert_eq!(git(&["show-ref"]), show_ref);
+        let _ = finish(owner).await;
     }
 }

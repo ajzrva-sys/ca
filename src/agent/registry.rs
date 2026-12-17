@@ -563,7 +563,7 @@ impl ToolExecutionResult {
             Self::Command {
                 mutation: Some(mutation),
                 ..
-            } => Some(mutation.primary()),
+            } => mutation.receipts().first(),
             _ => None,
         }
     }

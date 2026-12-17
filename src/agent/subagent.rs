@@ -1617,7 +1617,10 @@ impl AgentRunner for ProviderAgentRunner {
                     .await
                 };
                 discovery.touch(&name);
-                if let Some(mutation) = result.mutation_batch() {
+                if let Some(mutation) = result
+                    .mutation_batch()
+                    .filter(|batch| batch.action != "run_command")
+                {
                     let _ = context.events.send(RunnerEvent::Mutation(mutation.clone()));
                 }
                 let provider_output = match client
@@ -1888,7 +1891,10 @@ async fn narrow_host_tool(
             }
         } => result,
     };
-    if let Some(mutation) = result.mutation_batch() {
+    if let Some(mutation) = result
+        .mutation_batch()
+        .filter(|batch| batch.action != "run_command")
+    {
         let _ = context.events.send(RunnerEvent::Mutation(mutation.clone()));
     }
     let _ = context.events.send(RunnerEvent::ToolEvidence {
@@ -6830,6 +6836,7 @@ impl AgentManager {
                         .insert(turn);
                 }
             }
+            let _ = crate::command_mutations::take_shell_undo(owner);
         }
         let mut inner = self.inner.lock().await;
         let edited: Vec<String> = inner

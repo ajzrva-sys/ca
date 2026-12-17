@@ -24,7 +24,7 @@ updated the client
 ┌ Turn receipt ────────────────────────────────────────────────────────────────────────────────────┐
 │Files: src/client.rs                                                                              │
 │Commands: printf failed exit 7                                                                    │
-│Shell edits are on /diff                                                                          │
+│Shell edits undo with /undo                                                                       │
 │1 request · context 1200 · output 30 · cached 400                                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
@@ -48,7 +48,7 @@ updated the client
 ┌ Turn receipt ────────────────────────────────┐
 │Files: src/client.rs                          │
 │Commands: printf failed exit 7                │
-│Shell edits are on /diff                      │
+│Shell edits undo with /undo                   │
 │1 request · context 1200 · output 30 · cached │
 │400                                           │
 └──────────────────────────────────────────────┘

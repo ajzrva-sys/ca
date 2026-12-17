@@ -2766,6 +2766,7 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             for batch in &batches {
                 review_tracker.record_aggregate(review_turn, batch);
             }
+            let _ = crate::command_mutations::take_shell_undo(config.job_owner);
         }
         if terminal_candidate && review_enabled && !verification_failed {
             let Some(manager) = config.agents.as_ref() else {
@@ -3374,13 +3375,19 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                         config.mechanistic.capsule_bytes,
                     ));
             }
-            if let Some(batch) = execution.mutation_batch() {
+            if let Some(batch) = execution
+                .mutation_batch()
+                .filter(|batch| batch.action != "run_command")
+            {
                 if review_enabled {
                     review_tracker.record(review_turn, batch);
                 }
             }
             if execution.is_success() {
-                if let Some(batch) = execution.mutation_batch() {
+                if let Some(batch) = execution
+                    .mutation_batch()
+                    .filter(|batch| batch.action != "run_command")
+                {
                     for mutation in batch.receipts() {
                         if matches!(mutation.before, crate::undo::FileState::Missing) {
                             unscoped_mutation = true;
@@ -3824,6 +3831,7 @@ async fn review_checked_candidate(
         for batch in batches {
             tracker.record_aggregate(turn, &batch);
         }
+        let _ = crate::command_mutations::take_shell_undo(config.job_owner);
     }
     Ok(())
 }
@@ -4554,7 +4562,10 @@ async fn run_verification<B: ChatBackend + ?Sized>(
                     });
                 }
             };
-            if let Some(batch) = execution.mutation_batch() {
+            if let Some(batch) = execution
+                .mutation_batch()
+                .filter(|batch| batch.action != "run_command")
+            {
                 let turn = config
                     .agents
                     .as_ref()
