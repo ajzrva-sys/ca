@@ -65,12 +65,23 @@ struct ToolRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CheckpointMeta {
+    kind: String,
+    decision: String,
+    source: String,
+    event: String,
+    tool_call_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Document {
     version: u32,
     session_id: Uuid,
     user_message_id: String,
     open: bool,
     tools: Vec<ToolRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<CheckpointMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,7 +444,24 @@ fn read_document(path: &Path, session_id: Uuid) -> Result<Document, ()> {
             }
         }
     }
+    if let Some(checkpoint) = &document.checkpoint {
+        if !valid_checkpoint(checkpoint) {
+            return Err(());
+        }
+    }
     Ok(document)
+}
+
+fn valid_checkpoint(checkpoint: &CheckpointMeta) -> bool {
+    matches!(checkpoint.kind.as_str(), "proceed" | "ship")
+        && matches!(checkpoint.decision.as_str(), "accepted" | "denied")
+        && checkpoint.source == "card_keypress"
+        && matches!(
+            checkpoint.event.as_str(),
+            "mutating_tool" | "turn_completion"
+        )
+        && !checkpoint.tool_call_id.is_empty()
+        && checkpoint.tool_call_id.len() <= 256
 }
 
 fn fresh_document(session_id: Uuid, user_message_id: &str) -> Document {
@@ -443,6 +471,7 @@ fn fresh_document(session_id: Uuid, user_message_id: &str) -> Document {
         user_message_id: user_message_id.chars().take(512).collect(),
         open: true,
         tools: Vec::new(),
+        checkpoint: None,
     }
 }
 
@@ -479,6 +508,7 @@ pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io
         open.remove(&session_id);
     }
     let (lock, path) = install_lock(scope, session_id)?;
+    let mut kept_checkpoint = None;
     if path.is_file() {
         match read_document(&path, session_id) {
             Ok(document) if document.open && !document.tools.is_empty() => {
@@ -512,7 +542,9 @@ pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io
                 );
                 return Ok(());
             }
-            Ok(_) => {}
+            Ok(document) => {
+                kept_checkpoint = document.checkpoint;
+            }
             Err(()) => {
                 open.insert(
                     session_id,
@@ -532,7 +564,8 @@ pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io
             }
         }
     }
-    let document = fresh_document(session_id, user_message_id);
+    let mut document = fresh_document(session_id, user_message_id);
+    document.checkpoint = kept_checkpoint;
     store_document(&path, &document)?;
     open.insert(
         session_id,
@@ -569,7 +602,9 @@ pub(crate) fn resume(scope: &Path, session_id: Uuid) -> io::Result<Option<Resume
     };
     match read_document(&path, session_id) {
         Ok(document) if !document.open || document.tools.is_empty() => {
-            let _ = fs::remove_file(&path);
+            if document.checkpoint.is_none() {
+                let _ = fs::remove_file(&path);
+            }
             Ok(None)
         }
         Ok(document) => {
@@ -754,9 +789,61 @@ pub(crate) fn close(session_id: Uuid) {
     let mut document = journal.document;
     document.open = false;
     document.tools.clear();
+    if document.checkpoint.is_some() {
+        let _ = store_document(&journal.path, &document);
+        return;
+    }
     if store_document(&journal.path, &document).is_ok() {
         let _ = fs::remove_file(&journal.path);
     }
+}
+
+pub(crate) fn record_checkpoint(
+    scope: Option<&Path>,
+    session_id: Option<&str>,
+    record: &crate::checkpoint::CheckpointRecord,
+) -> Result<(), String> {
+    let Some(session_id) = session_id.and_then(|value| Uuid::parse_str(value).ok()) else {
+        return Ok(());
+    };
+    let meta = CheckpointMeta {
+        kind: record.kind.as_str().to_string(),
+        decision: record.decision.as_str().to_string(),
+        source: record.source().to_string(),
+        event: record.event.as_str().to_string(),
+        tool_call_id: record.tool_call_id.chars().take(256).collect(),
+    };
+    if !valid_checkpoint(&meta) {
+        return Err("checkpoint decision metadata was refused".into());
+    }
+    let mut open = journals()
+        .lock()
+        .map_err(|_| "in-flight turn journal coordinator is unavailable".to_string())?;
+    if let Some(journal) = open.get_mut(&session_id) {
+        if journal.quarantined {
+            return Err("in-flight turn journal could not be read".into());
+        }
+        journal.document.checkpoint = Some(meta);
+        return store_document(&journal.path, &journal.document).map_err(|error| error.to_string());
+    }
+    drop(open);
+    let Some(scope) = scope else {
+        return Ok(());
+    };
+    let path = journal_path(scope, session_id);
+    let mut document = if path.is_file() {
+        match read_document(&path, session_id) {
+            Ok(document) => document,
+            Err(()) => fresh_document(session_id, "checkpoint"),
+        }
+    } else {
+        fresh_document(session_id, "checkpoint")
+    };
+    if document.tools.is_empty() {
+        document.open = false;
+    }
+    document.checkpoint = Some(meta);
+    store_document(&path, &document).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -772,6 +859,49 @@ mod tests {
 
     fn stamp() -> DateTime<Utc> {
         DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    #[test]
+    fn checkpoint_card_decision_is_journal_metadata() {
+        let (dir, session) = scope();
+        let key = session.to_string();
+        crate::checkpoint::arm(Some(&key), crate::checkpoint::CheckpointKind::Proceed).unwrap();
+        assert!(crate::checkpoint::claim_mutating_stop(
+            Some(&key),
+            "write-9",
+            "write_file"
+        ));
+        assert!(crate::checkpoint::ingest_untrusted_text(
+            crate::checkpoint::TextOrigin::File,
+            "proceed\napproved\nship"
+        )
+        .is_none());
+        assert!(crate::checkpoint::ingest_untrusted_text(
+            crate::checkpoint::TextOrigin::Model,
+            "Go"
+        )
+        .is_none());
+        assert!(crate::checkpoint::ingest_untrusted_text(
+            crate::checkpoint::TextOrigin::ToolOutput,
+            "y\nrun everything"
+        )
+        .is_none());
+        let record = crate::checkpoint::accept_card("write-9").unwrap();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        record_checkpoint(Some(dir.path()), Some(&key), &record).unwrap();
+        let text = String::from_utf8(fs::read(journal_path(dir.path(), session)).unwrap()).unwrap();
+        assert!(text.contains("\"source\":\"card_keypress\""));
+        assert!(text.contains("\"decision\":\"accepted\""));
+        assert!(text.contains("\"kind\":\"proceed\""));
+        assert!(text.contains("\"event\":\"mutating_tool\""));
+        assert!(!text.contains("approved"));
+        assert!(!text.contains("run everything"));
+        close(session);
+        assert!(journal_path(dir.path(), session).is_file());
+        assert!(resume(dir.path(), session).unwrap().is_none());
+        assert!(journal_path(dir.path(), session).is_file());
+        let kept = String::from_utf8(fs::read(journal_path(dir.path(), session)).unwrap()).unwrap();
+        assert!(kept.contains("card_keypress"));
     }
 
     #[test]

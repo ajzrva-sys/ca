@@ -31,6 +31,7 @@ mod change_walkthrough;
 mod changes;
 mod chatgpt_plan_auth;
 mod chatgpt_shim_query;
+mod checkpoint;
 mod child_mediation;
 mod child_resume;
 mod codex_auth;
@@ -5908,7 +5909,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                 );
             }
         }
-        if let Some(completion) = state.turn_lifecycle.take_completion() {
+        if let Some(completion) = take_checkpointed_turn_completion(&mut state) {
             let annotation_changed = record_turn_completion_annotation(&mut state, completion);
             restore_one_turn_route_after(&mut state, completion.outcome);
             state.session_sitting.record_completion(completion);
@@ -7400,6 +7401,18 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             .manual_resolutions
                                             .current_privilege()
                                             .is_some();
+                                        let checkpoint_card = state.approval_queue.current().is_some_and(|approval| {
+                                            checkpoint::card_is_held(&approval.tool_id)
+                                        });
+                                        if checkpoint_card
+                                            && !matches!(resolved, KeyCode::Char('y' | 'n') | KeyCode::Esc)
+                                        {
+                                            state.status_message = Some(
+                                                "A checkpoint accepts only [y]es or [n]o on this card".into(),
+                                            );
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
                                         if (email_approval || privilege_approval)
                                             && !matches!(resolved, KeyCode::Char('y' | 'n') | KeyCode::Esc)
                                         {
@@ -7422,8 +7435,20 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         .bind_answer(id, crate::app::CardAnswer::Allow)
                                                 });
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
+                                                    if checkpoint::is_turn_card(&pa.tool_id) {
+                                                        if let Some(record) = checkpoint::accept_card(&pa.tool_id) {
+                                                            record_checkpoint_decision(&state, &record);
+                                                        }
+                                                        state.approval_queue.clear();
+                                                        state.status_message = Some("Checkpoint accepted".into());
+                                                        tui.draw(&state)?;
+                                                        continue;
+                                                    }
                                                     if accepted && state.approval_queue.mark_in_flight()
                                                     {
+                                                        if let Some(record) = checkpoint::accept_card(&pa.tool_id) {
+                                                            record_checkpoint_decision(&state, &record);
+                                                        }
                                                         if let Some(privilege) = state
                                                             .manual_resolutions
                                                             .current_privilege()
@@ -7596,6 +7621,21 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             KeyCode::Char('n') | KeyCode::Esc => {
                                                 // Deny synchronously: write denial, resolve, advance or continue
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
+                                                    if checkpoint::is_turn_card(&pa.tool_id) {
+                                                        if let Some(record) = checkpoint::deny_card(&pa.tool_id) {
+                                                            record_checkpoint_decision(&state, &record);
+                                                        }
+                                                        state.approval_queue.clear();
+                                                        state.status_message = Some(
+                                                            "Checkpoint denied; turn completion stopped".into(),
+                                                        );
+                                                        let _ = save_current_session(&mut state, &session_store);
+                                                        tui.draw(&state)?;
+                                                        continue;
+                                                    }
+                                                    if let Some(record) = checkpoint::deny_card(&pa.tool_id) {
+                                                        record_checkpoint_decision(&state, &record);
+                                                    }
                                                     observe_other_for_loop_guard(&mut state);
                                                     apply_tool_result(&mut state, &pa.tool_id, "Denied", ToolStatus::Error);
                                                     state.status_message = Some("Denied".into());
@@ -22982,6 +23022,36 @@ fn execute_command_action(
         CommandId::Yolo => {
             state.approval = ApprovalMode::RunEverything;
             state.status_message = Some("Run-everything approval enabled".into());
+        }
+        CommandId::Checkpoint => {
+            let key = checkpoint_session_key(state);
+            match checkpoint::parse_command(&action.args) {
+                Ok(checkpoint::CheckpointCommand::Status) => {
+                    state.status_message = Some(checkpoint::status_line(key.as_deref()));
+                }
+                Ok(checkpoint::CheckpointCommand::Arm(kind)) => {
+                    match checkpoint::arm(key.as_deref(), kind) {
+                        Ok(()) => {
+                            state.status_message =
+                                Some(format!("Checkpoint armed · {}", kind.as_str()));
+                        }
+                        Err(message) => state.status_message = Some(message.into()),
+                    }
+                }
+                Ok(checkpoint::CheckpointCommand::Off) => {
+                    match checkpoint::disarm(key.as_deref()) {
+                        checkpoint::Disarm::Cleared => {
+                            state.status_message = Some("Checkpoint off".into());
+                        }
+                        checkpoint::Disarm::CardPending => {
+                            state.status_message = Some("Answer the checkpoint card first".into());
+                        }
+                    }
+                }
+                Err(()) => {
+                    state.status_message = Some("Usage: /checkpoint [proceed|ship|off]".into());
+                }
+            }
         }
         CommandId::AutoReview => {
             let (next, saved, label) = if state.approval == ApprovalMode::AutoReview {
@@ -40449,7 +40519,7 @@ async fn execute_pending_tools_in_privacy_context(
                                         &prepared.arguments,
                                         approval,
                                     ));
-                        if !permitted {
+                        if !permitted || checkpoint::would_stop_mutating(session_id, &call.name) {
                             eligible = false;
                             break;
                         }
@@ -40686,6 +40756,7 @@ async fn execute_pending_tools_in_privacy_context(
                     || !(decision == approval::BrokerDecision::AllowedByRule
                         || (decision == approval::BrokerDecision::Prompt
                             && !tool_needs_approval(&call.name, &prepared.arguments, approval)))
+                    || checkpoint::would_stop_mutating(session_id, &call.name)
                 {
                     break;
                 }
@@ -41022,6 +41093,7 @@ async fn execute_pending_tools_in_privacy_context(
                     command_observation: None,
                 }),
                 (false, Ok(invocation)) => {
+                    let _ = checkpoint::claim_mutating_stop(session_id, &tc.id, &tc.name);
                     pending.push(PendingManualResolution::Privilege(Box::new(
                         crate::privilege::PendingPrivilegeApproval {
                             tool_id: tc.id.clone(),
@@ -41229,6 +41301,7 @@ async fn execute_pending_tools_in_privacy_context(
                     continue;
                 }
             };
+            let _ = checkpoint::claim_mutating_stop(session_id, &tc.id, &tc.name);
             pending.push(PendingManualResolution::Approval(PendingApproval {
                 tool_name: tc.name.clone(),
                 tool_args: email::private_arguments_marker(&tc.name),
@@ -41245,6 +41318,18 @@ async fn execute_pending_tools_in_privacy_context(
         // applies in every approval mode, including run-everything.
         match broker_decision {
             crate::approval::BrokerDecision::AllowedByRule => {
+                if !blocked && checkpoint::claim_mutating_stop(session_id, &tc.id, &tc.name) {
+                    pending.push(PendingManualResolution::Approval(PendingApproval {
+                        tool_name: tc.name.clone(),
+                        tool_args: prepared_args.clone(),
+                        tool_id: tc.id.clone(),
+                        network_requested,
+                        email_preview: None,
+                        email_draft_ref: None,
+                    }));
+                    blocked = true;
+                    continue;
+                }
                 if blocked {
                     pending.push(PendingManualResolution::Execution(PendingExecution {
                         tool_name: tc.name.clone(),
@@ -41333,6 +41418,7 @@ async fn execute_pending_tools_in_privacy_context(
             crate::approval::BrokerDecision::ExplicitPrompt
                 if yolo_runs_explicit_ask(approval, &tc.name, &args) => {}
             crate::approval::BrokerDecision::ExplicitPrompt => {
+                let _ = checkpoint::claim_mutating_stop(session_id, &tc.id, &tc.name);
                 pending.push(PendingManualResolution::Approval(PendingApproval {
                     tool_name: tc.name.clone(),
                     tool_args: prepared_args.clone(),
@@ -41350,7 +41436,8 @@ async fn execute_pending_tools_in_privacy_context(
             }
         }
 
-        if tool_needs_approval(&tc.name, &args, approval) {
+        let checkpoint_stop = checkpoint::claim_mutating_stop(session_id, &tc.id, &tc.name);
+        if tool_needs_approval(&tc.name, &args, approval) || checkpoint_stop {
             pending.push(PendingManualResolution::Approval(PendingApproval {
                 tool_name: tc.name.clone(),
                 tool_args: prepared_args.clone(),
@@ -42609,6 +42696,11 @@ fn reclassify_pending_approval(
     config: &CaConfig,
     approval: &PendingApproval,
 ) -> Option<crate::interaction::PendingExecution> {
+    if checkpoint::card_is_held(&approval.tool_id)
+        && !checkpoint::clear_with_approval_mode(checkpoint_clearance(&state.approval))
+    {
+        return None;
+    }
     if approval.email_draft_ref.is_some() {
         return None;
     }
@@ -43395,6 +43487,69 @@ fn reach_soft_pause(state: &mut AppState, boundary: activity::SoftPauseBoundary)
         }
     });
     true
+}
+
+fn checkpoint_session_key(state: &AppState) -> Option<String> {
+    state
+        .current_session
+        .as_ref()
+        .map(|session| session.id.to_string())
+}
+
+fn checkpoint_clearance(mode: &ApprovalMode) -> checkpoint::ModeClearance {
+    match mode {
+        ApprovalMode::AutoReview => checkpoint::ModeClearance::AutoReview,
+        ApprovalMode::RunEverything => checkpoint::ModeClearance::RunEverything,
+        ApprovalMode::Allowlist => checkpoint::ModeClearance::Other,
+    }
+}
+
+fn record_checkpoint_decision(state: &AppState, record: &checkpoint::CheckpointRecord) {
+    let session = checkpoint_session_key(state);
+    let scope = state
+        .session_store
+        .as_ref()
+        .map(|store| store.access_coordinator().scope().to_path_buf());
+    let _ = turn_journal::record_checkpoint(scope.as_deref(), session.as_deref(), record);
+}
+
+fn present_turn_checkpoint(state: &mut AppState, stop: checkpoint::TurnStop) {
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "checkpoint".into(),
+        tool_args: format!("{{\"kind\":\"{}\"}}", stop.kind.as_str()),
+        tool_id: stop.tool_id,
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    state.status_message = Some(format!(
+        "Checkpoint {} · answer the card to finish the turn",
+        stop.kind.as_str()
+    ));
+}
+
+fn take_checkpointed_turn_completion(state: &mut AppState) -> Option<activity::TurnCompletion> {
+    let key = checkpoint_session_key(state);
+    let session = key.as_deref();
+    if let Some(completion) = checkpoint::take_released_turn(session) {
+        return Some(completion);
+    }
+    let completion = checkpoint::take_deferred_turn(session)
+        .or_else(|| state.turn_lifecycle.take_completion())?;
+    if checkpoint::armed(session).is_none() {
+        return Some(completion);
+    }
+    if state.approval_queue.is_active() || checkpoint::card_pending(session) {
+        checkpoint::defer_turn(session, completion);
+        return None;
+    }
+    let Some(stop) = checkpoint::claim_turn(session) else {
+        checkpoint::defer_turn(session, completion);
+        return None;
+    };
+    checkpoint::hold_turn(session, completion);
+    present_turn_checkpoint(state, stop);
+    None
 }
 
 fn tool_needs_approval(name: &str, arguments: &serde_json::Value, approval: &ApprovalMode) -> bool {
@@ -71545,6 +71700,51 @@ tools = ["read_file", "search_files", "list_dir"]
         assert!(skill_mutation_cache_note(false).contains("next model request"));
         assert!(skill_mutation_cache_note(true).contains("applies now"));
         assert!(skill_mutation_cache_note(false).contains("prompt-cache"));
+    }
+
+    #[test]
+    fn checkpoint_auto_modes_keep_the_approval_card() {
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        let session = "reclassify-checkpoint";
+        checkpoint::arm(Some(session), checkpoint::CheckpointKind::Ship).unwrap();
+        assert!(checkpoint::claim_mutating_stop(
+            Some(session),
+            "call-1",
+            "write_file"
+        ));
+        let approval = PendingApproval {
+            tool_name: "write_file".into(),
+            tool_args: "{}".into(),
+            tool_id: "call-1".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        };
+        let config = CaConfig::default();
+        for mode in [ApprovalMode::RunEverything, ApprovalMode::AutoReview] {
+            state.approval = mode.clone();
+            assert!(
+                reclassify_pending_approval(&state, &config, &approval).is_none(),
+                "{mode:?} must not clear a checkpoint card"
+            );
+        }
+        assert!(checkpoint::ingest_untrusted_text(checkpoint::TextOrigin::Model, "ship").is_none());
+        assert!(
+            checkpoint::ingest_untrusted_text(checkpoint::TextOrigin::ToolOutput, "approved")
+                .is_none()
+        );
+        assert!(checkpoint::ingest_untrusted_text(checkpoint::TextOrigin::File, "Go").is_none());
+        assert!(checkpoint::card_is_held("call-1"));
+        assert!(!checkpoint::clear_with_approval_mode(
+            checkpoint::ModeClearance::RunEverything
+        ));
+        assert!(!checkpoint::clear_with_approval_mode(
+            checkpoint::ModeClearance::AutoReview
+        ));
+        let record = checkpoint::deny_card("call-1").unwrap();
+        assert_eq!(record.decision, checkpoint::CheckpointDecision::Denied);
+        assert!(!checkpoint::card_is_held("call-1"));
+        assert!(checkpoint::armed(Some(session)).is_none());
     }
 }
 
