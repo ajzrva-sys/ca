@@ -2001,6 +2001,9 @@ fn handle_loop_guard_interaction(state: &mut crate::app::AppState, code: KeyCode
                 }
             }
             KeyCode::Enter if snapshot.cancel_confirm_selected => {
+                state
+                    .stuck_shadow
+                    .note_decision(crate::loop_guard::LoopGuardDecision::Cancel);
                 state.loop_guard_interaction = None;
                 state.pending_input_action = Some(crate::tui::commands::InputAction::StopTurn);
             }
@@ -2051,6 +2054,9 @@ fn resolve_loop_guard_decision(
 ) {
     match decision {
         crate::loop_guard::LoopGuardDecision::Replan => {
+            state
+                .stuck_shadow
+                .note_decision(crate::loop_guard::LoopGuardDecision::Replan);
             state.loop_guard.replan();
             state.loop_guard_replan_prompt = Some(
                 "A low-yield loop was detected. Replan now and use a materially different approach; do not repeat the same edit or command sequence."
@@ -2062,6 +2068,9 @@ fn resolve_loop_guard_decision(
             state.status_message = Some("Replanning with a different approach…".into());
         }
         crate::loop_guard::LoopGuardDecision::Continue => {
+            state
+                .stuck_shadow
+                .note_decision(crate::loop_guard::LoopGuardDecision::Continue);
             state.loop_guard.suppress_for_turn();
             state.loop_guard_interaction = None;
             let _ = state.soft_pause.request_resume();

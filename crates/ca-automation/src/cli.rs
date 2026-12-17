@@ -403,6 +403,26 @@ enum Commands {
         )]
         job_timeout_seconds: u64,
     },
+
+    /// Compare allow-listed config overlays against a frozen harness suite.
+    /// The report is a proposal: it does not promote, activate, or write config.
+    EvalMatrix {
+        /// Matrix JSON file of named overlay cells.
+        #[arg(long)]
+        matrix: PathBuf,
+        /// JSON array of frozen HarnessCase values.
+        #[arg(long)]
+        cases: PathBuf,
+        /// Offline replay of host trial measurements.
+        #[arg(long)]
+        replay: PathBuf,
+        /// Proposal JSON path. This file is the report, not user config.
+        #[arg(long)]
+        json_out: PathBuf,
+        /// Proposal Markdown path.
+        #[arg(long)]
+        markdown_out: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1217,6 +1237,19 @@ pub fn run() -> Result<()> {
             access.as_server_value(),
             job_timeout_seconds,
         ),
+        Commands::EvalMatrix {
+            matrix,
+            cases,
+            replay,
+            json_out,
+            markdown_out,
+        } => print_receipt(&crate::self_improvement::run_eval_matrix_files(
+            &matrix,
+            &cases,
+            &replay,
+            &json_out,
+            &markdown_out,
+        )?),
     }
 }
 
@@ -1255,6 +1288,20 @@ mod tests {
             ],
             vec!["codex-team", "protected-baseline", "preview", "--json"],
             vec!["codex-team", "broker", "status", "--json"],
+            vec![
+                "codex-team",
+                "eval-matrix",
+                "--matrix",
+                "matrix.json",
+                "--cases",
+                "cases.json",
+                "--replay",
+                "replay.json",
+                "--json-out",
+                "report.json",
+                "--markdown-out",
+                "report.md",
+            ],
         ] {
             assert!(Cli::try_parse_from(&arguments).is_ok(), "{arguments:?}");
         }

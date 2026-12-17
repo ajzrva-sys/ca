@@ -1,5 +1,15 @@
 # Next steps
 
+## Stuck-shadow labels
+
+Status: Done
+`[agent] stuck_shadow` stays off. When it is on, loop-guard detections and the later outcome are appended as digest JSONL under the session state directory. The Replan, Continue, and Cancel dialog and the approval checks stay on the existing path.
+
+## verify-ca skill and frozen reasoning manifest
+
+Status: Done
+`.ca/skills/verify-ca/` is tracked again. The gitignore exception is only that skill. `tests/benchmarks/frozen_suite.v1.json` pins the six reasoning-pilot fixture digests and the target plus two held-out slots. This is not the queue.
+
 ## Dashboard attention sorting
 
 Status: Done
@@ -8,7 +18,7 @@ The agent dashboard puts approvals, then questions, then failed runs first. `Ctr
 ## OBS-339: Finished-turn receipt
 
 Status: Done
-The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, a harness-config eval matrix, and `ca audit` lint for AGENTS.md and skill bundles. Those were not a small fit against the Dec 12–14 harnesses.
+The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, and `ca audit` lint for AGENTS.md and skill bundles. The harness-config eval matrix is the offline `eval-matrix` proposal on the ca-automation CLI. It does not promote, activate, or write config.
 
 ## TUI-AX8: Screen-reader mode
 
