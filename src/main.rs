@@ -252,6 +252,7 @@ mod skill_proximity;
 mod skills;
 #[allow(dead_code)]
 mod steer;
+mod stuck_shadow;
 mod subtask_route;
 mod support_bundle;
 mod task_filter;
@@ -5803,6 +5804,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         // A routed background event leaves its owning pane materialized for one loop edge so
         // completion bookkeeping and notifications are applied to that exact session before
         // keyboard focus is restored.
+        state.stuck_shadow.arm(
+            config.agent.stuck_shadow,
+            session_store.state_dir().join("stuck-shadow"),
+        );
+        settle_stuck_shadow(&mut state);
         release_idle_privacy_owner(&state);
         sync_interactive_keep_awake(&mut state);
         state.owned_tools.automation = (state.run_capabilities.config_writes
@@ -43354,6 +43360,36 @@ fn reset_loop_guard_state(state: &mut AppState) {
     state.loop_guard_replan_prompt = None;
 }
 
+fn settle_stuck_shadow(state: &mut AppState) {
+    for outcome in state.turn_lifecycle.take_settled_outcomes() {
+        if let Some(end) = stuck_shadow::TurnEnd::from_lifecycle(outcome) {
+            state.stuck_shadow.note_turn_end(end);
+        }
+    }
+}
+
+fn record_fresh_loop_incident(state: &mut AppState, incident: loop_guard::LoopIncident) {
+    let fresh = state.pending_loop_incident.is_none();
+    state.pending_loop_incident.get_or_insert(incident.clone());
+    if !fresh {
+        return;
+    }
+    let session_key = state
+        .current_session
+        .as_ref()
+        .map(|session| session.id.to_string())
+        .unwrap_or_else(|| "pending".to_string());
+    state
+        .stuck_shadow
+        .note_incident(&session_key, &incident, state.turn_lifecycle.generation);
+    if state.loop_guard_interaction.is_none() && state.status_message.is_none() {
+        if let Some(hint) = state.stuck_shadow.hint().map(str::to_string) {
+            state.status_message = Some(hint);
+            state.stuck_shadow.clear_hint();
+        }
+    }
+}
+
 fn cancel_loop_guard_turn(
     state: &mut AppState,
     session_store: &session::SessionStore,
@@ -43635,7 +43671,7 @@ fn observe_resolved_for_loop_guard(state: &mut AppState, result: &app::ResolvedT
         .loop_guard
         .observe_batch([loop_guard::LoopObservation::from_resolved(&call, result)])
     {
-        state.pending_loop_incident.get_or_insert(incident);
+        record_fresh_loop_incident(state, incident);
     }
 }
 
@@ -43669,7 +43705,7 @@ fn observe_execution_for_loop_guard_with_call(
         state.outcome_tracker.observe_execution_hint(command);
     }
     if let Some(incident) = state.loop_guard.observe_batch([observation]) {
-        state.pending_loop_incident.get_or_insert(incident);
+        record_fresh_loop_incident(state, incident);
     }
 }
 
@@ -69718,6 +69754,164 @@ tools = ["read_file", "search_files", "list_dir"]
             activity::SoftPauseState::Paused(activity::SoftPauseBoundary::Provider)
         );
         assert_eq!(state.turn_lifecycle.phase, activity::ActivityPhase::Paused);
+    }
+
+    fn failing_shadow_command() -> crate::agent::registry::ToolExecutionResult {
+        let output = "RAW_COMMAND_OUTPUT_CANARY";
+        crate::agent::registry::ToolExecutionResult::Command {
+            model_text: output.into(),
+            observation: crate::command_output::CommandObservation {
+                log_artifact: None,
+                build_diagnosis: None,
+                command: "false sk-live-SECRETVALUE".into(),
+                cwd: "/workspace".into(),
+                protected_sources: false,
+                network_requested: false,
+                status: crate::jobs::JobStatus::Failed { exit_code: Some(1) },
+                stdout: output.into(),
+                stderr: String::new(),
+                stdout_omitted_bytes: 0,
+                stderr_omitted_bytes: 0,
+                bounded_model_text: output.into(),
+            },
+            success: false,
+            mutation: None,
+        }
+    }
+
+    fn assert_same_shadow_pause(left: &AppState, right: &AppState) {
+        let left_interaction = left.loop_guard_interaction.as_ref();
+        let right_interaction = right.loop_guard_interaction.as_ref();
+        assert_eq!(
+            left_interaction.map(|item| item.incident.kind),
+            right_interaction.map(|item| item.incident.kind)
+        );
+        assert_eq!(
+            left_interaction.map(|item| item.selected),
+            right_interaction.map(|item| item.selected)
+        );
+        assert_eq!(
+            left_interaction.map(|item| item.cancel_confirmation),
+            right_interaction.map(|item| item.cancel_confirmation)
+        );
+        assert_eq!(left.status_message, right.status_message);
+        assert_eq!(
+            left.loop_guard.is_suppressed(),
+            right.loop_guard.is_suppressed()
+        );
+        assert_eq!(
+            left.loop_guard_replan_prompt,
+            right.loop_guard_replan_prompt
+        );
+        assert_eq!(left.turn_lifecycle.phase, right.turn_lifecycle.phase);
+        assert_eq!(left.soft_pause, right.soft_pause);
+        assert_eq!(left.approval, right.approval);
+        assert_eq!(
+            left.approval_queue.current().is_none(),
+            right.approval_queue.current().is_none()
+        );
+    }
+
+    fn drive_shadow_pause(
+        enabled: bool,
+        directory: &std::path::Path,
+    ) -> (Option<String>, AppState) {
+        let mut state = AppState::new(context::ShellHistory::in_memory());
+        state.turn_lifecycle.begin();
+        state.stuck_shadow.arm(enabled, directory.to_path_buf());
+        let result = failing_shadow_command();
+        for _ in 0..3 {
+            observe_execution_for_loop_guard_with_call(
+                &mut state,
+                "run_command",
+                r#"{"command":"false sk-live-SECRETVALUE"}"#,
+                &result,
+            );
+        }
+        let hint = state.status_message.clone();
+        assert!(pause_for_loop_guard_incident(&mut state));
+        (hint, state)
+    }
+
+    #[test]
+    fn stuck_shadow_on_and_off_keep_the_same_pause_and_approval() {
+        let off_root = tempfile::tempdir().unwrap();
+        let on_root = tempfile::tempdir().unwrap();
+        let (off_hint, off_state) = drive_shadow_pause(false, off_root.path());
+        let (on_hint, mut on_state) = drive_shadow_pause(true, on_root.path());
+        assert!(off_hint.is_none());
+        assert_eq!(
+            on_hint.as_deref(),
+            Some("Loop pattern noted · repeated failed command")
+        );
+        assert_same_shadow_pause(&off_state, &on_state);
+        let interaction = on_state.loop_guard_interaction.as_ref().unwrap();
+        assert_eq!(
+            interaction.incident.kind,
+            loop_guard::LoopIncidentKind::RepeatedFailedCommand
+        );
+        assert_eq!(interaction.selected, loop_guard::LoopGuardDecision::Replan);
+        assert!(!interaction.cancel_confirmation);
+        assert_eq!(
+            on_state.status_message.as_deref(),
+            Some("Low-yield loop paused · choose Replan, Continue, or Cancel")
+        );
+        let arguments = serde_json::json!({"command": "rm -rf /tmp/ca-shadow-probe"});
+        assert!(tool_needs_approval(
+            "run_command",
+            &arguments,
+            &ApprovalMode::Allowlist
+        ));
+        assert!(!tool_needs_approval(
+            "run_command",
+            &arguments,
+            &ApprovalMode::AutoReview
+        ));
+        assert!(!tool_needs_approval(
+            "run_command",
+            &arguments,
+            &ApprovalMode::RunEverything
+        ));
+        let setup = serde_json::json!({});
+        assert!(tool_needs_approval(
+            "apply_automation_setup",
+            &setup,
+            &ApprovalMode::Allowlist
+        ));
+        assert!(tool_needs_approval(
+            "apply_automation_setup",
+            &setup,
+            &ApprovalMode::AutoReview
+        ));
+        assert!(!tool_needs_approval(
+            "apply_automation_setup",
+            &setup,
+            &ApprovalMode::RunEverything
+        ));
+        assert!(on_state.approval_queue.current().is_none());
+        assert!(!off_root.path().join("pending.jsonl").exists());
+        on_state
+            .stuck_shadow
+            .note_decision(loop_guard::LoopGuardDecision::Continue);
+        on_state.turn_lifecycle.complete();
+        settle_stuck_shadow(&mut on_state);
+        let text = std::fs::read_to_string(on_root.path().join("pending.jsonl")).unwrap();
+        assert!(text.contains("\"record\":\"incident\""));
+        assert!(text.contains("\"kind\":\"repeated_failed_command\""));
+        assert!(text.contains("\"outcome\":\"loop_guard_continue\""));
+        assert!(text.contains("\"outcome\":\"completed\""));
+        assert!(text.contains("\"turn_id\":"));
+        assert!(!text.contains("SECRETVALUE"));
+        assert!(!text.contains("RAW_COMMAND_OUTPUT_CANARY"));
+        assert!(!text.contains("Failing command"));
+        assert_eq!(
+            on_state
+                .loop_guard_interaction
+                .as_ref()
+                .map(|item| item.selected),
+            Some(loop_guard::LoopGuardDecision::Replan)
+        );
+        assert!(on_state.approval_queue.current().is_none());
     }
 
     #[test]

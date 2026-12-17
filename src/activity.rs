@@ -150,6 +150,7 @@ pub struct TurnLifecycle {
     pub phase_started_at: Option<std::time::Instant>,
     completion: Option<TurnCompletion>,
     notification_suppressed: bool,
+    settled_outcomes: Vec<TurnOutcome>,
 }
 
 impl Default for TurnLifecycle {
@@ -162,6 +163,7 @@ impl Default for TurnLifecycle {
             phase_started_at: None,
             completion: None,
             notification_suppressed: false,
+            settled_outcomes: Vec::new(),
         }
     }
 }
@@ -203,8 +205,14 @@ impl TurnLifecycle {
 
     pub fn reset(&mut self) {
         let generation = self.generation;
+        let settled_outcomes = std::mem::take(&mut self.settled_outcomes);
         *self = Self::default();
         self.generation = generation;
+        self.settled_outcomes = settled_outcomes;
+    }
+
+    pub fn take_settled_outcomes(&mut self) -> Vec<TurnOutcome> {
+        std::mem::take(&mut self.settled_outcomes)
     }
 
     pub fn is_active(&self) -> bool {
@@ -223,6 +231,10 @@ impl TurnLifecycle {
         if self.outcome != TurnOutcome::InProgress {
             return;
         }
+        if self.settled_outcomes.len() == 8 {
+            self.settled_outcomes.remove(0);
+        }
+        self.settled_outcomes.push(outcome);
         let was_paused = self.notification_suppressed;
         let duration = self
             .turn_started_at
