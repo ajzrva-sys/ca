@@ -5,6 +5,26 @@
 Status: Done
 `/undo` and `/redo` reverse captured `run_command` file edits, creates, and deletes. Fingerprinted and oversize files stay put and are reported `not undoable`. This is not the queue.
 
+## User-armed checkpoints
+
+Status: Done
+`/checkpoint [proceed|ship|off]` arms a stop in `src/checkpoint.rs`. The next mutating tool or turn completion uses the existing approval card. Only that card's keypress accepts or denies it. AutoReview and RunEverything cannot clear it. The decision is checkpoint metadata on the in-flight turn journal. This does not change permission outcomes when no checkpoint is armed.
+
+## Spawn write lanes
+
+Status: Done
+`spawn_agent` accepts optional `write_lane` paths. The admitted write scope is the intersection of that lane, `assigned_files`, and the parent grant. Reads stay on the assigned scope. Overlapping named lanes of live siblings are rejected unless `allow_lane_overlap` is set. The flag does not add paths or skip approval. This is not the queue.
+
+## Stuck-shadow labels
+
+Status: Done
+`[agent] stuck_shadow` stays off. When it is on, loop-guard detections and the later outcome are appended as digest JSONL under the session state directory. The Replan, Continue, and Cancel dialog and the approval checks stay on the existing path.
+
+## verify-ca skill and frozen reasoning manifest
+
+Status: Done
+`.ca/skills/verify-ca/` is tracked again. The gitignore exception is only that skill. `tests/benchmarks/frozen_suite.v1.json` pins the six reasoning-pilot fixture digests and the target plus two held-out slots. This is not the queue.
+
 ## Dashboard attention sorting
 
 Status: Done
@@ -13,7 +33,7 @@ The agent dashboard puts approvals, then questions, then failed runs first. `Ctr
 ## OBS-339: Finished-turn receipt
 
 Status: Done
-The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, a harness-config eval matrix, and `ca audit` lint for AGENTS.md and skill bundles. Those were not a small fit against the Dec 12–14 harnesses.
+The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, and `ca audit` lint for AGENTS.md and skill bundles. The harness-config eval matrix is the offline `eval-matrix` proposal on the ca-automation CLI. It does not promote, activate, or write config.
 
 ## TUI-AX8: Screen-reader mode
 
@@ -30,6 +50,8 @@ Status: Done
 
 Status: Done
 `[ui] diff_view` is `auto`, `split`, or `unified`. The plan is [tui-diff-review-overlay](docs/exec-plans/completed/tui-diff-review-overlay.md).
+
+`l`, `t`, `f`, and `h` hide lockfiles, tests, whitespace-only diffs, and comment-only diffs in that overlay. The footer shows `hidden: N`. The filters do not change staging, line counts, or commit. The plan is [tui-diff-review-hide-filters](docs/exec-plans/completed/tui-diff-review-hide-filters.md).
 
 ## Syntax theme follows the palette
 

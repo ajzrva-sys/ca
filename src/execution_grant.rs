@@ -145,6 +145,8 @@ pub enum GrantError {
     CommandWidening,
     #[error("requested path is outside the parent grant")]
     PathWidening,
+    #[error("write lane does not intersect the granted scope")]
+    WriteLaneEmpty,
     #[error("destination and credential references are not admitted")]
     ReferenceWidening,
     #[error("admitted path is unavailable")]
@@ -343,6 +345,13 @@ impl AdmittedExecutionGrant {
         Ok(grant)
     }
 
+    /// Replace write scopes with paths already inside the current write grant.
+    pub fn narrow_writes(mut self, writes: &[String]) -> Result<Self, GrantError> {
+        self.write_scopes = narrow_paths(&self.write_scopes, writes)?;
+        self.digest = self.compute_digest();
+        Ok(self)
+    }
+
     fn compute_digest(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(GRANT_VERSION.to_le_bytes());
@@ -398,6 +407,99 @@ pub fn rebase_scope_strings(
         rebased.push(mapped.to_string_lossy().into_owned());
     }
     Ok(rebased)
+}
+
+/// Effective write scope is the overlap of the three sets. A wider lane does
+/// not add paths. An empty overlap is [`GrantError::WriteLaneEmpty`].
+pub fn intersect_write_lane(
+    lane: &[String],
+    assigned: &[String],
+    parent: &[String],
+) -> Result<Vec<String>, GrantError> {
+    if lane.is_empty() || assigned.is_empty() || parent.is_empty() {
+        return Err(GrantError::WriteLaneEmpty);
+    }
+    let lane_scopes = classify_list(lane)?;
+    let assigned_scopes = classify_list(assigned)?;
+    let parent_scopes = classify_list(parent)?;
+    let mut kept = Vec::new();
+    for lane_scope in &lane_scopes {
+        for assigned_scope in &assigned_scopes {
+            let Some(overlap) = scope_intersection(lane_scope, assigned_scope) else {
+                continue;
+            };
+            for parent_scope in &parent_scopes {
+                if let Some(piece) = scope_intersection(&overlap, parent_scope) {
+                    retain_write_union(&mut kept, piece);
+                }
+            }
+        }
+    }
+    if kept.is_empty() {
+        return Err(GrantError::WriteLaneEmpty);
+    }
+    Ok(kept
+        .into_iter()
+        .map(|scope| scope.path.to_string_lossy().into_owned())
+        .collect())
+}
+
+pub fn write_scope_sets_equal(left: &[String], right: &[String]) -> Result<bool, GrantError> {
+    Ok(scope_key_set(left)? == scope_key_set(right)?)
+}
+
+pub fn write_scopes_overlap(left: &[String], right: &[String]) -> Result<bool, GrantError> {
+    if left.is_empty() || right.is_empty() {
+        return Ok(false);
+    }
+    let left = classify_list(left)?;
+    let right = classify_list(right)?;
+    Ok(left.iter().any(|left| {
+        right
+            .iter()
+            .any(|right| scope_intersection(left, right).is_some())
+    }))
+}
+
+fn classify_list(paths: &[String]) -> Result<Vec<PathScope>, GrantError> {
+    paths
+        .iter()
+        .map(|path| classify_scope(Path::new(path)))
+        .collect()
+}
+
+fn scope_key_set(paths: &[String]) -> Result<BTreeSet<(PathBuf, u8)>, GrantError> {
+    let mut set = BTreeSet::new();
+    for path in paths {
+        let scope = classify_scope(Path::new(path))?;
+        let kind = match scope.kind {
+            ScopeKind::ExactFile => 0u8,
+            ScopeKind::DirectoryTree => 1u8,
+        };
+        set.insert((scope.path, kind));
+    }
+    Ok(set)
+}
+
+fn scope_intersection(left: &PathScope, right: &PathScope) -> Option<PathScope> {
+    if path_within(right, &left.path) {
+        Some(left.clone())
+    } else if path_within(left, &right.path) {
+        Some(right.clone())
+    } else {
+        None
+    }
+}
+
+fn retain_write_union(kept: &mut Vec<PathScope>, piece: PathScope) {
+    if kept
+        .iter()
+        .any(|existing| path_within(existing, &piece.path))
+    {
+        return;
+    }
+    kept.retain(|existing| !path_within(&piece, &existing.path));
+    kept.push(piece);
 }
 
 fn narrow_paths(parent: &[PathScope], requested: &[String]) -> Result<Vec<PathScope>, GrantError> {

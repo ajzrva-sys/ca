@@ -1525,6 +1525,15 @@ pub(crate) mod arguments {
         /// Optional existing group id. This chooses the group directly.
         #[serde(default)]
         group_id: Option<String>,
+        /// Optional write paths. Writes are the intersection of this lane,
+        /// assigned_files, and the parent grant. The lane never adds a path.
+        /// Reads stay on assigned_files.
+        #[serde(default)]
+        write_lane: Option<Vec<String>>,
+        /// Allow this lane to overlap a live sibling lane. This does not add
+        /// paths or skip approval.
+        #[serde(default)]
+        allow_lane_overlap: Option<bool>,
     }
     #[derive(Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
@@ -2410,7 +2419,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             SpawnAgent,
             SpawnAgentArgs,
             "spawn_agent",
-            "For a localized repair with a known target and pinned checks, prefer repair_contract: the host applies the returned replacement, runs checks and stops on verified success. Otherwise proactively spawn a useful independent exploration, implementation, or review task and keep working concurrently. Supply exact registered tools, for example [read_file, search_files, glob, list_dir] for read-only exploration; await and integrate its evidence before finishing. Use list_agent_routes to discover configured provider/model identities, then set route to select an exact child provider/model independently of the parent; this bypasses automatic cost routing. Otherwise omit complexity to inherit the current provider/model or configured delegation default. Set complexity only when the user explicitly requests automatic inter-provider cost routing; route and complexity cannot be combined. Set cheap_route true only for a focused subtask when agent.cheap_subtask_route is configured; hard tasks omit it and keep the session model. cheap_route cannot be combined with route or complexity. local uses the managed GGUF server when it is running and otherwise keeps the session model",
+            "For a localized repair with a known target and pinned checks, prefer repair_contract: the host applies the returned replacement, runs checks and stops on verified success. Otherwise proactively spawn a useful independent exploration, implementation, or review task and keep working concurrently. Supply exact registered tools, for example [read_file, search_files, glob, list_dir] for read-only exploration; await and integrate its evidence before finishing. Use list_agent_routes to discover configured provider/model identities, then set route to select an exact child provider/model independently of the parent; this bypasses automatic cost routing. Otherwise omit complexity to inherit the current provider/model or configured delegation default. Set complexity only when the user explicitly requests automatic inter-provider cost routing; route and complexity cannot be combined. Set cheap_route true only for a focused subtask when agent.cheap_subtask_route is configured; hard tasks omit it and keep the session model. cheap_route cannot be combined with route or complexity. local uses the managed GGUF server when it is running and otherwise keeps the session model. An optional write_lane limits writes to the intersection of that lane, assigned_files, and the parent grant; it never widens a grant, reads stay on the assigned scope, and overlapping lanes of live siblings are rejected unless allow_lane_overlap is true",
             Mutating,
             [Subagent],
             [],
@@ -2420,7 +2429,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             SpawnAgentBatch,
             SpawnAgentBatchArgs,
             "spawn_agent_batch",
-            "Atomically admit two or more asynchronous child tasks and return one ordered batch identity. Each task may choose an exact configured route from list_agent_routes; route bypasses automatic cost routing and cannot be combined with complexity. Set cheap_route true only for a focused subtask when agent.cheap_subtask_route is configured; hard tasks omit it and keep the session model. cheap_route cannot be combined with route or complexity. local uses the managed GGUF server when it is running and otherwise keeps the session model",
+            "Atomically admit two or more asynchronous child tasks and return one ordered batch identity. Each task may choose an exact configured route from list_agent_routes; route bypasses automatic cost routing and cannot be combined with complexity. Set cheap_route true only for a focused subtask when agent.cheap_subtask_route is configured; hard tasks omit it and keep the session model. cheap_route cannot be combined with route or complexity. local uses the managed GGUF server when it is running and otherwise keeps the session model. Each task may set write_lane. Overlapping lanes in the batch are rejected unless that task sets allow_lane_overlap",
             Mutating,
             [Subagent],
             [],

@@ -1,12 +1,34 @@
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffNoise {
+    pub whitespace_only: bool,
+    pub comment_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReviewHide {
+    pub lockfiles: bool,
+    pub tests: bool,
+    pub whitespace: bool,
+    pub comments: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewFilter {
+    Lockfiles,
+    Tests,
+    Whitespace,
+    Comments,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -28,6 +50,7 @@ pub struct ChangeFile {
     pub additions: Option<u64>,
     pub deletions: Option<u64>,
     pub state_fingerprint: String,
+    pub noise: DiffNoise,
 }
 
 impl ChangeFile {
@@ -189,6 +212,7 @@ pub struct ChangeReviewState {
     pub cancelled_operation: bool,
     pub cancelled_commit_head: Option<Option<String>>,
     pub generation: u64,
+    pub hide: ReviewHide,
 }
 
 impl Default for ChangeReviewState {
@@ -218,6 +242,7 @@ impl Default for ChangeReviewState {
             cancelled_operation: false,
             cancelled_commit_head: None,
             generation: 0,
+            hide: ReviewHide::default(),
         }
     }
 }
@@ -260,7 +285,7 @@ impl ChangeReviewState {
                 return None;
             }
             index = next as usize;
-            if self.files[index].is_tracked() {
+            if self.files[index].is_tracked() && !self.is_file_hidden(&self.files[index]) {
                 return Some(index);
             }
         }
@@ -292,6 +317,97 @@ impl ChangeReviewState {
         self.files
             .get(self.selected_index)
             .map(|file| file.display_path())
+    }
+
+    pub fn is_file_hidden(&self, file: &ChangeFile) -> bool {
+        (self.hide.lockfiles && is_lockfile_path(&file.path))
+            || (self.hide.tests && is_test_path(&file.path))
+            || (self.hide.whitespace && file.noise.whitespace_only)
+            || (self.hide.comments && file.noise.comment_only)
+    }
+
+    pub fn visible_indices(&self) -> Vec<usize> {
+        self.files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, file)| (!self.is_file_hidden(file)).then_some(index))
+            .collect()
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        self.files
+            .len()
+            .saturating_sub(self.visible_indices().len())
+    }
+
+    pub fn realign_selection(&mut self) {
+        if self.files.is_empty() {
+            self.selected_index = 0;
+            return;
+        }
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            self.selected_index = self.selected_index.min(self.files.len() - 1);
+            return;
+        }
+        if visible.contains(&self.selected_index) {
+            return;
+        }
+        let anchor = self.selected_index.min(self.files.len() - 1);
+        self.selected_index = visible
+            .iter()
+            .copied()
+            .find(|index| *index >= anchor)
+            .unwrap_or(visible[visible.len() - 1]);
+    }
+
+    pub fn move_visible(&mut self, delta: isize) {
+        self.realign_selection();
+        let visible = self.visible_indices();
+        if visible.is_empty() || delta == 0 {
+            return;
+        }
+        let current = visible
+            .iter()
+            .position(|index| *index == self.selected_index)
+            .unwrap_or(0);
+        let next = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            current
+                .saturating_add(delta as usize)
+                .min(visible.len() - 1)
+        };
+        self.selected_index = visible[next];
+    }
+
+    pub fn toggle_filter(&mut self, filter: ReviewFilter) {
+        match filter {
+            ReviewFilter::Lockfiles => self.hide.lockfiles = !self.hide.lockfiles,
+            ReviewFilter::Tests => self.hide.tests = !self.hide.tests,
+            ReviewFilter::Whitespace => self.hide.whitespace = !self.hide.whitespace,
+            ReviewFilter::Comments => self.hide.comments = !self.hide.comments,
+        }
+        self.realign_selection();
+    }
+
+    pub fn filter_hint(&self) -> String {
+        let token = |active: bool, key: &str, label: &str| {
+            let text = format!("{key} {label}");
+            if active {
+                text.to_uppercase()
+            } else {
+                text
+            }
+        };
+        format!(
+            "{} · {} · {} · {} · hidden: {}",
+            token(self.hide.lockfiles, "l", "lock"),
+            token(self.hide.tests, "t", "tests"),
+            token(self.hide.whitespace, "f", "space"),
+            token(self.hide.comments, "h", "comments"),
+            self.hidden_count()
+        )
     }
 }
 
@@ -422,6 +538,597 @@ pub fn hunk_scroll_offsets(diff: &str, split: bool) -> Vec<u16> {
         .filter(|(_, row)| row.hunk_header)
         .map(|(index, _)| u16::try_from(index).unwrap_or(u16::MAX))
         .collect()
+}
+
+const LOCKFILE_NAMES: &[&str] = &[
+    "Cargo.lock",
+    "cargo.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "pnpm-lock.yml",
+    "bun.lock",
+    "bun.lockb",
+    "Gemfile.lock",
+    "composer.lock",
+    "poetry.lock",
+    "Pipfile.lock",
+    "pdm.lock",
+    "uv.lock",
+    "go.sum",
+    "Gopkg.lock",
+    "packages.lock.json",
+    "pubspec.lock",
+    "mix.lock",
+    "flake.lock",
+    "deno.lock",
+    "Package.resolved",
+    "Podfile.lock",
+    "gradle.lockfile",
+];
+
+pub fn is_lockfile_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| LOCKFILE_NAMES.contains(&name))
+}
+
+pub fn is_test_path(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if is_test_filename(name) {
+        return true;
+    }
+    path.parent().is_some_and(|parent| {
+        parent.components().any(
+            |component| matches!(component, std::path::Component::Normal(part) if part == "tests"),
+        )
+    })
+}
+
+fn is_test_filename(name: &str) -> bool {
+    if let Some((prefix, rest)) = name.split_once(".spec.") {
+        if !prefix.is_empty() && !rest.is_empty() {
+            return true;
+        }
+    }
+    if let Some((stem, extension)) = name.rsplit_once('.') {
+        if !extension.is_empty() && !stem.is_empty() && stem.ends_with("_test") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn classify_diff_noise(path: &Path, diff: &str) -> DiffNoise {
+    let style = comment_style(path);
+    let mut saw = false;
+    let mut whitespace = true;
+    let mut comments = true;
+    for hunk in diff_hunks(diff) {
+        let payloads = changed_payloads(&hunk);
+        if payloads.is_empty() {
+            continue;
+        }
+        saw = true;
+        let removed = joined_prefix(&hunk, '-');
+        let added = joined_prefix(&hunk, '+');
+        let whitespace_hunk = without_whitespace(&removed) == without_whitespace(&added);
+        if !whitespace_hunk {
+            whitespace = false;
+        }
+        let (old, new) = hunk_sides(&hunk);
+        let equivalent = without_whitespace(&strip_comments(&old, style))
+            == without_whitespace(&strip_comments(&new, style));
+        let shaped = payloads
+            .iter()
+            .all(|line| line_is_comment_text(line, style));
+        if !(whitespace_hunk || equivalent || shaped) {
+            comments = false;
+        }
+    }
+    DiffNoise {
+        whitespace_only: saw && whitespace,
+        comment_only: saw && !whitespace && comments,
+    }
+}
+
+fn joined_prefix(hunk: &str, prefix: char) -> String {
+    hunk.lines()
+        .filter_map(|line| {
+            line.strip_prefix(prefix).map(|rest| {
+                let mut owned = rest.to_string();
+                owned.push('\n');
+                owned
+            })
+        })
+        .collect()
+}
+
+fn changed_payloads(hunk: &str) -> Vec<String> {
+    hunk.lines()
+        .filter_map(|line| {
+            line.strip_prefix('+')
+                .or_else(|| line.strip_prefix('-'))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn hunk_sides(hunk: &str) -> (String, String) {
+    let mut old = String::new();
+    let mut new = String::new();
+    for line in hunk.lines() {
+        if let Some(rest) = line.strip_prefix('+') {
+            new.push_str(rest);
+            new.push('\n');
+        } else if let Some(rest) = line.strip_prefix('-') {
+            old.push_str(rest);
+            old.push('\n');
+        } else {
+            let rest = line.strip_prefix(' ').unwrap_or(line);
+            old.push_str(rest);
+            old.push('\n');
+            new.push_str(rest);
+            new.push('\n');
+        }
+    }
+    (old, new)
+}
+
+fn diff_hunks(diff: &str) -> Vec<String> {
+    let mut hunks = Vec::new();
+    let mut current: Option<String> = None;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            if let Some(body) = current.take().filter(|body| !body.is_empty()) {
+                hunks.push(body);
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            if let Some(body) = current.take().filter(|body| !body.is_empty()) {
+                hunks.push(body);
+            }
+            current = Some(String::new());
+            continue;
+        }
+        if let Some(body) = current.as_mut() {
+            if line.starts_with('\\') {
+                continue;
+            }
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if let Some(body) = current.filter(|body| !body.is_empty()) {
+        hunks.push(body);
+    }
+    hunks
+}
+
+fn without_whitespace(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
+
+fn merge_diff_sections(combined: &mut BTreeMap<String, String>, diff: &str) {
+    let mut path = None;
+    let mut body = String::new();
+    for line in diff.lines() {
+        if let Some(parsed) = path_from_git_header(line) {
+            push_diff_section(combined, &mut path, &mut body);
+            path = Some(parsed);
+            body.push_str(line);
+            body.push('\n');
+            continue;
+        }
+        if path.is_none() {
+            continue;
+        }
+        if let Some(parsed) = path_from_plus_header(line) {
+            path = Some(parsed);
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    push_diff_section(combined, &mut path, &mut body);
+}
+
+fn push_diff_section(
+    combined: &mut BTreeMap<String, String>,
+    path: &mut Option<String>,
+    body: &mut String,
+) {
+    if let Some(path) = path.take() {
+        if !path.is_empty() {
+            combined.entry(path).or_default().push_str(body);
+        }
+    }
+    body.clear();
+}
+
+fn path_from_git_header(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("diff --git ")?;
+    if rest.starts_with('"') {
+        return quoted_git_paths(rest)
+            .get(1)
+            .map(|path| strip_git_prefix(path));
+    }
+    let split = rest.rfind(" b/")?;
+    Some(rest[split + 3..].to_string())
+}
+
+fn path_from_plus_header(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("+++ ")?;
+    let token = rest.split('\t').next().unwrap_or(rest).trim();
+    if token == "/dev/null" {
+        return None;
+    }
+    let path = if token.starts_with('"') {
+        quoted_git_paths(token).into_iter().next()?
+    } else {
+        token.to_string()
+    };
+    Some(strip_git_prefix(&path))
+}
+
+fn quoted_git_paths(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut chars = text.chars().peekable();
+    while chars.peek().is_some() {
+        while chars
+            .peek()
+            .is_some_and(|character| character.is_whitespace())
+        {
+            chars.next();
+        }
+        if chars.peek() != Some(&'"') {
+            break;
+        }
+        chars.next();
+        let mut path = String::new();
+        while let Some(character) = chars.next() {
+            if character == '\\' {
+                match chars.next() {
+                    Some('n') => path.push('\n'),
+                    Some('t') => path.push('\t'),
+                    Some('"') => path.push('"'),
+                    Some('\\') => path.push('\\'),
+                    Some(other) => path.push(other),
+                    None => break,
+                }
+                continue;
+            }
+            if character == '"' {
+                break;
+            }
+            path.push(character);
+        }
+        paths.push(path);
+    }
+    paths
+}
+
+fn strip_git_prefix(path: &str) -> String {
+    path.strip_prefix("a/")
+        .or_else(|| path.strip_prefix("b/"))
+        .unwrap_or(path)
+        .to_string()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommentStyle {
+    Rust,
+    Slash,
+    Hash,
+    Sql,
+    Lua,
+    Dash,
+    Html,
+    Block,
+    Php,
+    Plain,
+}
+
+fn comment_style(path: &Path) -> CommentStyle {
+    if path.file_name().is_some_and(|name| {
+        matches!(
+            name.to_str(),
+            Some("Dockerfile" | "Containerfile" | "Makefile" | "makefile")
+        )
+    }) {
+        return CommentStyle::Hash;
+    }
+    match path.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
+        "rs" => CommentStyle::Rust,
+        "go" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "java" | "c" | "h"
+        | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "cs" | "swift" | "kt" | "kts" | "scala"
+        | "dart" | "zig" | "groovy" | "scss" | "less" => CommentStyle::Slash,
+        "css" => CommentStyle::Block,
+        "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" | "toml" | "yaml" | "yml" | "r" | "pl"
+        | "pm" | "ex" | "exs" | "tf" | "ini" | "cfg" | "conf" => CommentStyle::Hash,
+        "sql" => CommentStyle::Sql,
+        "lua" => CommentStyle::Lua,
+        "hs" | "elm" => CommentStyle::Dash,
+        "html" | "xml" | "svg" | "htm" => CommentStyle::Html,
+        "php" => CommentStyle::Php,
+        _ => CommentStyle::Plain,
+    }
+}
+
+fn line_is_comment_text(payload: &str, style: CommentStyle) -> bool {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let star = trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*/");
+    match style {
+        CommentStyle::Rust | CommentStyle::Slash | CommentStyle::Block => {
+            trimmed.starts_with("//") || trimmed.starts_with("/*") || star
+        }
+        CommentStyle::Php => {
+            trimmed.starts_with("//")
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("/*")
+                || star
+        }
+        CommentStyle::Hash => trimmed.starts_with('#'),
+        CommentStyle::Sql => trimmed.starts_with("--") || trimmed.starts_with("/*") || star,
+        CommentStyle::Lua | CommentStyle::Dash => trimmed.starts_with("--"),
+        CommentStyle::Html => trimmed.starts_with("<!--") || trimmed.starts_with("-->"),
+        CommentStyle::Plain => {
+            trimmed.starts_with("//")
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("--")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with("<!--")
+                || star
+        }
+    }
+}
+
+fn strip_comments(src: &str, style: CommentStyle) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if let Some(end) = consume_string(&chars, index, style) {
+            out.extend(chars[index..end].iter().copied());
+            index = end;
+            continue;
+        }
+        if let Some(end) = line_comment_end(&chars, index, style) {
+            index = end;
+            continue;
+        }
+        if let Some((end, kept)) = block_comment(&chars, index, style) {
+            out.push_str(&kept);
+            index = end;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn consume_string(chars: &[char], index: usize, style: CommentStyle) -> Option<usize> {
+    let character = *chars.get(index)?;
+    match style {
+        CommentStyle::Rust => {
+            if character == '"' {
+                return Some(end_quote(chars, index + 1, '"', true));
+            }
+            if character == 'r' {
+                return rust_raw_string(chars, index);
+            }
+            if character == '\'' {
+                return rust_char(chars, index);
+            }
+            None
+        }
+        CommentStyle::Hash | CommentStyle::Php => {
+            if character == '"' || character == '\'' {
+                if chars.get(index + 1) == Some(&character)
+                    && chars.get(index + 2) == Some(&character)
+                {
+                    return Some(end_triple(chars, index + 3, character));
+                }
+                return Some(end_quote(chars, index + 1, character, true));
+            }
+            None
+        }
+        CommentStyle::Slash => {
+            if character == '"' || character == '\'' || character == '`' {
+                return Some(end_quote(chars, index + 1, character, character != '`'));
+            }
+            None
+        }
+        _ => {
+            if character == '"' {
+                return Some(end_quote(chars, index + 1, '"', true));
+            }
+            None
+        }
+    }
+}
+
+fn rust_raw_string(chars: &[char], index: usize) -> Option<usize> {
+    if chars.get(index) != Some(&'r') {
+        return None;
+    }
+    let mut hashes = 0;
+    let mut cursor = index + 1;
+    while chars.get(cursor) == Some(&'#') {
+        hashes += 1;
+        cursor += 1;
+    }
+    if chars.get(cursor) != Some(&'"') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < chars.len() {
+        if chars[cursor] == '"' {
+            let mut seen = 0;
+            while seen < hashes && chars.get(cursor + 1 + seen) == Some(&'#') {
+                seen += 1;
+            }
+            if seen == hashes {
+                return Some(cursor + 1 + hashes);
+            }
+        }
+        cursor += 1;
+    }
+    Some(chars.len())
+}
+
+fn rust_char(chars: &[char], index: usize) -> Option<usize> {
+    if chars.get(index) != Some(&'\'') {
+        return None;
+    }
+    let next = *chars.get(index + 1)?;
+    if next == '\\' {
+        if chars.get(index + 2) == Some(&'u') && chars.get(index + 3) == Some(&'{') {
+            let end = chars
+                .iter()
+                .skip(index + 4)
+                .position(|character| *character == '}')?;
+            let close = index + 4 + end + 1;
+            if chars.get(close) == Some(&'\'') {
+                return Some(close + 1);
+            }
+            return None;
+        }
+        if chars.get(index + 3) == Some(&'\'') {
+            return Some(index + 4);
+        }
+        return None;
+    }
+    if chars.get(index + 2) == Some(&'\'') {
+        return Some(index + 3);
+    }
+    None
+}
+
+fn end_quote(chars: &[char], mut index: usize, quote: char, escapes: bool) -> usize {
+    while index < chars.len() {
+        if escapes && chars[index] == '\\' {
+            index = (index + 2).min(chars.len());
+            continue;
+        }
+        if chars[index] == quote {
+            return index + 1;
+        }
+        if chars[index] == '\n' {
+            return index;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn end_triple(chars: &[char], mut index: usize, quote: char) -> usize {
+    while index + 2 < chars.len() {
+        if chars[index] == quote && chars[index + 1] == quote && chars[index + 2] == quote {
+            return index + 3;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn line_comment_end(chars: &[char], index: usize, style: CommentStyle) -> Option<usize> {
+    let slash = matches!(
+        style,
+        CommentStyle::Rust | CommentStyle::Slash | CommentStyle::Php
+    ) && starts_with(chars, index, &['/', '/'])
+        && !preceded_by_colon(chars, index);
+    let hash =
+        matches!(style, CommentStyle::Hash | CommentStyle::Php) && chars.get(index) == Some(&'#');
+    let dash = matches!(
+        style,
+        CommentStyle::Sql | CommentStyle::Lua | CommentStyle::Dash
+    ) && starts_with(chars, index, &['-', '-'])
+        && !(style == CommentStyle::Lua && starts_with(chars, index, &['-', '-', '[', '[']));
+    let plain = style == CommentStyle::Plain
+        && at_line_start(chars, index)
+        && (starts_with(chars, index, &['/', '/'])
+            || chars.get(index) == Some(&'#')
+            || starts_with(chars, index, &['-', '-']));
+    if slash || hash || dash || plain {
+        Some(skip_line_comment(chars, index))
+    } else {
+        None
+    }
+}
+
+fn block_comment(chars: &[char], index: usize, style: CommentStyle) -> Option<(usize, String)> {
+    let slash_block = matches!(
+        style,
+        CommentStyle::Rust
+            | CommentStyle::Slash
+            | CommentStyle::Php
+            | CommentStyle::Sql
+            | CommentStyle::Block
+            | CommentStyle::Plain
+    ) && starts_with(chars, index, &['/', '*']);
+    if slash_block {
+        return Some(skip_until(chars, index + 2, &['*', '/']));
+    }
+    let html = matches!(style, CommentStyle::Html | CommentStyle::Plain)
+        && starts_with(chars, index, &['<', '!', '-', '-']);
+    if html {
+        return Some(skip_until(chars, index + 4, &['-', '-', '>']));
+    }
+    if style == CommentStyle::Lua && starts_with(chars, index, &['-', '-', '[', '[']) {
+        return Some(skip_until(chars, index + 4, &[']', ']']));
+    }
+    if style == CommentStyle::Dash && starts_with(chars, index, &['{', '-']) {
+        return Some(skip_until(chars, index + 2, &['-', '}']));
+    }
+    None
+}
+
+fn starts_with(chars: &[char], index: usize, pattern: &[char]) -> bool {
+    chars.get(index..index + pattern.len()) == Some(pattern)
+}
+
+fn preceded_by_colon(chars: &[char], index: usize) -> bool {
+    index > 0 && chars[index - 1] == ':'
+}
+
+fn at_line_start(chars: &[char], index: usize) -> bool {
+    chars[..index]
+        .iter()
+        .rev()
+        .take_while(|character| **character != '\n')
+        .all(|character| character.is_whitespace())
+}
+
+fn skip_line_comment(chars: &[char], mut index: usize) -> usize {
+    while index < chars.len() && chars[index] != '\n' {
+        index += 1;
+    }
+    index
+}
+
+fn skip_until(chars: &[char], mut index: usize, closer: &[char]) -> (usize, String) {
+    let mut kept = String::new();
+    while index < chars.len() {
+        if starts_with(chars, index, closer) {
+            return (index + closer.len(), kept);
+        }
+        if chars[index] == '\n' {
+            kept.push('\n');
+        }
+        index += 1;
+    }
+    (chars.len(), kept)
 }
 
 fn span_row(
@@ -762,7 +1469,7 @@ impl GitChangeService {
         purpose: ChangeReviewPurpose,
         timeout_secs: u64,
     ) -> Result<ChangeReviewLoad, String> {
-        let (repository, changes) = if purpose == ChangeReviewPurpose::Commit {
+        let (repository, mut changes) = if purpose == ChangeReviewPurpose::Commit {
             let repository = self.commit_repository_state(timeout_secs).await?;
             let changes = GitChangeService::new(&repository.root)
                 .load_internal(true, Some(timeout_secs))
@@ -785,10 +1492,49 @@ impl GitChangeService {
                 ));
             }
         }
+        let timeout = (purpose == ChangeReviewPurpose::Commit).then_some(timeout_secs);
+        let noise_root = repository
+            .as_ref()
+            .map(|repository| repository.root.clone())
+            .unwrap_or_else(|| self.root.clone());
+        GitChangeService::new(noise_root)
+            .annotate_review_noise(&mut changes.files, timeout)
+            .await;
         Ok(ChangeReviewLoad {
             repository,
             changes,
         })
+    }
+
+    async fn annotate_review_noise(&self, files: &mut [ChangeFile], timeout_secs: Option<u64>) {
+        if !files.iter().any(ChangeFile::is_tracked) || crate::git_status::metadata_down(&self.root)
+        {
+            return;
+        }
+        let timeout = timeout_secs.unwrap_or(30);
+        let mut combined = BTreeMap::new();
+        for cached in [false, true] {
+            let args: &[&str] = if cached {
+                &[
+                    "diff",
+                    "--cached",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--unified=3",
+                ]
+            } else {
+                &["diff", "--no-color", "--no-ext-diff", "--unified=3"]
+            };
+            if let Ok(Some(diff)) = optional_git_bounded(&self.root, args, timeout).await {
+                merge_diff_sections(&mut combined, &diff);
+            }
+        }
+        for file in files.iter_mut().filter(|file| file.is_tracked()) {
+            let key = file.path.to_string_lossy();
+            if let Some(diff) = combined.get(key.as_ref()) {
+                file.noise = classify_diff_noise(&file.path, diff);
+            }
+        }
     }
 
     pub async fn stage_file(
@@ -1460,6 +2206,7 @@ fn parse_porcelain(output: &[u8]) -> Result<Vec<ChangeFile>, String> {
             additions: None,
             deletions: None,
             state_fingerprint: String::new(),
+            noise: DiffNoise::default(),
         });
         index += 1;
     }
@@ -1707,6 +2454,7 @@ fn change_from_scan_line(line: &str) -> Option<ChangeFile> {
         additions: None,
         deletions: None,
         state_fingerprint: String::new(),
+        noise: DiffNoise::default(),
     })
 }
 
@@ -2559,5 +3307,129 @@ mod tests {
             git_output(root.path(), &["rev-parse", "HEAD"]),
             original_head
         );
+    }
+
+    #[test]
+    fn review_hide_classifies_lockfiles_tests_whitespace_and_comments() {
+        assert!(is_lockfile_path(Path::new("vendor/Cargo.lock")));
+        assert!(is_lockfile_path(Path::new("package-lock.json")));
+        assert!(is_lockfile_path(Path::new("nested/yarn.lock")));
+        assert!(!is_lockfile_path(Path::new("src/main.rs")));
+        assert!(!is_lockfile_path(Path::new("notes/not-a.lockfile")));
+
+        assert!(is_test_path(Path::new("tests/foo.rs")));
+        assert!(is_test_path(Path::new("src/tests/mod.rs")));
+        assert!(is_test_path(Path::new("src/widget_test.go")));
+        assert!(is_test_path(Path::new("web/app.spec.ts")));
+        assert!(!is_test_path(Path::new("src/main.rs")));
+        assert!(!is_test_path(Path::new("src/render_tests.rs")));
+        assert!(!is_test_path(Path::new("tests")));
+
+        let whitespace = "@@ -1 +1 @@\n-fn value() {}\n+fn  value() {}\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), whitespace);
+        assert!(noise.whitespace_only, "{noise:?}");
+        assert!(!noise.comment_only, "{noise:?}");
+
+        let blank = "@@ -1,2 +1,3 @@\n fn value() {}\n+\n }\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), blank);
+        assert!(noise.whitespace_only, "{noise:?}");
+
+        let code = "@@ -1 +1 @@\n-fn old() {}\n+fn new() {}\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), code);
+        assert!(!noise.whitespace_only && !noise.comment_only, "{noise:?}");
+
+        let comment = "@@ -1 +1 @@\n-fn keep() {}\n+fn keep() {} // kept\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), comment);
+        assert!(noise.comment_only, "{noise:?}");
+        assert!(!noise.whitespace_only, "{noise:?}");
+
+        let line_comment = "@@ -1 +1 @@\n-// old note\n+// new note\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), line_comment);
+        assert!(noise.comment_only, "{noise:?}");
+
+        let block = "@@ -1,3 +1,3 @@\n fn keep() {\n-    /* old */\n+    /* new */\n }\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), block);
+        assert!(noise.comment_only, "{noise:?}");
+
+        let star = "@@ -1 +1 @@\n- * old\n+ * new\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), star);
+        assert!(noise.comment_only, "{noise:?}");
+
+        let hash = "@@ -1 +1 @@\n-# old\n+# new\n";
+        let noise = classify_diff_noise(Path::new("script.py"), hash);
+        assert!(noise.comment_only, "{noise:?}");
+
+        let attribute = "@@ -1 +1 @@\n-#[derive(Debug)]\n+#[derive(Clone)]\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), attribute);
+        assert!(!noise.comment_only && !noise.whitespace_only, "{noise:?}");
+
+        let url =
+            "@@ -1 +1 @@\n-let url = \"http://example.com\";\n+let url = \"http://example.org\";\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), url);
+        assert!(!noise.comment_only, "{noise:?}");
+
+        let sql = "@@ -1 +1 @@\n--- old\n+-- new\n";
+        let noise = classify_diff_noise(Path::new("query.sql"), sql);
+        assert!(noise.comment_only, "{noise:?}");
+
+        let mixed = "@@ -1 +1 @@\n-fn old() {}\n+fn new() {}\n@@ -4 +4 @@\n-// note\n+// other\n";
+        let noise = classify_diff_noise(Path::new("src/lib.rs"), mixed);
+        assert!(!noise.comment_only && !noise.whitespace_only, "{noise:?}");
+
+        let none = "Binary files a/image.bin and b/image.bin differ\n";
+        let noise = classify_diff_noise(Path::new("image.bin"), none);
+        assert!(!noise.whitespace_only && !noise.comment_only);
+
+        let mut combined = BTreeMap::new();
+        merge_diff_sections(
+            &mut combined,
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-fn value() {}\n+fn  value() {}\ndiff --git \"a/space name.rs\" \"b/space name.rs\"\n--- \"a/space name.rs\"\n+++ \"b/space name.rs\"\n@@ -1 +1 @@\n-fn old() {}\n+fn new() {}\n",
+        );
+        let parsed: BTreeMap<_, _> = combined
+            .iter()
+            .map(|(path, body)| (path.clone(), classify_diff_noise(Path::new(path), body)))
+            .collect();
+        assert!(parsed["src/lib.rs"].whitespace_only);
+        assert!(!parsed["space name.rs"].whitespace_only);
+        assert!(!parsed["space name.rs"].comment_only);
+    }
+
+    #[tokio::test]
+    async fn review_hide_load_marks_whitespace_and_comment_diffs() {
+        let root = TempDir::new().unwrap();
+        git(root.path(), &["init", "-q"]);
+        configure_identity(root.path());
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::create_dir(root.path().join("tests")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "fn value() {}\n").unwrap();
+        std::fs::write(root.path().join("tests/keep.rs"), "fn keep() {}\n").unwrap();
+        std::fs::write(root.path().join("src/main.rs"), "fn old() {}\n").unwrap();
+        std::fs::write(root.path().join("Cargo.lock"), "version = 1\n").unwrap();
+        git(root.path(), &["add", "."]);
+        git(root.path(), &["commit", "-qm", "base"]);
+        std::fs::write(root.path().join("src/lib.rs"), "fn  value() {}\n").unwrap();
+        std::fs::write(root.path().join("tests/keep.rs"), "fn keep() {} // kept\n").unwrap();
+        std::fs::write(root.path().join("src/main.rs"), "fn new() {}\n").unwrap();
+        std::fs::write(root.path().join("Cargo.lock"), "version =  1\n").unwrap();
+
+        let loaded = GitChangeService::new(root.path())
+            .load_for_review(ChangeReviewPurpose::Inspect, 5)
+            .await
+            .unwrap();
+        let lib = find_change(&loaded.changes, "src/lib.rs");
+        assert!(lib.noise.whitespace_only, "{:?}", lib.noise);
+        assert!(!lib.noise.comment_only, "{:?}", lib.noise);
+        let test_file = find_change(&loaded.changes, "tests/keep.rs");
+        assert!(test_file.noise.comment_only, "{:?}", test_file.noise);
+        assert!(is_test_path(&test_file.path));
+        let main = find_change(&loaded.changes, "src/main.rs");
+        assert!(
+            !main.noise.whitespace_only && !main.noise.comment_only,
+            "{:?}",
+            main.noise
+        );
+        let lock = find_change(&loaded.changes, "Cargo.lock");
+        assert!(is_lockfile_path(&lock.path));
+        assert!(lock.noise.whitespace_only, "{:?}", lock.noise);
     }
 }

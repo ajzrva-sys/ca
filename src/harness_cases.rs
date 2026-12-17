@@ -3,8 +3,19 @@
 use anyhow::{bail, Context, Result};
 use codex_team::self_improvement::{canonical_digest, HarnessCase, HarnessPlan};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+
+#[cfg(test)]
+pub const FROZEN_BENCHMARK_SCHEMA: &str = "ca.frozen-benchmark-suite.v1";
+#[cfg(test)]
+pub const FROZEN_BENCHMARK_MANIFEST: &str = "tests/benchmarks/frozen_suite.v1.json";
+#[cfg(test)]
+const FIXTURE_CONTENT_DOMAIN: &[u8] = b"ca.fixture-content.v1\n";
+#[cfg(test)]
+const REASONING_FIXTURES_ROOT: &str = "tests/fixtures/reasoning_pilot";
 
 #[path = "../tests/reasoning_pilot_hidden/src/lib.rs"]
 pub(crate) mod verifier;
@@ -217,6 +228,317 @@ pub fn validate_frozen_suite(plan: &HarnessPlan, cases: &[FrozenCodingCase]) -> 
     Ok(())
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenBenchmarkCase {
+    pub id: String,
+    pub path: String,
+    pub content_sha256: String,
+    pub held_out: bool,
+    pub predicted_fix: bool,
+    pub verifier_id: String,
+}
+
+/// Counts `validate_frozen_suite` requires: six regressions, one target,
+/// two held-out cases, and three repetitions.
+#[cfg(test)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenSuiteShape {
+    pub regression_cases: u8,
+    pub target_slots: u8,
+    pub held_out_slots: u8,
+    pub repetitions: u8,
+}
+
+/// A target or held-out input that is not one of the six committed fixtures.
+/// Content and verifier stay empty until a freeze supplies the undisclosed bytes.
+#[cfg(test)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenBenchmarkSlot {
+    pub id: String,
+    pub held_out: bool,
+    pub predicted_fix: bool,
+    pub verifier_id: Option<String>,
+    pub content_sha256: Option<String>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenBenchmarkSlots {
+    pub target: FrozenBenchmarkSlot,
+    pub held_out: Vec<FrozenBenchmarkSlot>,
+    pub same_verifier_family: bool,
+    pub distinct_content_digests: bool,
+    pub undisclosed_implementations: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenBenchmarkManifest {
+    pub schema: String,
+    pub fixtures_root: String,
+    pub suite: FrozenSuiteShape,
+    pub cases: Vec<FrozenBenchmarkCase>,
+    pub slots: FrozenBenchmarkSlots,
+}
+
+#[cfg(test)]
+pub fn load_frozen_benchmark_manifest(path: &Path) -> Result<FrozenBenchmarkManifest> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("missing frozen benchmark manifest {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("frozen benchmark manifest {} is not valid", path.display()))
+}
+
+/// SHA-256 of a fixture tree. Regular files only, in sorted `/` relative-path
+/// order. Each file contributes its path, a NUL, its little-endian length, its
+/// bytes, and a trailing NUL, after the domain prefix `ca.fixture-content.v1`.
+#[cfg(test)]
+pub fn fixture_content_sha256(directory: &Path) -> Result<String> {
+    let files = fixture_files(directory)?;
+    let mut hasher = Sha256::new();
+    hasher.update(FIXTURE_CONTENT_DOMAIN);
+    for (name, bytes) in &files {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+        hasher.update([0]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Check the committed six-fixture manifest and the target / held-out slots.
+///
+/// The six regression rows must match the files under `tests/fixtures/reasoning_pilot`.
+/// The slots record the one predicted-fix target and two held-out cases
+/// `validate_frozen_suite` requires. Their bytes are not in this manifest.
+#[cfg(test)]
+pub fn validate_frozen_benchmark_manifest(
+    manifest: &FrozenBenchmarkManifest,
+    repository: &Path,
+) -> Result<()> {
+    if manifest.schema != FROZEN_BENCHMARK_SCHEMA {
+        bail!("frozen benchmark manifest schema is {}", manifest.schema);
+    }
+    if manifest.fixtures_root != REASONING_FIXTURES_ROOT || !repo_relative(&manifest.fixtures_root)
+    {
+        bail!("frozen benchmark fixtures root must be {REASONING_FIXTURES_ROOT}");
+    }
+    let shape = &manifest.suite;
+    if shape.regression_cases as usize != verifier::FIXTURE_IDS.len()
+        || shape.target_slots != 1
+        || shape.held_out_slots != 2
+        || shape.repetitions != 3
+        || usize::from(shape.regression_cases)
+            + usize::from(shape.target_slots)
+            + usize::from(shape.held_out_slots)
+            != 9
+    {
+        bail!(
+            "frozen suite shape must match validate_frozen_suite: six regressions, one target, two held-out, three repetitions"
+        );
+    }
+    if manifest.cases.len() != verifier::FIXTURE_IDS.len() {
+        bail!("frozen benchmark manifest must list the six reasoning fixtures");
+    }
+    validate_benchmark_slots(&manifest.slots)?;
+    let mut seen = BTreeSet::new();
+    for case in &manifest.cases {
+        if !seen.insert(case.id.as_str()) {
+            bail!("duplicate frozen benchmark case {}", case.id);
+        }
+        if !verifier::FIXTURE_IDS.contains(&case.id.as_str())
+            || case.verifier_id != case.id
+            || case.held_out
+            || case.predicted_fix
+            || case.path != format!("{}/{}", manifest.fixtures_root, case.id)
+            || !repo_relative(&case.path)
+            || !is_sha256_hex(&case.content_sha256)
+        {
+            bail!(
+                "regression case {} is not a committed reasoning fixture",
+                case.id
+            );
+        }
+        let actual = fixture_content_sha256(&repository.join(&case.path))
+            .with_context(|| format!("could not digest fixture {} at {}", case.id, case.path))?;
+        if actual != case.content_sha256 {
+            bail!(
+                "fixture {} content digest is {actual}, manifest has {}; update {FROZEN_BENCHMARK_MANIFEST}",
+                case.id, case.content_sha256
+            );
+        }
+    }
+    if verifier::FIXTURE_IDS.iter().any(|id| !seen.contains(id)) {
+        bail!("frozen benchmark manifest is missing a reasoning fixture");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn validate_benchmark_slots(slots: &FrozenBenchmarkSlots) -> Result<()> {
+    if !slots.same_verifier_family
+        || !slots.distinct_content_digests
+        || !slots.undisclosed_implementations
+    {
+        bail!(
+            "target and held-out slots must keep validate_frozen_suite's family, digest, and disclosure rules"
+        );
+    }
+    if slots.held_out.len() != 2 {
+        bail!("frozen suite needs two held-out slots");
+    }
+    let mut ids = BTreeSet::new();
+    check_benchmark_slot(&slots.target, false, &mut ids)?;
+    for slot in &slots.held_out {
+        check_benchmark_slot(slot, true, &mut ids)?;
+    }
+    if slots.target.id != "target"
+        || slots.held_out[0].id != "held-out-0"
+        || slots.held_out[1].id != "held-out-1"
+    {
+        bail!("target and held-out slot ids must be target, held-out-0, and held-out-1");
+    }
+    let verifiers = [
+        slots.target.verifier_id.as_deref(),
+        slots.held_out[0].verifier_id.as_deref(),
+        slots.held_out[1].verifier_id.as_deref(),
+    ];
+    if verifiers.iter().any(Option::is_some) {
+        let family =
+            verifiers[0].context("target and held-out slots must name the same verifier")?;
+        if !verifier::FIXTURE_IDS.contains(&family)
+            || verifiers.iter().any(|id| id != &Some(family))
+        {
+            bail!("held-out slots must use the target verifier family");
+        }
+    }
+    let digests = [
+        slots.target.content_sha256.as_deref(),
+        slots.held_out[0].content_sha256.as_deref(),
+        slots.held_out[1].content_sha256.as_deref(),
+    ];
+    if digests.iter().any(Option::is_some) {
+        if digests
+            .iter()
+            .any(|digest| digest.is_none_or(|value| !is_sha256_hex(value)))
+        {
+            bail!("target and held-out content digests must be sha256 hex when present");
+        }
+        if digests[1] == digests[2] || digests[0] == digests[1] || digests[0] == digests[2] {
+            bail!("target and held-out content digests must be distinct");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_benchmark_slot(
+    slot: &FrozenBenchmarkSlot,
+    held_out: bool,
+    ids: &mut BTreeSet<String>,
+) -> Result<()> {
+    let role_ok = if held_out {
+        slot.held_out && !slot.predicted_fix
+    } else {
+        !slot.held_out && slot.predicted_fix
+    };
+    if !role_ok
+        || slot.id.is_empty()
+        || verifier::FIXTURE_IDS.contains(&slot.id.as_str())
+        || !ids.insert(slot.id.clone())
+    {
+        bail!(
+            "slot {} does not match the target or held-out role",
+            slot.id
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+fn repo_relative(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+#[cfg(test)]
+fn fixture_files(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    collect_fixture_files(directory, directory, &mut files)?;
+    if files.is_empty() {
+        bail!("fixture directory has no files: {}", directory.display());
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+fn collect_fixture_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let entries = std::fs::read_dir(directory)
+        .with_context(|| format!("missing fixture directory {}", directory.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("could not read {}", directory.display()))?;
+        let path = entry.path();
+        let listed = entry
+            .file_type()
+            .with_context(|| format!("could not stat {}", path.display()))?;
+        let kind = if listed.is_symlink() || listed.is_dir() || listed.is_file() {
+            listed
+        } else {
+            std::fs::symlink_metadata(&path)
+                .with_context(|| format!("could not stat {}", path.display()))?
+                .file_type()
+        };
+        if kind.is_symlink() {
+            bail!("fixture contains a symlink: {}", path.display());
+        }
+        if kind.is_dir() {
+            collect_fixture_files(root, &path, files)?;
+            continue;
+        }
+        if !kind.is_file() {
+            bail!("fixture contains a non-regular file: {}", path.display());
+        }
+        let relative = path
+            .strip_prefix(root)
+            .context("fixture path escaped its directory")?;
+        let name = relative
+            .to_str()
+            .context("non-UTF-8 fixture path")?
+            .to_owned();
+        if !safe_path(&name) {
+            bail!("unsafe fixture path {name}");
+        }
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
+        files.insert(name, bytes);
+    }
+    Ok(())
+}
+
 fn verifier_digest(fixture_id: &str) -> Result<String> {
     canonical_digest(&(
         fixture_id,
@@ -363,5 +685,54 @@ mod tests {
         plan.cases = cases.iter().map(|c| c.case.clone()).collect();
         plan.seal().unwrap();
         assert!(validate_frozen_suite(&plan, &cases).is_err());
+    }
+
+    #[test]
+    fn frozen_benchmark_manifest_matches_reasoning_pilot_fixtures() {
+        let repository = root();
+        let manifest =
+            load_frozen_benchmark_manifest(&repository.join(FROZEN_BENCHMARK_MANIFEST)).unwrap();
+        validate_frozen_benchmark_manifest(&manifest, &repository).unwrap();
+        assert_eq!(manifest.cases.len(), verifier::FIXTURE_IDS.len());
+        assert!(manifest
+            .cases
+            .iter()
+            .all(|case| { !case.held_out && !case.predicted_fix && case.verifier_id == case.id }));
+        assert!(manifest.slots.target.predicted_fix && !manifest.slots.target.held_out);
+        assert_eq!(manifest.slots.held_out.len(), 2);
+        assert!(manifest
+            .slots
+            .held_out
+            .iter()
+            .all(|slot| slot.held_out && !slot.predicted_fix));
+    }
+
+    #[test]
+    fn frozen_benchmark_manifest_rejects_a_stale_fixture_digest() {
+        let repository = root();
+        let mut manifest =
+            load_frozen_benchmark_manifest(&repository.join(FROZEN_BENCHMARK_MANIFEST)).unwrap();
+        let case = &mut manifest.cases[0];
+        let id = case.id.clone();
+        let replacement = if case.content_sha256.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        case.content_sha256.replace_range(0..1, replacement);
+        let error = validate_frozen_benchmark_manifest(&manifest, &repository).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&id), "{message}");
+        assert!(message.contains(FROZEN_BENCHMARK_MANIFEST), "{message}");
+    }
+
+    #[test]
+    fn frozen_benchmark_manifest_rejects_a_held_out_slot_marked_as_the_target() {
+        let repository = root();
+        let mut manifest =
+            load_frozen_benchmark_manifest(&repository.join(FROZEN_BENCHMARK_MANIFEST)).unwrap();
+        manifest.slots.held_out[0].predicted_fix = true;
+        let error = validate_frozen_benchmark_manifest(&manifest, &repository).unwrap_err();
+        assert!(error.to_string().contains("held-out-0"), "{error}");
     }
 }

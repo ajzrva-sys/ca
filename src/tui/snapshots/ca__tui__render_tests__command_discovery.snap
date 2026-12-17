@@ -17,7 +17,7 @@ expression: "wide_narrow(render_to_text(&discovery, 100, 30),\nrender_to_text(&d
 
 
 
-  ┌ Commands 1/118 ──────────────────────────────────────────────────────────────────────────────┐
+  ┌ Commands 1/119 ──────────────────────────────────────────────────────────────────────────────┐
   │▸ /model [model-id] [--once]     Switch model                                                 │
   │  /sessions [session-id]         Browse and continue previous sessions                        │
   │  /dashboard                     Open the agent dashboard                                     │
@@ -42,7 +42,7 @@ ca · model auto
 
 
 
-  ┌ Commands 1/118 ──────────────────────────────────────┐
+  ┌ Commands 1/119 ──────────────────────────────────────┐
   │▸ /model [model-id] [--once]                          │
   │    Switch model                                      │
   │  /sessions [session-id]                              │

@@ -8631,17 +8631,19 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
     let title = screen_reader_line(
         state,
         false,
-        &format!(
-            "  Approve {} [{}/{}] — {}",
-            if pa.tool_name == "run_command" {
-                "command"
-            } else {
-                "tool"
-            },
-            n,
-            total,
-            pa.tool_name
-        ),
+        &if let Some(label) = crate::checkpoint::card_kind_label(&pa.tool_id) {
+            format!("  Checkpoint {label} [{n}/{total}] — {}", pa.tool_name)
+        } else {
+            format!(
+                "  Approve {} [{n}/{total}] — {}",
+                if pa.tool_name == "run_command" {
+                    "command"
+                } else {
+                    "tool"
+                },
+                pa.tool_name
+            )
+        },
         "pending",
     );
     lines.push(Line::from(vec![Span::styled(
@@ -16606,12 +16608,15 @@ fn fit_display_width(text: &str, width: usize) -> String {
 
 fn inspect_diff_title(state: &AppState) -> String {
     let review = &state.change_review;
-    let total = review.files.len();
-    let position = if total == 0 {
+    let visible = review.visible_indices();
+    let position = if visible.is_empty() {
         String::new()
     } else {
-        let index = review.selected_index.min(total - 1) + 1;
-        format!(" · {index}/{total}")
+        let slot = visible
+            .iter()
+            .position(|index| *index == review.selected_index)
+            .unwrap_or(0);
+        format!(" · {}/{}", slot + 1, visible.len())
     };
     let path = review.diff_path.as_deref().unwrap_or("tracked file");
     let reviewed = if review.selected_is_reviewed() {
@@ -16750,10 +16755,9 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
         let safe = crate::terminal_text::sanitize_terminal_text(notice);
         header_height = header_height.saturating_add(wrapped_height(&safe));
     }
-    let footer_height = if state.change_review.mode == ChangeViewMode::Confirm {
-        2
-    } else {
-        1
+    let footer_height = match state.change_review.mode {
+        ChangeViewMode::Confirm | ChangeViewMode::List | ChangeViewMode::Diff => 2,
+        ChangeViewMode::Subject => 1,
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -16822,27 +16826,33 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
     } else {
         match state.change_review.mode {
             ChangeViewMode::List => {
+                let visible = state.change_review.visible_indices();
                 if state.change_review.files.is_empty() {
                     frame.render_widget(
                         Paragraph::new("No working tree changes")
                             .style(Style::default().fg(theme.muted)),
                         chunks[1],
                     );
+                } else if visible.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new("No visible changes")
+                            .style(Style::default().fg(theme.muted)),
+                        chunks[1],
+                    );
                 } else {
                     let available = chunks[1].height as usize;
-                    let selected = state
-                        .change_review
-                        .selected_index
-                        .min(state.change_review.files.len().saturating_sub(1));
-                    let first = selected.saturating_sub(available.saturating_sub(1));
-                    let items = state
-                        .change_review
-                        .files
+                    let selected = state.change_review.selected_index;
+                    let slot = visible
                         .iter()
-                        .enumerate()
+                        .position(|index| *index == selected)
+                        .unwrap_or(0);
+                    let first = slot.saturating_sub(available.saturating_sub(1));
+                    let items = visible
+                        .iter()
                         .skip(first)
                         .take(available)
-                        .map(|(index, file)| {
+                        .map(|index| {
+                            let file = &state.change_review.files[*index];
                             let path = match &file.old_path {
                                 Some(_) => format!(
                                     "{} → {}",
@@ -16876,7 +16886,7 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
                                 counts,
                                 reviewed
                             );
-                            let style = if index == selected {
+                            let style = if *index == selected {
                                 Style::default()
                                     .fg(theme.accent_foreground)
                                     .bg(theme.accent)
@@ -17070,10 +17080,20 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
             chunks[2],
         );
     } else {
-        frame.render_widget(
-            Paragraph::new(hint).style(Style::default().fg(theme.muted)),
-            chunks[2],
-        );
+        let mut lines = vec![Line::from(Span::styled(
+            hint,
+            Style::default().fg(theme.muted),
+        ))];
+        if matches!(
+            state.change_review.mode,
+            ChangeViewMode::List | ChangeViewMode::Diff
+        ) {
+            lines.push(Line::from(Span::styled(
+                state.change_review.filter_hint(),
+                Style::default().fg(theme.muted),
+            )));
+        }
+        frame.render_widget(Paragraph::new(lines), chunks[2]);
     }
 }
 

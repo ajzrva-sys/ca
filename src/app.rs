@@ -1331,6 +1331,13 @@ pub fn approval_rows(state: &AppState) -> Vec<ApprovalAction> {
     if state.approval_queue.current().is_none() || state.approval_queue.command_editor().is_some() {
         return Vec::new();
     }
+    if state
+        .approval_queue
+        .current()
+        .is_some_and(|approval| crate::checkpoint::card_is_held(&approval.tool_id))
+    {
+        return vec![ApprovalAction::RunOnce, ApprovalAction::Deny];
+    }
     let restricted = state.manual_resolutions.current_privilege().is_some()
         || state
             .approval_queue
@@ -2947,6 +2954,7 @@ pub struct AppState {
     pub pending_loop_incident: Option<crate::loop_guard::LoopIncident>,
     pub loop_guard_interaction: Option<crate::loop_guard::LoopGuardInteraction>,
     pub loop_guard_replan_prompt: Option<String>,
+    pub(crate) stuck_shadow: crate::stuck_shadow::Log,
     pub active_turn_start_message_count: Option<usize>,
     pub retry_boundary: Option<RetryBoundary>,
     pub(crate) turn_recovery: crate::turn_recovery::State,
@@ -3734,6 +3742,7 @@ impl AppState {
             pending_loop_incident: None,
             loop_guard_interaction: None,
             loop_guard_replan_prompt: None,
+            stuck_shadow: crate::stuck_shadow::Log::default(),
             active_turn_start_message_count: None,
             retry_boundary: None,
             turn_recovery: crate::turn_recovery::State::default(),

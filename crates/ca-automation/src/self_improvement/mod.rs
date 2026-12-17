@@ -7,6 +7,7 @@
 mod artifacts;
 mod contracts;
 mod daily_budget;
+mod eval_matrix;
 mod evaluation;
 mod harness;
 mod harness_protected;
@@ -20,6 +21,11 @@ mod vault;
 pub use artifacts::*;
 pub use contracts::*;
 pub use daily_budget::*;
+pub use eval_matrix::{
+    parse_eval_matrix, render_eval_matrix_markdown, run_eval_matrix, run_eval_matrix_files,
+    CellReport, EvalMatrix, EvalMatrixReport, EvalTrialProvider, MatrixVerdict, TrialMeasurement,
+    TrialQuery, EVAL_MATRIX_REPLAY_SCHEMA, EVAL_MATRIX_REPORT_SCHEMA, EVAL_MATRIX_SCHEMA,
+};
 pub use evaluation::*;
 pub use harness::*;
 pub use harness_source::*;

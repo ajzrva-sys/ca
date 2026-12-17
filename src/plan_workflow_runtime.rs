@@ -661,6 +661,10 @@ pub async fn poll(
         max_turns: None,
         group_id: None,
         group_label: None,
+        write_lane: None,
+        allow_lane_overlap: false,
+        assigned_write_ceiling: None,
+        enforced_write_scopes: None,
     };
     // Retain the exact input and an admission nonce before the manager can
     // start network traffic. A crash here restores paused, never replayed.

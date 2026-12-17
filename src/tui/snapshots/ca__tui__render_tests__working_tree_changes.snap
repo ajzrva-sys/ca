@@ -29,8 +29,8 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
-│                                                                                                  │
 │↑↓ · Enter diff · n/p files · m reviewed · Esc close                                              │
+│l lock · t tests · f space · h comments · hidden: 0                                               │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 -- narrow --
 ┌ Working tree changes ────────────────────────────────────┐
@@ -54,6 +54,6 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 │                                                          │
 │                                                          │
 │                                                          │
-│                                                          │
 │↑↓ · Enter diff · n/p files · m reviewed · Esc close      │
+│l lock · t tests · f space · h comments · hidden: 0       │
 └──────────────────────────────────────────────────────────┘

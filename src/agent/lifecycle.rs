@@ -334,6 +334,10 @@ mod tests {
             max_turns: None,
             group_id: None,
             group_label: None,
+            write_lane: None,
+            allow_lane_overlap: false,
+            assigned_write_ceiling: None,
+            enforced_write_scopes: None,
         }
     }
 

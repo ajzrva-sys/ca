@@ -10094,6 +10094,7 @@ fn populated_change_review_state() -> AppState {
             additions: Some(14),
             deletions: Some(3),
             state_fingerprint: "main-state".into(),
+            noise: crate::changes::DiffNoise::default(),
         },
         crate::changes::ChangeFile {
             path: "src/new_name_with_a_long_descriptive_suffix.rs".into(),
@@ -10105,6 +10106,7 @@ fn populated_change_review_state() -> AppState {
             additions: Some(2),
             deletions: Some(1),
             state_fingerprint: "rename-state".into(),
+            noise: crate::changes::DiffNoise::default(),
         },
         crate::changes::ChangeFile {
             path: "notes/新規-untracked.txt".into(),
@@ -10116,6 +10118,7 @@ fn populated_change_review_state() -> AppState {
             additions: None,
             deletions: None,
             state_fingerprint: "untracked-state".into(),
+            noise: crate::changes::DiffNoise::default(),
         },
     ];
     state
@@ -10132,6 +10135,45 @@ fn working_tree_change_list_snapshots() {
             render_to_text(&state, 60, 24)
         )
     );
+}
+
+#[test]
+fn review_hide_list_omits_filtered_files() {
+    let mut state = populated_change_review_state();
+    let mut lock = state.change_review.files[0].clone();
+    lock.path = "Cargo.lock".into();
+    lock.old_path = None;
+    lock.kind = crate::changes::ChangeKind::Modified;
+    lock.additions = Some(4);
+    lock.deletions = Some(1);
+    let mut test_file = lock.clone();
+    test_file.path = "tests/keep.rs".into();
+    let mut whitespace = lock.clone();
+    whitespace.path = "src/lib.rs".into();
+    whitespace.noise.whitespace_only = true;
+    let mut comment = lock.clone();
+    comment.path = "notes/readme.rs".into();
+    comment.noise.comment_only = true;
+    state.change_review.files.push(lock);
+    state.change_review.files.push(test_file);
+    state.change_review.files.push(whitespace);
+    state.change_review.files.push(comment);
+    state.change_review.hide.lockfiles = true;
+    state.change_review.hide.tests = true;
+    state.change_review.hide.whitespace = true;
+    state.change_review.hide.comments = true;
+    let text = render_to_text(&state, 100, 30);
+    assert!(text.contains("hidden: 4"), "{text}");
+    assert!(text.contains("src/main.rs"), "{text}");
+    assert!(text.contains("L LOCK"), "{text}");
+    assert!(text.contains("T TESTS"), "{text}");
+    assert!(text.contains("F SPACE"), "{text}");
+    assert!(text.contains("H COMMENTS"), "{text}");
+    assert!(!text.contains("Cargo.lock"), "{text}");
+    assert!(!text.contains("tests/keep.rs"), "{text}");
+    assert!(!text.contains("src/lib.rs"), "{text}");
+    assert!(!text.contains("notes/readme.rs"), "{text}");
+    insta::assert_snapshot!("review_list_hides_filtered_files", text);
 }
 
 #[test]

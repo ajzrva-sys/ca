@@ -118,6 +118,7 @@ pub enum CommandId {
     Disconnect,
     Tools,
     Browser,
+    Checkpoint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -871,6 +872,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         ["ar"],
         "Toggle safe-tool auto-review",
         "",
+        Mode,
+        Always,
+        State,
+        true
+    ),
+    command!(
+        Checkpoint,
+        "checkpoint",
+        [],
+        "Arm a checkpoint the approval card must answer",
+        "[proceed|ship|off]",
         Mode,
         Always,
         State,
@@ -3196,7 +3208,8 @@ mod tests {
         Connect => 114,
         Disconnect => 115,
         Tools => 116,
-        Browser => 117
+        Browser => 117,
+        Checkpoint => 118
     }
 
     #[test]
@@ -3223,5 +3236,18 @@ mod tests {
             expected,
             "FEATURE_MAP.md drifted from COMMANDS. Replace the file with the rendered catalog. Reach a feature with /<name>."
         );
+    }
+
+    #[test]
+    fn checkpoint_slash_command_parses_and_does_not_accept_go() {
+        let ship = parse_command_line("/checkpoint ship").unwrap();
+        assert_eq!(ship.id, CommandId::Checkpoint);
+        assert_eq!(ship.args, "ship");
+        let proceed = parse_command_line("/checkpoint proceed").unwrap();
+        assert_eq!(proceed.args, "proceed");
+        let off = parse_command_line("/checkpoint off").unwrap();
+        assert_eq!(off.args, "off");
+        assert!(parse_command_line("/checkpoint go").is_some());
+        assert_eq!(parse_command_line("/checkpoint go").unwrap().args, "go");
     }
 }
