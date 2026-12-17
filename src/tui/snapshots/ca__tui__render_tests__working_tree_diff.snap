@@ -29,8 +29,8 @@ expression: "wide_narrow(unified, narrow)"
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
-│                                                                                                  │
 │hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close                                         │
+│l lock · t tests · f space · h comments · hidden: 0                                               │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 -- narrow --
 ┌ Working tree changes · 1/3 · src/main.rs ────────────────┐
@@ -54,6 +54,6 @@ expression: "wide_narrow(unified, narrow)"
 │                                                          │
 │                                                          │
 │                                                          │
-│                                                          │
 │hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close │
+│l lock · t tests · f space · h comments · hidden: 0       │
 └──────────────────────────────────────────────────────────┘

@@ -36,6 +36,8 @@ Status: Done
 Status: Done
 `[ui] diff_view` is `auto`, `split`, or `unified`. The plan is [tui-diff-review-overlay](docs/exec-plans/completed/tui-diff-review-overlay.md).
 
+`l`, `t`, `f`, and `h` hide lockfiles, tests, whitespace-only diffs, and comment-only diffs in that overlay. The footer shows `hidden: N`. The filters do not change staging, line counts, or commit. The plan is [tui-diff-review-hide-filters](docs/exec-plans/completed/tui-diff-review-hide-filters.md).
+
 ## Syntax theme follows the palette
 
 Status: Done
