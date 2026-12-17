@@ -73,7 +73,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /output	Rerun the latest semantic command with full native output	full	IdleOnly
 /scratch	Manage project notes, todos, and saved plan references	[note <text>|todo <text>|edit <id> <text>|toggle <id>|plan|delete <id>]	IdleOnly
 /copy	Choose a prior message part to copy	[last|all]	Always
-/diff	Review working-tree diffs unified or side by side. l/t/f/h hide lockfiles, tests, whitespace, and comments		IdleOnly
+/diff	Review working-tree diffs unified or side by side		IdleOnly
 /walkthrough	Explain one complete bounded Git snapshot	[working|base <branch>|commit <sha>]	IdleOnly
 /review	Run a fresh-context model review or explicit dual-route convergence	[working|base <branch>|commit <sha>|custom <instructions>|converge [--ack-unpriced] [SCOPE]]	IdleOnly
 /acceptance	Create or inspect immutable convergent-review acceptance packets	create|latest|list|export <FILE>	IdleOnly
