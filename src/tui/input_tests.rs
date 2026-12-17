@@ -963,6 +963,78 @@ fn loop_guard_cancel_confirmation_defaults_to_keep_paused() {
 }
 
 #[test]
+fn stuck_shadow_decision_keeps_the_loop_guard_modal_path() {
+    let off = loop_guard_state();
+    let mut off_state = off;
+    press(&mut off_state, KeyCode::Enter);
+    let on_root = tempfile::tempdir().unwrap();
+    let mut on_state = loop_guard_state();
+    on_state
+        .stuck_shadow
+        .arm(true, on_root.path().to_path_buf());
+    let incident = on_state
+        .loop_guard_interaction
+        .as_ref()
+        .unwrap()
+        .incident
+        .clone();
+    on_state
+        .stuck_shadow
+        .note_incident("pending", &incident, on_state.turn_lifecycle.generation);
+    press(&mut on_state, KeyCode::Enter);
+    assert!(off_state.loop_guard_interaction.is_none());
+    assert!(on_state.loop_guard_interaction.is_none());
+    assert_eq!(
+        off_state.loop_guard_replan_prompt,
+        on_state.loop_guard_replan_prompt
+    );
+    assert_eq!(
+        off_state.loop_guard.is_suppressed(),
+        on_state.loop_guard.is_suppressed()
+    );
+    assert_eq!(
+        off_state.pending_input_action,
+        on_state.pending_input_action
+    );
+    assert_eq!(off_state.soft_pause, on_state.soft_pause);
+    assert!(on_state.approval_queue.current().is_none());
+    assert!(off_state.approval_queue.current().is_none());
+    let text = std::fs::read_to_string(on_root.path().join("pending.jsonl")).unwrap();
+    assert!(text.contains("\"outcome\":\"loop_guard_replan\""));
+    assert!(!text.contains("Failing command"));
+    assert!(!text.contains("cargo test"));
+
+    let cancel_root = tempfile::tempdir().unwrap();
+    let mut cancel_state = loop_guard_state();
+    cancel_state
+        .stuck_shadow
+        .arm(true, cancel_root.path().to_path_buf());
+    let cancel_incident = cancel_state
+        .loop_guard_interaction
+        .as_ref()
+        .unwrap()
+        .incident
+        .clone();
+    cancel_state.stuck_shadow.note_incident(
+        "pending",
+        &cancel_incident,
+        cancel_state.turn_lifecycle.generation,
+    );
+    press(&mut cancel_state, KeyCode::Char('c'));
+    press(&mut cancel_state, KeyCode::Right);
+    press(&mut cancel_state, KeyCode::Enter);
+    assert!(cancel_state.loop_guard_interaction.is_none());
+    assert_eq!(
+        cancel_state.pending_input_action,
+        Some(crate::tui::commands::InputAction::StopTurn)
+    );
+    assert!(cancel_state.approval_queue.current().is_none());
+    let cancel_text = std::fs::read_to_string(cancel_root.path().join("pending.jsonl")).unwrap();
+    assert!(cancel_text.contains("\"outcome\":\"loop_guard_cancel\""));
+    assert!(!cancel_text.contains("cargo test"));
+}
+
+#[test]
 fn model_picker_opens_contextual_add_provider_and_edit_actions() {
     let mut state = state_with_input("", 0);
     state.model_picker_open = true;

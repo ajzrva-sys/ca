@@ -1,5 +1,10 @@
 # Next steps
 
+## Stuck-shadow labels
+
+Status: Done
+`[agent] stuck_shadow` stays off. When it is on, loop-guard detections and the later outcome are appended as digest JSONL under the session state directory. The Replan, Continue, and Cancel dialog and the approval checks stay on the existing path.
+
 ## verify-ca skill and frozen reasoning manifest
 
 Status: Done
