@@ -13,7 +13,7 @@ The agent dashboard puts approvals, then questions, then failed runs first. `Ctr
 ## OBS-339: Finished-turn receipt
 
 Status: Done
-The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, a harness-config eval matrix, and `ca audit` lint for AGENTS.md and skill bundles. Those were not a small fit against the Dec 12–14 harnesses.
+The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, and `ca audit` lint for AGENTS.md and skill bundles. The harness-config eval matrix is the offline `eval-matrix` proposal on the ca-automation CLI. It does not promote, activate, or write config.
 
 ## TUI-AX8: Screen-reader mode
 
