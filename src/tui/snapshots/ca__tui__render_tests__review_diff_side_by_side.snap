@@ -29,8 +29,8 @@ expression: "format!(\"{split}\\n-- marked reviewed --\\n{marked_text}\")"
 │                                                                                                            │
 │                                                                                                            │
 │                                                                                                            │
-│                                                                                                            │
 │hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close                                                   │
+│l lock · t tests · f space · h comments · hidden: 0                                                         │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 -- marked reviewed --
 ┌ Working tree changes · 1/3 · src/main.rs · reviewed ───────────────────────────────────────────────────────┐
@@ -46,6 +46,6 @@ expression: "format!(\"{split}\\n-- marked reviewed --\\n{marked_text}\")"
 │                                                                                                            │
 │                                                                                                            │
 │                                                                                                            │
-│                                                                                                            │
 │hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close                                                   │
+│l lock · t tests · f space · h comments · hidden: 0                                                         │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

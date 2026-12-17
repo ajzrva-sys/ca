@@ -29,8 +29,8 @@ expression: "wide_narrow(render_to_text(&diff, 100, 30), render_to_text(&diff, 6
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
-│                                                                                                  │
 │↑↓/Pg scroll · s stage · u unstage · c commit · Esc list                                          │
+│l lock · t tests · f space · h comments · hidden: 0                                               │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 -- narrow --
 ┌ Commit changes · src/main.rs ────────────────────────────┐
@@ -54,6 +54,6 @@ expression: "wide_narrow(render_to_text(&diff, 100, 30), render_to_text(&diff, 6
 │                                                          │
 │                                                          │
 │                                                          │
-│                                                          │
 │↑↓/Pg scroll · s stage · u unstage · c commit · Esc list  │
+│l lock · t tests · f space · h comments · hidden: 0       │
 └──────────────────────────────────────────────────────────┘

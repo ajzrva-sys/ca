@@ -14512,6 +14512,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                             .position(|file| file.path == path)
                                                     })
                                                     .unwrap_or(0);
+                                                state.change_review.realign_selection();
                                                 state.change_review.error = None;
                                                 state.change_review.notice = Some(if staged {
                                                     "Selected file staged".into()
@@ -21018,6 +21019,7 @@ fn apply_changes_loaded_result(
             state.change_review.repository = loaded.repository;
             state.change_review.files = loaded.changes.files;
             state.change_review.selected_index = 0;
+            state.change_review.realign_selection();
             if let Some(expected_head) = cancelled_commit_head {
                 let observed_head = state
                     .change_review
