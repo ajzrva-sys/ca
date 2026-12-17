@@ -1,5 +1,10 @@
 # Next steps
 
+## Spawn write lanes
+
+Status: Done
+`spawn_agent` accepts optional `write_lane` paths. The admitted write scope is the intersection of that lane, `assigned_files`, and the parent grant. Reads stay on the assigned scope. Overlapping named lanes of live siblings are rejected unless `allow_lane_overlap` is set. The flag does not add paths or skip approval. This is not the queue.
+
 ## Dashboard attention sorting
 
 Status: Done

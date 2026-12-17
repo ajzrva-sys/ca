@@ -253,6 +253,7 @@ pub(super) fn restore_extra_paths(
                             | "paths"
                             | "cwd"
                             | "assigned_files"
+                            | "write_lane"
                             | "attachments"
                             | "log_path"
                             | "completion_marker"
@@ -281,7 +282,10 @@ pub(super) fn restore_extra_paths(
                 "output_schema" | "schema" | "route" | "tools" | "tool_allowlist"
             ) && (value.is_object() || value.is_array())
             {
-                if matches!(key.as_str(), "assigned_files" | "attachments" | "paths") {
+                if matches!(
+                    key.as_str(),
+                    "assigned_files" | "attachments" | "paths" | "write_lane"
+                ) {
                     path(context, value, false, false)?;
                 } else {
                     nested(context, value)?;

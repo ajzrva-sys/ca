@@ -355,6 +355,10 @@ impl ProactiveContext {
             max_turns: None,
             group_id: None,
             group_label: None,
+            write_lane: None,
+            allow_lane_overlap: false,
+            assigned_write_ceiling: None,
+            enforced_write_scopes: None,
         };
         if let Ok(id) = manager
             .spawn_with_origin(request, AgentRunOrigin::Conversation)
@@ -738,6 +742,10 @@ mod tests {
             max_turns: None,
             group_id: None,
             group_label: None,
+            write_lane: None,
+            allow_lane_overlap: false,
+            assigned_write_ceiling: None,
+            enforced_write_scopes: None,
         };
         manager.spawn(ordinary).await.unwrap();
         read(&context, &manager, "alpha.rs").await;

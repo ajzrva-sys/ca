@@ -45572,6 +45572,10 @@ async fn perform_multi_run_start(
         max_turns: None,
         group_id: None,
         group_label: None,
+            write_lane: None,
+            allow_lane_overlap: false,
+            assigned_write_ceiling: None,
+            enforced_write_scopes: None,
     };
         match manager
             .spawn_with_origin(request, agent::subagent::AgentRunOrigin::MultiRun)
@@ -46479,6 +46483,10 @@ async fn perform_agent_graph_tick_inner(
             max_turns: None,
             group_id: None,
             group_label: None,
+            write_lane: None,
+            allow_lane_overlap: false,
+            assigned_write_ceiling: None,
+            enforced_write_scopes: None,
         };
         let reservation = agent::subagent::AgentId(uuid::Uuid::new_v4());
         if let Some(persistence) = persistence.as_deref_mut() {
@@ -67788,6 +67796,10 @@ tools = ["read_file", "search_files", "list_dir"]
                 max_turns: None,
                 group_id: None,
                 group_label: None,
+                write_lane: None,
+                allow_lane_overlap: false,
+                assigned_write_ceiling: None,
+                enforced_write_scopes: None,
             })
             .await
             .unwrap();
