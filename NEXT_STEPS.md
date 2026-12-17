@@ -1,5 +1,10 @@
 # Next steps
 
+## verify-ca skill and frozen reasoning manifest
+
+Status: Done
+`.ca/skills/verify-ca/` is tracked again. The gitignore exception is only that skill. `tests/benchmarks/frozen_suite.v1.json` pins the six reasoning-pilot fixture digests and the target plus two held-out slots. This is not the queue.
+
 ## Dashboard attention sorting
 
 Status: Done

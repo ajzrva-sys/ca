@@ -17,7 +17,12 @@
 *.pem
 *.key
 **/.hermes/
-**/.ca/
+**/.ca/**
+!.ca/
+!.ca/skills/
+.ca/skills/*
+!.ca/skills/verify-ca/
+!.ca/skills/verify-ca/**
 **/.codex/
 
 # Local planning artifacts
