@@ -905,7 +905,13 @@ assert:contains:Normal
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(".ca/skills/verify-ca");
         let features = root.join("references/features");
         let mut found = 0usize;
-        for entry in fs::read_dir(&features).unwrap() {
+        let entries = fs::read_dir(&features).unwrap_or_else(|error| {
+            panic!(
+                "missing verify-ca feature directory {}: {error}",
+                features.display()
+            )
+        });
+        for entry in entries {
             let path = entry.unwrap().path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
                 continue;
