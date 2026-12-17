@@ -6160,14 +6160,16 @@ impl AgentManager {
     ) -> Result<Vec<String>, AgentManagerError> {
         if let Some(parent) = request.parent {
             let inner = self.inner.lock().await;
-            let record = inner
-                .records
-                .get(&parent)
-                .ok_or(AgentManagerError::Unknown(parent))?;
-            if let Some(scopes) = &record.enforced_write_scopes {
-                return Ok(scopes.clone());
+            if let Some(record) = inner.records.get(&parent) {
+                if let Some(scopes) = &record.enforced_write_scopes {
+                    return Ok(scopes.clone());
+                }
+                return Ok(record.snapshot.grants.path_scopes.clone());
             }
-            return Ok(record.snapshot.grants.path_scopes.clone());
+            // The nested caller already copied its own path scopes onto the
+            // request. A parent that was not admitted has no stored ceiling,
+            // so the ceiling stays those scopes and cannot add paths.
+            return Ok(request.grants.path_scopes.clone());
         }
         let mut ceiling = workspace_scope_strings(&request.workspace);
         for scope in &request.grants.path_scopes {
