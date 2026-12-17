@@ -54,6 +54,7 @@ mod doctor;
 #[allow(dead_code)]
 mod edit_followup;
 mod email;
+mod eval_matrix;
 mod execute_code;
 mod execution_grant;
 mod external_runtime;

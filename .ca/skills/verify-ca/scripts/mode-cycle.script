@@ -1,0 +1,10 @@
+# Shift+Tab cycles Normal, Plan, Auto-review, and Always-approve.
+# The Always-approve toast reads Yolo.
+press shift-tab
+assert:contains:Plan mode
+press shift-tab
+assert:contains:Auto-review
+press shift-tab
+assert:contains:Yolo
+press shift-tab
+assert:contains:Normal
