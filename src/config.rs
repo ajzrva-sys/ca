@@ -1921,6 +1921,10 @@ pub struct AgentConfig {
     /// Two-pass residual, shared prefix, and reused search index. Off unless set.
     #[serde(default, skip_serializing_if = "skip_false")]
     pub loop_refine: bool,
+    /// Append loop-guard detections and later outcomes. Off unless set.
+    /// Either value leaves the dialog, approvals, and turn control unchanged.
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pub stuck_shadow: bool,
     #[serde(default, skip_serializing_if = "skip_false")]
     pub runbooks: bool,
     #[serde(default, skip_serializing_if = "skip_false")]
@@ -2070,6 +2074,7 @@ impl Default for AgentConfig {
             cheap_subtask_route: None,
             resume_rate_limited_children: false,
             loop_refine: false,
+            stuck_shadow: false,
             runbooks: false,
             decision_graph: false,
             local_check_command: None,

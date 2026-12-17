@@ -959,6 +959,10 @@ impl SessionStore {
         }
     }
 
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.root
+    }
+
     pub fn with_archive(root: impl Into<PathBuf>, archive_root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let archive_root = archive_root.into();

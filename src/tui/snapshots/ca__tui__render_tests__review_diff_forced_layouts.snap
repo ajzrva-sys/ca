@@ -29,8 +29,8 @@ expression: "format!(\"{wide_unified}\\n-- split forced at 64 --\\n{narrow_split
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
-│                                                                                                                      │
 │hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close                                                             │
+│l lock · t tests · f space · h comments · hidden: 0                                                                   │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 -- split forced at 64 --
 ┌ Working tree changes · 1/3 · src/main.rs ────────────────────┐
@@ -54,6 +54,6 @@ expression: "format!(\"{wide_unified}\\n-- split forced at 64 --\\n{narrow_split
 │                                                              │
 │                                                              │
 │                                                              │
-│                                                              │
 │hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close     │
+│l lock · t tests · f space · h comments · hidden: 0           │
 └──────────────────────────────────────────────────────────────┘

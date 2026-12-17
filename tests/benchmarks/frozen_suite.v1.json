@@ -1,0 +1,88 @@
+{
+  "schema": "ca.frozen-benchmark-suite.v1",
+  "fixtures_root": "tests/fixtures/reasoning_pilot",
+  "suite": {
+    "regression_cases": 6,
+    "target_slots": 1,
+    "held_out_slots": 2,
+    "repetitions": 3
+  },
+  "cases": [
+    {
+      "id": "unicode_parser_boundary",
+      "path": "tests/fixtures/reasoning_pilot/unicode_parser_boundary",
+      "content_sha256": "0f99174c52fa090ad19b813511ec75ef286ceab5a1f2f13862534dcff9478d90",
+      "held_out": false,
+      "predicted_fix": false,
+      "verifier_id": "unicode_parser_boundary"
+    },
+    {
+      "id": "permission_scope_matching",
+      "path": "tests/fixtures/reasoning_pilot/permission_scope_matching",
+      "content_sha256": "d4cf25615e9ab9082d1060e1beace4df60c8130a735ba9c40ae924ee633a36f3",
+      "held_out": false,
+      "predicted_fix": false,
+      "verifier_id": "permission_scope_matching"
+    },
+    {
+      "id": "protocol_tool_interleave",
+      "path": "tests/fixtures/reasoning_pilot/protocol_tool_interleave",
+      "content_sha256": "74e0bbf0b530228ec7e2a672aafc64b901048616c25413492a3419e9048f2b07",
+      "held_out": false,
+      "predicted_fix": false,
+      "verifier_id": "protocol_tool_interleave"
+    },
+    {
+      "id": "atomic_journal_recovery",
+      "path": "tests/fixtures/reasoning_pilot/atomic_journal_recovery",
+      "content_sha256": "674d67801f36cf5c53f52356913a0d60632c37adf2e28f446c516e98b1c749d8",
+      "held_out": false,
+      "predicted_fix": false,
+      "verifier_id": "atomic_journal_recovery"
+    },
+    {
+      "id": "process_timeout_cleanup",
+      "path": "tests/fixtures/reasoning_pilot/process_timeout_cleanup",
+      "content_sha256": "16a6fe40b2cc1e1d54b308e71ff53380266e39fb046fc8cb59093439f78496f4",
+      "held_out": false,
+      "predicted_fix": false,
+      "verifier_id": "process_timeout_cleanup"
+    },
+    {
+      "id": "config_migration",
+      "path": "tests/fixtures/reasoning_pilot/config_migration",
+      "content_sha256": "421ad722d13edcbe8eee7becf762fcc4175e014be8d086acd3da9447403da025",
+      "held_out": false,
+      "predicted_fix": false,
+      "verifier_id": "config_migration"
+    }
+  ],
+  "slots": {
+    "target": {
+      "id": "target",
+      "held_out": false,
+      "predicted_fix": true,
+      "verifier_id": null,
+      "content_sha256": null
+    },
+    "held_out": [
+      {
+        "id": "held-out-0",
+        "held_out": true,
+        "predicted_fix": false,
+        "verifier_id": null,
+        "content_sha256": null
+      },
+      {
+        "id": "held-out-1",
+        "held_out": true,
+        "predicted_fix": false,
+        "verifier_id": null,
+        "content_sha256": null
+      }
+    ],
+    "same_verifier_family": true,
+    "distinct_content_digests": true,
+    "undisclosed_implementations": true
+  }
+}

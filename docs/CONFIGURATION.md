@@ -266,6 +266,14 @@ Other registered tools, including `execute_code`, stay available through
 `search_tools` after the current batch commits. A match cannot run in the same
 batch. An explicit replacement list is sent as given.
 
+`[agent] stuck_shadow` defaults to `false`. When `true`, ca appends loop-guard
+detections under the session state directory in `stuck-shadow/{session}.jsonl`.
+Each line stores the incident kind, a sha256 digest of the evidence, the turn
+id, and a timestamp. It does not store command output or the evidence text.
+The active file rotates at 64 KiB and keeps one previous file. One status hint
+may appear when the status line is empty and the loop-guard dialog is closed.
+`false` and `true` leave that dialog, approvals, and turn control unchanged.
+
 `[agent] model_meter` defaults to `false`. When `true`, a finished reply with
 no tool calls appends one host line: turn, context tokens, the window when it
 is known, cached tokens, elapsed time, and cost when the price is known. The

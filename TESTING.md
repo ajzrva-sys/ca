@@ -35,6 +35,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+Stuck-shadow selectors: `stuck_shadow_flag_defaults_off_and_parses_on`, `stuck_shadow_disabled_writes_nothing`, `stuck_shadow_appends_incident_and_outcome_without_raw_evidence`, `stuck_shadow_rotates_when_the_active_log_reaches_its_cap`, `stuck_shadow_on_and_off_keep_the_same_pause_and_approval`, `stuck_shadow_decision_keeps_the_loop_guard_modal_path`.
+
 ```sh
 python3 scripts/check-change.py --selector <test-name>
 ```

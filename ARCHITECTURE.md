@@ -11,6 +11,7 @@ Module ownership for the current tree. The previous long map is archived at
 | In-flight tool batch | `src/turn_journal.rs` beside the session store. `src/turn_recovery.rs` stays process-local. |
 | Finished-turn receipt | `src/turn_receipt.rs`. Idle host card. Not a session field and not a model message. |
 | Conversation and UI state | `src/app.rs`, `src/tui/` |
+| Loop-guard shadow log | `src/stuck_shadow.rs`. Append-only digest JSONL under the session state directory. `[agent] stuck_shadow` stays off. The dialog and approvals stay on the existing path. |
 | Provider preparation | `src/agent/client.rs`, `src/agent/provider.rs`, `src/request.rs` |
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |

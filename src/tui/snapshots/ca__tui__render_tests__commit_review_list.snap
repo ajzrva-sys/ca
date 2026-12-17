@@ -29,8 +29,8 @@ expression: "wide_narrow(render_to_text(&list, 100, 30), render_to_text(&list, 6
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
-│                                                                                                  │
 │↑↓ select · Enter diff · s stage · u unstage · c commit · r refresh · Esc close                   │
+│l lock · t tests · f space · h comments · hidden: 0                                               │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 -- narrow --
 ┌ Commit changes ──────────────────────────────────────────┐
@@ -54,6 +54,6 @@ expression: "wide_narrow(render_to_text(&list, 100, 30), render_to_text(&list, 6
 │                                                          │
 │                                                          │
 │                                                          │
-│                                                          │
 │↑↓ select · Enter diff · s stage · u unstage · c commit · │
+│l lock · t tests · f space · h comments · hidden: 0       │
 └──────────────────────────────────────────────────────────┘
