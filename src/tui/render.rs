@@ -8631,17 +8631,19 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
     let title = screen_reader_line(
         state,
         false,
-        &format!(
-            "  Approve {} [{}/{}] — {}",
-            if pa.tool_name == "run_command" {
-                "command"
-            } else {
-                "tool"
-            },
-            n,
-            total,
-            pa.tool_name
-        ),
+        &if let Some(label) = crate::checkpoint::card_kind_label(&pa.tool_id) {
+            format!("  Checkpoint {label} [{n}/{total}] — {}", pa.tool_name)
+        } else {
+            format!(
+                "  Approve {} [{n}/{total}] — {}",
+                if pa.tool_name == "run_command" {
+                    "command"
+                } else {
+                    "tool"
+                },
+                pa.tool_name
+            )
+        },
         "pending",
     );
     lines.push(Line::from(vec![Span::styled(

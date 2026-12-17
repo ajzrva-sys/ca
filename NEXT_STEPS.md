@@ -1,5 +1,10 @@
 # Next steps
 
+## User-armed checkpoints
+
+Status: Done
+`/checkpoint [proceed|ship|off]` arms a stop in `src/checkpoint.rs`. The next mutating tool or turn completion uses the existing approval card. Only that card's keypress accepts or denies it. AutoReview and RunEverything cannot clear it. The decision is checkpoint metadata on the in-flight turn journal. This does not change permission outcomes when no checkpoint is armed.
+
 ## Spawn write lanes
 
 Status: Done

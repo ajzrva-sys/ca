@@ -1331,6 +1331,13 @@ pub fn approval_rows(state: &AppState) -> Vec<ApprovalAction> {
     if state.approval_queue.current().is_none() || state.approval_queue.command_editor().is_some() {
         return Vec::new();
     }
+    if state
+        .approval_queue
+        .current()
+        .is_some_and(|approval| crate::checkpoint::card_is_held(&approval.tool_id))
+    {
+        return vec![ApprovalAction::RunOnce, ApprovalAction::Deny];
+    }
     let restricted = state.manual_resolutions.current_privilege().is_some()
         || state
             .approval_queue

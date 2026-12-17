@@ -47,6 +47,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /support-bundle	Preview and create a private metadata-only support archive	[since=<duration>]	IdleOnly
 /yolo	Auto-approve all tools		Always
 /auto-review	Toggle safe-tool auto-review		Always
+/checkpoint	Arm a checkpoint the approval card must answer	[proceed|ship|off]	Always
 /mode	Switch to a named agent mode	<name>	IdleOnly
 /new	Start a new session; keep the previous one		IdleOnly
 /clear	Clear the visible conversation		IdleOnly
