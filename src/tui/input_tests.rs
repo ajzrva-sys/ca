@@ -963,6 +963,78 @@ fn loop_guard_cancel_confirmation_defaults_to_keep_paused() {
 }
 
 #[test]
+fn stuck_shadow_decision_keeps_the_loop_guard_modal_path() {
+    let off = loop_guard_state();
+    let mut off_state = off;
+    press(&mut off_state, KeyCode::Enter);
+    let on_root = tempfile::tempdir().unwrap();
+    let mut on_state = loop_guard_state();
+    on_state
+        .stuck_shadow
+        .arm(true, on_root.path().to_path_buf());
+    let incident = on_state
+        .loop_guard_interaction
+        .as_ref()
+        .unwrap()
+        .incident
+        .clone();
+    on_state
+        .stuck_shadow
+        .note_incident("pending", &incident, on_state.turn_lifecycle.generation);
+    press(&mut on_state, KeyCode::Enter);
+    assert!(off_state.loop_guard_interaction.is_none());
+    assert!(on_state.loop_guard_interaction.is_none());
+    assert_eq!(
+        off_state.loop_guard_replan_prompt,
+        on_state.loop_guard_replan_prompt
+    );
+    assert_eq!(
+        off_state.loop_guard.is_suppressed(),
+        on_state.loop_guard.is_suppressed()
+    );
+    assert_eq!(
+        off_state.pending_input_action,
+        on_state.pending_input_action
+    );
+    assert_eq!(off_state.soft_pause, on_state.soft_pause);
+    assert!(on_state.approval_queue.current().is_none());
+    assert!(off_state.approval_queue.current().is_none());
+    let text = std::fs::read_to_string(on_root.path().join("pending.jsonl")).unwrap();
+    assert!(text.contains("\"outcome\":\"loop_guard_replan\""));
+    assert!(!text.contains("Failing command"));
+    assert!(!text.contains("cargo test"));
+
+    let cancel_root = tempfile::tempdir().unwrap();
+    let mut cancel_state = loop_guard_state();
+    cancel_state
+        .stuck_shadow
+        .arm(true, cancel_root.path().to_path_buf());
+    let cancel_incident = cancel_state
+        .loop_guard_interaction
+        .as_ref()
+        .unwrap()
+        .incident
+        .clone();
+    cancel_state.stuck_shadow.note_incident(
+        "pending",
+        &cancel_incident,
+        cancel_state.turn_lifecycle.generation,
+    );
+    press(&mut cancel_state, KeyCode::Char('c'));
+    press(&mut cancel_state, KeyCode::Right);
+    press(&mut cancel_state, KeyCode::Enter);
+    assert!(cancel_state.loop_guard_interaction.is_none());
+    assert_eq!(
+        cancel_state.pending_input_action,
+        Some(crate::tui::commands::InputAction::StopTurn)
+    );
+    assert!(cancel_state.approval_queue.current().is_none());
+    let cancel_text = std::fs::read_to_string(cancel_root.path().join("pending.jsonl")).unwrap();
+    assert!(cancel_text.contains("\"outcome\":\"loop_guard_cancel\""));
+    assert!(!cancel_text.contains("cargo test"));
+}
+
+#[test]
 fn model_picker_opens_contextual_add_provider_and_edit_actions() {
     let mut state = state_with_input("", 0);
     state.model_picker_open = true;
@@ -3475,6 +3547,7 @@ fn change_review_opens_only_tracked_file_diffs() {
             additions: Some(1),
             deletions: Some(0),
             state_fingerprint: "tracked-state".into(),
+            noise: crate::changes::DiffNoise::default(),
         },
         crate::changes::ChangeFile {
             path: "secret-untracked.txt".into(),
@@ -3486,6 +3559,7 @@ fn change_review_opens_only_tracked_file_diffs() {
             additions: None,
             deletions: None,
             state_fingerprint: "untracked-state".into(),
+            noise: crate::changes::DiffNoise::default(),
         },
     ];
 
@@ -3618,6 +3692,171 @@ fn review_diff_jumps_hunks_files_and_marks_reviewed() {
     assert_eq!(state.change_review.selected_index, 0);
 }
 
+#[test]
+fn review_hide_filters_skip_matching_files_and_keep_selection() {
+    let mut state = state_with_input("", 0);
+    state.change_review.open = true;
+    let mut files = vec![
+        tracked_change("src/main.rs"),
+        tracked_change("Cargo.lock"),
+        tracked_change("tests/keep.rs"),
+        tracked_change("src/lib.rs"),
+        tracked_change("web/app.spec.ts"),
+        tracked_change("notes/readme.rs"),
+    ];
+    files[3].noise.whitespace_only = true;
+    files[5].noise.comment_only = true;
+    state.change_review.files = files;
+    state
+        .change_review
+        .reviewed_paths
+        .insert("src/lib.rs".into());
+    state
+        .change_review
+        .reviewed_paths
+        .insert("notes/readme.rs".into());
+
+    press(&mut state, KeyCode::Char('l'));
+    assert!(state.change_review.hide.lockfiles);
+    assert_eq!(state.change_review.hidden_count(), 1);
+    assert_eq!(state.change_review.selected_index, 0);
+    press(&mut state, KeyCode::Char('j'));
+    assert_eq!(
+        state.change_review.files[state.change_review.selected_index].path,
+        std::path::Path::new("tests/keep.rs")
+    );
+
+    press(&mut state, KeyCode::Char('t'));
+    assert!(state.change_review.hide.tests);
+    assert_eq!(state.change_review.hidden_count(), 3);
+    assert_eq!(
+        state.change_review.files[state.change_review.selected_index].path,
+        std::path::Path::new("src/lib.rs")
+    );
+    assert!(state.change_review.reviewed_paths.contains("src/lib.rs"));
+    assert!(!state
+        .change_review
+        .is_file_hidden(&state.change_review.files[state.change_review.selected_index]));
+
+    state.change_review.selected_index = 0;
+    press(&mut state, KeyCode::Char('f'));
+    assert!(state.change_review.hide.whitespace);
+    assert_eq!(
+        state.change_review.files[state.change_review.selected_index].path,
+        std::path::Path::new("src/main.rs")
+    );
+    assert!(state.change_review.reviewed_paths.contains("src/lib.rs"));
+    press(&mut state, KeyCode::Char('h'));
+    assert!(state.change_review.hide.comments);
+    assert_eq!(
+        state.change_review.files[state.change_review.selected_index].path,
+        std::path::Path::new("src/main.rs")
+    );
+    assert!(state
+        .change_review
+        .reviewed_paths
+        .contains("notes/readme.rs"));
+    assert_eq!(state.change_review.hidden_count(), 5);
+    assert_eq!(state.change_review.visible_indices(), vec![0]);
+
+    press(&mut state, KeyCode::Char('l'));
+    assert!(!state.change_review.hide.lockfiles);
+    assert_eq!(state.change_review.selected_index, 0);
+    assert!(state.change_review.reviewed_paths.contains("src/lib.rs"));
+    press(&mut state, KeyCode::Char('j'));
+    assert_eq!(
+        state.change_review.files[state.change_review.selected_index].path,
+        std::path::Path::new("Cargo.lock")
+    );
+}
+
+#[test]
+fn review_hide_diff_keys_skip_hidden_files_without_stealing_motion() {
+    let mut state = state_with_input("", 0);
+    state.change_review.open = true;
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.diff_content = "@@ -1 +1 @@\n-a\n+b\n".into();
+    state.change_review.diff_path = Some("src/main.rs".into());
+    state.change_review.files = vec![
+        tracked_change("src/main.rs"),
+        tracked_change("Cargo.lock"),
+        tracked_change("src/next.rs"),
+    ];
+    state.change_review.scroll = 3;
+    state
+        .change_review
+        .reviewed_paths
+        .insert("Cargo.lock".into());
+
+    press(&mut state, KeyCode::Char('h'));
+    assert!(state.change_review.hide.comments);
+    assert_eq!(state.change_review.scroll, 3);
+    assert!(state.pending_input_action.is_none());
+    press(&mut state, KeyCode::Char('l'));
+    assert!(state.change_review.hide.lockfiles);
+    assert_eq!(state.change_review.selected_index, 0);
+    assert!(state.pending_input_action.is_none());
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(
+        state.change_review.files[state.change_review.selected_index].path,
+        std::path::Path::new("src/next.rs")
+    );
+    assert!(matches!(
+        state.pending_input_action,
+        Some(crate::tui::commands::InputAction::OpenChangeDiff(ref file))
+            if file.path == std::path::Path::new("src/next.rs")
+    ));
+    assert!(state.change_review.reviewed_paths.contains("Cargo.lock"));
+    press(&mut state, KeyCode::Char('m'));
+    assert!(state.change_review.reviewed_paths.contains("src/main.rs"));
+}
+
+#[test]
+fn review_hide_filters_leave_commit_staging_and_counts() {
+    let mut state = commit_review_state();
+    let mut lock = tracked_change("Cargo.lock");
+    lock.staged = true;
+    lock.unstaged = false;
+    lock.additions = Some(4);
+    lock.deletions = Some(1);
+    state.change_review.files[0].staged = false;
+    state.change_review.files[0].additions = Some(2);
+    state.change_review.files[0].deletions = Some(1);
+    state.change_review.files.push(lock);
+
+    press(&mut state, KeyCode::Char('l'));
+    assert_eq!(state.change_review.hidden_count(), 1);
+    assert_eq!(state.change_review.files.len(), 2);
+    assert!(state.change_review.files[1].staged);
+    assert_eq!(state.change_review.files[0].additions, Some(2));
+    assert_eq!(state.change_review.files[1].additions, Some(4));
+    assert_eq!(state.change_review.files[1].deletions, Some(1));
+    press(&mut state, KeyCode::Char('c'));
+    assert_eq!(
+        state.change_review.mode,
+        crate::changes::ChangeViewMode::Subject
+    );
+    assert_eq!(state.change_review.files.len(), 2);
+    assert!(state.change_review.files[1].staged);
+    press(&mut state, KeyCode::Char('l'));
+    assert!(state.change_review.hide.lockfiles);
+    assert_eq!(state.change_review.subject, "l");
+    press(&mut state, KeyCode::Esc);
+    assert_eq!(
+        state.change_review.mode,
+        crate::changes::ChangeViewMode::List
+    );
+    press(&mut state, KeyCode::Char('s'));
+    assert!(matches!(
+        state.pending_input_action,
+        Some(crate::tui::commands::InputAction::StageChange(ref file))
+            if file.path == std::path::Path::new("src/main.rs")
+                && file.additions == Some(2)
+    ));
+    assert_eq!(state.change_review.files.len(), 2);
+    assert!(state.change_review.files[1].staged);
+}
+
 fn tracked_change(path: &str) -> crate::changes::ChangeFile {
     crate::changes::ChangeFile {
         path: path.into(),
@@ -3629,6 +3868,7 @@ fn tracked_change(path: &str) -> crate::changes::ChangeFile {
         additions: Some(1),
         deletions: Some(1),
         state_fingerprint: "tracked".into(),
+        noise: crate::changes::DiffNoise::default(),
     }
 }
 
@@ -3653,6 +3893,7 @@ fn commit_review_state() -> AppState {
         additions: Some(2),
         deletions: Some(1),
         state_fingerprint: "commit-state".into(),
+        noise: crate::changes::DiffNoise::default(),
     }];
     state
 }

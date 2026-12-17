@@ -2001,6 +2001,9 @@ fn handle_loop_guard_interaction(state: &mut crate::app::AppState, code: KeyCode
                 }
             }
             KeyCode::Enter if snapshot.cancel_confirm_selected => {
+                state
+                    .stuck_shadow
+                    .note_decision(crate::loop_guard::LoopGuardDecision::Cancel);
                 state.loop_guard_interaction = None;
                 state.pending_input_action = Some(crate::tui::commands::InputAction::StopTurn);
             }
@@ -2051,6 +2054,9 @@ fn resolve_loop_guard_decision(
 ) {
     match decision {
         crate::loop_guard::LoopGuardDecision::Replan => {
+            state
+                .stuck_shadow
+                .note_decision(crate::loop_guard::LoopGuardDecision::Replan);
             state.loop_guard.replan();
             state.loop_guard_replan_prompt = Some(
                 "A low-yield loop was detected. Replan now and use a materially different approach; do not repeat the same edit or command sequence."
@@ -2062,6 +2068,9 @@ fn resolve_loop_guard_decision(
             state.status_message = Some("Replanning with a different approach…".into());
         }
         crate::loop_guard::LoopGuardDecision::Continue => {
+            state
+                .stuck_shadow
+                .note_decision(crate::loop_guard::LoopGuardDecision::Continue);
             state.loop_guard.suppress_for_turn();
             state.loop_guard_interaction = None;
             let _ = state.soft_pause.request_resume();
@@ -8411,6 +8420,48 @@ fn review_motion_key(modifiers: KeyModifiers) -> bool {
     !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
+fn review_filter_key(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> Option<crate::changes::ReviewFilter> {
+    if !review_motion_key(modifiers) {
+        return None;
+    }
+    match code {
+        KeyCode::Char('l') => Some(crate::changes::ReviewFilter::Lockfiles),
+        KeyCode::Char('t') => Some(crate::changes::ReviewFilter::Tests),
+        KeyCode::Char('f') => Some(crate::changes::ReviewFilter::Whitespace),
+        KeyCode::Char('h') => Some(crate::changes::ReviewFilter::Comments),
+        _ => None,
+    }
+}
+
+fn toggle_review_filter(state: &mut crate::app::AppState, filter: crate::changes::ReviewFilter) {
+    let before = state.change_review.selected_index;
+    state.change_review.toggle_filter(filter);
+    if state.change_review.mode != crate::changes::ChangeViewMode::Diff
+        || state.change_review.selected_index == before
+    {
+        return;
+    }
+    let selected = state
+        .change_review
+        .files
+        .get(state.change_review.selected_index)
+        .cloned();
+    if let Some(file) = selected {
+        if file.is_tracked() && !state.change_review.is_file_hidden(&file) {
+            state.change_review.hunk_index = 0;
+            state.change_review.scroll = 0;
+            state.pending_input_action =
+                Some(crate::tui::commands::InputAction::OpenChangeDiff(file));
+            return;
+        }
+    }
+    state.change_review.mode = crate::changes::ChangeViewMode::List;
+    state.change_review.scroll = 0;
+}
+
 fn mark_change_reviewed(state: &mut crate::app::AppState) {
     if let Some((path, marked)) = state.change_review.toggle_review_mark() {
         state.status_message = Some(if marked {
@@ -8475,38 +8526,43 @@ fn handle_change_review(
         return true;
     }
 
-    let selected_file = |state: &crate::app::AppState| {
-        state
+    if matches!(
+        state.change_review.mode,
+        ChangeViewMode::List | ChangeViewMode::Diff
+    ) {
+        if let Some(filter) = review_filter_key(code, modifiers) {
+            toggle_review_filter(state, filter);
+            return true;
+        }
+    }
+
+    let selected_visible_file = |state: &crate::app::AppState| {
+        let file = state
             .change_review
             .files
             .get(state.change_review.selected_index)
-            .cloned()
+            .cloned()?;
+        if state.change_review.is_file_hidden(&file) {
+            None
+        } else {
+            Some(file)
+        }
     };
 
     match state.change_review.mode {
         ChangeViewMode::List => match code {
             KeyCode::Esc | KeyCode::Char('q') => state.change_review.open = false,
-            KeyCode::Up | KeyCode::Char('k') => {
-                state.change_review.selected_index =
-                    state.change_review.selected_index.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if state.change_review.selected_index + 1 < state.change_review.files.len() {
-                    state.change_review.selected_index += 1;
-                }
-            }
+            KeyCode::Up | KeyCode::Char('k') => state.change_review.move_visible(-1),
+            KeyCode::Down | KeyCode::Char('j') => state.change_review.move_visible(1),
             KeyCode::Char('n')
                 if !state.change_review.is_commit() && review_motion_key(modifiers) =>
             {
-                if state.change_review.selected_index + 1 < state.change_review.files.len() {
-                    state.change_review.selected_index += 1;
-                }
+                state.change_review.move_visible(1);
             }
             KeyCode::Char('p')
                 if !state.change_review.is_commit() && review_motion_key(modifiers) =>
             {
-                state.change_review.selected_index =
-                    state.change_review.selected_index.saturating_sub(1);
+                state.change_review.move_visible(-1);
             }
             KeyCode::Char('m')
                 if !state.change_review.is_commit() && review_motion_key(modifiers) =>
@@ -8514,7 +8570,7 @@ fn handle_change_review(
                 mark_change_reviewed(state);
             }
             KeyCode::Enter => {
-                if let Some(file) = selected_file(state) {
+                if let Some(file) = selected_visible_file(state) {
                     if file.is_tracked() {
                         state.change_review.hunk_index = 0;
                         state.change_review.scroll = 0;
@@ -8531,13 +8587,13 @@ fn handle_change_review(
                     Some(crate::tui::commands::InputAction::RefreshChangeReview);
             }
             KeyCode::Char('s') if state.change_review.is_commit() => {
-                if let Some(file) = selected_file(state) {
+                if let Some(file) = selected_visible_file(state) {
                     state.pending_input_action =
                         Some(crate::tui::commands::InputAction::StageChange(file));
                 }
             }
             KeyCode::Char('u') if state.change_review.is_commit() => {
-                if let Some(file) = selected_file(state) {
+                if let Some(file) = selected_visible_file(state) {
                     state.pending_input_action =
                         Some(crate::tui::commands::InputAction::UnstageChange(file));
                 }
@@ -8606,14 +8662,14 @@ fn handle_change_review(
                     Some(crate::tui::commands::InputAction::RefreshChangeReview);
             }
             KeyCode::Char('s') if state.change_review.is_commit() => {
-                if let Some(file) = selected_file(state) {
+                if let Some(file) = selected_visible_file(state) {
                     state.change_review.mode = ChangeViewMode::List;
                     state.pending_input_action =
                         Some(crate::tui::commands::InputAction::StageChange(file));
                 }
             }
             KeyCode::Char('u') if state.change_review.is_commit() => {
-                if let Some(file) = selected_file(state) {
+                if let Some(file) = selected_visible_file(state) {
                     state.change_review.mode = ChangeViewMode::List;
                     state.pending_input_action =
                         Some(crate::tui::commands::InputAction::UnstageChange(file));

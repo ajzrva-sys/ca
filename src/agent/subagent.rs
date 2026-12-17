@@ -155,6 +155,14 @@ pub struct AgentSpawnRequest {
     pub max_turns: Option<usize>,
     pub group_id: Option<crate::agent::group::AgentGroupId>,
     pub group_label: Option<String>,
+    /// Resolved write lane. None means this spawn did not name one.
+    pub write_lane: Option<Vec<String>>,
+    /// Parent or user explicitly allowed this lane to overlap a live sibling.
+    pub allow_lane_overlap: bool,
+    /// Assigned-file paths that limit writes when they are narrower than path_scopes.
+    pub assigned_write_ceiling: Option<Vec<String>>,
+    /// Write paths after intersection. None means writes follow path_scopes.
+    pub enforced_write_scopes: Option<Vec<String>>,
 }
 
 fn retain_plan_reads(
@@ -2269,6 +2277,10 @@ async fn execute_nested_spawn_with_provenance(
         Ok(group) => group,
         Err(error) => return crate::agent::registry::ToolExecutionResult::Failure(error),
     };
+    let lane = match spawn_lane_input(&context.request.workspace, arguments, true) {
+        Ok(lane) => lane,
+        Err(error) => return crate::agent::registry::ToolExecutionResult::Failure(error),
+    };
     let request = AgentSpawnRequest {
         parent: Some(context.id),
         parent_turn: context.request.parent_turn,
@@ -2301,6 +2313,10 @@ async fn execute_nested_spawn_with_provenance(
         max_turns: None,
         group_id: inherited_group.0,
         group_label: inherited_group.1,
+        write_lane: lane.write_lane,
+        allow_lane_overlap: lane.allow_lane_overlap,
+        assigned_write_ceiling: lane.assigned_write_ceiling,
+        enforced_write_scopes: None,
     };
     let origin = if context.graph_budget.is_some() {
         AgentRunOrigin::TaskGraph
@@ -3149,11 +3165,7 @@ fn child_path_scopes(
         .get("assigned_files")
         .and_then(serde_json::Value::as_array);
     if assigned.is_none_or(Vec::is_empty) {
-        return Ok(workspace
-            .execution_roots()
-            .iter()
-            .map(|root| root.to_string_lossy().into_owned())
-            .collect());
+        return Ok(workspace_scope_strings(workspace));
     }
 
     assigned
@@ -3163,20 +3175,165 @@ fn child_path_scopes(
             let raw = value
                 .as_str()
                 .ok_or_else(|| "assigned_files entries must be paths".to_string())?;
-            let resolved = workspace
-                .resolve(raw, crate::workspace::PathOperation::Read)
-                .map_err(|error| error.to_string())?;
-            if workspace.root_relative(&resolved).is_none()
-                && !workspace.has_session_write(&resolved)
-            {
-                return Err(format!(
-                    "assigned file is outside workspace roots: {}",
-                    resolved.display()
-                ));
-            }
-            Ok(resolved.to_string_lossy().into_owned())
+            resolve_grant_path(workspace, raw, "assigned file")
         })
         .collect()
+}
+
+fn workspace_scope_strings(workspace: &crate::workspace::WorkspaceContext) -> Vec<String> {
+    workspace
+        .execution_roots()
+        .iter()
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn resolve_grant_path(
+    workspace: &crate::workspace::WorkspaceContext,
+    raw: &str,
+    label: &str,
+) -> Result<String, String> {
+    let resolved = workspace
+        .resolve(raw, crate::workspace::PathOperation::Read)
+        .map_err(|error| error.to_string())?;
+    if workspace.root_relative(&resolved).is_none() && !workspace.has_session_write(&resolved) {
+        return Err(format!(
+            "{label} is outside workspace roots: {}",
+            resolved.display()
+        ));
+    }
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+#[derive(Debug)]
+struct SpawnLaneInput {
+    write_lane: Option<Vec<String>>,
+    allow_lane_overlap: bool,
+    assigned_write_ceiling: Option<Vec<String>>,
+}
+
+fn spawn_lane_input(
+    workspace: &crate::workspace::WorkspaceContext,
+    arguments: &serde_json::Value,
+    nested: bool,
+) -> Result<SpawnLaneInput, String> {
+    let allow_lane_overlap = match arguments.get("allow_lane_overlap") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => return Err("allow_lane_overlap must be true or false".into()),
+    };
+    let write_lane = match arguments.get("write_lane") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(values)) => {
+            if values.is_empty() {
+                return Err("write_lane must list at least one path".into());
+            }
+            let mut paths = Vec::with_capacity(values.len());
+            for value in values {
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| "write_lane entries must be paths".to_string())?;
+                paths.push(resolve_grant_path(workspace, raw, "write lane")?);
+            }
+            Some(paths)
+        }
+        Some(_) => return Err("write_lane must be a list of paths".into()),
+    };
+    let assigned_write_ceiling = if nested && write_lane.is_some() {
+        let assigned = arguments
+            .get("assigned_files")
+            .and_then(serde_json::Value::as_array);
+        if assigned.is_some_and(|items| !items.is_empty()) {
+            Some(child_path_scopes(workspace, arguments)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(SpawnLaneInput {
+        write_lane,
+        allow_lane_overlap,
+        assigned_write_ceiling,
+    })
+}
+
+fn resolve_lane_paths(
+    workspace: &crate::workspace::WorkspaceContext,
+    paths: &[String],
+    label: &str,
+) -> Result<Vec<String>, AgentManagerError> {
+    paths
+        .iter()
+        .map(|path| {
+            resolve_grant_path(workspace, path, label).map_err(AgentManagerError::Admission)
+        })
+        .collect()
+}
+
+fn grant_admission(error: crate::execution_grant::GrantError) -> AgentManagerError {
+    AgentManagerError::Admission(match error {
+        crate::execution_grant::GrantError::WriteLaneEmpty => {
+            "write lane does not intersect the granted scope".into()
+        }
+        other => other.to_string(),
+    })
+}
+
+fn rebase_optional_scopes(
+    scopes: &mut Option<Vec<String>>,
+    source: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<(), AgentManagerError> {
+    if let Some(scopes) = scopes.as_mut() {
+        *scopes = crate::execution_grant::rebase_scope_strings(scopes, source, dest)
+            .map_err(|error| AgentManagerError::Worktree(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn reject_overlapping_lanes<'a>(
+    inner: &AgentManagerInner,
+    pending: impl IntoIterator<Item = &'a AgentSpawnRequest>,
+) -> Result<(), AgentManagerError> {
+    let pending: Vec<&AgentSpawnRequest> = pending.into_iter().collect();
+    for (index, request) in pending.iter().enumerate() {
+        let Some(lane) = request.write_lane.as_ref() else {
+            continue;
+        };
+        if request.allow_lane_overlap {
+            continue;
+        }
+        let overlaps_live = inner.records.values().any(|record| {
+            record.named_write_lane.as_ref().is_some_and(|other| {
+                live_lane_sibling(record, request) && lanes_conflict(lane, other)
+            })
+        });
+        let overlaps_pending = pending[..index].iter().any(|earlier| {
+            earlier.parent == request.parent
+                && earlier.parent_turn == request.parent_turn
+                && earlier
+                    .write_lane
+                    .as_ref()
+                    .is_some_and(|other| lanes_conflict(lane, other))
+        });
+        if overlaps_live || overlaps_pending {
+            return Err(AgentManagerError::Admission(
+                "write lanes overlap; allow_lane_overlap is required".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn live_lane_sibling(record: &AgentRecord, request: &AgentSpawnRequest) -> bool {
+    !record.snapshot.status.terminal()
+        && record.parent_turn == request.parent_turn
+        && record.snapshot.parent == request.parent
+}
+
+fn lanes_conflict(left: &[String], right: &[String]) -> bool {
+    crate::execution_grant::write_scopes_overlap(left, right).unwrap_or(true)
 }
 
 async fn cleanup_owned_jobs(owner: crate::jobs::JobOwner) {
@@ -3416,6 +3573,10 @@ pub async fn execute_manager_tool_with_provenance(
                 Ok(group) => group,
                 Err(error) => return Some(ToolExecutionResult::Failure(error)),
             };
+            let lane = match spawn_lane_input(workspace, arguments, false) {
+                Ok(lane) => lane,
+                Err(error) => return Some(ToolExecutionResult::Failure(error)),
+            };
             let request = AgentSpawnRequest {
                 parent: None,
                 parent_turn: manager.parent_turn(),
@@ -3483,6 +3644,10 @@ pub async fn execute_manager_tool_with_provenance(
                 max_turns: None,
                 group_id: spawn_group.0,
                 group_label: spawn_group.1,
+                write_lane: lane.write_lane,
+                allow_lane_overlap: lane.allow_lane_overlap,
+                assigned_write_ceiling: lane.assigned_write_ceiling,
+                enforced_write_scopes: None,
             };
             if arguments
                 .get("child_mode")
@@ -3911,6 +4076,10 @@ pub async fn execute_manager_tool_with_provenance(
                 max_turns: None,
                 group_id: spawn_group.0,
                 group_label: spawn_group.1,
+                write_lane: None,
+                allow_lane_overlap: false,
+                assigned_write_ceiling: None,
+                enforced_write_scopes: None,
             };
             match manager.spawn(request).await {
                 Ok(id) => {
@@ -4056,6 +4225,7 @@ fn build_spawn_request(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let spawn_group = resolve_spawn_group(arguments, None)?;
+    let lane = spawn_lane_input(workspace, arguments, false)?;
     Ok((
         AgentSpawnRequest {
             parent: None,
@@ -4090,6 +4260,10 @@ fn build_spawn_request(
             max_turns: None,
             group_id: spawn_group.0,
             group_label: spawn_group.1,
+            write_lane: lane.write_lane,
+            allow_lane_overlap: lane.allow_lane_overlap,
+            assigned_write_ceiling: lane.assigned_write_ceiling,
+            enforced_write_scopes: None,
         },
         selection,
     ))
@@ -4391,6 +4565,8 @@ struct AgentRecord {
     workspace_cwd: std::path::PathBuf,
     activity_revision: u64,
     published_revision: u64,
+    named_write_lane: Option<Vec<String>>,
+    enforced_write_scopes: Option<Vec<String>>,
 }
 
 struct AgentManagerInner {
@@ -5504,6 +5680,7 @@ impl AgentManager {
             request.route = self.default_delegation_route_for_turn(request.parent_turn);
         }
         self.validate_spawn_request(&request)?;
+        self.bind_write_lane(&mut request).await?;
         let graph_budget = if origin == AgentRunOrigin::TaskGraph {
             let budget = self
                 .current_graph_budget()
@@ -5556,6 +5733,8 @@ impl AgentManager {
                 Err(AgentManagerError::SpawnsPaused)
             } else if count >= limit {
                 Err(AgentManagerError::ChildrenPerTurn(limit))
+            } else if let Err(error) = reject_overlapping_lanes(&inner, std::iter::once(&request)) {
+                Err(error)
             } else if let Err(error) = ensure_spawn_group(&mut inner, &request) {
                 Err(error)
             } else {
@@ -5681,8 +5860,14 @@ impl AgentManager {
         let outcome_parent = self.outcome_parent_for(parent_turn);
         let mut prepared: Vec<(AgentId, AgentSpawnRequest, Option<AgentWorktreeReceipt>)> =
             Vec::with_capacity(requests.len());
-        for request in requests {
+        for mut request in requests {
             let id = AgentId::new();
+            if let Err(error) = self.bind_write_lane(&mut request).await {
+                for (_, _, worktree) in &prepared {
+                    self.rollback_prepared_worktree(worktree.as_ref()).await;
+                }
+                return Err(error);
+            }
             match self.prepare_isolation(id, request).await {
                 Ok((mut request, worktree)) => {
                     if let Err(error) = freeze_repair_contract(&mut request).await {
@@ -5742,6 +5927,11 @@ impl AgentManager {
                 .flatten()
                 .try_for_each(|(_, request, _)| ensure_spawn_group(&mut inner, request))
             {
+                Err(error)
+            } else if let Err(error) = reject_overlapping_lanes(
+                &inner,
+                prepared.iter().flatten().map(|(_, request, _)| request),
+            ) {
                 Err(error)
             } else {
                 for (id, request, worktree) in prepared.take().unwrap_or_default() {
@@ -5890,14 +6080,9 @@ impl AgentManager {
 
     fn admit_request(&self, request: &mut AgentSpawnRequest) -> Result<(), AgentManagerError> {
         if request.grants.path_scopes.is_empty() {
-            request.grants.path_scopes = request
-                .workspace
-                .execution_roots()
-                .iter()
-                .map(|root| root.to_string_lossy().into_owned())
-                .collect();
+            request.grants.path_scopes = workspace_scope_strings(&request.workspace);
         }
-        let grant = crate::execution_grant::AdmittedExecutionGrant::from_legacy(
+        let mut grant = crate::execution_grant::AdmittedExecutionGrant::from_legacy(
             crate::execution_grant::LegacyGrantView {
                 tools: &request.grants.tools,
                 path_scopes: &request.grants.path_scopes,
@@ -5908,8 +6093,91 @@ impl AgentManager {
             Vec::new(),
         )
         .map_err(|error| AgentManagerError::Admission(error.to_string()))?;
+        if let Some(writes) = &request.enforced_write_scopes {
+            grant = grant.narrow_writes(writes).map_err(grant_admission)?;
+        }
         request.admitted = Some(Arc::new(grant));
         Ok(())
+    }
+
+    async fn bind_write_lane(
+        &self,
+        request: &mut AgentSpawnRequest,
+    ) -> Result<(), AgentManagerError> {
+        if request.write_lane.is_none()
+            && request.assigned_write_ceiling.is_none()
+            && request.parent.is_none()
+        {
+            return Ok(());
+        }
+        if request.grants.path_scopes.is_empty() {
+            request.grants.path_scopes = workspace_scope_strings(&request.workspace);
+        }
+        let lane = match request.write_lane.clone() {
+            Some(paths) if paths.is_empty() => {
+                return Err(AgentManagerError::Admission(
+                    "write_lane must list at least one path".into(),
+                ));
+            }
+            Some(paths) => Some(resolve_lane_paths(
+                &request.workspace,
+                &paths,
+                "write lane",
+            )?),
+            None => None,
+        };
+        let assigned = match request.assigned_write_ceiling.clone() {
+            Some(paths) => resolve_lane_paths(&request.workspace, &paths, "assigned file")?,
+            None => request.grants.path_scopes.clone(),
+        };
+        let parent = self.parent_write_ceiling(request).await?;
+        let ceiling = crate::execution_grant::intersect_write_lane(
+            &assigned,
+            &request.grants.path_scopes,
+            &parent,
+        )
+        .map_err(grant_admission)?;
+        if let Some(lane) = lane {
+            let writes = crate::execution_grant::intersect_write_lane(&lane, &ceiling, &ceiling)
+                .map_err(grant_admission)?;
+            request.write_lane = Some(writes.clone());
+            request.enforced_write_scopes = Some(writes);
+        } else {
+            request.write_lane = None;
+            let unchanged = crate::execution_grant::write_scope_sets_equal(
+                &ceiling,
+                &request.grants.path_scopes,
+            )
+            .map_err(grant_admission)?;
+            request.enforced_write_scopes = if unchanged { None } else { Some(ceiling) };
+        }
+        Ok(())
+    }
+
+    async fn parent_write_ceiling(
+        &self,
+        request: &AgentSpawnRequest,
+    ) -> Result<Vec<String>, AgentManagerError> {
+        if let Some(parent) = request.parent {
+            let inner = self.inner.lock().await;
+            if let Some(record) = inner.records.get(&parent) {
+                if let Some(scopes) = &record.enforced_write_scopes {
+                    return Ok(scopes.clone());
+                }
+                return Ok(record.snapshot.grants.path_scopes.clone());
+            }
+            // The nested caller already copied its own path scopes onto the
+            // request. A parent that was not admitted has no stored ceiling,
+            // so the ceiling stays those scopes and cannot add paths.
+            return Ok(request.grants.path_scopes.clone());
+        }
+        let mut ceiling = workspace_scope_strings(&request.workspace);
+        for scope in &request.grants.path_scopes {
+            if !ceiling.iter().any(|existing| existing == scope) {
+                ceiling.push(scope.clone());
+            }
+        }
+        Ok(ceiling)
     }
 
     async fn prepare_isolation(
@@ -5974,6 +6242,8 @@ impl AgentManager {
             &record.path,
         )
         .map_err(|error| AgentManagerError::Worktree(error.to_string()))?;
+        rebase_optional_scopes(&mut request.write_lane, &source, &record.path)?;
+        rebase_optional_scopes(&mut request.enforced_write_scopes, &source, &record.path)?;
         request.workspace = workspace;
         request.grants.workspace_root_ids = request
             .workspace
@@ -7494,6 +7764,8 @@ fn insert_agent_record(
             workspace_cwd: request.workspace.cwd().to_path_buf(),
             activity_revision: 0,
             published_revision: 0,
+            named_write_lane: request.write_lane.clone(),
+            enforced_write_scopes: request.enforced_write_scopes.clone(),
         },
     );
 }
@@ -9328,6 +9600,10 @@ mod manager_tests {
             max_turns: None,
             group_id: None,
             group_label: None,
+            write_lane: None,
+            allow_lane_overlap: false,
+            assigned_write_ceiling: None,
+            enforced_write_scopes: None,
         }
     }
 
@@ -15125,6 +15401,10 @@ mod manager_tests {
                 max_turns: None,
                 group_id: None,
                 group_label: None,
+                write_lane: None,
+                allow_lane_overlap: false,
+                assigned_write_ceiling: None,
+                enforced_write_scopes: None,
             },
             limits,
             commands,
@@ -15437,6 +15717,10 @@ mod manager_tests {
             max_turns: None,
             group_id: None,
             group_label: None,
+            write_lane: None,
+            allow_lane_overlap: false,
+            assigned_write_ceiling: None,
+            enforced_write_scopes: None,
         };
         apply_child_mode(&mut request, ChildMode::Ask, "", "only in the transcript").unwrap();
         assert!(plan_child_write_refusal(request.reads_only, "write_file").is_some());
@@ -15526,6 +15810,10 @@ mod manager_tests {
             max_turns: None,
             group_id: None,
             group_label: None,
+            write_lane: None,
+            allow_lane_overlap: false,
+            assigned_write_ceiling: None,
+            enforced_write_scopes: None,
         };
         let launch = spawn_parallel_child(&manager, repo, &["a.txt".into()], request.clone())
             .await
@@ -15691,6 +15979,10 @@ mod manager_tests {
             max_turns: None,
             group_id: None,
             group_label: None,
+            write_lane: None,
+            allow_lane_overlap: false,
+            assigned_write_ceiling: None,
+            enforced_write_scopes: None,
         };
         crate::review::apply_spawn_request(base, findings).unwrap()
     }
@@ -15756,5 +16048,326 @@ mod manager_tests {
             .result_summary
             .unwrap_or_default()
             .contains("named file was not validated"));
+    }
+
+    fn lane_fixture() -> (
+        tempfile::TempDir,
+        crate::workspace::WorkspaceContext,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let tests = root.join("tests");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&tests).unwrap();
+        std::fs::write(src.join("lib.rs"), "fn implementation() {}\n").unwrap();
+        std::fs::write(tests.join("case.rs"), "fn coverage() {}\n").unwrap();
+        let workspace = crate::workspace::WorkspaceContext::from_primary(root.clone(), root);
+        (temp, workspace, src, tests)
+    }
+
+    fn lane_child<'a>(
+        runner: &'a ProviderAgentRunner,
+        grant: &'a AgentGrant,
+        workspace: &'a crate::workspace::WorkspaceContext,
+        admitted: &'a crate::execution_grant::AdmittedExecutionGrant,
+    ) -> ChildToolContext<'a> {
+        ChildToolContext {
+            runner,
+            id: AgentId::new(),
+            owner: crate::jobs::JobOwner::new(None),
+            grant,
+            workspace,
+            policy_approved: false,
+            frozen_policy: None,
+            admitted: Some(admitted),
+        }
+    }
+
+    fn path_is(path: &str, expected: &std::path::Path) -> bool {
+        std::path::Path::new(path) == expected
+            || std::fs::canonicalize(path).ok().as_deref() == Some(expected)
+    }
+
+    #[tokio::test]
+    async fn write_lane_narrows_to_the_assigned_and_parent_intersection() {
+        let registry = crate::agent::registry::ToolRegistry::builtins();
+        registry
+            .validate(
+                "spawn_agent",
+                &serde_json::json!({
+                    "task": "split the work",
+                    "tools": ["read_file", "write_file"],
+                    "assigned_files": ["src"],
+                    "write_lane": ["tests"],
+                    "allow_lane_overlap": false
+                }),
+            )
+            .unwrap();
+        assert!(registry
+            .validate(
+                "spawn_agent",
+                &serde_json::json!({"task": "split", "tools": [], "write_lane": "tests"})
+            )
+            .is_err());
+        let (_temp, workspace, src, tests_dir) = lane_fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let error = spawn_lane_input(
+            &workspace,
+            &serde_json::json!({"write_lane": [outside.path()]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("outside workspace"), "{error}");
+        let empty = spawn_lane_input(&workspace, &serde_json::json!({"write_lane": []}), false)
+            .unwrap_err();
+        assert!(empty.contains("at least one"), "{empty}");
+
+        let manager = AgentManager::new(Arc::new(FakeRunner), AgentLimits::default());
+        let turn = manager.begin_parent_turn();
+        let mut wide = request("wide", turn);
+        wide.workspace = workspace.clone();
+        wide.grants.tools = vec!["read_file".into(), "write_file".into()];
+        wide.grants.path_scopes = vec![
+            src.to_string_lossy().into_owned(),
+            tests_dir.to_string_lossy().into_owned(),
+        ];
+        wide.write_lane = Some(vec![workspace.cwd().to_string_lossy().into_owned()]);
+        manager.bind_write_lane(&mut wide).await.unwrap();
+        let writes = wide.enforced_write_scopes.clone().unwrap();
+        assert!(writes.iter().any(|path| path_is(path, &src)), "{writes:?}");
+        assert!(
+            writes.iter().any(|path| path_is(path, &tests_dir)),
+            "{writes:?}"
+        );
+        assert!(
+            !writes.iter().any(|path| path_is(path, workspace.cwd())),
+            "{writes:?}"
+        );
+        assert_eq!(wide.grants.path_scopes.len(), 2);
+        manager.admit_request(&mut wide).unwrap();
+        let admitted = wide.admitted.as_ref().unwrap();
+        assert!(admitted.read_scopes.iter().any(|scope| scope.path == src));
+        assert!(admitted
+            .write_scopes
+            .iter()
+            .all(|scope| scope.path != *workspace.cwd()));
+
+        let mut disjoint = request("disjoint", turn);
+        disjoint.workspace = workspace.clone();
+        disjoint.grants.tools = vec!["write_file".into()];
+        disjoint.grants.path_scopes = vec![tests_dir.to_string_lossy().into_owned()];
+        disjoint.write_lane = Some(vec![src.to_string_lossy().into_owned()]);
+        let error = manager.bind_write_lane(&mut disjoint).await.unwrap_err();
+        assert!(error.to_string().contains("does not intersect"), "{error}");
+
+        let mut parent = request("parent-lane", turn);
+        parent.workspace = workspace.clone();
+        parent.grants.tools = vec!["read_file".into(), "write_file".into()];
+        parent.grants.path_scopes = vec![workspace.cwd().to_string_lossy().into_owned()];
+        parent.write_lane = Some(vec![tests_dir.to_string_lossy().into_owned()]);
+        let parent_id = manager.spawn(parent).await.unwrap();
+        manager.await_agent(parent_id).await.unwrap();
+        let mut child = request("child-lane", turn);
+        child.parent = Some(parent_id);
+        child.depth = 2;
+        child.workspace = workspace.clone();
+        child.grants.tools = vec!["read_file".into(), "write_file".into()];
+        child.grants.path_scopes = vec![workspace.cwd().to_string_lossy().into_owned()];
+        child.write_lane = Some(vec![src.to_string_lossy().into_owned()]);
+        let error = manager.bind_write_lane(&mut child).await.unwrap_err();
+        assert!(error.to_string().contains("does not intersect"), "{error}");
+        child.write_lane = Some(vec![tests_dir.to_string_lossy().into_owned()]);
+        manager.bind_write_lane(&mut child).await.unwrap();
+        let nested = child.enforced_write_scopes.clone().unwrap();
+        assert!(
+            nested.iter().all(|path| path_is(path, &tests_dir)
+                || std::path::Path::new(path).starts_with(&tests_dir)),
+            "{nested:?}"
+        );
+        assert!(child
+            .grants
+            .path_scopes
+            .iter()
+            .any(|path| path_is(path, workspace.cwd())));
+        let mut inherited = request("inherit", turn);
+        inherited.parent = Some(parent_id);
+        inherited.depth = 2;
+        inherited.workspace = workspace.clone();
+        inherited.grants.tools = vec!["write_file".into()];
+        inherited.grants.path_scopes = vec![workspace.cwd().to_string_lossy().into_owned()];
+        manager.bind_write_lane(&mut inherited).await.unwrap();
+        assert!(inherited.write_lane.is_none());
+        let capped = inherited.enforced_write_scopes.unwrap();
+        assert!(
+            capped.iter().all(|path| path_is(path, &tests_dir)
+                || std::path::Path::new(path).starts_with(&tests_dir)),
+            "{capped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_lane_refuses_writes_outside_the_lane_and_keeps_reads() {
+        let (_temp, workspace, src, tests_dir) = lane_fixture();
+        let manager = AgentManager::new(Arc::new(FakeRunner), AgentLimits::default());
+        let turn = manager.begin_parent_turn();
+        let mut request = request("lane", turn);
+        request.workspace = workspace.clone();
+        request.grants.tools = vec!["read_file".into(), "write_file".into()];
+        request.grants.path_scopes = vec![workspace.cwd().to_string_lossy().into_owned()];
+        request.write_lane = Some(vec![tests_dir.to_string_lossy().into_owned()]);
+        manager.bind_write_lane(&mut request).await.unwrap();
+        manager.admit_request(&mut request).unwrap();
+        let admitted = request.admitted.clone().unwrap();
+        assert!(admitted
+            .read_scopes
+            .iter()
+            .any(|scope| scope.path == *workspace.cwd()));
+        assert!(admitted
+            .write_scopes
+            .iter()
+            .all(|scope| scope.path.starts_with(&tests_dir)));
+        let runner = permission_test_runner();
+        let implementation = src.join("lib.rs");
+        let coverage = tests_dir.join("case.rs");
+        let read = execute_child_tool(
+            lane_child(
+                &runner,
+                &request.grants,
+                &request.workspace,
+                admitted.as_ref(),
+            ),
+            "read_file",
+            &serde_json::json!({"path": implementation}),
+        )
+        .await;
+        assert!(read.is_success(), "{read:?}");
+        assert!(read.model_text().contains("implementation"), "{read:?}");
+        let denied = execute_child_tool(
+            lane_child(
+                &runner,
+                &request.grants,
+                &request.workspace,
+                admitted.as_ref(),
+            ),
+            "write_file",
+            &serde_json::json!({"path": implementation, "content": "changed\n"}),
+        )
+        .await;
+        let crate::agent::registry::ToolExecutionResult::Denied(message) = &denied else {
+            panic!("outside-lane write was not refused: {denied:?}");
+        };
+        assert!(message.contains("outside"), "{message}");
+        assert_eq!(
+            std::fs::read_to_string(&implementation).unwrap(),
+            "fn implementation() {}\n"
+        );
+        let reread_lane = execute_child_tool(
+            lane_child(
+                &runner,
+                &request.grants,
+                &request.workspace,
+                admitted.as_ref(),
+            ),
+            "read_file",
+            &serde_json::json!({"path": coverage}),
+        )
+        .await;
+        assert!(reread_lane.is_success(), "{reread_lane:?}");
+        let written = execute_child_tool(
+            lane_child(
+                &runner,
+                &request.grants,
+                &request.workspace,
+                admitted.as_ref(),
+            ),
+            "write_file",
+            &serde_json::json!({"path": coverage, "content": "fn coverage() { changed }\n"}),
+        )
+        .await;
+        assert!(written.is_success(), "{written:?}");
+        assert!(std::fs::read_to_string(&coverage)
+            .unwrap()
+            .contains("changed"));
+        let reread = execute_child_tool(
+            lane_child(
+                &runner,
+                &request.grants,
+                &request.workspace,
+                admitted.as_ref(),
+            ),
+            "read_file",
+            &serde_json::json!({"path": implementation}),
+        )
+        .await;
+        assert!(reread.is_success(), "{reread:?}");
+        assert!(reread.model_text().contains("implementation"));
+    }
+
+    #[tokio::test]
+    async fn write_lane_overlap_between_live_siblings_is_rejected_unless_allowed() {
+        let (_temp, workspace, src, tests_dir) = lane_fixture();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        struct HoldingRunner {
+            release: Arc<tokio::sync::Semaphore>,
+        }
+        #[async_trait]
+        impl AgentRunner for HoldingRunner {
+            async fn run(&self, context: AgentRunContext) -> Result<String, String> {
+                self.release
+                    .acquire()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .forget();
+                Ok(context.request.task)
+            }
+        }
+        let manager = AgentManager::new(
+            Arc::new(HoldingRunner {
+                release: release.clone(),
+            }),
+            AgentLimits {
+                max_concurrent: 4,
+                ..AgentLimits::default()
+            },
+        );
+        let turn = manager.begin_parent_turn();
+        let lane = |dir: &std::path::Path, allow: bool| {
+            let mut child = request("lane", turn);
+            child.workspace = workspace.clone();
+            child.grants.tools = vec!["write_file".into()];
+            child.grants.path_scopes = vec![workspace.cwd().to_string_lossy().into_owned()];
+            child.write_lane = Some(vec![dir.to_string_lossy().into_owned()]);
+            child.allow_lane_overlap = allow;
+            child
+        };
+        let first = manager.spawn(lane(&tests_dir, false)).await.unwrap();
+        let overlap = manager.spawn(lane(&tests_dir, false)).await.unwrap_err();
+        assert!(
+            overlap.to_string().contains("allow_lane_overlap"),
+            "{overlap}"
+        );
+        let other = manager.spawn(lane(&src, false)).await.unwrap();
+        let allowed = manager.spawn(lane(&tests_dir, true)).await.unwrap();
+        let blocked = manager
+            .spawn_batch(
+                vec![lane(&tests_dir, false), lane(&tests_dir, false)],
+                AgentRunOrigin::Conversation,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            blocked.to_string().contains("allow_lane_overlap"),
+            "{blocked}"
+        );
+        release.add_permits(3);
+        for id in [first, other, allowed] {
+            assert!(manager.await_agent(id).await.unwrap().status.terminal());
+        }
+        let again = manager.spawn(lane(&tests_dir, false)).await.unwrap();
+        release.add_permits(1);
+        assert!(manager.await_agent(again).await.unwrap().status.terminal());
     }
 }
