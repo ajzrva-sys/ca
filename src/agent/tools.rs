@@ -2796,7 +2796,21 @@ async fn classify_job_result_owned(
     owner: crate::jobs::JobOwner,
 ) -> ToolExecutionResult {
     let diagnosis = Box::pin(crate::inference::maybe_analyze_job(owner, &job)).await;
+    let terminal = matches!(
+        job.status,
+        crate::jobs::JobStatus::Completed { .. }
+            | crate::jobs::JobStatus::Failed { .. }
+            | crate::jobs::JobStatus::TimedOut
+            | crate::jobs::JobStatus::Cancelled
+    );
     let mut result = classify_job_result(job, network_requested);
+    if terminal {
+        if let Ok(Some(batch)) = crate::command_mutations::settle_command(owner).await {
+            if let ToolExecutionResult::Command { mutation, .. } = &mut result {
+                *mutation = Some(Box::new(batch));
+            }
+        }
+    }
     if let (
         Some(diagnosis),
         ToolExecutionResult::Command {

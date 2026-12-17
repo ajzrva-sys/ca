@@ -340,7 +340,8 @@ fn run(
 pub fn apply(state: &mut AppState, result: SessionActionResult) {
     match result {
         SessionActionResult::History { history, direction } => {
-            state.undo_stack = history;
+            let previous = std::mem::replace(&mut state.undo_stack, history);
+            state.undo_stack.carry_process_shell(&previous);
             if state.undo_stack.prepare(direction).is_some() {
                 state.undo_request = Some(direction);
                 state.status_message = Some("Restoring recorded file history…".into());

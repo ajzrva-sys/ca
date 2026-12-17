@@ -1,5 +1,10 @@
 # Next steps
 
+## Shell command undo
+
+Status: Done
+`/undo` and `/redo` reverse captured `run_command` file edits, creates, and deletes. Fingerprinted and oversize files stay put and are reported `not undoable`. This is not the queue.
+
 ## Dashboard attention sorting
 
 Status: Done

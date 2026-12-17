@@ -1407,7 +1407,7 @@ fn turn_receipt_card_snapshots() {
     assert!(wide.contains("exit 7"), "{wide}");
     assert!(wide.contains("context 1200"), "{wide}");
     assert!(wide.contains("cached 400"), "{wide}");
-    assert!(wide.contains("Shell edits are on /diff"), "{wide}");
+    assert!(wide.contains("Shell edits undo with /undo"), "{wide}");
     assert!(narrow.contains("Turn receipt"), "{narrow}");
     insta::assert_snapshot!("turn_receipt_card", wide_narrow(wide, narrow));
 

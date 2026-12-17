@@ -100,7 +100,7 @@ impl TurnView {
             }
         }
         if self.shell {
-            lines.push("Shell edits are on /diff".to_string());
+            lines.push("Shell edits undo with /undo".to_string());
         }
         if self.requests > 0 {
             let mut usage = format!(
@@ -355,7 +355,7 @@ mod tests {
         assert!(!text.contains("denied"), "{text}");
         assert!(text.contains("exit 7"), "{text}");
         assert!(text.contains("exit 0"), "{text}");
-        assert!(text.contains("Shell edits are on /diff"), "{text}");
+        assert!(text.contains("Shell edits undo with /undo"), "{text}");
         assert!(
             text.contains("1 request · context 1200 · output 30 · cached 400"),
             "{text}"
@@ -422,7 +422,7 @@ mod tests {
             .lines()
             .join("\n");
         assert!(lines.contains("timed out"), "{lines}");
-        assert!(lines.contains("Shell edits are on /diff"), "{lines}");
+        assert!(lines.contains("Shell edits undo with /undo"), "{lines}");
     }
 
     #[test]

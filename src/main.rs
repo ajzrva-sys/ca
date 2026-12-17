@@ -10535,7 +10535,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     let worker_operation = operation.clone();
                                                     let roots = workspace.execution_roots();
                                                     let worker = tokio::task::spawn_blocking(move || -> Result<Option<(crate::undo::UndoStack, session_access::SessionWriterLease, Option<String>)>, String> {
-                                                        if let Some((store, session_id, expected, existing_writer)) = persisted {
+                                                        if let Some((store, session_id, expected, existing_writer)) = persisted.filter(|_| worker_operation.batch.action != "run_command") {
                                                             store.prepare_identity_inventory().map_err(|error| format!("Saved session ownership preparation failed: {error}"))?;
                                                             let writer = match existing_writer {
                                                                 Some(writer) => { store.access_coordinator().validate(&writer, session_id).map_err(|error| error.to_string())?; writer },
@@ -39313,6 +39313,9 @@ fn apply_interactive_final_review(
     state: &mut AppState,
     result: InteractiveReviewResult,
 ) -> InteractiveReviewDisposition {
+    for batch in command_mutations::take_shell_undo(state.job_owner) {
+        state.undo_stack.record_shell_command(batch);
+    }
     if !state.automatic_review.pending || state.active_agent_turn_id != Some(result.outcome.turn) {
         return InteractiveReviewDisposition::Stale;
     }
@@ -43713,8 +43716,21 @@ fn retain_file_mutation(
     tool_id: &str,
     result: &crate::agent::registry::ToolExecutionResult,
 ) {
+    let shell = result
+        .mutation_batch()
+        .is_some_and(|batch| batch.action == "run_command")
+        || result.command_observation().is_some();
+    if shell {
+        for batch in command_mutations::take_shell_undo(state.job_owner) {
+            state.undo_stack.record_shell_command(batch);
+        }
+    }
     if let Some(mutation) = result.mutation_batch() {
-        retain_file_mutation_receipt(state, tool_id, mutation);
+        if mutation.action == "run_command" {
+            state.undo_stack.record_shell_command(mutation.clone());
+        } else {
+            retain_file_mutation_receipt(state, tool_id, mutation);
+        }
     }
 }
 
@@ -43850,7 +43866,8 @@ fn apply_undo_task_result(state: &mut AppState, result: UndoTaskResult) -> bool 
     let restored = result.result.is_ok()
         && (durable.is_some() || state.undo_stack.complete(&result.operation));
     if let Some((history, writer, _)) = durable {
-        state.undo_stack = history;
+        let previous = std::mem::replace(&mut state.undo_stack, history);
+        state.undo_stack.carry_process_shell(&previous);
         state.session_writer = Some(writer);
     }
     match result.result {
@@ -43869,12 +43886,7 @@ fn apply_undo_task_result(state: &mut AppState, result: UndoTaskResult) -> bool 
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .invalidate_verification_after_recovery();
-            let summary = format!(
-                "{} {}: {}",
-                result.operation.direction.past_tense(),
-                result.operation.batch.action,
-                result.operation.batch.safe_path()
-            );
+            let summary = result.operation.summary();
             state.status_message = Some(warning.as_ref().map_or_else(
                 || summary.clone(),
                 |warning| format!("{summary}. {warning}"),

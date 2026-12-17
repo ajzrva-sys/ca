@@ -110,6 +110,7 @@ pub struct FileMutationBatchReceipt {
     receipts: Vec<FileMutationReceipt>,
     pub action: String,
     pub digest: String,
+    pub not_undoable: Vec<PathBuf>,
 }
 
 /// A computed typed edit, separated from publication so a recovery intent can
@@ -204,11 +205,43 @@ impl FileMutationBatchReceipt {
             receipts,
             action,
             digest: format!("{:x}", hasher.finalize()),
+            not_undoable: Vec::new(),
         })
     }
 
     pub fn single(receipt: FileMutationReceipt) -> Self {
         Self::new(vec![receipt]).expect("one file is a valid mutation batch")
+    }
+
+    pub fn command_undo(
+        receipts: Vec<FileMutationReceipt>,
+        mut not_undoable: Vec<PathBuf>,
+    ) -> Result<Self, String> {
+        not_undoable.sort();
+        not_undoable.dedup();
+        if receipts.is_empty() {
+            if not_undoable.is_empty() {
+                return Err("shell undo entry is empty".into());
+            }
+            let mut hasher = sha2::Sha256::new();
+            use sha2::Digest as _;
+            hasher.update(b"ca-shell-undo-untracked-v1\0");
+            for path in &not_undoable {
+                hasher.update(path.as_os_str().as_encoded_bytes());
+                hasher.update([0]);
+            }
+            return Ok(Self {
+                id: uuid::Uuid::new_v4(),
+                receipts,
+                action: "run_command".into(),
+                digest: format!("{:x}", hasher.finalize()),
+                not_undoable,
+            });
+        }
+        let mut batch = Self::new(receipts)?;
+        batch.action = "run_command".into();
+        batch.not_undoable = not_undoable;
+        Ok(batch)
     }
 
     pub fn receipts_mut(&mut self) -> &mut [FileMutationReceipt] {
@@ -242,6 +275,9 @@ impl FileMutationBatchReceipt {
     }
 
     pub fn safe_path(&self) -> String {
+        if self.receipts.is_empty() {
+            return "not undoable".into();
+        }
         if self.receipts.len() == 1 {
             self.primary().safe_path()
         } else {
@@ -296,6 +332,19 @@ impl UndoOperation {
         self.direction == other.direction
             && self.batch.persisted_id() == other.batch.persisted_id()
             && self.batch.digest == other.batch.digest
+    }
+
+    pub fn summary(&self) -> String {
+        let mut summary = format!(
+            "{} {}: {}",
+            self.direction.past_tense(),
+            self.batch.action,
+            self.batch.safe_path()
+        );
+        if !self.batch.not_undoable.is_empty() && !self.batch.receipts.is_empty() {
+            summary.push_str(" · not undoable");
+        }
+        summary
     }
 
     pub fn prepared_mutation(&self) -> Result<PreparedFileMutation, String> {
@@ -501,6 +550,114 @@ impl UndoStack {
         trim_oldest(&mut self.undo, self.max_size);
     }
 
+    pub fn record_shell_command(&mut self, batch: FileMutationBatchReceipt) {
+        for receipt in batch.receipts() {
+            match (&receipt.before, &receipt.after) {
+                (FileState::Utf8(before), FileState::Utf8(after)) => {
+                    self.note_agent_edit(&receipt.path, before, after);
+                }
+                (FileState::Missing, FileState::Utf8(after)) => {
+                    self.note_agent_edit(&receipt.path, "", after);
+                }
+                (FileState::Utf8(before), FileState::Missing) => {
+                    self.note_agent_edit(&receipt.path, before, "");
+                }
+                (FileState::Missing, FileState::Missing) => {}
+            }
+        }
+        self.record_batch(batch);
+    }
+
+    pub fn carry_process_shell(&mut self, previous: &UndoStack) {
+        use std::collections::HashSet;
+        let undo_order: Vec<uuid::Uuid> =
+            self.undo.iter().map(|batch| batch.persisted_id()).collect();
+        let redo_order: Vec<uuid::Uuid> =
+            self.redo.iter().map(|batch| batch.persisted_id()).collect();
+        let mut undo_loaded: HashMap<uuid::Uuid, FileMutationBatchReceipt> = self
+            .undo
+            .drain(..)
+            .map(|batch| (batch.persisted_id(), batch))
+            .collect();
+        let mut redo_loaded: HashMap<uuid::Uuid, FileMutationBatchReceipt> = self
+            .redo
+            .drain(..)
+            .map(|batch| (batch.persisted_id(), batch))
+            .collect();
+        let previous_ids: HashSet<uuid::Uuid> = previous
+            .undo
+            .iter()
+            .chain(&previous.redo)
+            .map(|batch| batch.persisted_id())
+            .collect();
+        let mut undo = Vec::new();
+        let mut redo = Vec::new();
+        for id in &undo_order {
+            if !previous_ids.contains(id) {
+                if let Some(batch) = undo_loaded.remove(id) {
+                    undo.push(batch);
+                }
+            }
+        }
+        for id in &redo_order {
+            if !previous_ids.contains(id) {
+                if let Some(batch) = redo_loaded.remove(id) {
+                    redo.push(batch);
+                }
+            }
+        }
+        for batch in &previous.undo {
+            let id = batch.persisted_id();
+            if let Some(mut loaded) = undo_loaded.remove(&id) {
+                if loaded.not_undoable.is_empty() {
+                    loaded.not_undoable.clone_from(&batch.not_undoable);
+                }
+                undo.push(loaded);
+            } else if batch.action == "run_command"
+                && !redo_loaded.contains_key(&id)
+                && !redo.iter().any(|item| item.persisted_id() == id)
+            {
+                undo.push(batch.clone());
+            }
+        }
+        for batch in &previous.redo {
+            let id = batch.persisted_id();
+            if let Some(mut loaded) = redo_loaded.remove(&id) {
+                if loaded.not_undoable.is_empty() {
+                    loaded.not_undoable.clone_from(&batch.not_undoable);
+                }
+                redo.push(loaded);
+            } else if batch.action == "run_command"
+                && !undo.iter().any(|item| item.persisted_id() == id)
+                && !redo.iter().any(|item| item.persisted_id() == id)
+            {
+                redo.push(batch.clone());
+            }
+        }
+        for id in &undo_order {
+            if let Some(batch) = undo_loaded.remove(id) {
+                if !undo.iter().any(|item| item.persisted_id() == *id)
+                    && !redo.iter().any(|item| item.persisted_id() == *id)
+                {
+                    undo.push(batch);
+                }
+            }
+        }
+        for id in &redo_order {
+            if let Some(batch) = redo_loaded.remove(id) {
+                if !undo.iter().any(|item| item.persisted_id() == *id)
+                    && !redo.iter().any(|item| item.persisted_id() == *id)
+                {
+                    redo.push(batch);
+                }
+            }
+        }
+        self.undo = undo;
+        self.redo = redo;
+        trim_oldest(&mut self.undo, self.max_size);
+        trim_oldest(&mut self.redo, self.max_size);
+    }
+
     pub fn clear_redo(&mut self) {
         self.redo.clear();
     }
@@ -586,7 +743,7 @@ pub fn perform_with_agent_hunks(
     operation: &UndoOperation,
     hunks: &mut HunkAttribution,
 ) -> Result<(), String> {
-    if operation.direction != UndoDirection::Undo {
+    if operation.direction != UndoDirection::Undo || operation.batch.action == "run_command" {
         return perform(operation);
     }
     let ordered = operation.batch.receipts().iter().rev().collect::<Vec<_>>();
@@ -1653,5 +1810,42 @@ mod tests {
             ));
         }
         assert_eq!(history.lengths(), (MAX_UNDO_ENTRIES, 0));
+    }
+
+    #[test]
+    fn shell_entries_keep_turn_order_when_a_journal_stack_is_loaded() {
+        let mut shell = FileMutationBatchReceipt::single(FileMutationReceipt::new(
+            PathBuf::from("a.txt"),
+            "run_command",
+            FileState::Missing,
+            FileState::Utf8("a".into()),
+        ));
+        shell.not_undoable.push(PathBuf::from("big.bin"));
+        let file = FileMutationBatchReceipt::single(FileMutationReceipt::new(
+            PathBuf::from("b.txt"),
+            "write_file",
+            FileState::Missing,
+            FileState::Utf8("b".into()),
+        ));
+        let mut memory = UndoStack::new();
+        memory.record_batch(shell.clone());
+        memory.record_batch(file.clone());
+        let mut loaded = UndoStack::new();
+        let mut journal_shell = shell.clone();
+        journal_shell.not_undoable.clear();
+        loaded.record_batch(journal_shell);
+        loaded.record_batch(file);
+        loaded.carry_process_shell(&memory);
+        let (undo, redo) = loaded.persisted_batches();
+        assert!(redo.is_empty());
+        assert_eq!(undo.len(), 2);
+        assert_eq!(undo[0].action, "run_command");
+        assert_eq!(undo[0].not_undoable, vec![PathBuf::from("big.bin")]);
+        assert_eq!(undo[1].action, "write_file");
+        let operation = UndoOperation {
+            direction: UndoDirection::Undo,
+            batch: undo[0].clone(),
+        };
+        assert!(operation.summary().contains("not undoable"));
     }
 }
