@@ -25,6 +25,11 @@ Status: Done
 Status: Done
 `.ca/skills/verify-ca/` is tracked again. The gitignore exception is only that skill. `tests/benchmarks/frozen_suite.v1.json` pins the six reasoning-pilot fixture digests and the target plus two held-out slots. This is not the queue.
 
+## Dashboard attention detail
+
+Status: Done
+The agent dashboard shows what each attention row is waiting for and what each answer does. The plan is [DASH-attention-detail](docs/exec-plans/active/DASH-attention-detail.md). Opening the row still goes to the normal card. This is not the queue.
+
 ## Dashboard attention sorting
 
 Status: Done

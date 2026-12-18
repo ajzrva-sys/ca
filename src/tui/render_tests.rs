@@ -14726,6 +14726,33 @@ fn agent_dashboard_snapshots() {
         )
     );
 
+    let mut attention = dashboard_state();
+    attention.session_name = "needs-approval".into();
+    attention.dashboard.now_override = Some(dashboard_now());
+    attention.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"cargo test"}"#.into(),
+        tool_id: "call-dashboard".into(),
+        network_requested: true,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    attention.dashboard.collapsed_needs_input = false;
+    crate::tui::dashboard::jump_to_next_attention(&mut attention);
+    insta::assert_snapshot!(
+        "agent_dashboard_attention",
+        wide_narrow(
+            render_to_text(&attention, 100, 30),
+            render_to_text(&attention, 60, 24)
+        )
+    );
+    attention.screen_reader = true;
+    let spoken = render_to_text(&attention, 100, 30);
+    assert!(spoken.contains("approval needs-approval"), "{spoken}");
+    assert!(spoken.contains("run_command"), "{spoken}");
+    assert!(spoken.contains("cargo test"), "{spoken}");
+    assert!(spoken.contains("y runs this exact call once"), "{spoken}");
+
     usage.usage_modal = Some(crate::tui::dashboard::UsageModalState {
         tab: crate::tui::dashboard::UsageTab::Limit,
         scroll: 0,

@@ -247,6 +247,7 @@ pub struct DashboardRow {
     pub source: DashboardRowSource,
     pub preview: String,
     pub attention: Option<AttentionKind>,
+    pub attention_detail: String,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -388,6 +389,221 @@ fn current_title(state: &AppState) -> String {
         .unwrap_or_else(|| "Untitled session".into())
 }
 
+const MAX_ATTENTION_DETAIL_BYTES: usize = 2048;
+const MAX_ATTENTION_SUBTITLE_BYTES: usize = 240;
+const MAX_ATTENTION_FIELD_BYTES: usize = 240;
+const MAX_ATTENTION_CHOICES: usize = 4;
+
+fn display_attention_text(text: &str, max_bytes: usize) -> String {
+    let escaped = crate::approval_display::command_preview(text).replace('\n', " ");
+    crate::dashboard_snapshot::bounded_text(&escaped, max_bytes)
+}
+
+fn owner_pane<'a>(
+    state: &'a AppState,
+    entry: &crate::dashboard_snapshot::DashboardEntry,
+) -> Option<&'a AppState> {
+    if entry.external {
+        return None;
+    }
+    if let Some(deck) = &state.pane_deck {
+        deck.pane(state, crate::panes::PaneId::from(entry.identity.pane_id))
+    } else if state.pane_id.get() == entry.identity.pane_id {
+        Some(state)
+    } else {
+        None
+    }
+}
+
+fn approval_target(approval: &crate::app::PendingApproval) -> String {
+    let arguments = serde_json::from_str::<serde_json::Value>(&approval.tool_args).ok();
+    let raw = if approval.tool_name == "run_command" {
+        arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("command"))
+            .and_then(serde_json::Value::as_str)
+    } else if let Some(preview) = approval.email_preview.as_ref() {
+        Some(preview.subject.as_str())
+    } else {
+        arguments.as_ref().and_then(|arguments| {
+            ["path", "file_path", "target", "url", "command"]
+                .into_iter()
+                .find_map(|key| arguments.get(key).and_then(serde_json::Value::as_str))
+        })
+    }
+    .unwrap_or(approval.tool_args.as_str());
+    display_attention_text(raw, MAX_ATTENTION_FIELD_BYTES)
+}
+
+fn unlock_line(actions: &[crate::app::ApprovalAction]) -> String {
+    actions
+        .iter()
+        .map(|action| match action {
+            crate::app::ApprovalAction::RunOnce => "y runs this exact call once",
+            crate::app::ApprovalAction::GrantExactRun => "g grants this exact call for this run",
+            crate::app::ApprovalAction::ToolAlways => "s allows this tool always",
+            crate::app::ApprovalAction::PathAlways => "p allows this path always",
+            crate::app::ApprovalAction::EditCommand => "e edits the command",
+            crate::app::ApprovalAction::Yolo => "a yolo, stop asking",
+            crate::app::ApprovalAction::AlwaysDeny => "x always denies",
+            crate::app::ApprovalAction::Deny => "n denies",
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn bound_attention_detail(lines: &[String]) -> String {
+    crate::dashboard_snapshot::bounded_text(&lines.join("\n"), MAX_ATTENTION_DETAIL_BYTES)
+}
+
+fn approval_detail(pane: &AppState, approval: &crate::app::PendingApproval) -> String {
+    let mut lines = vec![
+        AttentionKind::Approval.label().to_string(),
+        format!("Tool: {}", display_attention_text(&approval.tool_name, 64)),
+    ];
+    let target = approval_target(approval);
+    if !target.is_empty() {
+        let label = if approval.tool_name == "run_command" {
+            "Command"
+        } else {
+            "Target"
+        };
+        lines.push(format!("{label}: {target}"));
+    }
+    if approval.network_requested {
+        lines.push("network requested".into());
+    }
+    if pane.manual_resolutions.current_privilege().is_some() {
+        lines.push("y authorizes once · n denies".into());
+    } else if approval.email_preview.is_some() {
+        lines.push("y sends exactly once · n denies".into());
+    } else {
+        lines.push(unlock_line(&crate::app::approval_rows(pane)));
+    }
+    bound_attention_detail(&lines)
+}
+
+fn question_detail(interaction: &crate::interaction::InteractionState) -> String {
+    let mut lines = vec![
+        AttentionKind::Question.label().to_string(),
+        display_attention_text(&interaction.request.question, MAX_ATTENTION_FIELD_BYTES),
+    ];
+    if let Some(description) = interaction.request.description.as_deref() {
+        lines.push(display_attention_text(
+            description,
+            MAX_ATTENTION_FIELD_BYTES,
+        ));
+    }
+    for choice in interaction
+        .request
+        .choices
+        .iter()
+        .take(MAX_ATTENTION_CHOICES)
+    {
+        let mut line = display_attention_text(&choice.label, MAX_ATTENTION_FIELD_BYTES);
+        if let Some(description) = choice.description.as_deref() {
+            line.push_str(" — ");
+            line.push_str(&display_attention_text(
+                description,
+                MAX_ATTENTION_FIELD_BYTES,
+            ));
+        }
+        lines.push(line);
+    }
+    lines.push("Enter confirms the selected choice".into());
+    bound_attention_detail(&lines)
+}
+
+fn child_approval_detail(child: &crate::agent::subagent::AgentActivitySnapshot) -> String {
+    let message = child
+        .events
+        .iter()
+        .rev()
+        .find(|event| event.message.contains("approval"))
+        .map(|event| event.message.as_str())
+        .unwrap_or("approval required");
+    let mut lines = vec![AttentionKind::Approval.label().to_string()];
+    if let Some(action) = child.current_action.as_deref() {
+        lines.push(format!("Tool: {}", display_attention_text(action, 64)));
+    }
+    lines.push(display_attention_text(message, MAX_ATTENTION_FIELD_BYTES));
+    lines.push(unlock_line(&crate::app::child_approval_rows()));
+    bound_attention_detail(&lines)
+}
+
+fn attention_detail_for_entry(
+    state: &AppState,
+    entry: &crate::dashboard_snapshot::DashboardEntry,
+    kind: AttentionKind,
+) -> String {
+    match kind {
+        AttentionKind::Failed => AttentionKind::Failed.label().into(),
+        AttentionKind::Approval if entry.identity.child_id.is_some() => owner_pane(state, entry)
+            .and_then(|pane| {
+                pane.live_agent_activity
+                    .iter()
+                    .find(|child| Some(child.id.0) == entry.identity.child_id)
+            })
+            .map(|child| child_approval_detail(child))
+            .unwrap_or_else(|| AttentionKind::Approval.label().into()),
+        AttentionKind::Approval => owner_pane(state, entry)
+            .and_then(|pane| {
+                pane.approval_queue
+                    .current()
+                    .map(|approval| approval_detail(pane, approval))
+            })
+            .unwrap_or_else(|| AttentionKind::Approval.label().into()),
+        AttentionKind::Question => owner_pane(state, entry)
+            .and_then(|pane| pane.interaction.as_ref().map(question_detail))
+            .unwrap_or_else(|| {
+                bound_attention_detail(&[
+                    AttentionKind::Question.label().into(),
+                    display_attention_text(&entry.activity, MAX_ATTENTION_FIELD_BYTES),
+                ])
+            }),
+    }
+}
+
+fn attention_subtitle(kind: AttentionKind, detail: &str) -> String {
+    let specific = detail
+        .lines()
+        .find(|line| {
+            let line = line.trim();
+            !line.is_empty() && line != kind.label()
+        })
+        .unwrap_or("");
+    let short = if specific.is_empty() {
+        kind.label().to_string()
+    } else if specific.starts_with("Tool: ") {
+        let tool = specific.trim_start_matches("Tool: ");
+        let next = detail
+            .lines()
+            .skip_while(|line| line.trim() != specific.trim())
+            .nth(1)
+            .map(str::trim)
+            .filter(|line| {
+                !line.is_empty()
+                    && *line != "network requested"
+                    && !line.starts_with("y ")
+                    && !line.contains(" · ")
+            })
+            .unwrap_or("");
+        if next.is_empty() {
+            format!("{} · {tool}", kind.label())
+        } else if let Some(command) = next
+            .strip_prefix("Command: ")
+            .or_else(|| next.strip_prefix("Target: "))
+        {
+            format!("{} · {tool} · {command}", kind.label())
+        } else {
+            format!("{} · {tool} · {next}", kind.label())
+        }
+    } else {
+        format!("{} · {specific}", kind.label())
+    };
+    crate::dashboard_snapshot::bounded_text(&short, MAX_ATTENTION_SUBTITLE_BYTES)
+}
+
 fn current_subtitle(state: &AppState) -> String {
     if state.approval_queue.current().is_some() {
         return AttentionKind::Approval.label().into();
@@ -455,6 +671,9 @@ pub fn build_rows(state: &AppState) -> Vec<DashboardRow> {
             continue;
         }
         let attention = attention_for_entry(state, &entry);
+        let attention_detail = attention
+            .map(|kind| attention_detail_for_entry(state, &entry, kind))
+            .unwrap_or_default();
         let group = if attention.is_some() {
             DashboardGroup::NeedsInput
         } else {
@@ -494,10 +713,10 @@ pub fn build_rows(state: &AppState) -> Vec<DashboardRow> {
             } else {
                 entry.title
             },
-            subtitle: if current {
+            subtitle: if let Some(kind) = attention {
+                attention_subtitle(kind, &attention_detail)
+            } else if current {
                 current_subtitle(state)
-            } else if let Some(kind) = attention {
-                kind.label().into()
             } else {
                 format!("Pane {} · {}", entry.identity.pane_id, entry.activity)
             },
@@ -506,6 +725,7 @@ pub fn build_rows(state: &AppState) -> Vec<DashboardRow> {
             source,
             preview: entry.preview,
             attention,
+            attention_detail,
             updated_at: entry.updated_at,
         });
     }
@@ -529,6 +749,7 @@ pub fn build_rows(state: &AppState) -> Vec<DashboardRow> {
             },
             preview: "Saved session · open to view the conversation".into(),
             attention: None,
+            attention_detail: String::new(),
             updated_at: summary.updated_at,
         });
     }
@@ -898,9 +1119,22 @@ fn render_roster(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     let cursor = selected_cursor(state, &rows).unwrap_or(state.dashboard.cursor);
     let row = row_for_cursor(&rows, cursor);
     let preview = row
-        .map(|row| row.preview.as_str())
+        .map(|row| {
+            if !row.attention_detail.is_empty() {
+                row.attention_detail.as_str()
+            } else {
+                row.preview.as_str()
+            }
+        })
         .filter(|text| !text.is_empty())
         .unwrap_or("Select a session or agent to preview its latest activity");
+    let preview = if state.screen_reader {
+        row.and_then(|row| row.attention)
+            .map(|kind| format!("{}\n{preview}", kind.screen_reader_word()))
+            .unwrap_or_else(|| preview.to_string())
+    } else {
+        preview.to_string()
+    };
     let title = row.map(|row| row.title.as_str()).unwrap_or("Preview");
     frame.render_widget(
         Paragraph::new(preview)
@@ -1011,7 +1245,16 @@ fn render_roster_list(frame: &mut ratatui::Frame, area: Rect, state: &AppState) 
                 ),
             ]));
             if !row.subtitle.is_empty() {
-                let subtitle = truncate_cells(&format!("   {}", row.subtitle), row_width);
+                let subtitle = if state.screen_reader {
+                    if let Some(kind) = row.attention {
+                        format!("   {} · {}", kind.screen_reader_word(), row.subtitle)
+                    } else {
+                        format!("   {}", row.subtitle)
+                    }
+                } else {
+                    format!("   {}", row.subtitle)
+                };
+                let subtitle = truncate_cells(&subtitle, row_width);
                 lines.push(Line::from(Span::styled(
                     subtitle,
                     if selected {
@@ -1694,7 +1937,7 @@ mod tests {
         state.dashboard.selected_source = Some(waiting.source.clone());
         let rendered = crate::tui::test_support::render_to_text(&state, 120, 40);
         assert!(rendered.contains("Needs attention"));
-        assert!(rendered.contains("Second pane preview"));
+        assert!(rendered.contains("Waiting for answer"));
         assert_eq!(state.pane_deck.as_ref().unwrap().focused(), before_focus);
         activate_cursor(&mut state);
         assert_eq!(
@@ -2020,7 +2263,7 @@ mod tests {
             vec!["saved-newer", "saved-older"]
         );
         assert!(rows.iter().any(|row| {
-            row.title == "question-wait" && row.subtitle == "Waiting for an answer"
+            row.title == "question-wait" && row.subtitle.contains("Waiting for an answer")
         }));
         assert!(rows
             .iter()
@@ -2050,7 +2293,8 @@ mod tests {
         let attention: Vec<_> = rows.iter().filter(|row| row.attention.is_some()).collect();
         assert_eq!(attention.len(), 1);
         assert_eq!(attention[0].attention, Some(AttentionKind::Approval));
-        assert_eq!(attention[0].subtitle, "Waiting for approval");
+        assert!(attention[0].subtitle.contains("Waiting for approval"));
+        assert!(attention[0].attention_detail.contains("run_command"));
         assert!(waiting.approval_queue.current().is_some());
 
         let mut cancelled = test_state();
@@ -2162,5 +2406,334 @@ mod tests {
         state.dashboard.open = true;
         handle(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL);
         assert_eq!(selected_title(&state), "approval-old");
+    }
+
+    fn pending_command(command: &str, network_requested: bool) -> crate::app::PendingApproval {
+        crate::app::PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: serde_json::json!({ "command": command }).to_string(),
+            tool_id: "call-attention".into(),
+            network_requested,
+            email_preview: None,
+            email_draft_ref: None,
+        }
+    }
+
+    fn question_with_choices() -> crate::interaction::InteractionState {
+        crate::interaction::InteractionState::host(crate::interaction::InteractionRequest {
+            question: "Which file should I edit?".into(),
+            description: Some("Pick the file that owns the failing test.".into()),
+            mode: crate::interaction::InteractionMode::SingleChoice,
+            choices: vec![
+                crate::interaction::InteractionChoice {
+                    label: "src/main.rs (Recommended)".into(),
+                    value: Some("src/main.rs".into()),
+                    description: Some("Keep the current entry point".into()),
+                },
+                crate::interaction::InteractionChoice {
+                    label: "src/lib.rs".into(),
+                    value: Some("src/lib.rs".into()),
+                    description: Some("Move the helper into the library".into()),
+                },
+                crate::interaction::InteractionChoice {
+                    label: "README.md".into(),
+                    value: Some("README.md".into()),
+                    description: None,
+                },
+                crate::interaction::InteractionChoice {
+                    label: "Cargo.toml".into(),
+                    value: Some("Cargo.toml".into()),
+                    description: Some("Bump the package metadata".into()),
+                },
+                crate::interaction::InteractionChoice {
+                    label: "hidden-fifth".into(),
+                    value: Some("hidden-fifth".into()),
+                    description: Some("This fifth choice stays off the dashboard".into()),
+                },
+            ],
+            allow_other: true,
+        })
+    }
+
+    fn waiting_child(
+        message: &str,
+    ) -> std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot> {
+        let mut snapshot = activity(
+            41,
+            "Audit session structure",
+            crate::agent::subagent::AgentStatus::WaitingApproval,
+            1,
+        );
+        {
+            let snapshot = std::sync::Arc::make_mut(&mut snapshot);
+            snapshot.current_action = Some("run_command".into());
+            snapshot.events = vec![crate::agent::subagent::AgentEvent {
+                sequence: 1,
+                at: hours_before(1),
+                message: message.into(),
+            }];
+        }
+        snapshot
+    }
+
+    #[test]
+    fn dashboard_attention_approval_detail_names_the_call_and_host_answers() {
+        let mut state = test_state();
+        state.session_name = "needs-approval".into();
+        state
+            .approval_queue
+            .begin_batch(vec![pending_command("curl https://example.test", true)]);
+        let rows = build_rows(&state);
+        let row = rows
+            .iter()
+            .find(|row| row.title == "needs-approval")
+            .expect("approval row");
+        assert_eq!(row.attention, Some(AttentionKind::Approval));
+        assert!(
+            row.attention_detail.contains("run_command"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("curl https://example.test"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("network requested"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("y runs this exact call once"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("n denies"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("a yolo, stop asking")
+                || row.attention_detail.contains("[a]"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            !row.attention_detail
+                .contains("a allows this prefix for the session"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(row.subtitle.contains("run_command"), "{}", row.subtitle);
+        assert!(state.approval_queue.current().is_some());
+    }
+
+    #[test]
+    fn dashboard_attention_question_detail_keeps_choices_and_recommended_marker() {
+        let mut state = test_state();
+        state.session_name = "needs-answer".into();
+        state.interaction = Some(question_with_choices());
+        let rows = build_rows(&state);
+        let row = rows
+            .iter()
+            .find(|row| row.title == "needs-answer")
+            .expect("question row");
+        assert_eq!(row.attention, Some(AttentionKind::Question));
+        assert!(
+            row.attention_detail.contains("Which file should I edit?"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("src/main.rs (Recommended)"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail
+                .contains("Keep the current entry point"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("src/lib.rs"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("README.md"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("Cargo.toml"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            !row.attention_detail.contains("hidden-fifth"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.subtitle.contains("Which file should I edit?"),
+            "{}",
+            row.subtitle
+        );
+        assert!(state.interaction.is_some());
+    }
+
+    #[test]
+    fn dashboard_attention_child_detail_uses_the_approval_required_message() {
+        let mut state = test_state();
+        state.dashboard.now_override = Some(attention_clock());
+        state.live_agent_activity = vec![waiting_child("approval required for run_command")];
+        let rows = build_rows(&state);
+        let row = rows
+            .iter()
+            .find(|row| row.title == "Audit session structure")
+            .expect("child row");
+        assert_eq!(row.attention, Some(AttentionKind::Approval));
+        assert!(
+            row.attention_detail
+                .contains("approval required for run_command"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("y runs this exact call once"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("n denies"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            !row.attention_detail.contains("a yolo"),
+            "{}",
+            row.attention_detail
+        );
+    }
+
+    #[test]
+    fn dashboard_attention_detail_bounds_and_escapes_hidden_characters() {
+        let mut state = test_state();
+        state.session_name = "hidden-command".into();
+        let command = format!("echo hello\u{200b}world\u{202e}!{}", "x".repeat(4000));
+        state
+            .approval_queue
+            .begin_batch(vec![pending_command(&command, false)]);
+        let rows = build_rows(&state);
+        let row = rows
+            .iter()
+            .find(|row| row.title == "hidden-command")
+            .expect("approval row");
+        assert!(
+            row.attention_detail.contains("\\u{200b}"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("\\u{202e}"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(!row.attention_detail.contains('\u{200b}'));
+        assert!(!row.attention_detail.contains('\u{202e}'));
+        assert!(
+            row.attention_detail.len() <= 2048,
+            "{}",
+            row.attention_detail.len()
+        );
+        assert!(row.subtitle.len() <= 240, "{}", row.subtitle.len());
+
+        state.approval_queue.clear();
+        state.session_name = "hidden-question".into();
+        state.interaction = Some(crate::interaction::InteractionState::host(
+            crate::interaction::InteractionRequest {
+                question: "Allow\u{200b} this\u{202e}?".into(),
+                description: None,
+                mode: crate::interaction::InteractionMode::SingleChoice,
+                choices: vec![crate::interaction::InteractionChoice {
+                    label: "Yes\u{200b} (Recommended)".into(),
+                    value: Some("yes".into()),
+                    description: Some("Do it\u{202e} now".into()),
+                }],
+                allow_other: false,
+            },
+        ));
+        let rows = build_rows(&state);
+        let row = rows
+            .iter()
+            .find(|row| row.title == "hidden-question")
+            .expect("question row");
+        assert!(
+            row.attention_detail.contains("\\u{200b}"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(
+            row.attention_detail.contains("\\u{202e}"),
+            "{}",
+            row.attention_detail
+        );
+        assert!(!row.attention_detail.contains('\u{200b}'));
+        assert!(!row.attention_detail.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn dashboard_attention_preview_and_screen_reader_show_the_waiting_detail() {
+        let mut state = test_state();
+        state.dashboard.now_override = Some(attention_clock());
+        state.session_name = "needs-approval".into();
+        state
+            .approval_queue
+            .begin_batch(vec![pending_command("cargo test", false)]);
+        open(&mut state);
+        state.dashboard.collapsed_needs_input = false;
+        jump_to_next_attention(&mut state);
+        let rendered = crate::tui::test_support::render_to_text(&state, 120, 40);
+        assert!(rendered.contains("run_command"), "{rendered}");
+        assert!(rendered.contains("cargo test"), "{rendered}");
+        assert!(
+            rendered.contains("y runs this exact call once"),
+            "{rendered}"
+        );
+        state.screen_reader = true;
+        let spoken = crate::tui::test_support::render_to_text(&state, 120, 40);
+        assert!(spoken.contains("approval needs-approval"), "{spoken}");
+        assert!(spoken.contains("run_command"), "{spoken}");
+        assert!(spoken.contains("cargo test"), "{spoken}");
+        assert!(spoken.contains("y runs this exact call once"), "{spoken}");
+    }
+
+    #[test]
+    fn dashboard_attention_keys_do_not_approve_deny_or_answer() {
+        let mut state = test_state();
+        state.session_name = "needs-approval".into();
+        state
+            .approval_queue
+            .begin_batch(vec![pending_command("true", false)]);
+        state.interaction = Some(question_with_choices());
+        open(&mut state);
+        jump_to_next_attention(&mut state);
+        for key in ['y', 'n', 'a', 'g'] {
+            handle(&mut state, KeyCode::Char(key), KeyModifiers::NONE);
+        }
+        assert!(state.dashboard.open);
+        assert!(state.approval_queue.current().is_some());
+        assert!(state.interaction.is_some());
+        assert_eq!(state.input, "ynag");
+        state.input.clear();
+        state.input_cursor = 0;
+        state.dashboard.list_focus = true;
+        handle(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!state.dashboard.open);
+        assert!(state.approval_queue.current().is_some());
+        assert!(state.interaction.is_some());
     }
 }
