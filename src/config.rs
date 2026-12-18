@@ -25,6 +25,11 @@ pub struct CaConfig {
         skip_serializing_if = "crate::context_pruning::PruningConfig::is_default"
     )]
     pub context_pruning: crate::context_pruning::PruningConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::tool_noise::ContextConfig::is_default"
+    )]
+    pub context: crate::tool_noise::ContextConfig,
     #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,
     #[serde(default)]
@@ -2087,6 +2092,7 @@ impl Default for CaConfig {
     fn default() -> Self {
         Self {
             context_pruning: crate::context_pruning::PruningConfig::default(),
+            context: crate::tool_noise::ContextConfig::default(),
             formatting: crate::formatting::FormatterConfig::default(),
             providers: HashMap::new(),
             defaults: DefaultsConfig {

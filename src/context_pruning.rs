@@ -75,10 +75,19 @@ impl PruningStats {
             .saturating_sub(self.saved_tokens);
     }
 }
-#[derive(Default)]
 struct RuntimePolicy {
     disabled: bool,
     windows: HashMap<String, u64>,
+    noise_reduction: bool,
+}
+impl Default for RuntimePolicy {
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            windows: HashMap::new(),
+            noise_reduction: true,
+        }
+    }
 }
 fn policy() -> &'static RwLock<RuntimePolicy> {
     static POLICY: OnceLock<RwLock<RuntimePolicy>> = OnceLock::new();
@@ -116,6 +125,7 @@ pub fn install(config: &CaConfig) {
     *policy().write().unwrap_or_else(|p| p.into_inner()) = RuntimePolicy {
         disabled: !config.context_pruning.enabled,
         windows,
+        noise_reduction: config.context.tool_noise_reduction,
     };
 }
 pub fn project_request(
@@ -134,6 +144,7 @@ pub fn project_request(
         .or_else(|| settings.windows.get(model))
         .copied();
     let disabled = settings.disabled;
+    let noise_reduction = settings.noise_reduction;
     drop(settings);
     let cold = crate::prompt_cache_warm::temperature(provider, model)
         == crate::prompt_cache_warm::Temperature::Cold;
@@ -146,6 +157,73 @@ pub fn project_request(
     stats.results += pruned.results;
     stats.saved_tokens += pruned.saved_tokens;
     stats.added_tokens += pruned.added_tokens;
+    if noise_reduction {
+        let noise = reduce_request_noise(messages);
+        stats.results += noise.results;
+        stats.saved_tokens += noise.saved_tokens;
+        stats.added_tokens += noise.added_tokens;
+    }
+    stats
+}
+
+fn reduce_request_noise(messages: &mut [ChatMessage]) -> PruningStats {
+    let calls = paired(messages);
+    let incomplete = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message.tool_calls.as_ref().is_some_and(|batch| {
+                batch
+                    .iter()
+                    .any(|call| !calls.contains_key(call.id.as_str()))
+            })
+        })
+        .map(|(index, _)| index)
+        .collect::<HashSet<_>>();
+    let latest_batch = calls.values().map(|(_, index)| *index).max();
+    let mut replacements = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != "tool"
+            || message.content.is_context_marker()
+            || message.content.tool_result_success() != Some(true)
+        {
+            continue;
+        }
+        let Some(text) = message.content.as_str() else {
+            continue;
+        };
+        if crate::tool_noise::withheld_or_secret_scan(text) {
+            continue;
+        }
+        let Some(id) = message.tool_call_id.as_deref() else {
+            continue;
+        };
+        let Some((call, batch)) = calls.get(id) else {
+            continue;
+        };
+        if Some(*batch) == latest_batch
+            || incomplete.contains(batch)
+            || crate::tool_noise::skill_protected(&call.function.arguments)
+        {
+            continue;
+        }
+        let (reduced, noise) = crate::tool_noise::reduce_noise(&call.function.name, text);
+        if noise.replacements == 0 || reduced == text {
+            continue;
+        }
+        let before = crate::context::estimate_text_tokens(text);
+        let after = crate::context::estimate_text_tokens(&reduced);
+        replacements.push((index, reduced, before, after));
+    }
+    let mut stats = PruningStats::default();
+    for (index, reduced, before, after) in replacements {
+        if let Some(slot) = messages[index].content.as_text_mut() {
+            *slot = reduced;
+            stats.results += 1;
+            stats.saved_tokens += before.saturating_sub(after);
+            stats.added_tokens += after.saturating_sub(before);
+        }
+    }
     stats
 }
 
@@ -940,5 +1018,251 @@ mod tests {
         );
         assert_eq!(unknown[2].content.as_str().unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn named_tool_turn(
+        id: &str,
+        name: &str,
+        arguments: &str,
+        body: &str,
+        success: bool,
+    ) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage {
+                role: "user".into(),
+                content: crate::image_content::ModelContent::text("turn"),
+                tool_calls: None,
+                tool_call_id: None,
+                response_items: vec![],
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: crate::image_content::ModelContent::text(""),
+                tool_calls: Some(vec![ToolCallMsg {
+                    id: id.into(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        arguments_retrieved_spans: Vec::new(),
+                        name: name.into(),
+                        arguments: arguments.into(),
+                    },
+                }]),
+                tool_call_id: None,
+                response_items: vec![],
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: crate::image_content::ModelContent::text(body)
+                    .with_prunable_tool_result(true)
+                    .with_tool_result_status(success),
+                tool_calls: None,
+                tool_call_id: Some(id.into()),
+                response_items: vec![],
+            },
+        ]
+    }
+
+    fn noisy_listing() -> String {
+        "src/main.rs\nnode_modules/pkg/index.js\nnode_modules/pkg/dep.js\nsrc/lib.rs\n".into()
+    }
+
+    struct RestorePolicy;
+    impl Drop for RestorePolicy {
+        fn drop(&mut self) {
+            install(&CaConfig::default());
+        }
+    }
+
+    #[test]
+    fn tool_noise_request_copy_reduces_old_results_and_keeps_latest_batch() {
+        let _restore = RestorePolicy;
+        install(&CaConfig::default());
+        let noisy = noisy_listing();
+        let mut messages = Vec::new();
+        messages.extend(named_tool_turn("old", "search_files", "{}", &noisy, true));
+        messages.extend(named_tool_turn(
+            "mcp-old",
+            "mcp__fs__list",
+            "{}",
+            &noisy,
+            true,
+        ));
+        messages.extend(named_tool_turn(
+            "latest",
+            "search_files",
+            "{}",
+            &noisy,
+            true,
+        ));
+        let canonical = messages.clone();
+        let stats = project_request(
+            &mut messages,
+            RequestKind::MainTurn,
+            "unknown-provider",
+            "unknown-model",
+        );
+        assert!(stats.results >= 2);
+        let old = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("old"))
+            .unwrap()
+            .content
+            .as_str()
+            .unwrap();
+        assert!(old.contains("[noise omitted: 2 lines under node_modules/]"));
+        assert!(old.contains("src/main.rs"));
+        let mcp = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("mcp-old"))
+            .unwrap()
+            .content
+            .as_str()
+            .unwrap();
+        assert!(mcp.contains("[noise omitted: 2 lines under node_modules/]"));
+        let latest = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("latest"))
+            .unwrap()
+            .content
+            .as_str()
+            .unwrap();
+        assert_eq!(latest, noisy);
+        assert_eq!(
+            canonical
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("old"))
+                .unwrap()
+                .content
+                .as_str()
+                .unwrap(),
+            noisy
+        );
+        for (before, after) in canonical.iter().zip(&messages) {
+            assert_eq!(before.tool_call_id, after.tool_call_id);
+            assert_eq!(
+                serde_json::to_value(&before.tool_calls).unwrap(),
+                serde_json::to_value(&after.tool_calls).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn tool_noise_protects_errors_skills_withheld_and_canonical_expansion() {
+        let _restore = RestorePolicy;
+        install(&CaConfig::default());
+        let noisy = noisy_listing();
+        let withheld = crate::provider_filter::withheld_message(
+            &crate::agent::stream::ProviderError::Protocol("scan".into()),
+        );
+        let mut messages = Vec::new();
+        messages.extend(named_tool_turn("err", "run_command", "{}", &noisy, false));
+        messages.extend(named_tool_turn(
+            "skill",
+            "read_file",
+            r#"{"path":"skills/demo/SKILL.md"}"#,
+            &noisy,
+            true,
+        ));
+        messages.extend(named_tool_turn(
+            "withheld",
+            "mcp__secret__read",
+            "{}",
+            &withheld,
+            true,
+        ));
+        messages.extend(named_tool_turn("latest", "read_file", "{}", "ok", true));
+        let canonical_output = noisy.clone();
+        project_request(
+            &mut messages,
+            RequestKind::ToolContinuation,
+            "unknown-provider",
+            "unknown-model",
+        );
+        for id in ["err", "skill", "withheld"] {
+            let text = messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some(id))
+                .unwrap()
+                .content
+                .as_str()
+                .unwrap();
+            if id == "withheld" {
+                assert_eq!(text, withheld);
+            } else {
+                assert_eq!(text, noisy);
+            }
+        }
+        let stored = ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "err".into(),
+            name: "run_command".into(),
+            arguments: "{}".into(),
+            status: ToolStatus::Error,
+            output: Some(canonical_output.clone()),
+            started_at: None,
+        };
+        assert_eq!(stored.output.as_deref(), Some(canonical_output.as_str()));
+        let expanded = crate::tui::output_layout::layout_tool_output(
+            stored.output.as_deref().unwrap(),
+            80,
+            true,
+        );
+        assert!(expanded
+            .rows
+            .iter()
+            .any(|row| row.text.contains("node_modules/pkg/index.js")));
+        assert_eq!(expanded.omitted_source_lines, 0);
+    }
+
+    #[test]
+    fn tool_noise_knob_off_keeps_the_request_identical() {
+        let _restore = RestorePolicy;
+        let noisy = noisy_listing();
+        let mut messages = Vec::new();
+        messages.extend(named_tool_turn("old", "glob", "{}", &noisy, true));
+        messages.extend(named_tool_turn(
+            "latest",
+            "glob",
+            "{}",
+            "src/main.rs\n",
+            true,
+        ));
+        let mut enabled = messages.clone();
+        install(&CaConfig::default());
+        project_request(
+            &mut enabled,
+            RequestKind::MainTurn,
+            "unknown-provider",
+            "unknown-model",
+        );
+        assert_ne!(
+            enabled
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("old"))
+                .unwrap()
+                .content
+                .as_str()
+                .unwrap(),
+            noisy
+        );
+        let mut config = CaConfig::default();
+        config.context.tool_noise_reduction = false;
+        install(&config);
+        let mut disabled = messages.clone();
+        project_request(
+            &mut disabled,
+            RequestKind::MainTurn,
+            "unknown-provider",
+            "unknown-model",
+        );
+        assert_eq!(
+            serde_json::to_vec(&disabled).unwrap(),
+            serde_json::to_vec(&messages).unwrap()
+        );
+        let parsed: CaConfig = toml::from_str("[context]\ntool_noise_reduction = false\n").unwrap();
+        assert!(!parsed.context.tool_noise_reduction);
+        assert!(CaConfig::default().context.tool_noise_reduction);
     }
 }

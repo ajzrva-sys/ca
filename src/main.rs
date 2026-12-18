@@ -265,6 +265,7 @@ mod terminal_sessions;
 mod terminal_text;
 mod test;
 mod tool_discovery;
+mod tool_noise;
 mod tool_schema;
 mod tool_selection;
 mod tui;
