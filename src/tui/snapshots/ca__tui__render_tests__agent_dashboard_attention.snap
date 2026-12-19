@@ -1,0 +1,59 @@
+---
+source: src/tui/render_tests.rs
+expression: "wide_narrow(render_to_text(&attention, 100, 30),\nrender_to_text(&attention, 60, 24))"
+---
+ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l]                                        ! 1 attention
+ + New Agent                                                                        Worktree Ctrl+w
+ ▾ Needs attention 1 ───────────────────────────────── ┌needs-approval─────────────────────────────┐
+▌! needs-approval · ca                               0s│Waiting for approval                       │
+   Waiting for approval · run_command · cargo test     │Tool: run_command                          │
+                                                       │Command: cargo test                        │
+                                                       │network requested                          │
+                                                       │y runs this exact call once · g grants this│
+                                                       │exact call for this run · s allows this    │
+                                                       │tool always · p allows this path always · e│
+                                                       │edits the command · a yolo, stop asking · x│
+                                                       │always denies · n denies                   │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       │                                           │
+                                                       └───────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│> Dispatch a new agent                                                                            │
+└─────────────────────────────────────────────────────────────────────────────────Coder · allowlist┘
+Enter:open  |  Ctrl+N next attention  |  Esc:New Agent  |  Ctrl+.:shortcuts
+-- narrow --
+ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l]! 1 attention
+ + New Agent                                Worktree Ctrl+w
+ ▾ Needs attention 1 ──────────────────────────────────────
+▌! needs-approval · ca                                    0s
+   Waiting for approval · run_command · cargo test
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+┌──────────────────────────────────────────────────────────┐
+│> Dispatch a new agent                                    │
+└─────────────────────────────────────────Coder · allowlist┘
+Enter open · Ctrl+N next · Esc

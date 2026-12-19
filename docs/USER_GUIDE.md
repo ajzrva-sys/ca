@@ -288,7 +288,9 @@ and handoff previews preserve provenance and require their own acceptance.
 portable export without importing it into saved storage, use
 `--conversation-history-file FILE` with a bounded `ca.session-export.v1` file.
 The dashboard shows active and saved-session information; observing another
-session does not grant authority to modify it.
+session does not grant authority to modify it. A row that needs attention names
+what it is waiting for and what each answer does. Enter still opens that session
+or child so the normal approval or question card can take the answer.
 
 The existing `ca.native-history.v1` envelope also accepts supported provider-native
 history on its matching provider, protocol and model. To prepare a saved Codex
