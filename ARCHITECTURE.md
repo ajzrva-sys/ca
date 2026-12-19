@@ -13,6 +13,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Conversation and UI state | `src/app.rs`, `src/tui/` |
 | Loop-guard shadow log | `src/stuck_shadow.rs`. Append-only digest JSONL under the session state directory. `[agent] stuck_shadow` stays off. The dialog and approvals stay on the existing path. |
 | Provider preparation | `src/agent/client.rs`, `src/agent/provider.rs`, `src/request.rs` |
+| Request-only tool noise reduction | `src/tool_noise.rs`, called from `src/context_pruning.rs` `project_request`. Canonical history is not edited. |
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
