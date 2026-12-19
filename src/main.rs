@@ -265,6 +265,7 @@ mod terminal_sessions;
 mod terminal_text;
 mod test;
 mod tool_discovery;
+mod tool_noise;
 mod tool_schema;
 mod tool_selection;
 mod tui;
@@ -33738,6 +33739,9 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
             handle.abort();
         }
     }
+    if let Some(session_id) = state.current_session.as_ref().map(|session| session.id) {
+        let _ = turn_journal::cancel_started_tools(session_id);
+    }
     state.plan_execute_requested = None;
     state.plan_execute_route = None;
     state.plan_proposal = None;
@@ -62333,6 +62337,59 @@ tools = ["read_file", "search_files", "list_dir"]
             assert!(!state.workflow_next_requested);
             assert_eq!(state.soft_pause, activity::SoftPauseState::Inactive);
         }
+    }
+
+    #[test]
+    fn interrupt_marks_started_tools_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = session::SessionStore::new(temp.path());
+        let session = session::SessionV2::new("Interrupt", "/workspace", "p", "m", Vec::new());
+        let session_id = session.id;
+        let secret = r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#;
+        turn_journal::begin(
+            store.access_coordinator().scope(),
+            session_id,
+            "0:interrupt",
+        )
+        .unwrap();
+        turn_journal::before_tool(
+            Some(&session_id.to_string()),
+            "cmd-1",
+            "run_command",
+            secret,
+            turn_journal::ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        let mut state = AppState::new(context::ShellHistory::in_memory());
+        state.turn_lifecycle.begin();
+        state.current_session = Some(session);
+        state.session_store = Some(store.clone());
+        let mut stream = None;
+        let mut tools = None;
+        let mut approval = None;
+        let mut goal = None;
+        interrupt_active_turn(
+            &mut state,
+            TurnTaskHandles {
+                stream: &mut stream,
+                tools: &mut tools,
+                approval: &mut approval,
+                goal: &mut goal,
+            },
+        );
+        let journal = store
+            .access_coordinator()
+            .scope()
+            .join("turn-journal")
+            .join(format!("{session_id}.json"));
+        let text = std::fs::read_to_string(&journal).unwrap();
+        assert!(text.contains("\"phase\":\"cancelled\""));
+        assert!(text.contains("cmd-1"));
+        assert!(text.contains(&turn_journal::arguments_digest(secret)));
+        assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
+        assert!(!text.contains("echo"));
+        assert!(!state.approval_queue.is_active());
+        turn_journal::close(session_id);
     }
 
     #[test]

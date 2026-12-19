@@ -230,6 +230,13 @@ To disable it:
 enabled = false
 ```
 
+Older successful tool and MCP results can also drop generated-path runs, lockfile bodies, long minified lines, and long base64 blobs from the request copy only. Canonical history and Ctrl+O expansion keep the original bytes. Errors, skill content, withheld results, and the newest tool batch stay exact. This reduction is on by default. Disable it with:
+
+```toml
+[context]
+tool_noise_reduction = false
+```
+
 ## Formatting native file edits
 
 Formatting is opt-in. Presets use already installed `rustfmt`, `prettier`, and `ruff`; CA does not install them. Custom rules precede presets and the first matching rule wins. Commands receive proposed contents on stdin and return the complete replacement on stdout. `$FILE` supplies the original absolute file path. Each invocation has a 10-second deadline and the existing reversible-file size limit.

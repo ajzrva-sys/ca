@@ -42,6 +42,11 @@ enum RepeatClass {
 enum ToolPhase {
     Started,
     Finished,
+    Cancelled,
+}
+
+fn unfinished_phase(phase: ToolPhase) -> bool {
+    matches!(phase, ToolPhase::Started | ToolPhase::Cancelled)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,12 +225,23 @@ fn plan_from(journal: &OpenJournal) -> ResumePlan {
     let mut reconciled = Vec::new();
     let mut ask = Vec::new();
     let mut idempotent_unfinished = Vec::new();
+    let mut cancelled = Vec::new();
     if !journal.quarantined {
         for tool in &journal.document.tools {
             match tool.phase {
                 ToolPhase::Finished => reconciled.push(fact(tool)),
-                ToolPhase::Started if tool.repeat == RepeatClass::Ask => ask.push(fact(tool)),
-                ToolPhase::Started => idempotent_unfinished.push(fact(tool)),
+                ToolPhase::Started | ToolPhase::Cancelled if tool.repeat == RepeatClass::Ask => {
+                    if tool.phase == ToolPhase::Cancelled {
+                        cancelled.push(fact(tool));
+                    }
+                    ask.push(fact(tool));
+                }
+                ToolPhase::Started | ToolPhase::Cancelled => {
+                    if tool.phase == ToolPhase::Cancelled {
+                        cancelled.push(fact(tool));
+                    }
+                    idempotent_unfinished.push(fact(tool));
+                }
             }
         }
     }
@@ -240,8 +256,9 @@ fn plan_from(journal: &OpenJournal) -> ResumePlan {
         &reconciled,
         &ask,
         &idempotent_unfinished,
+        &cancelled,
     );
-    let provider_preface = preface_text(&user_message_id, &reconciled, &ask);
+    let provider_preface = preface_text(&user_message_id, &reconciled, &ask, &cancelled);
     ResumePlan {
         session_id: journal.document.session_id,
         user_message_id,
@@ -262,6 +279,7 @@ fn notice_text(
     reconciled: &[ToolFact],
     ask: &[ToolFact],
     idempotent: &[ToolFact],
+    cancelled: &[ToolFact],
 ) -> String {
     if quarantined {
         return format!(
@@ -279,6 +297,15 @@ fn notice_text(
         ));
         if let Some(mutation) = &tool.mutation {
             text.push_str(&format!(" undo {} {}.", mutation.action, mutation.digest));
+        }
+    }
+    if !cancelled.is_empty() {
+        text.push_str(" Started tool(s) were cancelled by user.");
+        for tool in cancelled.iter().take(8) {
+            text.push_str(&format!(
+                " {} arguments {}.",
+                tool.name, tool.arguments_digest
+            ));
         }
     }
     if ask.is_empty() {
@@ -306,10 +333,24 @@ fn notice_text(
     text
 }
 
-fn preface_text(user_message_id: &str, reconciled: &[ToolFact], ask: &[ToolFact]) -> String {
+fn preface_text(
+    user_message_id: &str,
+    reconciled: &[ToolFact],
+    ask: &[ToolFact],
+    cancelled: &[ToolFact],
+) -> String {
     let mut text = format!(
         "In-flight turn {user_message_id} was interrupted. This provider request is prepared from the saved session. No stored provider request or response is replayed."
     );
+    if !cancelled.is_empty() {
+        text.push_str(" Started tool(s) were cancelled by user:");
+        for tool in cancelled.iter().take(8) {
+            text.push_str(&format!(
+                " {} arguments {};",
+                tool.name, tool.arguments_digest
+            ));
+        }
+    }
     if !reconciled.is_empty() {
         text.push_str(" Reconciled side effects:");
         for tool in reconciled.iter().take(8) {
@@ -673,7 +714,7 @@ pub(crate) fn execution_blocked(session_id: Uuid, calls: &[(&str, &str)]) -> boo
     calls.iter().any(|(id, _)| {
         journal.document.tools.iter().any(|tool| {
             tool.tool_call_id == *id
-                && tool.phase == ToolPhase::Started
+                && unfinished_phase(tool.phase)
                 && tool.repeat == RepeatClass::Ask
         })
     })
@@ -712,7 +753,7 @@ pub(crate) fn before_tool(
                     "Reconciled {name}; the in-flight journal already finished this call"
                 ),
             },
-            ToolPhase::Started
+            ToolPhase::Started | ToolPhase::Cancelled
                 if existing.repeat == RepeatClass::Ask && !journal.repeat_confirmed =>
             {
                 ToolGate::Hold {
@@ -721,7 +762,7 @@ pub(crate) fn before_tool(
                     ),
                 }
             }
-            ToolPhase::Started => ToolGate::Run,
+            ToolPhase::Started | ToolPhase::Cancelled => ToolGate::Run,
         });
     }
     if journal.document.tools.len() == MAX_TOOLS {
@@ -774,6 +815,30 @@ pub(crate) fn after_tool(
     record.mutation = mutation.map(mutation_record);
     journal.document.open = true;
     store_document(&journal.path, &journal.document).map_err(|error| error.to_string())
+}
+
+pub(crate) fn cancel_started_tools(session_id: Uuid) -> Vec<(String, String)> {
+    let Ok(mut open) = journals().lock() else {
+        return Vec::new();
+    };
+    let Some(journal) = open.get_mut(&session_id) else {
+        return Vec::new();
+    };
+    if journal.quarantined {
+        return Vec::new();
+    }
+    let mut marked = Vec::new();
+    for tool in &mut journal.document.tools {
+        if tool.phase == ToolPhase::Started {
+            tool.phase = ToolPhase::Cancelled;
+            marked.push((tool.tool_call_id.clone(), tool.arguments_digest.clone()));
+        }
+    }
+    if !marked.is_empty() {
+        journal.document.open = true;
+        let _ = store_document(&journal.path, &journal.document);
+    }
+    marked
 }
 
 pub(crate) fn close(session_id: Uuid) {
@@ -1063,7 +1128,9 @@ mod tests {
         assert_eq!(plan.ask[0].name, "run_command");
         assert_eq!(plan.ask[0].approval, ApprovalDecision::UserApproved);
         assert!(!plan.notice.contains("sk-live"));
+        assert!(!plan.notice.contains("cancelled by user"));
         assert!(!plan.provider_preface.contains("sk-live"));
+        assert!(!plan.provider_preface.contains("cancelled by user"));
         assert!(plan
             .provider_preface
             .contains("prepared from the saved session"));
@@ -1168,5 +1235,166 @@ mod tests {
         file.write_all(b"started").unwrap();
         file.sync_all().unwrap();
         std::process::abort();
+    }
+
+    fn release_journal_handle(session: Uuid) {
+        journals().lock().unwrap().remove(&session);
+    }
+
+    #[test]
+    fn cancel_started_tools_records_ids_and_digests_only() {
+        let (dir, session) = scope();
+        let secret = r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#;
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "cmd-1",
+            "run_command",
+            secret,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "read-1",
+            "read_file",
+            r#"{"path":"note.txt"}"#,
+            ApprovalDecision::ModeAllowed,
+        )
+        .unwrap();
+        after_tool(Some(&session.to_string()), "read-1", None).unwrap();
+        let marked = cancel_started_tools(session);
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].0, "cmd-1");
+        assert_eq!(marked[0].1, arguments_digest(secret));
+        let text = String::from_utf8(fs::read(journal_path(dir.path(), session)).unwrap()).unwrap();
+        assert!(text.contains("\"phase\":\"cancelled\""));
+        assert!(text.contains("\"phase\":\"finished\""));
+        assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
+        assert!(!text.contains("echo"));
+        close(session);
+    }
+
+    #[test]
+    fn cancelled_non_idempotent_tool_still_requires_confirmation() {
+        let (dir, session) = scope();
+        let secret = r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#;
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "cmd-1",
+            "run_command",
+            secret,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        cancel_started_tools(session);
+        release_journal_handle(session);
+        let plan = resume(dir.path(), session).unwrap().unwrap();
+        assert!(plan.needs_confirmation());
+        assert_eq!(plan.ask.len(), 1);
+        assert_eq!(plan.ask[0].name, "run_command");
+        assert!(plan.notice.contains("cancelled by user"));
+        assert!(plan.provider_preface.contains("cancelled by user"));
+        assert!(!plan.notice.contains("sk-live"));
+        assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                "cmd-1",
+                "run_command",
+                secret,
+                ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            ToolGate::Hold { .. }
+        ));
+        assert_eq!(confirm_repeat(session), ConfirmRepeat::Allowed);
+        assert!(!execution_blocked(session, &[("cmd-1", "run_command")]));
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                "cmd-1",
+                "run_command",
+                secret,
+                ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            ToolGate::Run
+        ));
+        close(session);
+    }
+
+    #[test]
+    fn older_journal_without_cancelled_phase_still_loads() {
+        let (dir, session) = scope();
+        fs::create_dir_all(journal_dir(dir.path())).unwrap();
+        let digest = arguments_digest(r#"{"command":"echo"}"#);
+        let document = format!(
+            "{{\"version\":1,\"session_id\":\"{session}\",\"user_message_id\":\"0:legacy\",\"open\":true,\"tools\":[{{\"tool_call_id\":\"cmd-1\",\"name\":\"run_command\",\"arguments_digest\":\"{digest}\",\"approval\":\"user_approved\",\"repeat\":\"ask\",\"phase\":\"started\"}}]}}"
+        );
+        fs::write(journal_path(dir.path(), session), document).unwrap();
+        let plan = resume(dir.path(), session).unwrap().unwrap();
+        assert!(plan.needs_confirmation());
+        assert_eq!(plan.ask.len(), 1);
+        assert_eq!(plan.ask[0].tool_call_id, "cmd-1");
+        assert!(!plan.notice.contains("cancelled by user"));
+        assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
+        close(session);
+    }
+
+    #[test]
+    fn crash_without_cancelled_marker_still_holds_started_tools() {
+        let (dir, session) = scope();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "cmd-1",
+            "run_command",
+            r#"{"command":"sleep 1"}"#,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        release_journal_handle(session);
+        let text = String::from_utf8(fs::read(journal_path(dir.path(), session)).unwrap()).unwrap();
+        assert!(text.contains("\"phase\":\"started\""));
+        assert!(!text.contains("\"phase\":\"cancelled\""));
+        let plan = resume(dir.path(), session).unwrap().unwrap();
+        assert!(plan.needs_confirmation());
+        assert_eq!(plan.ask.len(), 1);
+        assert!(!plan.notice.contains("cancelled by user"));
+        assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
+        close(session);
+    }
+
+    #[test]
+    fn execution_blocked_still_holds_unfinished_ask_tools() {
+        let (dir, session) = scope();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "cmd-1",
+            "run_command",
+            r#"{"command":"sleep 1"}"#,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "read-1",
+            "read_file",
+            r#"{"path":"note.txt"}"#,
+            ApprovalDecision::ModeAllowed,
+        )
+        .unwrap();
+        assert!(execution_blocked(
+            session,
+            &[("cmd-1", "run_command"), ("read-1", "read_file")]
+        ));
+        assert!(!execution_blocked(session, &[("read-1", "read_file")]));
+        cancel_started_tools(session);
+        assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
+        assert!(!execution_blocked(session, &[("read-1", "read_file")]));
+        close(session);
     }
 }

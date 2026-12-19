@@ -35,6 +35,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+Tool-noise selectors: `tool_noise_omits_generated_path_runs`, `tool_noise_omits_lockfile_bodies`, `tool_noise_omits_minified_lines_and_base64_blobs`, `tool_noise_keeps_mixed_signal_lines`, `tool_noise_is_deterministic_and_leaves_plain_text`, `tool_noise_leaves_withheld_text_unchanged`, `tool_noise_request_copy_reduces_old_results_and_keeps_latest_batch`, `tool_noise_protects_errors_skills_withheld_and_canonical_expansion`, `tool_noise_knob_off_keeps_the_request_identical`. Existing pruning selectors remain `orc290_` and `graph_worker_`.
+
 Stuck-shadow selectors: `stuck_shadow_flag_defaults_off_and_parses_on`, `stuck_shadow_disabled_writes_nothing`, `stuck_shadow_appends_incident_and_outcome_without_raw_evidence`, `stuck_shadow_rotates_when_the_active_log_reaches_its_cap`, `stuck_shadow_on_and_off_keep_the_same_pause_and_approval`, `stuck_shadow_decision_keeps_the_loop_guard_modal_path`.
 
 ```sh

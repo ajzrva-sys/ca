@@ -366,6 +366,8 @@ connection does not establish permission to execute arbitrary work. See
 
 CA automatically omits eligible older tool-result bodies from model requests while retaining complete canonical history. `/context` reports how many results were omitted and the estimated token savings. Use session search or recall when older evidence is needed. Disable this with `[context_pruning] enabled = false`.
 
+Older successful tool and MCP results also drop generated-path listings, lockfile bodies, minified lines, and long base64 blobs from the request copy. Stored history and Ctrl+O still show the original output. Disable that request-only cleanup with `[context] tool_noise_reduction = false`.
+
 Task-map workers additionally omit older, already-seen successful file/search
 results when needed to fit their remaining shared budget. The latest tool batch,
 errors, skill content and command results remain protected. Original worker

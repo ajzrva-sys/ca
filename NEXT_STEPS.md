@@ -1,5 +1,10 @@
 # Next steps
 
+## Request-only tool noise reduction
+
+Status: Done
+Older successful tool and MCP results drop generated-path runs, lockfile bodies, minified lines, and long base64 blobs from the request copy only. Canonical history, Ctrl+O expansion, errors, skills, withheld results, and the newest tool batch stay exact. `[context] tool_noise_reduction` defaults on. This is not the queue.
+
 ## Shell command undo
 
 Status: Done
