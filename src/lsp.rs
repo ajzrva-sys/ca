@@ -130,6 +130,14 @@ pub struct LspStatusSnapshot {
     pub servers: Vec<LspServerStatus>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspServerLanguageStatus {
+    pub id: String,
+    pub language_id: String,
+    pub extensions: Vec<String>,
+    pub phase: LspServerPhase,
+}
+
 struct ManagerInner {
     definitions: HashMap<String, ServerDefinition>,
     slots: HashMap<String, Arc<Mutex<Option<RunningServer>>>>,
@@ -225,6 +233,31 @@ impl LspManager {
             .collect::<Vec<_>>();
         servers.sort_by(|left, right| left.id.cmp(&right.id));
         LspStatusSnapshot { servers }
+    }
+
+    pub fn language_status_snapshot(&self) -> Vec<LspServerLanguageStatus> {
+        let snapshot = self.status_snapshot();
+        let mut servers = snapshot
+            .servers
+            .into_iter()
+            .filter_map(|status| {
+                let definition = self.inner.definitions.get(&status.id).or_else(|| {
+                    self.inner
+                        .definitions
+                        .iter()
+                        .find(|(id, _)| safe_id(id) == status.id)
+                        .map(|(_, definition)| definition)
+                })?;
+                Some(LspServerLanguageStatus {
+                    id: status.id,
+                    language_id: definition.config.language_id.clone(),
+                    extensions: definition.config.extensions.clone(),
+                    phase: status.phase,
+                })
+            })
+            .collect::<Vec<_>>();
+        servers.sort_by(|left, right| left.id.cmp(&right.id));
+        servers
     }
 
     fn record_start_result(&self, id: &str, result: &Result<RunningServer, LspError>) {

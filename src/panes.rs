@@ -365,6 +365,9 @@ fn sync_process_services(source: &AppState, target: &mut AppState) {
     target.mouse_mode = source.mouse_mode;
     target.command_output_policy = source.command_output_policy;
     target.stuck_shadow.adopt_settings(&source.stuck_shadow);
+    target
+        .lsp_nudge_shadow
+        .adopt_settings(&source.lsp_nudge_shadow);
     target.statusline_fields = source.statusline_fields.clone();
     target.statusline_custom_configured = source.statusline_custom_configured;
     target.statusline_custom_enabled = source.statusline_custom_enabled;

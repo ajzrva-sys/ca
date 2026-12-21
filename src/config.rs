@@ -1930,6 +1930,10 @@ pub struct AgentConfig {
     /// Either value leaves the dialog, approvals, and turn control unchanged.
     #[serde(default, skip_serializing_if = "skip_false")]
     pub stuck_shadow: bool,
+    /// Append repeated symbol-lookup records while a matching language server is running.
+    /// Off unless set. Either value leaves messages, tools, and approvals unchanged.
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pub lsp_nudge_shadow: bool,
     #[serde(default, skip_serializing_if = "skip_false")]
     pub runbooks: bool,
     #[serde(default, skip_serializing_if = "skip_false")]
@@ -2080,6 +2084,7 @@ impl Default for AgentConfig {
             resume_rate_limited_children: false,
             loop_refine: false,
             stuck_shadow: false,
+            lsp_nudge_shadow: false,
             runbooks: false,
             decision_graph: false,
             local_check_command: None,
