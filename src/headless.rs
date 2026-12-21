@@ -2818,6 +2818,9 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             if report.approved {
                 review_tracker.accept(outcome.digest.clone());
             }
+            if let Some(note) = review_tracker.integrity_report().note() {
+                emit_or_pipe!(HeadlessEventV1::Warning { message: note });
+            }
             if outcome.digest != "no_changes"
                 && previous_digest.as_deref() != Some(outcome.digest.as_str())
             {
@@ -2997,6 +3000,9 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                     return finish_with_code(emitter, 8);
                 }
                 exit_if_role_run_interrupted!();
+                if let Some(note) = review_tracker.integrity_report().note() {
+                    emit_or_pipe!(HeadlessEventV1::Warning { message: note });
+                }
                 if let Err(error) = emitter.complete(encoded) {
                     return match error {
                         EmitError::BrokenPipe => HeadlessExit::SUCCESS,
@@ -3091,6 +3097,9 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                     });
                     return finish_with_code(emitter, 8);
                 }
+            }
+            if let Some(note) = review_tracker.integrity_report().note() {
+                emit_or_pipe!(HeadlessEventV1::Warning { message: note });
             }
             if let Err(error) = emitter.complete(turn.content) {
                 return match error {
@@ -3379,9 +3388,7 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                 .mutation_batch()
                 .filter(|batch| batch.action != "run_command")
             {
-                if review_enabled {
-                    review_tracker.record(review_turn, batch);
-                }
+                review_tracker.record(review_turn, batch);
             }
             if execution.is_success() {
                 if let Some(batch) = execution
@@ -3813,6 +3820,9 @@ async fn review_checked_candidate(
             });
         }
         tracker.accept(outcome.digest);
+        if let Some(note) = tracker.integrity_report().note() {
+            let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
+        }
     } else {
         let batches = tokio::select! {
             result = crate::command_mutations::finish(config.job_owner) => Some(result),
@@ -3929,6 +3939,9 @@ async fn finish_after_check<B: ChatBackend + ?Sized>(
             exit_code: failure.code,
         });
         return finish_with_code(emitter, failure.code);
+    }
+    if let Some(note) = review_tracker.integrity_report().note() {
+        let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
     }
     let active = reap_incomplete_subagents(config).await;
     if active > 0 {
