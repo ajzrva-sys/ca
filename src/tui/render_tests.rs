@@ -10177,6 +10177,27 @@ fn review_hide_list_omits_filtered_files() {
 }
 
 #[test]
+fn test_integrity_diff_badge_is_display_only() {
+    let mut state = populated_change_review_state();
+    let path = std::path::PathBuf::from("tests/widget.rs");
+    state.automatic_review.record(
+        uuid::Uuid::nil(),
+        &crate::undo::FileMutationBatchReceipt::single(crate::undo::FileMutationReceipt::new(
+            path,
+            "write_file",
+            crate::undo::FileState::Utf8(
+                "#[test]\nfn widget() {\n    assert_eq!(1, 1);\n}\n".into(),
+            ),
+            crate::undo::FileState::Utf8("#[test]\nfn widget() {\n}\n".into()),
+        )),
+    );
+    let text = render_to_text(&state, 100, 30);
+    assert!(text.contains("Test integrity:"), "{text}");
+    assert!(text.contains("src/main.rs"), "{text}");
+    assert_eq!(state.change_review.files.len(), 3);
+}
+
+#[test]
 fn working_tree_diff_snapshots() {
     let mut state = populated_change_review_state();
     state.change_review.mode = crate::changes::ChangeViewMode::Diff;

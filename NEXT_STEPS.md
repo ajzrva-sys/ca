@@ -1,5 +1,10 @@
 # Next steps
 
+## Advisory test-integrity check
+
+Status: Done
+Before a turn completes, the host compares turn-owned receipts and shows `Test integrity: N findings` when test assertions were deleted or loosened, skips were added, or tests were deleted. The note is advisory. Independent review approval, findings, refusal, and retries stay on the existing path. The plan is [TEST-integrity-advisory](docs/exec-plans/active/TEST-integrity-advisory.md). This is not the queue.
+
 ## Request-only tool noise reduction
 
 Status: Done
