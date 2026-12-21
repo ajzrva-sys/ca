@@ -14,6 +14,12 @@ pub enum CommandKind {
     GitDiff,
     CargoTest,
     CargoClippy,
+    Pytest,
+    Jest,
+    Vitest,
+    Tsc,
+    GoTest,
+    Gh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,37 +78,61 @@ pub struct SemanticPresentation {
 
 pub fn classify_command(command: &str) -> Option<CommandKind> {
     let words = closed_shell_words(command)?;
-    let (program, subcommand, rest) = match words.as_slice() {
-        [program, subcommand, rest @ ..] => (program.as_str(), subcommand.as_str(), rest),
-        _ => return None,
-    };
-    if rest.iter().any(|argument| {
+    if words.iter().any(|argument| {
         matches!(argument.as_str(), "-h" | "--help" | "--version")
             || argument.starts_with("--message-format")
     }) {
         return None;
     }
-    match (program, subcommand) {
-        ("git", "status")
-            if !rest
-                .iter()
-                .any(|argument| argument.starts_with("--porcelain=v2")) =>
+    match words.as_slice() {
+        [program, ..] if program == "pytest" => Some(CommandKind::Pytest),
+        [python, flag, pytest, ..]
+            if matches!(python.as_str(), "python" | "python3")
+                && flag == "-m"
+                && pytest == "pytest" =>
         {
-            Some(CommandKind::GitStatus)
+            Some(CommandKind::Pytest)
         }
-        ("git", "diff")
-            if !rest.iter().any(|argument| {
-                matches!(
-                    argument.as_str(),
-                    "--no-index" | "--ext-diff" | "--textconv" | "--quiet"
-                ) || argument == "--output"
-                    || argument.starts_with("--output=")
-            }) =>
+        [npx, tool, ..] if npx == "npx" && tool == "jest" => Some(CommandKind::Jest),
+        [npx, tool, rest @ ..] if npx == "npx" && tool == "vitest" => {
+            if rest.first().is_some_and(|argument| argument == "watch") {
+                None
+            } else {
+                Some(CommandKind::Vitest)
+            }
+        }
+        [npx, tool, ..] if npx == "npx" && tool == "tsc" => Some(CommandKind::Tsc),
+        [go, test, ..] if go == "go" && test == "test" => Some(CommandKind::GoTest),
+        [gh, group, action, ..]
+            if gh == "gh"
+                && ((group == "pr" && action == "checks")
+                    || (group == "run" && action == "view")) =>
         {
-            Some(CommandKind::GitDiff)
+            Some(CommandKind::Gh)
         }
-        ("cargo", "test") => Some(CommandKind::CargoTest),
-        ("cargo", "clippy") => Some(CommandKind::CargoClippy),
+        [program, subcommand, rest @ ..] => match (program.as_str(), subcommand.as_str()) {
+            ("git", "status")
+                if !rest
+                    .iter()
+                    .any(|argument| argument.starts_with("--porcelain=v2")) =>
+            {
+                Some(CommandKind::GitStatus)
+            }
+            ("git", "diff")
+                if !rest.iter().any(|argument| {
+                    matches!(
+                        argument.as_str(),
+                        "--no-index" | "--ext-diff" | "--textconv" | "--quiet"
+                    ) || argument == "--output"
+                        || argument.starts_with("--output=")
+                }) =>
+            {
+                Some(CommandKind::GitDiff)
+            }
+            ("cargo", "test") => Some(CommandKind::CargoTest),
+            ("cargo", "clippy") => Some(CommandKind::CargoClippy),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -114,6 +144,12 @@ pub fn summarize(observation: &CommandObservation) -> Option<SemanticPresentatio
         CommandKind::GitDiff => summarize_git_diff(observation)?,
         CommandKind::CargoTest => summarize_cargo_test(observation)?,
         CommandKind::CargoClippy => summarize_cargo_clippy(observation)?,
+        CommandKind::Pytest => summarize_pytest(observation)?,
+        CommandKind::Jest => summarize_jest(observation)?,
+        CommandKind::Vitest => summarize_vitest(observation)?,
+        CommandKind::Tsc => summarize_tsc(observation)?,
+        CommandKind::GoTest => summarize_go_test(observation)?,
+        CommandKind::Gh => summarize_gh(observation)?,
     };
     if observation.capture_incomplete() {
         collapsed.push_str(&format!(
@@ -627,6 +663,578 @@ fn summarize_cargo_clippy(observation: &CommandObservation) -> Option<String> {
     Some(result)
 }
 
+fn sanitized_combined(observation: &CommandObservation) -> String {
+    safe(&format!("{}\n{}", observation.stdout, observation.stderr))
+}
+
+fn push_listed_items(result: &mut String, heading: &str, items: &[String], omitted_label: &str) {
+    if items.is_empty() {
+        return;
+    }
+    result.push_str(heading);
+    for item in items.iter().take(MAX_LISTED_DIAGNOSTICS) {
+        result.push_str(&format!("\n  {item}"));
+    }
+    if items.len() > MAX_LISTED_DIAGNOSTICS {
+        result.push_str(&format!(
+            "\n  +{} {omitted_label} omitted from semantic summary",
+            items.len() - MAX_LISTED_DIAGNOSTICS
+        ));
+    }
+}
+
+fn push_bounded_detail(result: &mut String, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    result.push_str("\nBounded failure detail:");
+    for line in lines {
+        result.push_str(&format!("\n  {}", safe(line)));
+    }
+}
+
+fn take_detail_window(
+    output: &str,
+    start: impl Fn(&str) -> bool,
+    stop: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut detail = Vec::new();
+    let mut remaining = 0_usize;
+    for line in output.lines() {
+        if start(line) {
+            remaining = 6;
+        } else if remaining > 0 && stop(line) {
+            remaining = 0;
+        }
+        if remaining > 0 {
+            detail.push(line.to_string());
+            remaining -= 1;
+            if detail.len() == 24 {
+                break;
+            }
+        }
+    }
+    detail
+}
+
+fn counted_label(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+fn summarize_pytest(observation: &CommandObservation) -> Option<String> {
+    static SUMMARY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:=+\s*)?(?:no tests ran|(?:\d+ (?:failed|passed|skipped|errors?|xfailed|xpassed|warnings?|deselected)(?:, )?)+) in \d+(?:\.\d+)?s(?:\s*=+)?",
+        )
+        .expect("fixed pytest summary regex")
+    });
+    static COUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(\d+) (failed|passed|skipped|errors?|xfailed|xpassed|warnings?|deselected)",
+        )
+        .expect("fixed pytest count regex")
+    });
+    let combined = sanitized_combined(observation);
+    let summary_line = combined
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| SUMMARY.is_match(line))?;
+    let mut failed = 0_usize;
+    let mut passed = 0_usize;
+    let mut skipped = 0_usize;
+    let mut errors = 0_usize;
+    for captures in COUNT.captures_iter(summary_line) {
+        let count = captures[1].parse::<usize>().ok()?;
+        match &captures[2] {
+            "failed" => failed = count,
+            "passed" => passed = count,
+            "skipped" => skipped = count,
+            "error" | "errors" => errors = count,
+            _ => {}
+        }
+    }
+    let mut failures = Vec::new();
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed
+            .strip_prefix("FAILED ")
+            .or_else(|| trimmed.strip_prefix("ERROR "))
+        {
+            let name = name.split(" - ").next().unwrap_or(name).trim();
+            if !name.is_empty() && !failures.iter().any(|existing| existing == name) {
+                failures.push(safe(name));
+            }
+        }
+    }
+    let mut result = format!(
+        "pytest · {}\n{passed} passed · {failed} failed · {skipped} skipped · {errors} errors",
+        terminal_status(observation.status)
+    );
+    push_listed_items(&mut result, "\nFailing tests:", &failures, "failures");
+    let detail = take_detail_window(
+        &combined,
+        |line| line.contains("FAILURES") || line.contains("ERRORS"),
+        |line| line.contains("short test summary info") || SUMMARY.is_match(line.trim()),
+    );
+    push_bounded_detail(&mut result, &detail);
+    Some(result)
+}
+
+fn summarize_jest(observation: &CommandObservation) -> Option<String> {
+    static TESTS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^Tests:\s+(.+)$").expect("fixed jest tests regex")
+    });
+    static COUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(\d+) (failed|skipped|todo|passed|total)")
+            .expect("fixed jest count regex")
+    });
+    let combined = sanitized_combined(observation);
+    let summary_line = combined.lines().rev().find_map(|line| {
+        TESTS
+            .captures(line.trim())
+            .map(|captures| captures[1].to_string())
+    })?;
+    let mut failed = 0_usize;
+    let mut passed = 0_usize;
+    let mut skipped = 0_usize;
+    let mut total = None;
+    for captures in COUNT.captures_iter(&summary_line) {
+        let count = captures[1].parse::<usize>().ok()?;
+        match &captures[2] {
+            "failed" => failed = count,
+            "passed" => passed = count,
+            "skipped" => skipped = count,
+            "total" => total = Some(count),
+            _ => {}
+        }
+    }
+    total?;
+    let mut failures = Vec::new();
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed.strip_prefix("● ").map(str::trim) {
+            if !name.is_empty()
+                && !name.starts_with("●")
+                && !failures.iter().any(|existing| existing == name)
+            {
+                failures.push(safe(name));
+            }
+        } else if let Some(path) = trimmed.strip_prefix("FAIL ").map(str::trim) {
+            if !path.is_empty() && !failures.iter().any(|existing| existing == path) {
+                failures.push(safe(path));
+            }
+        }
+    }
+    let mut result = format!(
+        "Jest · {}\n{passed} passed · {failed} failed · {skipped} skipped",
+        terminal_status(observation.status)
+    );
+    push_listed_items(&mut result, "\nFailing tests:", &failures, "failures");
+    let detail = take_detail_window(
+        &combined,
+        |line| line.trim_start().starts_with("● "),
+        |line| line.trim_start().starts_with("Test Suites:"),
+    );
+    push_bounded_detail(&mut result, &detail);
+    Some(result)
+}
+
+fn summarize_vitest(observation: &CommandObservation) -> Option<String> {
+    static TESTS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^\s*Tests\s+(.+)$").expect("fixed vitest tests regex")
+    });
+    static COUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(\d+) (failed|passed|skipped|todo)").expect("fixed vitest count regex")
+    });
+    let combined = sanitized_combined(observation);
+    let summary_line = combined.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Test Files") {
+            return None;
+        }
+        TESTS
+            .captures(trimmed)
+            .map(|captures| captures[1].to_string())
+            .filter(|body| COUNT.is_match(body))
+    })?;
+    let mut failed = 0_usize;
+    let mut passed = 0_usize;
+    let mut skipped = 0_usize;
+    for captures in COUNT.captures_iter(&summary_line) {
+        let count = captures[1].parse::<usize>().ok()?;
+        match &captures[2] {
+            "failed" => failed = count,
+            "passed" => passed = count,
+            "skipped" => skipped = count,
+            _ => {}
+        }
+    }
+    let mut failures = Vec::new();
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        let name = trimmed
+            .strip_prefix("FAIL ")
+            .or_else(|| trimmed.strip_prefix("× "))
+            .or_else(|| trimmed.strip_prefix("✗ "))
+            .map(str::trim);
+        if let Some(name) = name {
+            let name = name
+                .rsplit_once(' ')
+                .filter(|(_, duration)| duration.ends_with("ms") || duration.ends_with('s'))
+                .map(|(name, _)| name)
+                .unwrap_or(name);
+            if !name.is_empty() && !failures.iter().any(|existing| existing == name) {
+                failures.push(safe(name));
+            }
+        }
+    }
+    let mut result = format!(
+        "Vitest · {}\n{passed} passed · {failed} failed · {skipped} skipped",
+        terminal_status(observation.status)
+    );
+    push_listed_items(&mut result, "\nFailing tests:", &failures, "failures");
+    let detail = take_detail_window(
+        &combined,
+        |line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("FAIL ")
+                || trimmed.contains("Failed Tests")
+                || trimmed.starts_with("× ")
+        },
+        |line| line.trim().starts_with("Test Files"),
+    );
+    push_bounded_detail(&mut result, &detail);
+    Some(result)
+}
+
+fn summarize_tsc(observation: &CommandObservation) -> Option<String> {
+    static PAREN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(.+)\((\d+),(\d+)\): (error|warning) (TS\d+): (.+)$")
+            .expect("fixed tsc paren diagnostic regex")
+    });
+    static PRETTY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(.+):(\d+):(\d+) - (error|warning) (TS\d+): (.+)$")
+            .expect("fixed tsc pretty diagnostic regex")
+    });
+    static BARE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(error|warning) (TS\d+): (.+)$")
+            .expect("fixed tsc bare diagnostic regex")
+    });
+    let combined = sanitized_combined(observation);
+    let mut diagnostics = Vec::new();
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(captures) = PAREN.captures(trimmed).or_else(|| PRETTY.captures(trimmed)) {
+            diagnostics.push((
+                captures[4].to_string(),
+                format!("{}:{}:{}", safe(&captures[1]), &captures[2], &captures[3]),
+                captures[5].to_string(),
+                safe(captures[6].trim()),
+            ));
+        } else if let Some(captures) = BARE.captures(trimmed) {
+            diagnostics.push((
+                captures[1].to_string(),
+                String::new(),
+                captures[2].to_string(),
+                safe(captures[3].trim()),
+            ));
+        }
+    }
+    if diagnostics.is_empty() {
+        if combined.trim().is_empty() && status_success(observation.status) {
+            return Some(format!(
+                "tsc · {}\n0 errors · 0 warnings",
+                terminal_status(observation.status)
+            ));
+        }
+        return None;
+    }
+    let errors = diagnostics
+        .iter()
+        .filter(|(severity, _, _, _)| severity == "error")
+        .count();
+    let warnings = diagnostics.len().saturating_sub(errors);
+    let mut result = format!(
+        "tsc · {}\n{} · {}",
+        terminal_status(observation.status),
+        counted_label(errors, "error", "errors"),
+        counted_label(warnings, "warning", "warnings")
+    );
+    let listed = diagnostics
+        .iter()
+        .map(|(severity, location, code, message)| {
+            if location.is_empty() {
+                format!("{severity} {code}: {message}")
+            } else {
+                format!("{location} · {severity} {code}: {message}")
+            }
+        })
+        .collect::<Vec<_>>();
+    push_listed_items(&mut result, "\nDiagnostics:", &listed, "diagnostics");
+    Some(result)
+}
+
+fn summarize_go_test(observation: &CommandObservation) -> Option<String> {
+    let combined = sanitized_combined(observation);
+    let mut recognized = false;
+    let mut passed = 0_usize;
+    let mut failed = 0_usize;
+    let mut skipped = 0_usize;
+    let mut saw_test_result = false;
+    let mut failures = Vec::new();
+    let mut packages = Vec::new();
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed == "PASS" || trimmed == "FAIL" {
+            recognized = true;
+            continue;
+        }
+        if let Some(name) = trimmed
+            .strip_prefix("--- FAIL: ")
+            .and_then(|value| value.split_once(" (").map(|(name, _)| name))
+        {
+            recognized = true;
+            saw_test_result = true;
+            failed += 1;
+            if !failures.iter().any(|existing| existing == name) {
+                failures.push(safe(name));
+            }
+            continue;
+        }
+        if trimmed.starts_with("--- PASS: ") {
+            recognized = true;
+            saw_test_result = true;
+            passed += 1;
+            continue;
+        }
+        if trimmed.starts_with("--- SKIP: ") {
+            recognized = true;
+            saw_test_result = true;
+            skipped += 1;
+            continue;
+        }
+        if trimmed.starts_with("ok  \t")
+            || trimmed.starts_with("ok\t")
+            || trimmed.starts_with("FAIL\t")
+            || trimmed.starts_with("?\t")
+            || trimmed.starts_with("?  \t")
+        {
+            recognized = true;
+            packages.push(safe(trimmed));
+        }
+    }
+    if !recognized {
+        return None;
+    }
+    let mut result = format!("go test · {}", terminal_status(observation.status));
+    if saw_test_result {
+        result.push_str(&format!(
+            "\n{passed} passed · {failed} failed · {skipped} skipped"
+        ));
+    }
+    if !packages.is_empty() {
+        result.push('\n');
+        result.push_str(&packages.join(" · "));
+    }
+    push_listed_items(&mut result, "\nFailing tests:", &failures, "failures");
+    let detail = take_detail_window(
+        &combined,
+        |line| line.trim().starts_with("--- FAIL: "),
+        |line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("--- ")
+                || trimmed == "FAIL"
+                || trimmed == "PASS"
+                || trimmed.starts_with("FAIL\t")
+                || trimmed.starts_with("ok  \t")
+        },
+    );
+    push_bounded_detail(&mut result, &detail);
+    Some(result)
+}
+
+fn summarize_gh(observation: &CommandObservation) -> Option<String> {
+    let combined = sanitized_combined(observation);
+    if observation.command.split_whitespace().nth(1) == Some("pr") {
+        summarize_gh_pr_checks(observation, &combined)
+    } else {
+        summarize_gh_run_view(observation, &combined)
+    }
+}
+
+fn summarize_gh_pr_checks(observation: &CommandObservation, combined: &str) -> Option<String> {
+    let mut passed = 0_usize;
+    let mut failed = 0_usize;
+    let mut skipped = 0_usize;
+    let mut pending = 0_usize;
+    let mut failures = Vec::new();
+    let mut parsed = 0_usize;
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, state)) = gh_pr_check_row(trimmed) {
+            parsed += 1;
+            match state {
+                "pass" | "success" => passed += 1,
+                "fail" | "failure" | "failed" => {
+                    failed += 1;
+                    failures.push(safe(name));
+                }
+                "skipping" | "skipped" | "skip" => skipped += 1,
+                "pending" | "queued" | "in_progress" => pending += 1,
+                "cancel" | "cancelled" | "canceled" => {
+                    failed += 1;
+                    failures.push(safe(name));
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        if trimmed.starts_with("All checks were successful")
+            || trimmed.starts_with("Some checks were not successful")
+            || trimmed.contains(" successful")
+            || trimmed.contains(" failing")
+        {
+            continue;
+        }
+        if let Some((name, state)) = gh_pr_check_tty_row(trimmed) {
+            parsed += 1;
+            match state {
+                "pass" => passed += 1,
+                "fail" => {
+                    failed += 1;
+                    failures.push(safe(name));
+                }
+                "skipping" => skipped += 1,
+                "pending" => pending += 1,
+                _ => return None,
+            }
+            continue;
+        }
+        return None;
+    }
+    if parsed == 0 {
+        return None;
+    }
+    let mut result = format!(
+        "gh pr checks · {}\n{passed} passed · {failed} failed · {skipped} skipped · {pending} pending",
+        terminal_status(observation.status)
+    );
+    push_listed_items(&mut result, "\nFailing checks:", &failures, "failures");
+    Some(result)
+}
+
+fn gh_pr_check_tty_row(line: &str) -> Option<(&str, &'static str)> {
+    let (state, rest) =
+        if let Some(rest) = line.strip_prefix("✓ ").or_else(|| line.strip_prefix("✔ ")) {
+            ("pass", rest)
+        } else if let Some(rest) = line
+            .strip_prefix("X ")
+            .or_else(|| line.strip_prefix("✗ "))
+            .or_else(|| line.strip_prefix("× "))
+        {
+            ("fail", rest)
+        } else if let Some(rest) = line.strip_prefix("- ") {
+            ("skipping", rest)
+        } else {
+            let rest = line.strip_prefix("* ")?;
+            ("pending", rest)
+        };
+    let name = rest.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some((name, state))
+    }
+}
+
+fn gh_pr_check_row(line: &str) -> Option<(&str, &str)> {
+    let mut parts = line.split('\t');
+    let name = parts.next()?.trim();
+    let state = parts.next()?.trim();
+    if name.is_empty() || state.is_empty() {
+        return None;
+    }
+    if matches!(
+        state,
+        "pass" | "fail" | "pending" | "skipping" | "cancel" | "success" | "failure" | "queued"
+    ) {
+        Some((name, state))
+    } else {
+        None
+    }
+}
+
+fn summarize_gh_run_view(observation: &CommandObservation, combined: &str) -> Option<String> {
+    let mut passed = 0_usize;
+    let mut failed = 0_usize;
+    let mut skipped = 0_usize;
+    let mut pending = 0_usize;
+    let mut failures = Vec::new();
+    let mut in_jobs = false;
+    let mut saw_jobs = false;
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "JOBS" {
+            in_jobs = true;
+            saw_jobs = true;
+            continue;
+        }
+        if trimmed == "ANNOTATIONS" {
+            in_jobs = false;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        if trimmed.strip_prefix("✓ ").is_some() {
+            passed += 1;
+        } else if let Some(name) = trimmed
+            .strip_prefix("X ")
+            .or_else(|| trimmed.strip_prefix("✗ "))
+        {
+            failed += 1;
+            failures.push(safe(name.split(" in ").next().unwrap_or(name).trim()));
+        } else if trimmed.starts_with("- ") {
+            skipped += 1;
+        } else if trimmed.starts_with("* ") {
+            pending += 1;
+        } else {
+            return None;
+        }
+    }
+    if !saw_jobs {
+        return None;
+    }
+    let mut result = format!(
+        "gh run view · {}\n{passed} passed · {failed} failed · {skipped} skipped · {pending} pending",
+        terminal_status(observation.status)
+    );
+    push_listed_items(&mut result, "\nFailing jobs:", &failures, "failures");
+    let detail = take_detail_window(
+        combined,
+        |line| line.trim() == "ANNOTATIONS",
+        |line| {
+            line.trim().starts_with("To see what failed")
+                || line.trim().starts_with("View this run")
+        },
+    );
+    push_bounded_detail(&mut result, &detail);
+    Some(result)
+}
+
 fn terminal_status(status: crate::jobs::JobStatus) -> String {
     match status {
         crate::jobs::JobStatus::Completed { exit_code: 0 } => "completed (0)".into(),
@@ -778,6 +1386,51 @@ mod tests {
             "cargo +nightly test",
             "git -C elsewhere status",
             "cargo build",
+        ] {
+            assert_eq!(classify_command(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn command_output_classifies_pytest_jest_vitest_tsc_go_and_gh() {
+        for (command, kind) in [
+            ("pytest", CommandKind::Pytest),
+            ("pytest -q tests/test_sample.py", CommandKind::Pytest),
+            ("python -m pytest", CommandKind::Pytest),
+            ("python3 -m pytest -q", CommandKind::Pytest),
+            ("npx jest", CommandKind::Jest),
+            ("npx jest fail.test.js", CommandKind::Jest),
+            ("npx vitest", CommandKind::Vitest),
+            ("npx vitest run", CommandKind::Vitest),
+            ("npx vitest run fail.test.ts", CommandKind::Vitest),
+            ("npx tsc", CommandKind::Tsc),
+            ("npx tsc --noEmit", CommandKind::Tsc),
+            ("go test", CommandKind::GoTest),
+            ("go test ./...", CommandKind::GoTest),
+            ("gh pr checks", CommandKind::Gh),
+            ("gh pr checks 12", CommandKind::Gh),
+            ("gh run view", CommandKind::Gh),
+            ("gh run view 99", CommandKind::Gh),
+        ] {
+            assert_eq!(classify_command(command), Some(kind), "{command}");
+        }
+        for command in [
+            "pytest | cat",
+            "python -m pytest && echo done",
+            "npx jest > out.txt",
+            "npx vitest run | tee log",
+            "npx tsc $(touch nope)",
+            "go test && echo done",
+            "gh pr checks; echo done",
+            "gh run view | cat",
+            "env pytest",
+            "python pytest",
+            "npx vitest watch",
+            "jest",
+            "vitest",
+            "tsc",
+            "gh pr view",
+            "gh run list",
         ] {
             assert_eq!(classify_command(command), None, "{command}");
         }
@@ -954,6 +1607,312 @@ mod tests {
                 .unwrap();
         assert!(receipt.live());
         assert!(receipt.matches("run_command", arguments, &rendered));
+    }
+
+    #[test]
+    fn command_output_summaries_cover_pytest_jest_vitest_tsc_go_and_gh() {
+        let pytest_pass = observation(
+            "python3 -m pytest",
+            "============================= test session starts ==============================\ncollected 2 items\n\ntest_sample.py .s                                                        [100%]\n\n================== 1 passed, 1 skipped, 1 deselected in 0.01s ==================\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&pytest_pass).unwrap();
+        assert!(summary.collapsed.contains("pytest · completed (0)"));
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 0 failed · 1 skipped"));
+
+        let pytest_fail = observation(
+            "pytest",
+            "=================================== FAILURES ===================================\n__________________________________ test_fail ___________________________________\n\n    def test_fail():\n>       assert 1 == 2\nE       assert 1 == 2\n\ntest_sample.py:9: AssertionError\n=========================== short test summary info ============================\nFAILED test_sample.py::test_fail - assert 1 == 2\n==================== 1 failed, 1 passed, 1 skipped in 0.02s ====================\n",
+            "",
+            crate::jobs::JobStatus::Failed {
+                exit_code: Some(1),
+            },
+        );
+        let summary = summarize(&pytest_fail).unwrap();
+        assert!(summary.collapsed.contains("pytest · failed (1)"));
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 1 failed · 1 skipped"));
+        assert!(summary.collapsed.contains("test_sample.py::test_fail"));
+        assert!(summary.collapsed.contains("assert 1 == 2"));
+
+        let jest_pass = observation(
+            "npx jest",
+            "Test Suites: 1 passed, 1 total\nTests:       1 skipped, 1 passed, 2 total\nSnapshots:   0 total\nTime:        0.279 s\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&jest_pass).unwrap();
+        assert!(summary.collapsed.contains("Jest · completed (0)"));
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 0 failed · 1 skipped"));
+
+        let jest_fail = observation(
+            "npx jest fail.test.js",
+            "FAIL ./fail.test.js\n  ● fails\n\n    expect(received).toBe(expected)\n\n    Expected: 2\n    Received: 1\n\nTest Suites: 1 failed, 1 total\nTests:       1 failed, 1 skipped, 1 passed, 3 total\n",
+            "",
+            crate::jobs::JobStatus::Failed {
+                exit_code: Some(1),
+            },
+        );
+        let summary = summarize(&jest_fail).unwrap();
+        assert!(summary.collapsed.contains("Jest · failed (1)"));
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 1 failed · 1 skipped"));
+        assert!(summary.collapsed.contains("fails"));
+        assert!(summary.collapsed.contains("Expected: 2"));
+
+        let vitest_pass = observation(
+            "npx vitest run",
+            " Test Files  1 passed (1)\n      Tests  1 passed | 1 skipped (2)\n   Start at  13:14:36\n   Duration  145ms\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&vitest_pass).unwrap();
+        assert!(summary.collapsed.contains("Vitest · completed (0)"));
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 0 failed · 1 skipped"));
+
+        let vitest_fail = observation(
+            "npx vitest run fail.test.ts",
+            " ❯ fail.test.ts (3 tests | 1 failed | 1 skipped) 8ms\n   × fails 5ms\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  fail.test.ts > fails\nAssertionError: expected 1 to be 2\n\n Test Files  1 failed (1)\n      Tests  1 failed | 1 passed | 1 skipped (3)\n",
+            "",
+            crate::jobs::JobStatus::Failed {
+                exit_code: Some(1),
+            },
+        );
+        let summary = summarize(&vitest_fail).unwrap();
+        assert!(summary.collapsed.contains("Vitest · failed (1)"));
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 1 failed · 1 skipped"));
+        assert!(summary.collapsed.contains("fail.test.ts > fails"));
+        assert!(summary.collapsed.contains("expected 1 to be 2"));
+
+        let tsc_pass = observation(
+            "npx tsc --noEmit",
+            "",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&tsc_pass).unwrap();
+        assert!(summary.collapsed.contains("tsc · completed (0)"));
+        assert!(summary.collapsed.contains("0 errors · 0 warnings"));
+
+        let tsc_fail = observation(
+            "npx tsc",
+            "bad.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\nbad.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'.\n",
+            "",
+            crate::jobs::JobStatus::Failed {
+                exit_code: Some(2),
+            },
+        );
+        let summary = summarize(&tsc_fail).unwrap();
+        assert!(summary.collapsed.contains("tsc · failed (2)"));
+        assert!(summary.collapsed.contains("2 errors · 0 warnings"));
+        assert!(summary.collapsed.contains("bad.ts:1:14"));
+        assert!(summary.collapsed.contains("TS2322"));
+
+        let go_pass = observation(
+            "go test",
+            "PASS\nok  \tdemo\t0.002s\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&go_pass).unwrap();
+        assert!(summary.collapsed.contains("go test · completed (0)"));
+        assert!(summary.collapsed.contains("ok"));
+
+        let go_fail = observation(
+            "go test ./...",
+            "--- FAIL: TestFail (0.00s)\n    pass_test.go:5: boom\nFAIL\nFAIL\tdemo\t0.002s\n",
+            "exit status 1\n",
+            crate::jobs::JobStatus::Failed { exit_code: Some(1) },
+        );
+        let summary = summarize(&go_fail).unwrap();
+        assert!(summary.collapsed.contains("go test · failed (1)"));
+        assert!(summary
+            .collapsed
+            .contains("0 passed · 1 failed · 0 skipped"));
+        assert!(summary.collapsed.contains("TestFail"));
+        assert!(summary.collapsed.contains("boom"));
+
+        let go_skip = observation(
+            "go test",
+            "=== RUN   TestPass\n--- PASS: TestPass (0.00s)\n=== RUN   TestSkip\n    pass_test.go:4: later\n--- SKIP: TestSkip (0.00s)\nPASS\nok  \tdemo\t0.001s\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&go_skip).unwrap();
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 0 failed · 1 skipped"));
+
+        let gh_pass = observation(
+            "gh pr checks 12",
+            "Calculate job matrix\tpass\t41s\thttps://example.test/job/1\t\nPR - test-tidy\tpass\t4m41s\thttps://example.test/job/2\t\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&gh_pass).unwrap();
+        assert!(summary.collapsed.contains("gh pr checks · completed (0)"));
+        assert!(summary
+            .collapsed
+            .contains("2 passed · 0 failed · 0 skipped"));
+
+        let gh_fail = observation(
+            "gh pr checks",
+            "PR - test-pr-check-2\tfail\t31m7s\thttps://example.test/job/3\t\nPR - test-tidy\tpass\t5m41s\thttps://example.test/job/4\t\npublish toolstate\tskipping\t0\thttps://example.test/job/5\t\n",
+            "",
+            crate::jobs::JobStatus::Failed {
+                exit_code: Some(1),
+            },
+        );
+        let summary = summarize(&gh_fail).unwrap();
+        assert!(summary.collapsed.contains("gh pr checks · failed (1)"));
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 1 failed · 1 skipped"));
+        assert!(summary.collapsed.contains("PR - test-pr-check-2"));
+
+        let gh_run_pass = observation(
+            "gh run view 99",
+            "\n✓ trunk Triage Scheduled Tasks · 50808569406\nTriggered via schedule less than a minute ago\n\nJOBS\n✓ no-response / noResponse in 6s (ID 156800511996)\n- stale (ID 156800514301)\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&gh_run_pass).unwrap();
+        assert!(summary.collapsed.contains("gh run view · completed (0)"));
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 0 failed · 1 skipped"));
+
+        let gh_run_fail = observation(
+            "gh run view",
+            "\nX vec_try_from_fn CI rust-lang/rust#167977 · 50801899442\nTriggered via pull_request about 39 minutes ago\n\nJOBS\n✓ Calculate job matrix in 41s (ID 156778015471)\nX PR - test-pr-check-2 in 31m7s (ID 156778463127)\n  ✓ Set up job\n  X run the build\n- publish toolstate in 0s (ID 156796879904)\n\nANNOTATIONS\nX Process completed with exit code 1.\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&gh_run_fail).unwrap();
+        assert!(summary.collapsed.contains("gh run view · completed (0)"));
+        assert!(summary
+            .collapsed
+            .contains("1 passed · 1 failed · 1 skipped"));
+        assert!(summary.collapsed.contains("PR - test-pr-check-2"));
+        assert!(summary
+            .collapsed
+            .contains("Process completed with exit code 1"));
+    }
+
+    #[test]
+    fn command_output_unrecognized_new_tool_output_falls_back_and_failures_stay_visible() {
+        for (command, stdout, status) in [
+            (
+                "pytest",
+                "this is not pytest output",
+                crate::jobs::JobStatus::Failed { exit_code: Some(1) },
+            ),
+            (
+                "npx jest",
+                "No tests found, exiting with code 1",
+                crate::jobs::JobStatus::Failed { exit_code: Some(1) },
+            ),
+            (
+                "npx vitest run",
+                "something unexpected",
+                crate::jobs::JobStatus::Completed { exit_code: 0 },
+            ),
+            (
+                "npx tsc",
+                "totally unrelated compiler chatter",
+                crate::jobs::JobStatus::Failed { exit_code: Some(2) },
+            ),
+            (
+                "go test",
+                "no Go files in /tmp/emptygo",
+                crate::jobs::JobStatus::Failed { exit_code: Some(1) },
+            ),
+            (
+                "gh pr checks",
+                "no pull requests found for branch \"main\"",
+                crate::jobs::JobStatus::Completed { exit_code: 0 },
+            ),
+            (
+                "gh run view",
+                "{\"status\":\"completed\"}",
+                crate::jobs::JobStatus::Failed { exit_code: Some(1) },
+            ),
+        ] {
+            let observed = observation(command, stdout, "", status);
+            assert!(summarize(&observed).is_none(), "{command}");
+            let result = crate::agent::registry::ToolExecutionResult::Command {
+                model_text: format!("bounded raw {command} sentinel"),
+                observation: observed,
+                success: false,
+                mutation: None,
+            };
+            assert_eq!(
+                model_text_for_policy(&result, crate::config::CommandOutputPolicy::Semantic),
+                format!("bounded raw {command} sentinel")
+            );
+            assert_eq!(
+                model_text_for_policy(&result, crate::config::CommandOutputPolicy::Bounded),
+                format!("bounded raw {command} sentinel")
+            );
+        }
+
+        let failed = observation(
+            "python -m pytest",
+            "FAILED tests/test_foo.py::test_bar - assert False\n========================= 1 failed in 0.01s =========================\n",
+            "",
+            crate::jobs::JobStatus::Failed {
+                exit_code: Some(1),
+            },
+        );
+        let summary = summarize(&failed).unwrap();
+        assert!(summary.collapsed.contains("failed (1)"));
+        assert!(summary.collapsed.contains("1 failed"));
+        assert!(summary.raw.contains("FAILED tests/test_foo.py::test_bar"));
+    }
+
+    #[test]
+    fn command_output_bounded_policy_and_stored_log_stay_exact_for_new_tools() {
+        let mut observed = observation(
+            "npx jest",
+            "Test Suites: 1 passed, 1 total\nTests:       1 skipped, 1 passed, 2 total\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        observed.log_artifact = Some(Box::new(crate::inference_artifacts::JobLogArtifact {
+            artifact_id: "stored-log-identity".into(),
+            stdout_bytes: 90000,
+            stderr_bytes: 0,
+            total_bytes: 90000,
+            complete: true,
+            error: None,
+        }));
+        let result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: "bounded raw sentinel".into(),
+            observation: observed,
+            success: true,
+            mutation: None,
+        };
+        assert_eq!(
+            model_text_for_policy(&result, crate::config::CommandOutputPolicy::Bounded),
+            "bounded raw sentinel"
+        );
+        let semantic = model_text_for_policy(&result, crate::config::CommandOutputPolicy::Semantic);
+        assert!(semantic.contains("Jest · completed (0)"));
+        assert!(semantic.contains("1 skipped"));
+        assert!(semantic.contains("Stored log:"));
+        assert!(semantic.contains("stored-log-identity"));
+        assert!(!semantic.contains("bounded raw sentinel"));
     }
 
     fn observation(
