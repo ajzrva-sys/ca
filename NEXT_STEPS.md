@@ -30,6 +30,11 @@ Status: Done
 Status: Done
 `[agent] stuck_shadow` stays off. When it is on, loop-guard detections and the later outcome are appended as digest JSONL under the session state directory. The Replan, Continue, and Cancel dialog and the approval checks stay on the existing path.
 
+## LSP nudge shadow log
+
+Status: Done
+`[agent] lsp_nudge_shadow` stays off. When it is on, three symbol-like lookups of the same identifier in one user turn append one digest JSONL record if a language server for that language is running. No reminder is shown. The plan is [LSP-nudge-shadow](docs/exec-plans/completed/LSP-nudge-shadow.md). This is not the queue.
+
 ## verify-ca skill and frozen reasoning manifest
 
 Status: Done

@@ -13,6 +13,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Advisory test integrity | `src/test_integrity.rs`. Host note over turn receipts. Does not change the review verdict. |
 | Conversation and UI state | `src/app.rs`, `src/tui/` |
 | Loop-guard shadow log | `src/stuck_shadow.rs`. Append-only digest JSONL under the session state directory. `[agent] stuck_shadow` stays off. The dialog and approvals stay on the existing path. |
+| LSP lookup shadow log | `src/lsp_nudge_shadow.rs`. Append-only digest JSONL of repeated symbol lookups while a matching language server is running. `[agent] lsp_nudge_shadow` stays off. Messages, tools, and approvals stay on the existing path. |
 | Provider preparation | `src/agent/client.rs`, `src/agent/provider.rs`, `src/request.rs` |
 | Request-only tool noise reduction | `src/tool_noise.rs`, called from `src/context_pruning.rs` `project_request`. Canonical history is not edited. |
 | Semantic command-output summaries | `src/command_output.rs`. Presentation only. Canonical history and Ctrl+O expansion stay exact. |

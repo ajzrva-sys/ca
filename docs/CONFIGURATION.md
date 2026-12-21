@@ -288,6 +288,16 @@ The active file rotates at 64 KiB and keeps one previous file. One status hint
 may appear when the status line is empty and the loop-guard dialog is closed.
 `false` and `true` leave that dialog, approvals, and turn control unchanged.
 
+`[agent] lsp_nudge_shadow` defaults to `false`. When `true`, ca appends one
+record per user turn after three symbol-like `search_files` or `grep`/`rg`/`git grep`
+lookups of the same identifier, and only while a language server for that
+language is running. Each line stores a timestamp, session id, turn id, a
+sha256 digest of the identifier, the count, the server id, and the phase. It
+does not store the query, command, path, or file contents. The active file
+rotates at 64 KiB and keeps one previous file. Nothing is added to model
+messages, the transcript, or tool results. `false` and `true` leave tools and
+approvals unchanged.
+
 `[agent] model_meter` defaults to `false`. When `true`, a finished reply with
 no tool calls appends one host line: turn, context tokens, the window when it
 is known, cached tokens, elapsed time, and cost when the price is known. The

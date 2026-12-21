@@ -135,6 +135,7 @@ mod local_models;
 mod loop_guard;
 mod loop_refine;
 mod lsp;
+mod lsp_nudge_shadow;
 mod markdown;
 mod mcp;
 mod mcp_elicit;
@@ -5811,6 +5812,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         state.stuck_shadow.arm(
             config.agent.stuck_shadow,
             session_store.state_dir().join("stuck-shadow"),
+        );
+        state.lsp_nudge_shadow.arm(
+            config.agent.lsp_nudge_shadow,
+            session_store.state_dir().join("lsp-nudge-shadow"),
         );
         settle_stuck_shadow(&mut state);
         release_idle_privacy_owner(&state);
@@ -43951,9 +43956,39 @@ fn observe_execution_for_loop_guard_with_call(
     if let loop_guard::LoopObservation::Command { command, .. } = &observation {
         state.outcome_tracker.observe_execution_hint(command);
     }
+    observe_lsp_nudge_shadow(state, tool_name, tool_arguments, result);
     if let Some(incident) = state.loop_guard.observe_batch([observation]) {
         record_fresh_loop_incident(state, incident);
     }
+}
+
+fn observe_lsp_nudge_shadow(
+    state: &mut AppState,
+    tool_name: &str,
+    tool_arguments: &str,
+    result: &crate::agent::registry::ToolExecutionResult,
+) {
+    let session_key = state
+        .current_session
+        .as_ref()
+        .map(|session| session.id.to_string())
+        .unwrap_or_else(|| "pending".to_string());
+    let servers = if state.run_capabilities.lsp {
+        state
+            .lsp
+            .as_ref()
+            .map(|manager| lsp_nudge_shadow::views_from_manager(manager))
+    } else {
+        None
+    };
+    state.lsp_nudge_shadow.observe_execution(
+        &session_key,
+        state.turn_lifecycle.generation,
+        tool_name,
+        tool_arguments,
+        result,
+        servers.as_deref(),
+    );
 }
 
 fn observe_other_for_loop_guard(state: &mut AppState) {
@@ -70236,6 +70271,53 @@ tools = ["read_file", "search_files", "list_dir"]
             Some(loop_guard::LoopGuardDecision::Replan)
         );
         assert!(on_state.approval_queue.current().is_none());
+    }
+
+    #[test]
+    fn lsp_nudge_shadow_on_and_off_keep_the_same_messages_and_tool_result() {
+        let off_root = tempfile::tempdir().unwrap();
+        let on_root = tempfile::tempdir().unwrap();
+        let result = crate::agent::registry::ToolExecutionResult::Success(
+            "src/lib.rs:1:parse_config".into(),
+        );
+        let arguments = r#"{"pattern":"parse_config","path":"src/lib.rs"}"#;
+        let drive = |enabled: bool, directory: &std::path::Path| {
+            let mut state = AppState::new(context::ShellHistory::in_memory());
+            state.turn_lifecycle.begin();
+            state.messages.push(Message {
+                retrieved_spans: Some(Vec::new()),
+                role: Role::User,
+                content: "find parse_config".into(),
+                tool_calls: None,
+                thinking: None,
+                timestamp: chrono::Utc::now(),
+                response_items: Vec::new(),
+            });
+            state.lsp_nudge_shadow.arm(enabled, directory.to_path_buf());
+            let before_messages = state.messages.clone();
+            let before_result = result.model_text().to_string();
+            for _ in 0..3 {
+                observe_execution_for_loop_guard_with_call(
+                    &mut state,
+                    "search_files",
+                    arguments,
+                    &result,
+                );
+            }
+            assert_eq!(state.messages.len(), before_messages.len());
+            assert_eq!(state.messages[0].content, before_messages[0].content);
+            assert_eq!(result.model_text(), before_result);
+            assert!(state.status_message.is_none());
+            assert!(state.approval_queue.current().is_none());
+            state
+        };
+        let off_state = drive(false, off_root.path());
+        let on_state = drive(true, on_root.path());
+        assert_eq!(off_state.messages[0].content, on_state.messages[0].content);
+        assert_eq!(off_state.status_message, on_state.status_message);
+        assert!(!off_root.path().join("pending.jsonl").exists());
+        assert!(!on_root.path().join("pending.jsonl").exists());
+        assert_eq!(result.model_text(), "src/lib.rs:1:parse_config");
     }
 
     #[test]

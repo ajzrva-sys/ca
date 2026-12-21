@@ -41,6 +41,8 @@ Tool-noise selectors: `tool_noise_omits_generated_path_runs`, `tool_noise_omits_
 
 Stuck-shadow selectors: `stuck_shadow_flag_defaults_off_and_parses_on`, `stuck_shadow_disabled_writes_nothing`, `stuck_shadow_appends_incident_and_outcome_without_raw_evidence`, `stuck_shadow_rotates_when_the_active_log_reaches_its_cap`, `stuck_shadow_on_and_off_keep_the_same_pause_and_approval`, `stuck_shadow_decision_keeps_the_loop_guard_modal_path`.
 
+LSP-nudge-shadow selectors: `lsp_nudge_shadow_classifies_identifiers_and_rejects_regex_or_plain_text`, `lsp_nudge_shadow_flag_defaults_off_and_parses_on`, `lsp_nudge_shadow_writes_nothing_below_the_threshold`, `lsp_nudge_shadow_records_once_at_the_threshold_without_raw_query`, `lsp_nudge_shadow_skips_disabled_failed_and_unconfigured_language`, `lsp_nudge_shadow_rotates_when_the_active_log_reaches_its_cap`, `lsp_nudge_shadow_on_and_off_keep_the_same_messages_and_tool_result`.
+
 ```sh
 python3 scripts/check-change.py --selector <test-name>
 ```
