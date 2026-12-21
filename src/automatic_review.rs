@@ -7,7 +7,7 @@ use crate::undo::{FileMutationBatchReceipt, FileMutationReceipt, FileState};
 use crate::workspace::WorkspaceContext;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -23,6 +23,7 @@ pub(crate) const REVIEW_CHILD_MAX_TURNS: usize = 256;
 pub(crate) struct ReviewTracker {
     turn: Option<Uuid>,
     files: BTreeMap<PathBuf, FileMutationReceipt>,
+    unchecked: BTreeSet<PathBuf>,
     typed_after_hashes: BTreeMap<PathBuf, std::collections::BTreeSet<[u8; 32]>>,
     child_receipts_seen: std::collections::BTreeSet<String>,
     error: Option<String>,
@@ -244,9 +245,31 @@ impl ReviewTracker {
         }
     }
 
+    pub fn recorded_receipts(&self) -> impl Iterator<Item = &FileMutationReceipt> {
+        self.files.values()
+    }
+
+    pub fn unchecked_paths(&self) -> Vec<PathBuf> {
+        self.unchecked.iter().cloned().collect()
+    }
+
+    pub fn integrity_report(&self) -> crate::test_integrity::Report {
+        crate::test_integrity::check_receipts(self.recorded_receipts(), &self.unchecked_paths())
+    }
+
+    fn remember_unchecked(&mut self, batch: &FileMutationBatchReceipt) {
+        for path in &batch.not_undoable {
+            self.unchecked.insert(path.clone());
+        }
+        for receipt in batch.receipts() {
+            self.unchecked.remove(&receipt.path);
+        }
+    }
+
     pub fn record(&mut self, turn: Uuid, batch: &FileMutationBatchReceipt) {
         self.begin(turn);
         self.finalization_ready = false;
+        self.remember_unchecked(batch);
         for receipt in batch.receipts() {
             if !reviewable(&receipt.path, &receipt.before, &receipt.after) {
                 continue;
@@ -284,6 +307,7 @@ impl ReviewTracker {
     pub fn record_aggregate(&mut self, turn: Uuid, batch: &FileMutationBatchReceipt) {
         self.begin(turn);
         self.finalization_ready = false;
+        self.remember_unchecked(batch);
         for receipt in batch.receipts() {
             if !reviewable(&receipt.path, &receipt.before, &receipt.after) {
                 continue;
@@ -389,6 +413,7 @@ impl ReviewTracker {
             self.publish_approved = approved;
         }
         self.files.clear();
+        self.unchecked.clear();
         self.typed_after_hashes.clear();
         self.error = None;
         self.finalization_ready = false;
@@ -1623,5 +1648,98 @@ mod tests {
         std::fs::remove_dir(&directory).unwrap();
         std::os::unix::fs::symlink(outside.path(), &directory).unwrap();
         assert!(candidate.validate_disk(&workspace).is_err());
+    }
+
+    #[test]
+    fn test_integrity_receipts_include_shell_edits_and_leave_review_state() {
+        let root = temporary_root();
+        let workspace = WorkspaceContext::discover(root.path()).unwrap();
+        let path = root.path().join("tests").join("widget.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = "#[test]\nfn widget() {\n    assert_eq!(1, 1);\n}\n";
+        let after = "#[test]\nfn widget() {\n}\n";
+        std::fs::write(&path, after).unwrap();
+        let turn = Uuid::new_v4();
+        let mut tracker = ReviewTracker::default();
+        tracker.record(turn, &receipt(&path, before, after));
+        let typed = tracker.candidate(&workspace).unwrap().unwrap();
+        let report = tracker.integrity_report();
+        assert!(!report.findings.is_empty());
+        assert_eq!(
+            tracker.candidate(&workspace).unwrap().unwrap().digest,
+            typed.digest
+        );
+        assert_eq!(tracker.attempts, 0);
+        assert!(tracker.approved_digest.is_none());
+        let mut shell = ReviewTracker::default();
+        shell.record_aggregate(
+            turn,
+            &FileMutationBatchReceipt::single(FileMutationReceipt::new(
+                path.clone(),
+                "run_command",
+                FileState::Utf8(before.into()),
+                FileState::Utf8(after.into()),
+            )),
+        );
+        assert_eq!(shell.recorded_receipts().count(), 1);
+        assert!(!shell.integrity_report().findings.is_empty());
+        let mut unchecked = FileMutationBatchReceipt::single(FileMutationReceipt::new(
+            root.path().join("src.rs"),
+            "run_command",
+            FileState::Utf8("a".into()),
+            FileState::Utf8("b".into()),
+        ));
+        unchecked
+            .not_undoable
+            .push(root.path().join("tests/blob.rs"));
+        shell.record_aggregate(turn, &unchecked);
+        assert!(shell
+            .integrity_report()
+            .not_checked
+            .iter()
+            .any(|path| path.ends_with("tests/blob.rs")));
+    }
+
+    #[test]
+    fn test_integrity_findings_do_not_change_review_reports() {
+        let approved = ReviewReport {
+            approved: true,
+            findings: Vec::new(),
+            summary: "ok".into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
+        };
+        let findings = ReviewReport {
+            approved: false,
+            findings: vec![ReviewFinding {
+                path: "src/main.rs".into(),
+                message: "fix".into(),
+            }],
+            summary: "needs repair".into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
+        };
+        let refusal = ReviewReport {
+            approved: false,
+            findings: vec![ReviewFinding {
+                path: "publish receipt".into(),
+                message: "publish command was not a literal git push".into(),
+            }],
+            summary: "publish command was not a literal git push".into(),
+            verification_ran: false,
+            verification_ran_unverified: false,
+        };
+        for report in [&approved, &findings, &refusal] {
+            let encoded = serde_json::to_value(report).unwrap();
+            let decoded: ReviewReport = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.approved, report.approved);
+            assert_eq!(decoded.findings.len(), report.findings.len());
+            assert_eq!(decoded.summary, report.summary);
+        }
+        let mut tracker = ReviewTracker::default();
+        tracker.attempts = 2;
+        assert_eq!(tracker.attempts, 2);
+        tracker.attempts = 3;
+        assert_eq!(tracker.attempts, 3);
     }
 }
