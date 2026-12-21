@@ -16624,7 +16624,13 @@ fn inspect_diff_title(state: &AppState) -> String {
     } else {
         ""
     };
-    format!(" Working tree changes{position} · {path}{reviewed} ")
+    let integrity = state
+        .automatic_review
+        .integrity_report()
+        .badge()
+        .map(|badge| format!(" · {badge}"))
+        .unwrap_or_default();
+    format!(" Working tree changes{position} · {path}{reviewed}{integrity} ")
 }
 
 fn inspect_diff_hint(hunk_index: usize, hunk_count: usize) -> String {
@@ -16720,8 +16726,14 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
         ChangeReviewPurpose::Inspect => "Working tree changes",
         ChangeReviewPurpose::Commit => "Commit changes",
     };
+    let integrity = state
+        .automatic_review
+        .integrity_report()
+        .badge()
+        .map(|badge| format!(" · {badge}"))
+        .unwrap_or_default();
     let title = match state.change_review.mode {
-        ChangeViewMode::List => format!(" {title_prefix} "),
+        ChangeViewMode::List => format!(" {title_prefix}{integrity} "),
         ChangeViewMode::Diff if !state.change_review.is_commit() => inspect_diff_title(state),
         ChangeViewMode::Diff => format!(
             " {title_prefix} · {} ",

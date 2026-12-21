@@ -237,6 +237,13 @@ Older successful tool and MCP results can also drop generated-path runs, lockfil
 tool_noise_reduction = false
 ```
 
+`[agent] command_output` defaults to `bounded`. Set it to `semantic` to collapse recognized Git, Cargo, pytest, Jest, Vitest, tsc, `go test`, and `gh pr checks` / `gh run view` output to a short summary. Ctrl+O still expands the original captured text. Unrecognized output stays bounded.
+
+```toml
+[agent]
+command_output = "semantic"
+```
+
 ## Formatting native file edits
 
 Formatting is opt-in. Presets use already installed `rustfmt`, `prettier`, and `ruff`; CA does not install them. Custom rules precede presets and the first matching rule wins. Commands receive proposed contents on stdin and return the complete replacement on stdout. `$FILE` supplies the original absolute file path. Each invocation has a 10-second deadline and the existing reversible-file size limit.
