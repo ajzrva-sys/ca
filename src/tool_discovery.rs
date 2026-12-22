@@ -64,6 +64,14 @@ pub(crate) const THIN: &[&str] = &[
     SEARCH_TOOLS_NAME,
 ];
 
+/// MCP entry points stay on the thin first request. `search_tools` cannot
+/// activate `mcp__*` schemas, and `use_tool` is how those tools are called.
+const THIN_MCP: &[&str] = &["search_mcp_tools", "use_tool"];
+
+fn thin_always_advertised(name: &str) -> bool {
+    THIN.contains(&name) || THIN_MCP.contains(&name)
+}
+
 #[cfg(test)]
 fn lazy_core_names() -> &'static [&'static str] {
     CORE
@@ -154,12 +162,19 @@ impl ToolDiscoverySession {
             return authorized;
         }
         if policy.discovery_mode() == ToolDiscoveryMode::Thin {
+            if !authorized_names.contains(SEARCH_TOOLS_NAME)
+                || authorized_names.contains("propose_plan")
+            {
+                return authorized;
+            }
             let pinned = policy.pinned_names().collect::<HashSet<_>>();
             return authorized
                 .into_iter()
                 .filter(|tool| {
                     let name = tool.function.name.as_str();
-                    THIN.contains(&name) || pinned.contains(name) || inner.active.contains_key(name)
+                    thin_always_advertised(name)
+                        || pinned.contains(name)
+                        || inner.active.contains_key(name)
                 })
                 .collect();
         }
@@ -313,7 +328,9 @@ impl DiscoveryBatch {
         if inner.batch_id == self.id {
             if let Some(pending) = inner.pending.take() {
                 for name in pending {
-                    if inner.always_advertised.contains(&name.as_str()) {
+                    if inner.always_advertised.contains(&name.as_str())
+                        || THIN_MCP.contains(&name.as_str())
+                    {
                         continue;
                     }
                     inner.sequence = inner.sequence.wrapping_add(1);
@@ -425,7 +442,7 @@ mod tests {
         );
         assert_eq!(
             crate::config::AgentConfig::default().tool_discovery,
-            ToolDiscoveryMode::Eager
+            ToolDiscoveryMode::Thin
         );
     }
     #[test]
@@ -449,7 +466,7 @@ mod tests {
             let mut eager = crate::tool_selection::resolve_tools(
                 ToolRegistry::builtins(),
                 profile,
-                &ToolSelectionPolicy::default(),
+                &ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Eager),
                 &constraints,
             )
             .unwrap()
@@ -570,7 +587,10 @@ mod tests {
             tool("email_read"),
         ];
         assert_eq!(
-            names(&session.advertise(full.clone(), &ToolSelectionPolicy::default())),
+            names(&session.advertise(
+                full.clone(),
+                &ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Eager)
+            )),
             names(&full)
         );
         let exact = ToolSelectionPolicy::replacing(&["web_fetch"])
@@ -689,6 +709,97 @@ mod tests {
     }
 
     #[test]
+    fn thin_keeps_mcp_entry_points_and_full_grants_without_search_tools() {
+        let policy = ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Thin);
+        let catalog = vec![
+            tool("read_file"),
+            tool(SEARCH_TOOLS_NAME),
+            tool("search_mcp_tools"),
+            tool("use_tool"),
+            tool("mcp__demo__echo"),
+            tool("execute_code"),
+        ];
+        let advertised = ToolDiscoverySession::default().advertise(catalog, &policy);
+        let advertised_names = names(&advertised);
+        assert!(advertised_names.contains(&"read_file"));
+        assert!(advertised_names.contains(&SEARCH_TOOLS_NAME));
+        assert!(advertised_names.contains(&"search_mcp_tools"));
+        assert!(advertised_names.contains(&"use_tool"));
+        assert!(!advertised_names.contains(&"mcp__demo__echo"));
+        assert!(!advertised_names.contains(&"execute_code"));
+
+        let grant = vec![tool("read_lints"), tool("execute_code")];
+        assert_eq!(
+            names(&ToolDiscoverySession::default().advertise(grant, &policy)),
+            ["read_lints", "execute_code"]
+        );
+
+        let plan = vec![
+            tool("read_file"),
+            tool("propose_plan"),
+            tool("edit_plan"),
+            tool(SEARCH_TOOLS_NAME),
+        ];
+        assert_eq!(
+            names(&ToolDiscoverySession::default().advertise(plan, &policy)),
+            ["read_file", "propose_plan", "edit_plan", SEARCH_TOOLS_NAME]
+        );
+    }
+
+    #[test]
+    fn default_discovery_mode_advertises_the_thin_main_catalog() {
+        use crate::agent::registry::{ToolProfile, ToolRegistry};
+        let registry = ToolRegistry::builtins();
+        let constraints = crate::tool_selection::ToolSelectionConstraints::default();
+        let policy = ToolSelectionPolicy::default();
+        assert_eq!(policy.discovery_mode(), ToolDiscoveryMode::Thin);
+        let authorized = crate::tool_selection::resolve_tools(
+            registry,
+            ToolProfile::Main,
+            &policy,
+            &constraints,
+        )
+        .unwrap()
+        .into_definitions();
+        let advertised = ToolDiscoverySession::default().advertise(authorized.clone(), &policy);
+        let advertised_names = names(&advertised);
+        for name in THIN {
+            assert!(
+                advertised_names.contains(name),
+                "thin default missing {name}"
+            );
+        }
+        assert!(advertised_names.contains(&"search_mcp_tools"));
+        assert!(advertised_names.contains(&"use_tool"));
+        assert!(!advertised_names.contains(&"execute_code"));
+        assert!(!advertised_names.contains(&"git_status"));
+        let eager = ToolDiscoverySession::default().advertise(
+            crate::tool_selection::resolve_tools(
+                registry,
+                ToolProfile::Main,
+                &ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Eager),
+                &constraints,
+            )
+            .unwrap()
+            .into_definitions(),
+            &ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Eager),
+        );
+        assert!(eager.len() > advertised.len());
+        assert!(
+            serde_json::to_vec(&advertised).unwrap().len() * 100
+                <= serde_json::to_vec(&eager).unwrap().len() * 40
+        );
+
+        let session = ToolDiscoverySession::default();
+        session.advertise(authorized.clone(), &policy);
+        let batch = session.begin_batch();
+        let result = session.search(&serde_json::json!({"query":"execute_code","limit":1}));
+        assert!(result.is_success());
+        batch.commit();
+        assert!(names(&session.advertise(authorized, &policy)).contains(&"execute_code"));
+    }
+
+    #[test]
     fn discovery_arm_record_locks_thin_names_and_eager_omits_search_tools() {
         use crate::agent::registry::{ToolProfile, ToolRegistry};
         let registry = ToolRegistry::builtins();
@@ -704,7 +815,13 @@ mod tests {
             .iter()
             .map(|name| (*name).to_string())
             .collect::<Vec<_>>();
+        expected.extend(
+            ["search_mcp_tools", "use_tool"]
+                .into_iter()
+                .map(str::to_string),
+        );
         expected.sort();
+        expected.dedup();
         assert_eq!(thin, expected);
         assert!(thin_bytes > 0);
         let (eager, eager_bytes) = discovery_arm_record(
@@ -715,7 +832,18 @@ mod tests {
         )
         .unwrap();
         assert!(!eager.iter().any(|name| name == "search_tools"));
+        assert!(eager.len() > thin.len());
         assert!(eager_bytes > thin_bytes);
+        assert!(thin_bytes * 100 <= eager_bytes * 40);
+        let (default_names, default_bytes) = discovery_arm_record(
+            crate::config::AgentConfig::default().tool_discovery,
+            registry,
+            ToolProfile::Main,
+            &constraints,
+        )
+        .unwrap();
+        assert_eq!(default_names, thin);
+        assert_eq!(default_bytes, thin_bytes);
         let (lazy, _) = discovery_arm_record(
             ToolDiscoveryMode::Lazy,
             registry,

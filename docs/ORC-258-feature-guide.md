@@ -94,12 +94,15 @@ cannot consume them.
 
 ## Tool discovery, reads and recall
 
-Built-in discovery remains eager by default. Opt in with:
+Built-in discovery defaults to thin. Restore the full first-request catalog
+with:
 
 ```toml
 [agent]
-tool_discovery = "lazy"
+tool_discovery = "eager"
 ```
+
+Lazy discovery remains available with `tool_discovery = "lazy"`.
 
 The host-owned `search_tools` reveals only authorized native tools. Explicit
 replacements/includes and required workflow/structured tools remain pinned.

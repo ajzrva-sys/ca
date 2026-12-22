@@ -20457,7 +20457,7 @@ fn open_config_hub(
                 })
                 .collect(),
             Some(crate::app::ConfigHubAction::ToolDiscoverySave(
-                crate::config::ToolDiscoveryMode::Eager,
+                crate::config::ToolDiscoveryMode::Thin,
             )),
         ),
         crate::app::ConfigHubItem::row(
