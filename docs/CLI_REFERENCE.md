@@ -395,7 +395,7 @@ Options:
 ### `ca audit`
 
 ```text
-Audit local agent-harness surfaces without executing them
+Audit local agent-harness surfaces without executing them. The scan includes project `.ca/mcp.toml` and reports secret-looking MCP literals by file, server, field, and key without printing the value.
 
 Usage: ca [OPTIONS]
 
