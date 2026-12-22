@@ -492,6 +492,7 @@ fn validate_overlay(value: &Value) -> Result<()> {
             "cheap_subtask_route" => require_cheap_route(child)?,
             "delegation" => validate_delegation(child)?,
             "skills" => validate_skills(child)?,
+            "agent" => validate_agent(child)?,
             _ => bail!("disallowed knob: {key}"),
         }
     }
@@ -545,6 +546,23 @@ fn validate_route(value: &Value) -> Result<()> {
             require_token_text(model, "delegation.route.model")?;
         }
         _ => bail!("delegation.route must be provider/model or an object"),
+    }
+    Ok(())
+}
+
+fn validate_agent(value: &Value) -> Result<()> {
+    let map = object(value, "agent")?;
+    for key in map.keys() {
+        reject_key("agent", key)?;
+        if key != "tool_discovery" {
+            bail!("disallowed knob: agent.{key}");
+        }
+    }
+    if let Some(mode) = map.get("tool_discovery") {
+        let mode = string_value(mode, "agent.tool_discovery")?;
+        if !matches!(mode, "eager" | "lazy" | "thin") {
+            bail!("agent.tool_discovery must be eager, lazy, or thin");
+        }
     }
     Ok(())
 }
@@ -984,6 +1002,9 @@ mod tests {
             r#"{"delegation":{"sandbox":"off"}}"#,
             r#"{"skills":{"disabled":["ok"],"approval":true}}"#,
             r#"{"evaluator":{"repetitions":1}}"#,
+            r#"{"agent":{"sandbox_mode":"off"}}"#,
+            r#"{"agent":{"tool_discovery":"thin","approval_mode":"yolo"}}"#,
+            r#"{"agent":{"permission":{"mode":"allow"}}}"#,
         ] {
             let raw = format!(
                 r#"{{"schema":"ca.eval-matrix.v1","cells":[{{"name":"cell-a","overlay":{overlay}}}]}}"#
@@ -995,10 +1016,14 @@ mod tests {
             );
         }
         let listed = matrix(
-            r#"{"compact_at_tokens":4096,"compaction_model":"small","cheap_subtask_route":"local","delegation":{"mode":"learned","route":{"provider":"stub","model":"small"},"allowed_routes":["stub/small"]},"skills":{"disabled":["demo-skill"]}}"#,
+            r#"{"compact_at_tokens":4096,"compaction_model":"small","cheap_subtask_route":"local","delegation":{"mode":"learned","route":{"provider":"stub","model":"small"},"allowed_routes":["stub/small"]},"skills":{"disabled":["demo-skill"]},"agent":{"tool_discovery":"thin"}}"#,
             0,
             0,
         );
+        parse_eval_matrix(
+            br#"{"schema":"ca.eval-matrix.v1","cells":[{"name":"eager","overlay":{"agent":{"tool_discovery":"eager"}}},{"name":"thin","overlay":{"agent":{"tool_discovery":"thin"}}}]}"#,
+        )
+        .unwrap();
         assert_eq!(listed.cells.len(), 1);
         let error = parse_eval_matrix(br#"{"schema":"ca.eval-matrix.v1","cells":[{"name":"cell-a","overlay":{"compact_at_tokens":0}}]}"#).unwrap_err();
         assert!(error.to_string().contains("compact_at_tokens"));

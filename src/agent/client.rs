@@ -1586,6 +1586,7 @@ async fn open_provider_response(
     trace: Option<&crate::provider_trace::ProviderTraceRequest>,
     cancellation: Option<&mpsc::UnboundedSender<ChatStreamItem>>,
 ) -> Result<Option<OpenedProviderResponse>, ProviderError> {
+    let mut xai_oauth_refresh_used = false;
     loop {
         if cancellation.is_some_and(mpsc::UnboundedSender::is_closed) {
             return Ok(None);
@@ -1606,6 +1607,46 @@ async fn open_provider_response(
         match response {
             Ok(None) => return Ok(None),
             Ok(Some(response)) if response.status().is_success() => {
+                if !response_looks_like_sse(response.headers()) {
+                    let content_type = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let body_excerpt = match read_error_body(
+                        response,
+                        client.policy.headers_timeout,
+                        cancellation,
+                        client,
+                    )
+                    .await
+                    {
+                        ErrorBodyRead::Cancelled => return Ok(None),
+                        ErrorBodyRead::Stopped(error) => return Err(error),
+                        ErrorBodyRead::Excerpt(excerpt) => excerpt,
+                    };
+                    let status = nonsse_success_status(body_excerpt.as_deref());
+                    if client.provider_id == "xai-oauth"
+                        && status == 401
+                        && !xai_oauth_refresh_used
+                        && refresh_xai_oauth_auth().await
+                    {
+                        xai_oauth_refresh_used = true;
+                        continue;
+                    }
+                    let detail = match body_excerpt {
+                        Some(excerpt) => {
+                            format!("non-SSE {content_type}: {excerpt}")
+                        }
+                        None => format!("non-SSE {content_type}"),
+                    };
+                    let error = ProviderError::http_with_excerpt(status, detail);
+                    if let Some(trace) = trace {
+                        trace.outcome(*attempt, "failed", Some(&error.to_string()));
+                    }
+                    return Err(error);
+                }
                 if let Some(key) = client.cooldown_key() {
                     crate::provider_cooldown::clear_success(&key, attempt_started);
                 }
@@ -1670,6 +1711,14 @@ async fn open_provider_response(
                     && *attempt == 1
                     && refresh_consumer_shim_auth().await
                 {
+                    continue;
+                }
+                if client.provider_id == "xai-oauth"
+                    && status == 401
+                    && !xai_oauth_refresh_used
+                    && refresh_xai_oauth_auth().await
+                {
+                    xai_oauth_refresh_used = true;
                     continue;
                 }
                 if let Some(message) =
@@ -1743,12 +1792,13 @@ async fn execute_provider_request(
         .client
         .post(url)
         .header("Content-Type", "application/json");
+    let bearer = provider_bearer(client).await;
     let request = adapter.apply_auth(
         request,
         if client.google_auth.is_some() {
             ""
         } else {
-            &client.api_key
+            &bearer
         },
     );
     let request = if let Some(account_id) = &client.codex_account_id {
@@ -2886,6 +2936,80 @@ fn validate_tool_results(
 fn retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
+
+fn response_looks_like_sse(headers: &reqwest::header::HeaderMap) -> bool {
+    let Some(value) = headers.get(reqwest::header::CONTENT_TYPE) else {
+        return true;
+    };
+    let Ok(content_type) = value.to_str() else {
+        return false;
+    };
+    content_type
+        .to_ascii_lowercase()
+        .starts_with("text/event-stream")
+}
+
+fn nonsse_success_status(excerpt: Option<&str>) -> u16 {
+    let Some(excerpt) = excerpt else {
+        return 200;
+    };
+    let lower = excerpt.to_ascii_lowercase();
+    if lower.contains("unauthorized")
+        || lower.contains("invalid_token")
+        || lower.contains("token expired")
+        || lower.contains("expired")
+    {
+        401
+    } else {
+        200
+    }
+}
+
+async fn provider_bearer(client: &AgentClient) -> String {
+    #[cfg(test)]
+    if client.provider_id == "xai-oauth" && xai_oauth_test_refreshed() {
+        return "refreshed-oauth-access".into();
+    }
+    #[cfg(not(test))]
+    if client.provider_id == "xai-oauth" {
+        if let Ok(token) =
+            crate::xai_oauth::resolve_access_token(&crate::xai_oauth::XaiOauthStore::default())
+                .await
+        {
+            return token;
+        }
+    }
+    client.api_key.clone()
+}
+
+async fn refresh_xai_oauth_auth() -> bool {
+    #[cfg(test)]
+    {
+        if std::env::var("CA_TEST_XAI_OAUTH_REFRESH").ok().as_deref() == Some("ok") {
+            set_xai_oauth_test_refreshed(true);
+            return true;
+        }
+        return false;
+    }
+    #[cfg(not(test))]
+    crate::xai_oauth::force_refresh_access_token(&crate::xai_oauth::XaiOauthStore::default())
+        .await
+        .is_ok()
+}
+
+#[cfg(test)]
+fn xai_oauth_test_refreshed() -> bool {
+    XAI_OAUTH_TEST_REFRESHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn set_xai_oauth_test_refreshed(value: bool) {
+    XAI_OAUTH_TEST_REFRESHED.store(value, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+static XAI_OAUTH_TEST_REFRESHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// One Codex refresh after the local chatgpt-shim rejects the token. A failed
 /// refresh leaves the original HTTP error in place. The test hook never reads

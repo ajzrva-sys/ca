@@ -20,6 +20,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
+| Host-mediated HTTP, Git, and SSH | `src/mediated_ops.rs`. `ssh_operation` batches related remote commands and reuses a private ControlMaster connection when available. |
 | Child admission | `src/agent/subagent.rs`, `src/execution_grant.rs` |
 | Jobs and environment | `src/jobs.rs` |
 | OS sandbox | `src/sandbox.rs`, `crates/ca-automation/src/freebsd_sandbox.rs` |

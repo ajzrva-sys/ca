@@ -1949,9 +1949,9 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolDiscoveryMode {
-    #[default]
     Eager,
     Lazy,
+    #[default]
     Thin,
 }
 
@@ -2068,7 +2068,7 @@ impl Default for AgentConfig {
             approval_mode: default_approval(),
             command_timeout_secs: default_command_timeout(),
             command_output: CommandOutputPolicy::Bounded,
-            tool_discovery: ToolDiscoveryMode::Eager,
+            tool_discovery: ToolDiscoveryMode::Thin,
             model_meter: false,
             sandbox_mode: default_sandbox_mode(),
             subagent_concurrency: default_subagent_concurrency(),
@@ -5724,6 +5724,18 @@ mod config_store_tests {
         );
     }
 
+    #[test]
+    fn interactive_review_changes_default_stays_on_when_the_key_is_omitted() {
+        let omitted: AgentConfig = toml::from_str("").unwrap();
+        assert!(omitted.review_changes);
+        let enabled: AgentConfig = toml::from_str("review_changes = true\n").unwrap();
+        assert!(enabled.review_changes);
+        let disabled: AgentConfig = toml::from_str("review_changes = false\n").unwrap();
+        assert!(!disabled.review_changes);
+        let mechanistic: McpConfig = toml::from_str("").unwrap();
+        assert!(mechanistic.mechanistic.automatic_verification);
+    }
+
     #[derive(Default)]
     struct FakeProviderSecrets {
         values: Mutex<HashMap<String, Vec<u8>>>,
@@ -9107,12 +9119,18 @@ open_editor = "ctrl+k"
     #[test]
     fn discovery_and_local_recall_defaults_are_explicit_opt_ins() {
         let default: CaConfig = toml::from_str("").unwrap();
-        assert_eq!(default.agent.tool_discovery, ToolDiscoveryMode::Eager);
+        assert_eq!(default.agent.tool_discovery, ToolDiscoveryMode::Thin);
+        assert_eq!(
+            AgentConfig::default().tool_discovery,
+            ToolDiscoveryMode::Thin
+        );
         assert!(!default.agent.model_meter);
         assert!(default.memory.local_hybrid.is_none());
         let configured: CaConfig = toml::from_str("[agent]\ntool_discovery = 'lazy'\n[memory.local_hybrid]\nruntime_id = 'local-runtime'\nmodel_id = 'embedding-model'\n").unwrap();
         assert_eq!(configured.agent.tool_discovery, ToolDiscoveryMode::Lazy);
         assert!(!configured.agent.model_meter);
+        let eager: CaConfig = toml::from_str("[agent]\ntool_discovery = 'eager'\n").unwrap();
+        assert_eq!(eager.agent.tool_discovery, ToolDiscoveryMode::Eager);
         let thin: CaConfig =
             toml::from_str("[agent]\ntool_discovery = 'thin'\nmodel_meter = true\n").unwrap();
         assert_eq!(thin.agent.tool_discovery, ToolDiscoveryMode::Thin);

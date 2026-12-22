@@ -5,6 +5,21 @@
 Status: Done
 Headless `-p --no-session` skips unused runtime-log and learning-ledger writes and defers the skill catalog scan until a skill is invoked. Sessionful headless and interactive launches keep the previous startup path. The plan is [HEADLESS-no-session-startup](docs/exec-plans/completed/HEADLESS-no-session-startup.md). This is not the queue.
 
+## Headless minimal-repo verification
+
+Status: Done
+Headless `ca -p` skips automatic verification when no recognized project verifier exists, and starts independent review only with `--check` or `--check-converge`. The plan is [HEADLESS-minimal-repo-verification](docs/exec-plans/active/HEADLESS-minimal-repo-verification.md). This is not the queue.
+
+## SSH command batching and connection reuse
+
+Status: Done
+`ssh_operation` accepts optional `commands` and runs related remote steps in one SSH invocation. Every command is permission-checked. ControlMaster reuse falls back when the private control directory is unavailable. The plan is [SSH-batch-controlmaster](docs/exec-plans/completed/SSH-batch-controlmaster.md). This is not the queue.
+
+## xAI OAuth invalid provider stream
+
+Status: Done
+`xai-oauth` turns keep going when the Responses stream matches the documented xAI completed shape, keepalive frames, `[DONE]`, or unknown advisory events. Non-SSE success bodies and HTTP 401 refresh are classified without leaking tokens. The plan is [XAI-oauth-invalid-provider-stream](docs/exec-plans/active/XAI-oauth-invalid-provider-stream.md). This is not the queue.
+
 ## Advisory test-integrity check
 
 Status: Done
@@ -43,7 +58,7 @@ Status: Done
 ## verify-ca skill and frozen reasoning manifest
 
 Status: Done
-`.ca/skills/verify-ca/` is tracked again. The gitignore exception is only that skill. `tests/benchmarks/frozen_suite.v1.json` pins the six reasoning-pilot fixture digests and the target plus two held-out slots. This is not the queue.
+`.ca/skills/verify-ca/` is tracked again. The gitignore exception is only that skill. `tests/benchmarks/frozen_suite.v1.json` pins the six reasoning-pilot fixture digests and the target plus two held-out slots. The offline eval-matrix adapter loads that suite, checks the fixture digests, and keeps `ca.benchmark-manifest.v1` plus the default catalog. This is not the queue.
 
 ## Dashboard attention detail
 
@@ -110,7 +125,7 @@ Install receipts that used to fill this file are in [docs/archive/NEXT_STEPS-ins
 - `active/` clutter noted in [docs/exec-plans/README.md](docs/exec-plans/README.md): `AUT-231-resume/`, two `.status.gz.b64` files. Not plans.
 - Red baseline tax: receipt `scratch/verify/20261205T025109Z-12077/report.json` failed `test-default` and `test-all-features` on 11 `ca` binary names. Focused runs after it leave three. [docs/ca-next-recommendations.md](docs/ca-next-recommendations.md) takes the narrow-worker wire as the security step and leaves the mode-cycle fixture and the workflow-tree digest. Steer snapshots are already signed off.
 
-`tool_discovery = "thin"` and `agent.model_meter` are opt-in and off by default. Eager is unchanged. A frontier-versus-local comparison of those arms is not started.
+`[agent] tool_discovery` defaults to `"thin"`. Explicit `"eager"` still sends the full eligible catalog. `agent.model_meter` stays off by default. A frontier-versus-local comparison of those arms is not started.
 
 `python3 scripts/check-pyramid.py` is the comment ceiling, the `src/tui/` blocking-call ban, and the oracle include ban. It is not a new ExecPlan. Do not start another file in `docs/exec-plans/active/` unless the task names it. [verify-drive](docs/exec-plans/completed/verify-drive.md) is complete at M3. M1 through M3 are in ca 0.1.187. No edit gate and no visible stop were added.
 

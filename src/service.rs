@@ -5264,7 +5264,13 @@ mod tests {
             skills: skills.clone(),
         });
         let mut harness = Harness::start(factory).await;
-        start_session(&mut harness).await;
+        harness
+            .send(op(
+                "op_start",
+                serde_json::json!({"type":"start_session","include_tools":["activate_skill"]}),
+            ))
+            .await;
+        assert_eq!(event_type(&harness.next().await), "session_started");
         harness
             .send(op(
                 "op_input",

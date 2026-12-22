@@ -142,6 +142,10 @@ choice; it does not configure a permanent universal grant.
 
 The config also supports MCP, LSP, skills, plugins, hooks, permission rules,
 model profiles, route presets, sessions, memory, learning, review, and automation.
+`[agent] review_changes` defaults on for interactive completion. Headless
+`ca -p` starts that review only when `--check` or `--check-converge` is set.
+`[mcp.mechanistic] automatic_verification` defaults on; a headless workspace
+with no recognized project verifier skips that check instead of failing.
 Configure only the integrations you intend to run. Use their dedicated guides
 and source definitions instead of adding guessed keys.
 
@@ -269,16 +273,18 @@ task map. Explicit Plan mode keeps plan review. This setting does not disable
 
 ## Tool discovery and the model meter
 
-`[agent] tool_discovery` defaults to `"eager"`. Eager sends the eligible tool
-list and omits `search_tools` unless that name is pinned. `"lazy"` keeps the
-current 31-name core and reaches the rest through `search_tools` on the next
-request. `"thin"` keeps a smaller first request: `read_file`, `list_dir`,
-`search_files`, `glob`, `write_file`, `edit_file`, `run_command`,
-`request_user_input`, `spawn_agent`, `await_agent`, and `search_tools`.
+`[agent] tool_discovery` defaults to `"thin"`. Thin keeps a smaller first
+request: `read_file`, `list_dir`, `search_files`, `glob`, `write_file`,
+`edit_file`, `run_command`, `request_user_input`, `spawn_agent`, `await_agent`,
+and `search_tools`. When MCP is enabled, `search_mcp_tools` and `use_tool` stay
+on that first request. `"eager"` sends the eligible tool list and omits
+`search_tools` unless that name is pinned. `"lazy"` keeps the current 31-name
+core and reaches the rest through `search_tools` on the next request.
 
 Other registered tools, including `execute_code`, stay available through
 `search_tools` after the current batch commits. A match cannot run in the same
-batch. An explicit replacement list is sent as given.
+batch. An explicit replacement list is sent as given. Plan mode keeps its
+proposal tools on the first request.
 
 `[agent] stuck_shadow` defaults to `false`. When `true`, ca appends loop-guard
 detections under the session state directory in `stuck-shadow/{session}.jsonl`.

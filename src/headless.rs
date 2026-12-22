@@ -110,6 +110,13 @@ pub struct HeadlessRunConfig {
     pub output_redactions: HeadlessOutputRedactions,
 }
 
+pub fn review_changes_for_headless(
+    check_mode: crate::headless_contract::CheckMode,
+    check_converge: bool,
+) -> bool {
+    check_mode.enabled() || check_converge
+}
+
 fn automatic_review_authority(
     config: &HeadlessRunConfig,
     verification_enabled: bool,
@@ -3547,6 +3554,18 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                         "the user explicitly suppressed tests or codex-team automation",
                     ));
                 verification_failed = false;
+            } else if !crate::mechanistic_delegation::recognized_project_verifier_present(
+                &config.workspace,
+            ) {
+                emit_or_pipe!(HeadlessEventV1::Warning {
+                    message: "automatic verification skipped: no recognized project verifier"
+                        .into(),
+                });
+                pending_verification_context =
+                    Some(crate::mechanistic_delegation::skipped_verification_context(
+                        "no recognized project verifier",
+                    ));
+                verification_failed = false;
             } else {
                 let paths = if unscoped_mutation {
                     Vec::new()
@@ -5888,7 +5907,8 @@ mod tests {
                 "propose_plan",
                 "configure_agent_graph",
                 "edit_plan",
-                "list_agent_routes"
+                "list_agent_routes",
+                "search_tools"
             ]
         );
 
@@ -6102,9 +6122,14 @@ mod tests {
             .status()
             .unwrap()
             .success());
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"headless_denial_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
         std::fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
         assert!(std::process::Command::new("git")
-            .args(["add", "main.rs"])
+            .args(["add", "Cargo.toml", "main.rs"])
             .current_dir(temp.path())
             .status()
             .unwrap()
@@ -6547,6 +6572,13 @@ mod tests {
             let mut run = config(temp.path(), OutputFormat::Jsonl);
             run.agents = Some(manager.clone());
             run.approval_mode = HeadlessApprovalMode::Yolo;
+            run.tool_policy = crate::tool_selection::ToolSelectionPolicy::from_cli(
+                None,
+                vec!["task".into()],
+                Vec::new(),
+            )
+            .unwrap()
+            .with_discovery_mode(crate::config::ToolDiscoveryMode::Thin);
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
 
@@ -6752,6 +6784,12 @@ mod tests {
         let mut run_config = config(temp.path(), OutputFormat::Jsonl);
         run_config.approval_mode = HeadlessApprovalMode::Yolo;
         run_config.tool_constraints.images_supported = true;
+        run_config.tool_policy = crate::tool_selection::ToolSelectionPolicy::from_cli(
+            None,
+            vec!["view_image".into()],
+            Vec::new(),
+        )
+        .unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
 
@@ -7694,6 +7732,12 @@ mod tests {
         let mut run_config = config(temp.path(), OutputFormat::Jsonl);
         run_config.approval_mode = HeadlessApprovalMode::RequireApproval;
         run_config.skills = std::sync::Arc::new(std::sync::Mutex::new(registry));
+        run_config.tool_policy = crate::tool_selection::ToolSelectionPolicy::from_cli(
+            None,
+            vec!["activate_skill".into()],
+            Vec::new(),
+        )
+        .unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut skill_messages = messages();
@@ -7759,6 +7803,9 @@ mod tests {
             let backend = FakeBackend::new(vec![tool_turn("call-1", name, arguments)]);
             let mut run_config = config(temp.path(), OutputFormat::Jsonl);
             run_config.approval_mode = HeadlessApprovalMode::Yolo;
+            run_config.tool_policy = run_config
+                .tool_policy
+                .with_discovery_mode(crate::config::ToolDiscoveryMode::Eager);
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let exit =
@@ -7967,6 +8014,170 @@ mod tests {
             .unwrap()
             .contains("unavailable tool"));
         assert_eq!(backend.tool_sets(), [vec!["read_file"]]);
+    }
+
+    fn git_init_add(root: &Path, files: &[&str]) {
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        let mut args = vec!["add"];
+        args.extend(files.iter().copied());
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[tokio::test]
+    async fn headless_minimal_repo_without_project_verifier_exits_zero() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("calc.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("test_calc.py"),
+            "from calc import add\nassert add(1, 2) == 3\n",
+        )
+        .unwrap();
+        git_init_add(temp.path(), &["calc.py", "test_calc.py"]);
+        let backend = FakeBackend::new(vec![
+            tool_turn("read", "read_file", serde_json::json!({"path":"calc.py"})),
+            tool_turn(
+                "edit",
+                "write_file",
+                serde_json::json!({"path":"calc.py","content":"def add(a, b):\n    return a + b\n"}),
+            ),
+            text_turn("Fixed add"),
+        ]);
+        let mut run = config(temp.path(), OutputFormat::Json);
+        run.approval_mode = HeadlessApprovalMode::Yolo;
+        run.native_mechanistic = true;
+        run.mechanistic.automatic_preflight = false;
+        run.mechanistic.automatic_verification = true;
+        run.review_changes = false;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = run_with_backend(&backend, messages(), run, &mut stdout, &mut stderr).await;
+        let output = String::from_utf8_lossy(&stdout);
+        assert_eq!(
+            exit.code,
+            0,
+            "{output}\n{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            output.contains("no recognized project verifier"),
+            "{output}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("calc.py")).unwrap(),
+            "def add(a, b):\n    return a + b\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_recognized_failing_verifier_still_exits_ten() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"headless_failing_verifier\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a - b }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n}\n",
+        )
+        .unwrap();
+        git_init_add(temp.path(), &["Cargo.toml", "src/lib.rs"]);
+        let backend = FakeBackend::new(vec![
+            tool_turn(
+                "read",
+                "read_file",
+                serde_json::json!({"path":"src/lib.rs"}),
+            ),
+            tool_turn(
+                "edit",
+                "write_file",
+                serde_json::json!({"path":"src/lib.rs","content":"pub fn add(a: i32, b: i32) -> i32 { a - b }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n}\n"}),
+            ),
+            text_turn("Tried a repair"),
+            text_turn("Still failing"),
+            text_turn("Giving up"),
+        ]);
+        let mut run = config(temp.path(), OutputFormat::Json);
+        run.approval_mode = HeadlessApprovalMode::Yolo;
+        run.native_mechanistic = true;
+        run.max_turns = 8;
+        run.mechanistic.automatic_preflight = false;
+        run.mechanistic.automatic_verification = true;
+        run.mechanistic.allow_unisolated_evidence = true;
+        run.mechanistic.max_repair_passes = 0;
+        run.review_changes = false;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = run_with_backend(&backend, messages(), run, &mut stdout, &mut stderr).await;
+        assert_eq!(
+            exit.code,
+            10,
+            "{}\n{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_source_edit_skips_review_when_review_changes_is_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = std::sync::Arc::new(ReviewingRunner::default());
+        let manager = crate::agent::subagent::AgentManager::new(
+            runner.clone(),
+            crate::agent::subagent::AgentLimits::default(),
+        );
+        let backend = FakeBackend::new(vec![
+            tool_turn(
+                "edit",
+                "write_file",
+                serde_json::json!({"path":"main.rs", "content":"fn main() {}\n"}),
+            ),
+            text_turn("Wrote main"),
+        ]);
+        let mut run = config(temp.path(), OutputFormat::Json);
+        run.approval_mode = HeadlessApprovalMode::Yolo;
+        run.review_changes = false;
+        run.agents = Some(manager);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = run_with_backend(&backend, messages(), run, &mut stdout, &mut stderr).await;
+        assert_eq!(exit.code, 0, "{}", String::from_utf8_lossy(&stderr));
+        assert!(runner.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn headless_review_runs_only_when_check_is_requested() {
+        assert!(!review_changes_for_headless(
+            crate::headless_contract::CheckMode::Disabled,
+            false
+        ));
+        assert!(review_changes_for_headless(
+            crate::headless_contract::CheckMode::VerifyOnly,
+            false
+        ));
+        assert!(review_changes_for_headless(
+            crate::headless_contract::CheckMode::Repair,
+            false
+        ));
+        assert!(review_changes_for_headless(
+            crate::headless_contract::CheckMode::Disabled,
+            true
+        ));
     }
 }
 

@@ -337,6 +337,14 @@ work. `--check-repair` permits proposed repairs through normal tool policy.
 `--check-converge` additionally requires two explicitly configured isolated
 reviewers; it does not configure reviewer routes for you.
 
+Headless `ca -p` does not start the interactive independent-review barrier
+unless `--check` or `--check-converge` is set. Interactive sessions still use
+`[agent] review_changes`, which defaults on. When automatic verification is on
+and the workspace has no recognized project verifier (`Cargo.toml`,
+`package.json`, `pyproject.toml`, `pytest.ini`, `Package.swift`, `go.mod`, or a
+`*_test.py` file), the headless run records a skip warning and can still exit 0.
+A recognized verifier that fails still ends the run with exit 10.
+
 ## Workspace and extensions
 
 `--add-dir PATH` adds process-only workspace roots. `--worktree[=NAME]` creates a
