@@ -624,6 +624,7 @@ max_turns=20
 proactive_delegation=false
 review_changes=false
 keep_awake=false
+tool_discovery="eager"
 [harness_improvement]
 enabled=false
 [learning.dream]

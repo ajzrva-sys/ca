@@ -58369,6 +58369,9 @@ model = "base"
     #[tokio::test]
     async fn main_and_continuation_prepare_typed_requests_before_provider_io() {
         let mut config = CaConfig::default_config();
+        // This case checks typed request preparation against the full eligible
+        // catalog. Thin discovery is the product default and is covered separately.
+        config.agent.tool_discovery = config::ToolDiscoveryMode::Eager;
         config.providers = std::collections::HashMap::from([(
             "local".into(),
             config::ProviderConfig {

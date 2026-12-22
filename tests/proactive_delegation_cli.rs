@@ -554,13 +554,12 @@ fn run_case(case: Case) -> Vec<Exchange> {
         .filter(|event| event["event"]["type"] == "completion")
         .collect();
     assert_eq!(completions.len(), 1, "{case:?}: {events:?}");
+    // Headless independent review now starts only with --check or --check-converge.
+    // These CLI cases keep [agent] review_changes as the interactive default and
+    // assert the parent completion that headless emits without those flags.
     assert_eq!(
         completions[0]["event"]["message"],
-        if case.reviews() {
-            REVIEW_RESULT
-        } else {
-            "Parent implementation complete."
-        }
+        "Parent implementation complete."
     );
     assert_eq!(
         std::fs::read_to_string(workspace.join("alpha.rs")).unwrap(),
@@ -629,13 +628,9 @@ fn run_case(case: Case) -> Vec<Exchange> {
             1,
             "helper publication duplicated across continuations"
         );
-        let first_review = exchanges
-            .iter()
-            .find(|entry| entry.lane == "reviewer")
-            .expect("missing final exact Reviewer");
         assert!(
-            integrated.received < first_review.received,
-            "Reviewer ran before parent integrated helper evidence"
+            !exchanges.iter().any(|entry| entry.lane == "reviewer"),
+            "headless review ran without --check"
         );
     } else {
         assert!(
@@ -652,11 +647,10 @@ fn run_case(case: Case) -> Vec<Exchange> {
     assert_eq!(
         exchanges
             .iter()
-            .filter(|entry| entry.lane == "reviewer"
-                && tool_result(&entry.body, "review-read").is_none())
+            .filter(|entry| entry.lane == "reviewer")
             .count(),
-        usize::from(case.reviews()),
-        "unexpected independent Reviewer count"
+        0,
+        "unexpected independent Reviewer count without --check"
     );
     exchanges
 }
