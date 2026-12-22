@@ -506,6 +506,9 @@ impl ChatCompletionsDecoder {
             data.extend(line);
         }
         let data = String::from_utf8(data).map_err(|_| ProviderError::InvalidUtf8)?;
+        if data.trim().is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         if data.trim() == "[DONE]" {
             let mut events = Vec::new();
             if self.replayable_finish && !self.reasoning_item_emitted {
@@ -831,14 +834,14 @@ impl ResponsesMetadataState {
                 "conflicting provider response metadata".into(),
             ));
         }
-        match (terminal.response_id, terminal.model, request_id_sha256) {
-            (None, None, None) if terminal.service_tier.is_none() => Ok(None),
+        let response_id = terminal.response_id.or_else(|| self.response_id.clone());
+        let model = terminal.model.or_else(|| self.model.clone());
+        let service_tier = terminal.service_tier.or_else(|| self.service_tier.clone());
+        match (response_id, model, request_id_sha256) {
             (Some(_), Some(model), Some(request_id_sha256)) => Ok(Some(
-                ProviderResponseMetadata::new(request_id_sha256, model, terminal.service_tier)?,
+                ProviderResponseMetadata::new(request_id_sha256, model, service_tier)?,
             )),
-            _ => Err(ProviderError::Protocol(
-                "terminal provider response metadata is incomplete".into(),
-            )),
+            _ => Ok(None),
         }
     }
 }
@@ -1085,12 +1088,30 @@ impl OpenAiResponsesDecoder {
             data.extend(line);
         }
         let data = String::from_utf8(data).map_err(|_| ProviderError::InvalidUtf8)?;
+        if data.trim().is_empty() || data.trim() == "[DONE]" {
+            return Ok(Some(Vec::new()));
+        }
         let named_check = event_name == crate::prose_recovery::DOOM_LOOP_CHECK_EVENT;
-        let value: serde_json::Value = match serde_json::from_str(&data) {
+        let mut value: serde_json::Value = match serde_json::from_str(&data) {
             Ok(value) => value,
             Err(_) if named_check => return Ok(Some(Vec::new())),
-            Err(error) => return Err(ProviderError::MalformedData(error.to_string())),
+            Err(error) => {
+                return Err(ProviderError::MalformedData(format!(
+                    "event={} {error}",
+                    diagnostic_event_name(&event_name)
+                )))
+            }
         };
+        if value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+            && !event_name.is_empty()
+        {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("type".into(), serde_json::Value::String(event_name.clone()));
+            }
+        }
         let typed_check = value.get("type").and_then(serde_json::Value::as_str)
             == Some(crate::prose_recovery::DOOM_LOOP_CHECK_EVENT);
         if named_check || typed_check {
@@ -1108,12 +1129,19 @@ impl OpenAiResponsesDecoder {
         &mut self,
         value: &serde_json::Value,
     ) -> Result<Vec<ProviderEvent>, ProviderError> {
-        if self.completed {
-            return Err(ProviderError::Protocol(
-                "event received after response.completed".into(),
-            ));
+        let event_type = value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if matches!(event_type, "" | "ping") {
+            return Ok(Vec::new());
         }
-        let event_type = required_string(value, "type")?;
+        if self.completed {
+            return Err(ProviderError::Protocol(format!(
+                "event received after response.completed type={}",
+                diagnostic_event_name(event_type)
+            )));
+        }
         let mut events = Vec::new();
         match event_type {
             "response.created" | "response.queued" | "response.in_progress" => {
@@ -1149,11 +1177,7 @@ impl OpenAiResponsesDecoder {
                     | "custom_tool_call"
                     | "file_search_call"
                     | "mcp_call" => {}
-                    _ => {
-                        return Err(ProviderError::Protocol(
-                            "unsupported response output item".into(),
-                        ))
-                    }
+                    _ => {}
                 }
             }
             "response.output_item.done" => {
@@ -1338,11 +1362,7 @@ impl OpenAiResponsesDecoder {
             "response.refusal.delta" | "response.refusal.done" => {
                 return Err(ProviderError::ResponseRefused);
             }
-            _ => {
-                return Err(ProviderError::Protocol(
-                    "unsupported response stream event".into(),
-                ))
-            }
+            _ => {}
         }
         Ok(events)
     }
@@ -1353,7 +1373,10 @@ impl OpenAiResponsesDecoder {
         item: &serde_json::Value,
         events: &mut Vec<ProviderEvent>,
     ) -> Result<(), ProviderError> {
-        match validate_response_output_item(item)? {
+        let Some(kind) = classify_response_output_item(item)? else {
+            return Ok(());
+        };
+        match kind {
             ResponsesOutputKind::Reasoning | ResponsesOutputKind::Hosted => {}
             ResponsesOutputKind::Message => {
                 for (content_index, text) in
@@ -1387,6 +1410,9 @@ impl OpenAiResponsesDecoder {
         output_index: usize,
         item: &serde_json::Value,
     ) -> Result<(), ProviderError> {
+        if classify_response_output_item(item)?.is_none() {
+            return Ok(());
+        }
         validate_response_output_item(item)?;
         match self.output_items.get(&output_index) {
             Some(existing) if existing == item => Ok(()),
@@ -1492,6 +1518,30 @@ enum ResponsesOutputKind {
     Message,
     FunctionCall,
     Hosted,
+}
+
+fn diagnostic_event_name(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return "unknown".into();
+    }
+    trimmed
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        .take(80)
+        .collect()
+}
+
+fn classify_response_output_item(
+    item: &serde_json::Value,
+) -> Result<Option<ResponsesOutputKind>, ProviderError> {
+    match validate_response_output_item(item) {
+        Ok(kind) => Ok(Some(kind)),
+        Err(ProviderError::Protocol(detail)) if detail == "unsupported response output item" => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn hosted_progress_event(event_type: &str) -> bool {
@@ -5391,10 +5441,9 @@ mod tests {
             assembler.push(&event).unwrap();
         }
         assert_eq!(assembler.finish().unwrap_err(), ProviderError::PrematureEof);
-        assert!(matches!(
-            decoder.push(b"data: {\"type\":\"response.metadata.updated\"}\n\n"),
-            Err(ProviderError::Protocol(_))
-        ));
+        decoder
+            .push(b"data: {\"type\":\"response.metadata.updated\"}\n\n")
+            .expect("advisory metadata updates must not abort the stream");
 
         let mut completed = OpenAiResponsesDecoder::new();
         completed
@@ -5820,12 +5869,11 @@ mod tests {
         ));
 
         let mut unknown = OpenAiResponsesDecoder::new();
-        assert!(matches!(
-            unknown.push(
-                b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"hosted_tool_call\"}}\n\n"
-            ),
-            Err(ProviderError::Protocol(_))
-        ));
+        unknown
+            .push(
+                b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"hosted_tool_call\"}}\n\n",
+            )
+            .expect("unknown hosted output items must not abort the stream");
 
         let mut premature = OpenAiResponsesDecoder::new();
         let events = premature
@@ -6984,5 +7032,103 @@ mod native_replay_tests {
             .unwrap()
             .iter()
             .any(|event| matches!(event, ProviderEvent::ResponseItem(_))));
+    }
+
+    fn decode_responses_stream(input: &[u8]) -> Result<Vec<ProviderEvent>, ProviderError> {
+        let mut decoder = OpenAiResponsesDecoder::with_request_id_for_test("req-xai");
+        let mut events = Vec::new();
+        for byte in input {
+            events.extend(decoder.push(&[*byte])?);
+        }
+        events.extend(decoder.finish()?);
+        Ok(events)
+    }
+
+    #[test]
+    fn responses_decoder_accepts_xai_completed_shape_done_keepalives_and_unknown_events() {
+        let input = concat!(
+            ": ping\n\n",
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "data:\n\n",
+            "event: response.created\n",
+            "data: {\"sequence_number\":0,\"type\":\"response.created\",\"response\":{\"id\":\"resp-xai\",\"model\":\"grok-4.7\",\"status\":\"in_progress\",\"output\":[],\"usage\":null}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"hé\"}\n\n",
+            "event: response.output_text.annotation.added\n",
+            "data: {\"type\":\"response.output_text.annotation.added\",\"annotation\":{\"type\":\"url_citation\"}}\n\n",
+            "event: response.metadata.updated\n",
+            "data: {\"type\":\"response.metadata.updated\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"sequence_number\":66,\"type\":\"response.completed\",\"response\":{\"id\":\"resp-xai\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":8},\"output_tokens\":3,\"output_tokens_details\":{\"reasoning_tokens\":1},\"total_tokens\":15,\"cost_in_usd_ticks\":1}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let events = decode_responses_stream(input.as_bytes()).expect("xAI stream must decode");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Text(text) if text == "hé")),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Done)),
+            "{events:?}"
+        );
+        let usage = events.iter().find_map(|event| match event {
+            ProviderEvent::Finish {
+                usage: Some(usage), ..
+            } => Some(usage),
+            _ => None,
+        });
+        let usage = usage.expect("completed usage");
+        assert_eq!(usage.prompt_tokens, 12);
+        assert_eq!(usage.cached_prompt_tokens, Some(8));
+        assert_eq!(usage.completion_tokens, 3);
+    }
+
+    #[test]
+    fn responses_decoder_accepts_done_sentinel_after_completed() {
+        let input = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let events = decode_responses_stream(input.as_bytes()).expect("[DONE] must be ignored");
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Done)));
+    }
+
+    #[test]
+    fn responses_decoder_reuses_created_model_when_completed_omits_it() {
+        let input = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-xai\",\"model\":\"grok-4.7\",\"status\":\"in_progress\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-xai\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1,\"total_tokens\":5}}}\n\n"
+        );
+        let events = decode_responses_stream(input.as_bytes())
+            .expect("completed event without model must reuse created metadata");
+        let metadata = events.iter().find_map(|event| match event {
+            ProviderEvent::Finish {
+                usage: Some(usage), ..
+            } => usage.response_metadata.as_ref(),
+            _ => None,
+        });
+        assert_eq!(metadata.map(|value| value.model()), Some("grok-4.7"));
+    }
+
+    #[test]
+    fn responses_decoder_truncated_stream_stays_premature_eof() {
+        let mut decoder = OpenAiResponsesDecoder::new();
+        let events = decoder
+            .push(b"data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"partial\"}\n\n")
+            .unwrap();
+        let mut assembler = crate::agent::stream::AssistantTurnAssembler::new();
+        for event in events {
+            assembler.push(&event).unwrap();
+        }
+        decoder.finish().unwrap();
+        assert_eq!(assembler.finish().unwrap_err(), ProviderError::PrematureEof);
     }
 }

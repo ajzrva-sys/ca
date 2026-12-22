@@ -4,6 +4,20 @@ use std::collections::VecDeque;
 
 const MAX_FAILURES: usize = 20;
 
+fn redact_provider_detail(detail: &str) -> String {
+    static CREDENTIAL_TOKEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let credentials = CREDENTIAL_TOKEN.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\bbearer\s+[^\s\"'`,;<>]+|sk-[^\s\"'`,;<>]+|refresh_token=[^\s\"'`,;<>]+|access_token=[^\s\"'`,;<>]+"#)
+            .expect("static credential-token pattern")
+    });
+    let redacted = credentials.replace_all(detail, "[REDACTED]");
+    crate::terminal_text::sanitize_terminal_text(&redacted)
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(512)
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Category {
     Timeout,
@@ -203,19 +217,27 @@ impl State {
 
     pub(crate) fn record_error(&mut self, provider: &str, model: &str, error: &ProviderError) {
         self.record(provider, model, Category::of(error));
-        if let ProviderError::Http {
-            body_excerpt: Some(detail),
-            ..
-        } = error
-        {
+        let detail = match error {
+            ProviderError::Http {
+                body_excerpt: Some(detail),
+                ..
+            } => Some(detail.clone()),
+            ProviderError::Http { status, .. } => Some(format!("HTTP {status}")),
+            ProviderError::Protocol(detail)
+            | ProviderError::MalformedData(detail)
+            | ProviderError::UnresolvedToolCall { detail, .. } => Some(detail.clone()),
+            ProviderError::EventTooLarge { limit } => {
+                Some(format!("provider event exceeded {limit} bytes"))
+            }
+            ProviderError::InvalidUtf8 => Some("provider event contains invalid UTF-8".into()),
+            ProviderError::PrematureEof => {
+                Some("provider stream ended before a complete finish reason".into())
+            }
+            _ => None,
+        };
+        if let Some(detail) = detail {
             if let Some(failure) = self.failures.back_mut() {
-                failure.provider_detail = Some(
-                    crate::terminal_text::sanitize_terminal_text(detail)
-                        .chars()
-                        .map(|ch| if ch.is_control() { ' ' } else { ch })
-                        .take(512)
-                        .collect(),
-                );
+                failure.provider_detail = Some(redact_provider_detail(&detail));
             }
         }
     }
@@ -352,5 +374,24 @@ mod tests {
         assert!(state.view().contains("branch save: permission denied"));
         state.resolve("cancelled");
         assert!(state.view().contains("branch save: permission denied"));
+    }
+
+    #[test]
+    fn protocol_failures_keep_redacted_detail_in_errors_view() {
+        let mut state = State::default();
+        state.record_error(
+            "xai-oauth",
+            "grok-4.7",
+            &ProviderError::Protocol(
+                "unsupported response stream event type=response.future_event Bearer tok_secret_value"
+                    .into(),
+            ),
+        );
+        let view = state.view();
+        assert!(view.contains("invalid provider stream"), "{view}");
+        assert!(view.contains("unsupported response stream event"), "{view}");
+        assert!(view.contains("response.future_event"), "{view}");
+        assert!(!view.contains("tok_secret_value"), "{view}");
+        assert!(!view.contains("Bearer tok_secret"), "{view}");
     }
 }

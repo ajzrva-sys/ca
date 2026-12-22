@@ -17,6 +17,11 @@ codesign --force --sign - target/release/ca
 ./target/release/ca --help
 ```
 
+Tagged releases (`v*`) also publish stripped `ca` tarballs for Linux x86_64,
+Linux arm64, and macOS arm64, plus `SHA256SUMS.txt`. `[profile.release]` sets
+`strip = "symbols"`. See [Getting started](docs/GETTING_STARTED.md) for source
+builds and install.
+
 Configure a provider using [the configuration guide](docs/CONFIGURATION.md), then
 launch `ca` in the directory you want to work on. An explicit headless prompt
 runs without opening the terminal UI:
