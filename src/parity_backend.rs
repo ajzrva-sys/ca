@@ -1249,6 +1249,9 @@ pub fn continuation_keep_index(is_tool_result: &[bool], has_tool_call: &[bool]) 
         return len - 2;
     };
     let mut start = result_at;
+    while start > 0 && is_tool_result[start - 1] {
+        start -= 1;
+    }
     if start > 0 && has_tool_call[start - 1] {
         start -= 1;
     }
@@ -2262,6 +2265,12 @@ mod tests {
         let calls = [false, true, false, true, false];
         assert_eq!(continuation_keep_index(&results, &calls), 3);
         assert_eq!(continuation_keep_index(&[false, false], &[false, false]), 0);
+        let parallel_results = [false, false, false, true, true];
+        let parallel_calls = [false, false, true, false, false];
+        assert_eq!(
+            continuation_keep_index(&parallel_results, &parallel_calls),
+            1
+        );
         let summary = local_compaction_summary(["first topic\nrest", "second"]);
         assert!(summary.contains("first topic"));
         assert!(summary.contains("second"));

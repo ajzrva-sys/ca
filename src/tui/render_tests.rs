@@ -15105,6 +15105,26 @@ fn context_percent_statusline_omits_an_unknown_window_and_shifts_color() {
 }
 
 #[test]
+fn statusline_tokens_format_thousands_and_millions() {
+    let mut state = test_state();
+    state.statusline_fields = vec![crate::ui_settings::StatusField::Tokens];
+
+    state.token_count = (400, 200);
+    let small = render_to_text(&state, 80, 12);
+    assert!(small.contains("600 tokens"), "{small}");
+    assert!(!small.contains("k tokens"), "{small}");
+
+    state.token_count = (1_200, 300);
+    let thousands = render_to_text(&state, 80, 12);
+    assert!(thousands.contains("1.5k tokens"), "{thousands}");
+
+    state.token_count = (98_985_000, 0);
+    let millions = render_to_text(&state, 80, 12);
+    assert!(millions.contains("99.0M tokens"), "{millions}");
+    assert!(!millions.contains("98985.0k tokens"), "{millions}");
+}
+
+#[test]
 fn unknown_generation_speed_is_omitted_from_statusline() {
     let mut state = test_state();
     state.statusline_fields = vec![crate::ui_settings::StatusField::GenerationSpeed];

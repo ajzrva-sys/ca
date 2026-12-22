@@ -14206,9 +14206,8 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         if let Some(limit) =
                                                             context_limits(&state, &config).1
                                                         {
-                                                            compact_tool_continuation(
-                                                                &mut state.messages,
-                                                                limit,
+                                                            compact_tool_continuation_from_state(
+                                                                &mut state, &config, limit,
                                                             );
                                                         }
                                                     } else {
@@ -14263,9 +14262,8 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 if held {
                                                     if let Some(limit) = context_limits(&state, &config).1
                                                     {
-                                                        compact_tool_continuation(
-                                                            &mut state.messages,
-                                                            limit,
+                                                        compact_tool_continuation_from_state(
+                                                            &mut state, &config, limit,
                                                         );
                                                     }
                                                     start_llm_turn(
@@ -32620,11 +32618,7 @@ fn commit_compacted_prefix(
     true
 }
 
-fn compact_tool_continuation(messages: &mut Vec<Message>, token_limit: u64) {
-    let chars: usize = messages.iter().map(|message| message.content.len()).sum();
-    if u64::try_from(chars / 4).unwrap_or(u64::MAX) < token_limit {
-        return;
-    }
+fn continuation_pair_keep_index(messages: &[Message]) -> usize {
     let results: Vec<bool> = messages
         .iter()
         .map(|message| message.role == Role::Tool)
@@ -32638,8 +32632,52 @@ fn compact_tool_continuation(messages: &mut Vec<Message>, token_limit: u64) {
                 .is_some_and(|calls| !calls.is_empty())
         })
         .collect();
-    let keep = crate::parity_backend::continuation_keep_index(&results, &calls);
+    crate::parity_backend::continuation_keep_index(&results, &calls)
+}
+
+fn continuation_prefix_is_local_summary(messages: &[Message], last_user: usize) -> bool {
+    last_user == 1
+        && messages.first().is_some_and(|message| {
+            message.role == Role::Assistant
+                && message.tool_calls.is_none()
+                && message
+                    .content
+                    .starts_with("Summarize the earlier turns for the next request.")
+        })
+}
+
+fn continuation_compact_plan(messages: &[Message]) -> (usize, Option<Message>) {
+    let pair_keep = continuation_pair_keep_index(messages);
+    let last_user = messages
+        .iter()
+        .rposition(|message| message.role == Role::User);
+    if let Some(user_at) = last_user {
+        if user_at > 0
+            && user_at <= pair_keep
+            && !continuation_prefix_is_local_summary(messages, user_at)
+        {
+            return (user_at, None);
+        }
+        if pair_keep > user_at && pair_keep < messages.len() {
+            return (pair_keep, Some(messages[user_at].clone()));
+        }
+    }
+    (pair_keep, None)
+}
+
+fn compact_tool_continuation(messages: &mut Vec<Message>, used: u64, token_limit: u64) {
+    if used < token_limit {
+        return;
+    }
+    let (keep, restore_user) = continuation_compact_plan(messages);
     if keep == 0 || keep >= messages.len() {
+        return;
+    }
+    if messages
+        .get(keep)
+        .is_some_and(|message| message.role == Role::Tool)
+        && restore_user.is_none()
+    {
         return;
     }
     let seed = crate::parity_backend::local_compaction_summary(
@@ -32657,8 +32695,48 @@ fn compact_tool_continuation(messages: &mut Vec<Message>, token_limit: u64) {
         timestamp: chrono::Utc::now(),
         response_items: Vec::new(),
     }];
+    if let Some(user) = restore_user {
+        kept.push(user);
+    }
     kept.extend(messages.split_off(keep));
     *messages = kept;
+}
+
+fn compact_tool_continuation_from_state(state: &mut AppState, config: &CaConfig, token_limit: u64) {
+    for _ in 0..8 {
+        let used = current_context_breakdown(state, config).total;
+        if used < token_limit {
+            break;
+        }
+        let before = state.messages.len();
+        compact_tool_continuation(&mut state.messages, used, token_limit);
+        state.context_breakdown = None;
+        if state.messages.len() == before {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+fn tool_result_pairing_is_valid(messages: &[Message]) -> bool {
+    let mut open_ids: Vec<String> = Vec::new();
+    for message in messages {
+        match message.role {
+            Role::Assistant => {
+                if let Some(calls) = message.tool_calls.as_ref() {
+                    open_ids.extend(calls.iter().map(|call| call.id.clone()));
+                }
+            }
+            Role::Tool => {
+                if open_ids.is_empty() {
+                    return false;
+                }
+                open_ids.remove(0);
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn recover_repeated_prose(
@@ -35323,7 +35401,7 @@ fn start_context_checkpoint(
         }
         return None;
     }
-    let boundary = match manual_request
+    let mut boundary = match manual_request
         .as_ref()
         .and_then(context::ContextCheckpointRequest::retained_completed_exchanges)
     {
@@ -35348,9 +35426,16 @@ fn start_context_checkpoint(
     if !force {
         let (window, threshold) = context_limits(state, config);
         let used = current_context_breakdown(state, config).total;
-        if let Err(error) = context::route_checkpoint_decision(window, used, state.messages.len()) {
-            state.status_message = Some(error.into());
+        if state.messages.len() < 2 {
             return None;
+        }
+        if window.is_some_and(|window| used > window) {
+            let Some(fitted) = window.and_then(|window| {
+                context::checkpoint_boundary_fitting_window(&state.messages, window)
+            }) else {
+                return None;
+            };
+            boundary = fitted;
         }
         if !context::should_start_automatic_checkpoint(
             used,
@@ -36990,6 +37075,75 @@ async fn revalidate_restored_observations(
     }
 }
 
+fn apply_ready_checkpoint_at_continuation(state: &mut AppState, config: &CaConfig) {
+    if state.pending_context_checkpoint.is_none() {
+        return;
+    }
+    let used = current_context_breakdown(state, config).total;
+    let (window, threshold) = context_limits(state, config);
+    let over_threshold = threshold.is_some_and(|limit| used >= limit);
+    let over_window = window.is_some_and(|limit| used >= limit);
+    if !over_threshold && !over_window {
+        return;
+    }
+    let Some(checkpoint) = state.pending_context_checkpoint.take() else {
+        return;
+    };
+    let note = compaction_state_note(state);
+    if commit_compacted_prefix(
+        &mut state.messages,
+        &checkpoint.summary,
+        checkpoint.through_message_count,
+        &note,
+    ) {
+        state.context_checkpoint = None;
+    } else {
+        state.context_checkpoint = Some(checkpoint);
+    }
+    state.context_breakdown = None;
+}
+
+fn prepare_mid_turn_compaction(
+    state: &mut AppState,
+    config: &CaConfig,
+    stream_tx: &mpsc::UnboundedSender<StreamMsg>,
+) -> bool {
+    apply_ready_checkpoint_at_continuation(state, config);
+    let (window, threshold) = context_limits(state, config);
+    let used = current_context_breakdown(state, config).total;
+    if let Some(limit) = threshold {
+        let over = used >= limit;
+        let covered = state.context_checkpoint.as_ref().is_some_and(|checkpoint| {
+            context::checkpoint_boundary(&state.messages)
+                .is_some_and(|boundary| checkpoint.through_message_count >= boundary)
+        });
+        let over_window = window.is_some_and(|window| used >= window);
+        if over_window && covered {
+            if let Some(window) = window {
+                compact_tool_continuation_from_state(state, config, window);
+            }
+        } else {
+            let started = over
+                && !covered
+                && start_context_checkpoint(state, config, stream_tx, None).is_some();
+            if crate::parity_backend::continuation_summary(over, covered, started)
+                == crate::parity_backend::ContinuationSummary::UseModel
+            {
+                return true;
+            }
+            if crate::parity_backend::continuation_summary(over, covered, started)
+                == crate::parity_backend::ContinuationSummary::SeedLocal
+            {
+                compact_tool_continuation_from_state(state, config, limit);
+            }
+        }
+    }
+    if let Some(window) = window {
+        compact_tool_continuation_from_state(state, config, window);
+    }
+    false
+}
+
 fn start_llm_turn(
     state: &mut AppState,
     config: &CaConfig,
@@ -37055,40 +37209,14 @@ fn start_llm_turn(
             state.loop_refine.begin_user_message();
         }
     }
-    if !new_user_turn {
-        let (_, threshold) = context_limits(state, config);
-        if let Some(limit) = threshold {
-            let chars: usize = state
-                .messages
-                .iter()
-                .map(|message| message.content.len())
-                .sum();
-            let over = u64::try_from(chars / 4).unwrap_or(u64::MAX) >= limit;
-            let covered = state.context_checkpoint.as_ref().is_some_and(|checkpoint| {
-                context::checkpoint_boundary(&state.messages)
-                    .is_some_and(|boundary| checkpoint.through_message_count >= boundary)
-            });
-            let started = over
-                && !covered
-                && start_context_checkpoint(state, config, stream_tx, None).is_some();
-            if crate::parity_backend::continuation_summary(over, covered, started)
-                == crate::parity_backend::ContinuationSummary::UseModel
-            {
-                state.hold_continuation_for_summary = true;
-                state.goal_continuation_prompt = goal_continuation;
-                state.loop_guard_replan_prompt = loop_guard_replan;
-                if let Some(text) = workflow_control {
-                    state.workflow_control_prompt =
-                        Some(crate::workflow::WorkflowControlPrompt::new(text));
-                }
-                return;
-            }
-            if crate::parity_backend::continuation_summary(over, covered, started)
-                == crate::parity_backend::ContinuationSummary::SeedLocal
-            {
-                compact_tool_continuation(&mut state.messages, limit);
-            }
+    if !new_user_turn && prepare_mid_turn_compaction(state, config, stream_tx) {
+        state.hold_continuation_for_summary = true;
+        state.goal_continuation_prompt = goal_continuation;
+        state.loop_guard_replan_prompt = loop_guard_replan;
+        if let Some(text) = workflow_control {
+            state.workflow_control_prompt = Some(crate::workflow::WorkflowControlPrompt::new(text));
         }
+        return;
     }
     state.undo_stack.refresh_external_hunks();
     let (provider, _) = resolve_provider(state, config);
@@ -40338,6 +40466,11 @@ fn finalize_completed_plain_response(
     }
     if !state.checkpoint_in_flight {
         *checkpoint_task_handle = start_context_checkpoint(state, config, stream_tx, None);
+        if checkpoint_task_handle.is_none() {
+            if let Some(window) = context_limits(state, config).0 {
+                compact_tool_continuation_from_state(state, config, window);
+            }
+        }
     }
     let _ = drain_next_queued_input(state, config, session_store, stream_tx, cancel_handle);
 }
@@ -59803,6 +59936,382 @@ model = "base"
         );
         assert!(state.pending_context_checkpoint.is_none());
         assert!(state.active_turn_prompt.is_none());
+    }
+
+    fn compaction_route_config(window: u64, compact_at: u64) -> CaConfig {
+        let mut config = CaConfig::default_config();
+        config.providers = std::collections::HashMap::from([(
+            "local".into(),
+            config::ProviderConfig {
+                google: None,
+                tool_schema_policy: Default::default(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                protocol: agent::ProviderProtocol::default(),
+                prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
+                models: vec!["model".into()],
+                timeout: config::ProviderTimeoutConfig::default(),
+            },
+        )]);
+        config.defaults.provider = "local".into();
+        config.defaults.model = "model".into();
+        config.model_context.insert(
+            "local/model".into(),
+            config::ModelContextConfig {
+                context_window_tokens: Some(window),
+                compact_at_tokens: Some(compact_at),
+            },
+        );
+        config
+    }
+
+    fn compaction_route_state() -> AppState {
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.current_model = Some(ModelInfo {
+            provider: "local".into(),
+            id: "model".into(),
+            display_name: "model".into(),
+        });
+        state.checkpoint_in_flight = true;
+        state.turn_lifecycle.begin();
+        state
+            .turn_lifecycle
+            .set_phase(activity::ActivityPhase::Tool);
+        state
+    }
+
+    fn compaction_message(role: Role, content: &str) -> Message {
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role,
+            content: content.into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        }
+    }
+
+    fn compaction_tool_call(id: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: arguments.into(),
+            arguments_retrieved_spans: Vec::new(),
+            status: ToolStatus::Done,
+            output: Some("ok".into()),
+            started_at: None,
+        }
+    }
+
+    fn raw_content_token_estimate(messages: &[Message]) -> u64 {
+        let chars: usize = messages.iter().map(|message| message.content.len()).sum();
+        u64::try_from(chars / 4).unwrap_or(u64::MAX)
+    }
+
+    fn compaction_limits_above_baseline(state: &AppState) -> (CaConfig, u64, u64) {
+        let probe = compaction_route_config(1_000_000, 900_000);
+        let baseline = current_context_breakdown(state, &probe).total;
+        let compact_at = baseline.saturating_add(2_000);
+        let window = baseline.saturating_add(4_000);
+        (
+            compaction_route_config(window, compact_at),
+            window,
+            compact_at,
+        )
+    }
+
+    #[test]
+    fn mid_turn_continuation_compacts_when_breakdown_exceeds_threshold() {
+        let mut state = compaction_route_state();
+        let (config, _, compact_at) = compaction_limits_above_baseline(&state);
+        state
+            .messages
+            .push(compaction_message(Role::User, "inspect"));
+        let mut assistant = compaction_message(Role::Assistant, "reading");
+        assistant.thinking = Some("think ".repeat(3_000));
+        assistant.tool_calls = Some(vec![compaction_tool_call(
+            "call-1",
+            &format!("{{\"path\":\"{}\"}}", "a".repeat(4_000)),
+        )]);
+        state.messages.push(assistant);
+        state.messages.push(compaction_message(Role::Tool, "ok"));
+        state
+            .messages
+            .push(compaction_message(Role::Assistant, "done"));
+        state
+            .messages
+            .push(compaction_message(Role::User, "continue"));
+        let mut next = compaction_message(Role::Assistant, "working");
+        next.thinking = Some("more ".repeat(3_000));
+        next.tool_calls = Some(vec![compaction_tool_call(
+            "call-2",
+            &format!("{{\"path\":\"{}\"}}", "b".repeat(4_000)),
+        )]);
+        state.messages.push(next);
+        state
+            .messages
+            .push(compaction_message(Role::Tool, "latest"));
+
+        let raw = raw_content_token_estimate(&state.messages);
+        let used = current_context_breakdown(&state, &config).total;
+        assert!(
+            raw < compact_at,
+            "raw content estimate {raw} should stay under the threshold {compact_at}"
+        );
+        assert!(
+            used >= compact_at,
+            "breakdown total {used} should exceed the threshold {compact_at}"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let before = state.messages.len();
+        assert!(!prepare_mid_turn_compaction(&mut state, &config, &tx));
+        assert!(
+            state.messages.len() < before,
+            "mid-turn compaction should shrink thinking-heavy history"
+        );
+        assert!(tool_result_pairing_is_valid(&state.messages));
+        assert!(state
+            .messages
+            .iter()
+            .any(|message| message.role == Role::User && message.content == "continue"));
+        assert!(state
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool && message.content == "latest"));
+    }
+
+    #[test]
+    fn automatic_compaction_when_used_exceeds_window_shrinks_and_keeps_tool_pairs() {
+        let mut state = compaction_route_state();
+        let (config, window, _) = compaction_limits_above_baseline(&state);
+        for index in 0..6 {
+            state
+                .messages
+                .push(compaction_message(Role::User, &format!("task {index}")));
+            let mut assistant = compaction_message(Role::Assistant, "step");
+            assistant.thinking = Some("overflow ".repeat(800));
+            assistant.tool_calls = Some(vec![compaction_tool_call(
+                &format!("call-{index}"),
+                &format!("{{\"blob\":\"{}\"}}", "x".repeat(1_200)),
+            )]);
+            state.messages.push(assistant);
+            state.messages.push(compaction_message(
+                Role::Tool,
+                &format!("result {index} {}", "y".repeat(800)),
+            ));
+            state
+                .messages
+                .push(compaction_message(Role::Assistant, "complete"));
+        }
+        state
+            .messages
+            .push(compaction_message(Role::User, "keep going"));
+        let mut latest = compaction_message(Role::Assistant, "tool");
+        latest.tool_calls = Some(vec![compaction_tool_call(
+            "call-latest",
+            "{\"path\":\"z\"}",
+        )]);
+        state.messages.push(latest);
+        state
+            .messages
+            .push(compaction_message(Role::Tool, "latest-result"));
+
+        let used = current_context_breakdown(&state, &config).total;
+        assert!(
+            used > window,
+            "fixture occupancy {used} should exceed the window {window}"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(!prepare_mid_turn_compaction(&mut state, &config, &tx));
+        let after = current_context_breakdown(&state, &config).total;
+        assert!(
+            after < window,
+            "compaction should shrink occupancy {after} below the window {window}"
+        );
+        assert!(tool_result_pairing_is_valid(&state.messages));
+        assert!(state
+            .messages
+            .iter()
+            .any(|message| { message.role == Role::User && message.content == "keep going" }));
+        assert!(state
+            .messages
+            .iter()
+            .any(|message| { message.role == Role::Tool && message.content == "latest-result" }));
+    }
+
+    #[tokio::test]
+    async fn automatic_checkpoint_is_not_refused_when_used_exceeds_window() {
+        let mut state = compaction_route_state();
+        let (config, window, _) = compaction_limits_above_baseline(&state);
+        state.checkpoint_in_flight = false;
+        state.messages.push(compaction_message(Role::User, "first"));
+        state
+            .messages
+            .push(compaction_message(Role::Assistant, "finished"));
+        state
+            .messages
+            .push(compaction_message(Role::User, "active"));
+        let mut assistant = compaction_message(Role::Assistant, "calling");
+        assistant.thinking = Some("overflow ".repeat(4_000));
+        assistant.tool_calls = Some(vec![compaction_tool_call(
+            "call-over",
+            &format!("{{\"blob\":\"{}\"}}", "z".repeat(8_000)),
+        )]);
+        state.messages.push(assistant);
+        state.messages.push(compaction_message(
+            Role::Tool,
+            &format!("tail {}", "q".repeat(8_000)),
+        ));
+        let used = current_context_breakdown(&state, &config).total;
+        assert!(
+            used > window,
+            "fixture occupancy {used} should exceed the window {window}"
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = start_context_checkpoint(&mut state, &config, &tx, None);
+        assert_ne!(
+            state.status_message.as_deref(),
+            Some("checkpoint exceeds the effective route")
+        );
+        if let Some(handle) = started {
+            handle.abort();
+        } else {
+            compact_tool_continuation_from_state(&mut state, &config, window);
+            let after = current_context_breakdown(&state, &config).total;
+            assert!(after < window, "overflow fallback occupancy {after}");
+            assert!(tool_result_pairing_is_valid(&state.messages));
+        }
+    }
+
+    #[test]
+    fn same_turn_growth_past_covered_checkpoint_compacts_when_over_window() {
+        let mut state = compaction_route_state();
+        let (config, window, _) = compaction_limits_above_baseline(&state);
+        state.messages.push(compaction_message(Role::User, "first"));
+        state
+            .messages
+            .push(compaction_message(Role::Assistant, "finished"));
+        let boundary = context::checkpoint_boundary(&state.messages).unwrap();
+        state.context_checkpoint = Some(context::ContextCheckpoint {
+            user_quotes_authored: true,
+            format_version: 1,
+            through_message_count: boundary,
+            summary: "covered prefix".into(),
+            created_at: chrono::Utc::now(),
+            source_tokens: 10,
+            source_sha256: None,
+            anchors: Vec::new(),
+            user_quotes: Vec::new(),
+            recall_pointer: None,
+        });
+        state
+            .messages
+            .push(compaction_message(Role::User, "active turn"));
+        let mut older = compaction_message(Role::Assistant, "calling older");
+        older.thinking = Some("growth ".repeat(2_000));
+        older.tool_calls = Some(vec![compaction_tool_call(
+            "call-grow-old",
+            &format!("{{\"blob\":\"{}\"}}", "g".repeat(8_000)),
+        )]);
+        state.messages.push(older);
+        state.messages.push(compaction_message(
+            Role::Tool,
+            &format!("grown {}", "h".repeat(8_000)),
+        ));
+        let mut latest = compaction_message(Role::Assistant, "calling latest");
+        latest.tool_calls = Some(vec![compaction_tool_call(
+            "call-grow-latest",
+            "{\"path\":\"latest\"}",
+        )]);
+        state.messages.push(latest);
+        state
+            .messages
+            .push(compaction_message(Role::Tool, "latest-grown"));
+
+        let used = current_context_breakdown(&state, &config).total;
+        assert!(
+            used >= window,
+            "same-turn growth {used} should exceed the window {window}"
+        );
+        let covered = state.context_checkpoint.as_ref().is_some_and(|checkpoint| {
+            context::checkpoint_boundary(&state.messages)
+                .is_some_and(|boundary| checkpoint.through_message_count >= boundary)
+        });
+        assert!(
+            covered,
+            "checkpoint should still cover the completed boundary"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(!prepare_mid_turn_compaction(&mut state, &config, &tx));
+        let after = current_context_breakdown(&state, &config).total;
+        assert!(
+            after < window,
+            "same-turn overflow should compact below the window {window}, got {after}"
+        );
+        assert!(tool_result_pairing_is_valid(&state.messages));
+        assert!(state
+            .messages
+            .iter()
+            .any(|message| { message.role == Role::User && message.content == "active turn" }));
+        assert!(state
+            .messages
+            .iter()
+            .any(|message| { message.role == Role::Tool && message.content == "latest-grown" }));
+    }
+
+    #[test]
+    fn ready_checkpoint_applies_at_tool_continuation_when_over_threshold() {
+        let mut state = compaction_route_state();
+        let (config, _, compact_at) = compaction_limits_above_baseline(&state);
+        state.messages.push(compaction_message(Role::User, "first"));
+        state
+            .messages
+            .push(compaction_message(Role::Assistant, "finished"));
+        state
+            .messages
+            .push(compaction_message(Role::User, "active"));
+        let mut assistant = compaction_message(Role::Assistant, "calling");
+        assistant.thinking = Some("pending ".repeat(3_000));
+        assistant.tool_calls = Some(vec![compaction_tool_call("call-p", "{\"path\":\"p\"}")]);
+        state.messages.push(assistant);
+        state
+            .messages
+            .push(compaction_message(Role::Tool, "pending-result"));
+        state.pending_context_checkpoint = Some(context::ContextCheckpoint {
+            user_quotes_authored: true,
+            format_version: 1,
+            through_message_count: 2,
+            summary: "ready mid-turn summary".into(),
+            created_at: chrono::Utc::now(),
+            source_tokens: 10,
+            source_sha256: None,
+            anchors: Vec::new(),
+            user_quotes: Vec::new(),
+            recall_pointer: None,
+        });
+        let used = current_context_breakdown(&state, &config).total;
+        assert!(
+            used >= compact_at,
+            "pending fixture {used} should exceed the threshold {compact_at}"
+        );
+
+        apply_ready_checkpoint_at_continuation(&mut state, &config);
+        assert!(state.pending_context_checkpoint.is_none());
+        assert!(state
+            .messages
+            .iter()
+            .any(|message| { message.content.contains("ready mid-turn summary") }));
+        assert!(tool_result_pairing_is_valid(&state.messages));
+        assert!(state
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool && message.content == "pending-result"));
     }
 
     fn failed_user_only_state(workspace: &std::path::Path) -> AppState {

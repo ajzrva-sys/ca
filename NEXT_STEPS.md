@@ -106,6 +106,11 @@ The plan is [SES-292-inflight-turn-journal.md](docs/exec-plans/active/SES-292-in
 
 Linux and FreeBSD confinement is [ISO-338](docs/exec-plans/completed/ISO-338-linux-freebsd-confinement.md). Absent `child_execution` stays in-process. The full `./scripts/verify.sh` gate was not run for that change.
 
+## Mid-turn auto-compaction
+
+Status: Active
+The plan is [BUG-mid-turn-auto-compaction](docs/exec-plans/active/BUG-mid-turn-auto-compaction.md). Focused compaction, checkpoint, context, and token-format tests passed. Remaining: PR review. Live 710K `grok-4.7` replay was not run.
+
 ## Queue rules
 
 Local Chrome attach, the screenshot card, and `/browser take|release` are in [brw-local-chrome-attach](docs/exec-plans/active/brw-local-chrome-attach.md).
