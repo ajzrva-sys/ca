@@ -45,6 +45,58 @@ impl Drop for NativeCancellationGuard {
 
 /// A direct shared-engine backend. All callers must prepare the invocation
 /// against the parent's permissions before passing it here.
+pub fn recognized_project_verifier_present(workspace: &crate::workspace::WorkspaceContext) -> bool {
+    let Some(root) = workspace.primary().map(|root| root.path.clone()) else {
+        return false;
+    };
+    recognized_project_verifier_in(&root)
+}
+
+fn recognized_project_verifier_in(root: &Path) -> bool {
+    const MANIFESTS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "pytest.ini",
+        "Package.swift",
+        "go.mod",
+    ];
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 8_000 {
+                return true;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if matches!(
+                name,
+                ".git" | "target" | "node_modules" | ".venv" | "venv" | ".ca"
+            ) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            if MANIFESTS.contains(&name) || name.ends_with("_test.py") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub async fn native_repository_revision(
     workspace: &crate::workspace::WorkspaceContext,
 ) -> Result<String, String> {
@@ -6971,5 +7023,32 @@ mod tests {
         assert_eq!(admission.selected_provider(), Some("cheap"));
         assert_eq!(admission.attempts_used(), 0);
         assert_eq!(admission.provider_requests(), 1);
+    }
+
+    #[test]
+    fn recognized_project_verifier_detects_manifests_and_ignores_plain_python() {
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::write(plain.path().join("calc.py"), "x = 1\n").unwrap();
+        std::fs::write(plain.path().join("test_calc.py"), "assert True\n").unwrap();
+        let plain_workspace = crate::workspace::WorkspaceContext::discover(plain.path()).unwrap();
+        assert!(!recognized_project_verifier_present(&plain_workspace));
+
+        let cargo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cargo.path().join("Cargo.toml"),
+            "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        let cargo_workspace = crate::workspace::WorkspaceContext::discover(cargo.path()).unwrap();
+        assert!(recognized_project_verifier_present(&cargo_workspace));
+
+        let pytest = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pytest.path().join("pyproject.toml"),
+            "[project]\nname='demo'\n",
+        )
+        .unwrap();
+        let pytest_workspace = crate::workspace::WorkspaceContext::discover(pytest.path()).unwrap();
+        assert!(recognized_project_verifier_present(&pytest_workspace));
     }
 }

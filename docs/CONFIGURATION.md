@@ -142,6 +142,10 @@ choice; it does not configure a permanent universal grant.
 
 The config also supports MCP, LSP, skills, plugins, hooks, permission rules,
 model profiles, route presets, sessions, memory, learning, review, and automation.
+`[agent] review_changes` defaults on for interactive completion. Headless
+`ca -p` starts that review only when `--check` or `--check-converge` is set.
+`[mcp.mechanistic] automatic_verification` defaults on; a headless workspace
+with no recognized project verifier skips that check instead of failing.
 Configure only the integrations you intend to run. Use their dedicated guides
 and source definitions instead of adding guessed keys.
 

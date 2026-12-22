@@ -1012,7 +1012,10 @@ pub(crate) async fn run_barrier(
             let external = authority.verification_backend.clone();
             let revision = native_verification_revision(&workspace).await?;
             let paths = candidate.repository_paths(&workspace);
-            if !paths.is_empty() && (external.is_some() || revision.is_some()) {
+            if !paths.is_empty()
+                && (external.is_some() || revision.is_some())
+                && crate::mechanistic_delegation::recognized_project_verifier_present(&workspace)
+            {
                 authorize_invocation(
                     &workspace,
                     &authority,
