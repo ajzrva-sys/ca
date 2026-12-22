@@ -10976,6 +10976,18 @@ fn notice_toast(state: &AppState) -> Option<crate::app::UiToast> {
     })
 }
 
+fn format_status_token_count(total: u64) -> String {
+    if total >= 1_000_000_000 {
+        format!("{:.1}B tokens", total as f64 / 1_000_000_000.0)
+    } else if total >= 1_000_000 {
+        format!("{:.1}M tokens", total as f64 / 1_000_000.0)
+    } else if total >= 1_000 {
+        format!("{:.1}k tokens", total as f32 / 1_000.0)
+    } else {
+        format!("{total} tokens")
+    }
+}
+
 fn statusline_field_value(
     state: &AppState,
     field: &crate::ui_settings::StatusField,
@@ -10990,10 +11002,8 @@ fn statusline_field_value(
             let total = state.token_count.0.saturating_add(state.token_count.1);
             if total == 0 {
                 None
-            } else if total >= 1_000 {
-                Some((format!("{:.1}k tokens", total as f32 / 1_000.0), muted))
             } else {
-                Some((format!("{total} tokens"), muted))
+                Some((format_status_token_count(u64::from(total)), muted))
             }
         }
         crate::ui_settings::StatusField::ContextPercent => {

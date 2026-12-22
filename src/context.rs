@@ -643,6 +643,31 @@ pub fn checkpoint_boundary(messages: &[Message]) -> Option<usize> {
     last_boundary
 }
 
+pub fn checkpoint_boundary_fitting_window(messages: &[Message], window: u64) -> Option<usize> {
+    let budget = window
+        .saturating_sub(u64::from(CHECKPOINT_OUTPUT_TOKENS))
+        .max(1);
+    let mut saw_user = false;
+    let mut fitting = None;
+    let mut last_boundary = None;
+    for (index, message) in messages.iter().enumerate() {
+        if message.role == Role::User {
+            saw_user = true;
+        }
+        if saw_user && message.role == Role::Assistant && message.tool_calls.is_none() {
+            let through = index + 1;
+            last_boundary = Some(through);
+            if estimate_message_tokens(&messages[..through]) <= budget {
+                fitting = Some(through);
+            }
+            saw_user = false;
+        }
+    }
+    fitting.or_else(|| {
+        last_boundary.filter(|&through| estimate_message_tokens(&messages[..through]) <= window)
+    })
+}
+
 pub fn checkpoint_source_sha256(
     canonical: &[Message],
     through_message_count: usize,
@@ -3883,6 +3908,19 @@ mod tests {
             Some(70_000)
         );
         assert_eq!(auto_compact_threshold(None, None), None);
+        let mut history = vec![
+            message(Role::User, "one", 1),
+            message(Role::Assistant, "done", 2),
+            message(Role::User, "two", 3),
+            message(Role::Assistant, &"later ".repeat(4_000), 4),
+        ];
+        let fitted = checkpoint_boundary_fitting_window(&history, 20_000).unwrap();
+        assert_eq!(fitted, 2);
+        history[3].content = "short".into();
+        assert_eq!(
+            checkpoint_boundary_fitting_window(&history, 40_000),
+            checkpoint_boundary(&history)
+        );
         assert!(compaction_summary_is_degenerate(""));
         assert!(compaction_summary_is_degenerate("   "));
         assert!(compaction_summary_is_degenerate("too short"));
