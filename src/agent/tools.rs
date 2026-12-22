@@ -605,7 +605,8 @@ async fn execute_prepared_inner(
         let Some(relative_path) = prepared_args.get("relative_path").and_then(Value::as_str) else {
             return ToolExecutionResult::Failure("Invalid skill_view arguments".into());
         };
-        let skills = skills.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut skills = skills.lock().unwrap_or_else(|poison| poison.into_inner());
+        skills.ensure_discovered();
         return match skills.skill_view(instance_id, relative_path) {
             Ok(content) => ToolExecutionResult::Success(content),
             Err(error) => ToolExecutionResult::Failure(error.to_string()),

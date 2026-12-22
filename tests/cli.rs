@@ -2340,3 +2340,202 @@ fn sigint_emits_structured_failure_and_exits_130() {
     assert!(stdout.contains("\"exit_code\":130"));
     server.join().unwrap();
 }
+
+fn profile_data_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".local/share/ca")
+}
+
+#[test]
+fn headless_no_session_skips_unused_session_learning_and_runtime_log_writes() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (base_url, server) = start_fake_provider(vec![text_sse("stateless-ok")]);
+    install_fake_config(home.path(), &base_url, 2);
+
+    let output = ca_command(home.path())
+        .current_dir(&workspace)
+        .args(["--no-session", "-p", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
+    let data = profile_data_dir(home.path());
+    assert!(!data.join("sessions").exists());
+    assert!(!data.join("runtime-logs").exists());
+    assert!(!data.join("learning/journey.json").exists());
+}
+
+#[test]
+fn sessionful_headless_still_writes_runtime_logs() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (base_url, server) = start_fake_provider(vec![text_sse("sessionful-ok")]);
+    install_fake_config(home.path(), &base_url, 2);
+
+    let output = ca_command(home.path())
+        .current_dir(&workspace)
+        .args(["-p", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
+    assert!(profile_data_dir(home.path()).join("runtime-logs").exists());
+}
+
+#[test]
+fn headless_no_session_skill_flag_still_loads_before_provider_io() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let skill_dir = home.path().join(".config/ca/skills/deploy");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: deploy\ndescription: Deploy carefully\n---\nSKILL-BODY-NO-SESSION",
+    )
+    .unwrap();
+    let (base_url, server) = start_fake_provider(vec![text_sse("done")]);
+    install_fake_config(home.path(), &base_url, 2);
+
+    let output = ca_command(home.path())
+        .current_dir(&workspace)
+        .args(["--no-session", "--skill", "deploy", "-p", "work"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("SKILL-BODY-NO-SESSION"));
+    assert!(!profile_data_dir(home.path()).join("sessions").exists());
+}
+
+#[test]
+fn headless_no_session_skill_search_discovers_on_use() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let skill_dir = home.path().join(".config/ca/skills/deploy");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: deploy\ndescription: Deploy carefully\n---\nSKILL-BODY-SEARCH",
+    )
+    .unwrap();
+    let (base_url, server) = start_fake_provider(vec![
+        tool_sse(
+            "skill_search",
+            "call-1",
+            serde_json::json!({"query": "deploy"}),
+        ),
+        text_sse("found"),
+    ]);
+    install_fake_config(home.path(), &base_url, 3);
+
+    let output = ca_command(home.path())
+        .current_dir(&workspace)
+        .args([
+            "--output-format",
+            "jsonl",
+            "--no-session",
+            "--yolo",
+            "-p",
+            "find deploy",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains("deploy"));
+    assert!(!requests[1].contains("SKILL-BODY-SEARCH"));
+}
+
+#[test]
+fn headless_no_session_yolo_write_and_unapproved_write_keep_approval_boundary() {
+    let home = tempfile::tempdir().unwrap();
+    let allowed = home.path().join("allowed.txt");
+    let blocked = home.path().join("blocked.txt");
+    let (base_url, server) = start_fake_provider(vec![
+        tool_sse(
+            "write_file",
+            "call-1",
+            serde_json::json!({"path": allowed, "content": "allowed"}),
+        ),
+        text_sse("wrote"),
+        tool_sse(
+            "report_structured_output",
+            "review-result",
+            serde_json::json!({"value": {
+                "approved": true,
+                "findings": [],
+                "summary": "Exact changed file reviewed.",
+                "verification_ran": false
+            }}),
+        ),
+        text_sse("complete after independent review"),
+    ]);
+    install_fake_config(home.path(), &base_url, 3);
+
+    let output = ca_command(home.path())
+        .current_dir(home.path())
+        .args([
+            "--output-format",
+            "jsonl",
+            "--no-session",
+            "--yolo",
+            "-p",
+            "write it",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&allowed).unwrap(), "allowed");
+    server.join().unwrap();
+
+    let (base_url, server) = start_fake_provider(vec![tool_sse(
+        "write_file",
+        "call-1",
+        serde_json::json!({"path": blocked, "content": "blocked"}),
+    )]);
+    install_fake_config(home.path(), &base_url, 3);
+    let output = ca_command(home.path())
+        .current_dir(home.path())
+        .args(["--output-format", "jsonl", "--no-session", "-p", "write it"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert!(!blocked.exists());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("approval_required"));
+    server.join().unwrap();
+    assert!(!profile_data_dir(home.path()).join("sessions").exists());
+}

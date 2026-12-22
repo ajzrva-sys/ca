@@ -1,5 +1,10 @@
 # Next steps
 
+## Headless `--no-session` startup skips
+
+Status: Done
+Headless `-p --no-session` skips unused runtime-log and learning-ledger writes and defers the skill catalog scan until a skill is invoked. Sessionful headless and interactive launches keep the previous startup path. The plan is [HEADLESS-no-session-startup](docs/exec-plans/completed/HEADLESS-no-session-startup.md). This is not the queue.
+
 ## Advisory test-integrity check
 
 Status: Done

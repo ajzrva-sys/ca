@@ -904,6 +904,9 @@ impl JobManager {
     pub fn process() -> Self {
         PROCESS_JOB_MANAGER.clone()
     }
+    pub fn process_started() -> Option<Self> {
+        LazyLock::get(&PROCESS_JOB_MANAGER).cloned()
+    }
     pub fn with_buffer_bytes(buffer_bytes: usize) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {

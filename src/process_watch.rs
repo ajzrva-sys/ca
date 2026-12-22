@@ -60,6 +60,10 @@ impl ProcessWatchManager {
         PROCESS_WATCH_MANAGER.clone()
     }
 
+    pub fn process_started() -> Option<Self> {
+        LazyLock::get(&PROCESS_WATCH_MANAGER).cloned()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<WatchEventV1> {
         self.inner.events.subscribe()
     }

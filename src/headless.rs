@@ -2131,6 +2131,19 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
         exit_if_role_run_interrupted!();
         emit_or_pipe!(HeadlessEventV1::TurnStart { turn: turn_number });
         let mut tool_constraints = config.tool_constraints.clone();
+        {
+            let registry = config
+                .skills
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if tool_constraints.skill_activation_ids.is_none()
+                && tool_constraints.skills_enabled
+                && !registry.discovery_deferred()
+            {
+                tool_constraints.skill_activation_ids = Some(registry.activation_selectors());
+                tool_constraints.skill_view_ids = Some(registry.viewable_instance_ids());
+            }
+        }
         tool_constraints.native_mechanistic_enabled = config.native_mechanistic
             && !external_mechanistic
             && !is_role_run(&config)
