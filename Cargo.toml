@@ -145,3 +145,9 @@ opt-level = 3
 
 [profile.test.package."sha2:0.10.9"]
 opt-level = 3
+
+# Strip the symbol table from release binaries. Debug and test profiles keep
+# symbols. Thin LTO is left off: this workspace's native crates already make
+# release builds long, and LTO memory cost is unverified on the current hosts.
+[profile.release]
+strip = "symbols"
