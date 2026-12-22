@@ -115,7 +115,7 @@ Install receipts that used to fill this file are in [docs/archive/NEXT_STEPS-ins
 - `active/` clutter noted in [docs/exec-plans/README.md](docs/exec-plans/README.md): `AUT-231-resume/`, two `.status.gz.b64` files. Not plans.
 - Red baseline tax: receipt `scratch/verify/20261205T025109Z-12077/report.json` failed `test-default` and `test-all-features` on 11 `ca` binary names. Focused runs after it leave three. [docs/ca-next-recommendations.md](docs/ca-next-recommendations.md) takes the narrow-worker wire as the security step and leaves the mode-cycle fixture and the workflow-tree digest. Steer snapshots are already signed off.
 
-`tool_discovery = "thin"` and `agent.model_meter` are opt-in and off by default. Eager is unchanged. A frontier-versus-local comparison of those arms is not started.
+`[agent] tool_discovery` defaults to `"thin"`. Explicit `"eager"` still sends the full eligible catalog. `agent.model_meter` stays off by default. A frontier-versus-local comparison of those arms is not started.
 
 `python3 scripts/check-pyramid.py` is the comment ceiling, the `src/tui/` blocking-call ban, and the oracle include ban. It is not a new ExecPlan. Do not start another file in `docs/exec-plans/active/` unless the task names it. [verify-drive](docs/exec-plans/completed/verify-drive.md) is complete at M3. M1 through M3 are in ca 0.1.187. No edit gate and no visible stop were added.
 
