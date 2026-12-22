@@ -1,5 +1,10 @@
 # Next steps
 
+## Headless minimal-repo verification
+
+Status: Done
+Headless `ca -p` skips automatic verification when no recognized project verifier exists, and starts independent review only with `--check` or `--check-converge`. The plan is [HEADLESS-minimal-repo-verification](docs/exec-plans/active/HEADLESS-minimal-repo-verification.md). This is not the queue.
+
 ## SSH command batching and connection reuse
 
 Status: Done

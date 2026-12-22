@@ -3948,7 +3948,10 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
                 mechanistic: headless_mechanistic_config.clone(),
                 native_mechanistic: headless_native_mechanistic_enabled,
                 proactive_delegation: config.agent.proactive_delegation,
-                review_changes: config.agent.review_changes,
+                review_changes: headless::review_changes_for_headless(
+                    cli.check_mode,
+                    cli.check_converge,
+                ),
                 lsp: lsp_manager.clone(),
                 email: email_manager,
                 tool_policy: cli

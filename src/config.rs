@@ -5724,6 +5724,18 @@ mod config_store_tests {
         );
     }
 
+    #[test]
+    fn interactive_review_changes_default_stays_on_when_the_key_is_omitted() {
+        let omitted: AgentConfig = toml::from_str("").unwrap();
+        assert!(omitted.review_changes);
+        let enabled: AgentConfig = toml::from_str("review_changes = true\n").unwrap();
+        assert!(enabled.review_changes);
+        let disabled: AgentConfig = toml::from_str("review_changes = false\n").unwrap();
+        assert!(!disabled.review_changes);
+        let mechanistic: McpConfig = toml::from_str("").unwrap();
+        assert!(mechanistic.mechanistic.automatic_verification);
+    }
+
     #[derive(Default)]
     struct FakeProviderSecrets {
         values: Mutex<HashMap<String, Vec<u8>>>,
