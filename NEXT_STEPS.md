@@ -1,5 +1,10 @@
 # Next steps
 
+## xAI OAuth invalid provider stream
+
+Status: Done
+`xai-oauth` turns keep going when the Responses stream matches the documented xAI completed shape, keepalive frames, `[DONE]`, or unknown advisory events. Non-SSE success bodies and HTTP 401 refresh are classified without leaking tokens. The plan is [XAI-oauth-invalid-provider-stream](docs/exec-plans/active/XAI-oauth-invalid-provider-stream.md). This is not the queue.
+
 ## Advisory test-integrity check
 
 Status: Done
