@@ -6543,3 +6543,149 @@ fn privacy_prepared_body_receipt_compares_all_bytes_and_hides_debug_content() {
     let secret = crate::provider_replay::PreparedBodyReceipt::new(b"private-body-canary");
     assert!(!format!("{secret:?}").contains("private-body-canary"));
 }
+
+#[tokio::test]
+async fn responses_success_json_error_body_is_classified_as_http_not_invalid_stream() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_http_request(&mut stream).await;
+        let body = r#"{"error":{"message":"token expired","code":"unauthorized"}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let client = AgentClient::with_policy(
+        "xai-oauth",
+        &ProviderConfig {
+            google: None,
+            tool_schema_policy: Default::default(),
+            base_url: url,
+            api_key: "oauth-access-secret".into(),
+            protocol: crate::agent::ProviderProtocol::OpenAiResponses,
+            prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
+            models: vec!["grok-4.7".into()],
+            timeout: ProviderTimeoutConfig::default(),
+        },
+        "grok-4.7",
+        fast_policy(),
+        crate::request::RequestStore::default(),
+    );
+    let error = client
+        .chat_stream(
+            &[ChatMessage {
+                role: "user".into(),
+                content: crate::image_content::ModelContent::text("hello"),
+                tool_calls: None,
+                tool_call_id: None,
+                response_items: Vec::new(),
+            }],
+            &[],
+        )
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(error, ProviderError::Http { status: 401, .. }),
+        "{error:?}"
+    );
+    assert!(
+        message.contains("token expired") || message.contains("application/json"),
+        "{message}"
+    );
+    assert!(!message.contains("oauth-access-secret"), "{message}");
+}
+
+#[tokio::test]
+async fn xai_oauth_http_401_refreshes_once_and_retries_without_leaking_tokens() {
+    use tokio::io::AsyncWriteExt;
+    set_xai_oauth_test_refreshed(false);
+    std::env::set_var("CA_TEST_XAI_OAUTH_REFRESH", "ok");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        read_http_request(&mut first).await;
+        let body = r#"{"error":{"message":"expired","code":"invalid_token"}}"#;
+        first
+            .write_all(
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (mut second, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut second).await;
+        let sse = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"
+        );
+        second
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        request
+    });
+    let mut policy = fast_policy();
+    policy.max_attempts = 2;
+    let client = AgentClient::with_policy(
+        "xai-oauth",
+        &ProviderConfig {
+            google: None,
+            tool_schema_policy: Default::default(),
+            base_url: url,
+            api_key: "stale-oauth-access-secret".into(),
+            protocol: crate::agent::ProviderProtocol::OpenAiResponses,
+            prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
+            models: vec!["grok-4.7".into()],
+            timeout: ProviderTimeoutConfig::default(),
+        },
+        "grok-4.7",
+        policy,
+        crate::request::RequestStore::default(),
+    );
+    let mut receiver = client
+        .chat_stream(
+            &[ChatMessage {
+                role: "user".into(),
+                content: crate::image_content::ModelContent::text("hello"),
+                tool_calls: None,
+                tool_call_id: None,
+                response_items: Vec::new(),
+            }],
+            &[],
+        )
+        .await
+        .expect("401 must refresh and retry");
+    let mut texts = Vec::new();
+    loop {
+        match receiver.recv().await {
+            Some(Ok(ProviderEvent::Text(text))) => texts.push(text),
+            Some(Ok(ProviderEvent::Done)) | None => break,
+            Some(Ok(_)) => {}
+            Some(Err(error)) => panic!("retry stream failed: {error}"),
+        }
+    }
+    assert_eq!(texts, vec!["ok".to_string()]);
+    let retry = String::from_utf8_lossy(&server.await.unwrap()).to_ascii_lowercase();
+    assert!(
+        retry.contains("authorization: bearer refreshed-oauth-access"),
+        "{retry}"
+    );
+    assert!(!retry.contains("stale-oauth-access-secret"), "{retry}");
+    std::env::remove_var("CA_TEST_XAI_OAUTH_REFRESH");
+    set_xai_oauth_test_refreshed(false);
+}

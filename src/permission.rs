@@ -305,6 +305,9 @@ pub fn evaluate_explained(
             }
         }
     }
+    if tool == "ssh_operation" {
+        return evaluate_ssh_operation(arguments, legacy_rules, rules, session_grants);
+    }
     let result = tighten_shell(
         tool,
         arguments,
@@ -416,6 +419,86 @@ fn strictest_command_segment(
             session_grants,
         )
     })
+}
+
+fn ssh_command_list(arguments: &serde_json::Value) -> Vec<String> {
+    let mut commands = Vec::new();
+    if let Some(command) = arguments.get("command").and_then(serde_json::Value::as_str) {
+        if !command.is_empty() {
+            commands.push(command.to_string());
+        }
+    }
+    if let Some(values) = arguments
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+    {
+        for value in values {
+            if let Some(command) = value.as_str() {
+                if !command.is_empty() {
+                    commands.push(command.to_string());
+                }
+            }
+        }
+    }
+    commands
+}
+
+fn evaluate_ssh_operation(
+    arguments: &serde_json::Value,
+    legacy_rules: &[crate::config::ApprovalRule],
+    rules: &[PermissionRule],
+    session_grants: &[PermissionMatcher],
+) -> PermissionEvaluation {
+    let full = evaluate_single(
+        "ssh_operation",
+        arguments,
+        legacy_rules,
+        rules,
+        session_grants,
+    );
+    if full.outcome == PermissionOutcome::Deny {
+        return full;
+    }
+    let exact = full.outcome == PermissionOutcome::Allow
+        && full.source == PolicySource::SessionGrant
+        && full.matcher == Some(MatcherCategory::ExactInvocation);
+    let mut chosen = full;
+    for command in ssh_command_list(arguments) {
+        if crate::parity_backend::command_requires_deny(&command) {
+            return PermissionEvaluation {
+                outcome: PermissionOutcome::Deny,
+                source: PolicySource::NoMatch,
+                index: None,
+                matcher: Some(MatcherCategory::CommandPrefix),
+            };
+        }
+        let mut one = arguments.clone();
+        if let Some(object) = one.as_object_mut() {
+            object.insert("command".into(), serde_json::Value::String(command.clone()));
+            object.remove("commands");
+        }
+        let evaluation =
+            evaluate_single("ssh_operation", &one, legacy_rules, rules, session_grants);
+        if evaluation.outcome == PermissionOutcome::Deny {
+            return evaluation;
+        }
+        if outcome_rank(evaluation.outcome) > outcome_rank(chosen.outcome) {
+            chosen = evaluation;
+        }
+        if !exact
+            && (crate::parity_backend::command_requires_ask(&command)
+                || crate::parity_backend::command_is_yolo_residual(&command))
+            && chosen.outcome != PermissionOutcome::Deny
+        {
+            chosen = PermissionEvaluation {
+                outcome: PermissionOutcome::Ask,
+                source: PolicySource::NoMatch,
+                index: None,
+                matcher: Some(MatcherCategory::CommandPrefix),
+            };
+        }
+    }
+    chosen
 }
 
 fn tighten_shell(
@@ -2022,6 +2105,119 @@ mod tests {
         };
         assert_eq!(matcher.safe_label(), "run_command · deploy production …");
         assert!(!matcher.safe_label().contains("possibly-sensitive-tail"));
+    }
+
+    #[test]
+    fn ssh_operation_single_command_keeps_tool_rule_evaluation() {
+        let allow = [rule(
+            PermissionDecision::Allow,
+            PermissionMatcher::Tool {
+                tool: "ssh_operation".into(),
+            },
+        )];
+        let arguments = serde_json::json!({
+            "user": "runner",
+            "host": "example.test",
+            "port": 22,
+            "command": "true",
+            "destination": "local-ssh"
+        });
+        assert_eq!(
+            evaluate("ssh_operation", &arguments, &[], &allow, &[]),
+            PermissionOutcome::Allow
+        );
+        assert_eq!(
+            evaluate("ssh_operation", &arguments, &[], &[], &[]),
+            PermissionOutcome::NoMatch
+        );
+    }
+
+    #[test]
+    fn ssh_batch_inspects_every_command_and_denies_a_deny_floor_subcommand() {
+        let allow = [rule(
+            PermissionDecision::Allow,
+            PermissionMatcher::Tool {
+                tool: "ssh_operation".into(),
+            },
+        )];
+        let safe_batch = serde_json::json!({
+            "user": "runner",
+            "host": "example.test",
+            "port": 22,
+            "command": "",
+            "commands": ["echo one", "ls -la /tmp"],
+            "destination": "local-ssh"
+        });
+        assert_eq!(
+            evaluate("ssh_operation", &safe_batch, &[], &allow, &[]),
+            PermissionOutcome::Allow
+        );
+        let denied_batch = serde_json::json!({
+            "user": "runner",
+            "host": "example.test",
+            "port": 22,
+            "command": "echo one",
+            "commands": ["ls -la /tmp", "LD_PRELOAD=/tmp/x.so ls"],
+            "destination": "local-ssh"
+        });
+        assert_eq!(
+            evaluate("ssh_operation", &denied_batch, &[], &allow, &[]),
+            PermissionOutcome::Deny
+        );
+        let denied_single = serde_json::json!({
+            "user": "runner",
+            "host": "example.test",
+            "port": 22,
+            "command": "LD_PRELOAD=/tmp/x.so ls",
+            "destination": "local-ssh"
+        });
+        assert_eq!(
+            evaluate("ssh_operation", &denied_single, &[], &allow, &[]),
+            PermissionOutcome::Deny
+        );
+    }
+
+    #[test]
+    fn ssh_batch_requires_approval_when_any_subcommand_is_risky() {
+        let allow = [rule(
+            PermissionDecision::Allow,
+            PermissionMatcher::Tool {
+                tool: "ssh_operation".into(),
+            },
+        )];
+        let risky_batch = serde_json::json!({
+            "user": "runner",
+            "host": "example.test",
+            "port": 22,
+            "command": "ls -la /tmp",
+            "commands": ["pwd", "rm -rf /tmp/ca-ssh-batch-risk"],
+            "destination": "local-ssh"
+        });
+        assert_eq!(
+            evaluate("ssh_operation", &risky_batch, &[], &allow, &[]),
+            PermissionOutcome::Ask
+        );
+        let asked_single = serde_json::json!({
+            "user": "runner",
+            "host": "example.test",
+            "port": 22,
+            "command": "rm -rf /tmp/ca-ssh-batch-risk",
+            "destination": "local-ssh"
+        });
+        assert_eq!(
+            evaluate("ssh_operation", &asked_single, &[], &allow, &[]),
+            PermissionOutcome::Ask
+        );
+        let deny = [rule(
+            PermissionDecision::Deny,
+            PermissionMatcher::Tool {
+                tool: "ssh_operation".into(),
+            },
+        )];
+        assert_eq!(
+            evaluate("ssh_operation", &risky_batch, &[], &deny, &[]),
+            PermissionOutcome::Deny
+        );
     }
 }
 

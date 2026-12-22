@@ -763,6 +763,21 @@ impl ToolRegistry {
                 });
             }
         }
+        if name == "ssh_operation" {
+            let request: crate::mediated_ops::SshOperation =
+                serde_json::from_value(arguments.clone()).map_err(|error| {
+                    ToolRegistryError::InvalidArguments {
+                        tool: name.to_string(),
+                        detail: error.to_string(),
+                    }
+                })?;
+            crate::mediated_ops::ssh_commands(&request).map_err(|error| {
+                ToolRegistryError::InvalidArguments {
+                    tool: name.to_string(),
+                    detail: error,
+                }
+            })?;
+        }
         Ok(())
     }
 
@@ -2989,7 +3004,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             SshOperation,
             crate::mediated_ops::SshOperation,
             "ssh_operation",
-            "Run one admitted SSH command without agent forwarding, proxy commands, or user SSH config.",
+            "Run one admitted SSH command, or a related sequential batch in commands, in a single SSH invocation without agent forwarding, proxy commands, or user SSH config. Combine related remote steps instead of issuing many one-off ssh_operation calls. Every command is inspected by the same permission and approval rules.",
             Mutating,
             [Network],
             [],
@@ -3626,6 +3641,43 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn ssh_operation_tools_accept_batched_commands_and_keep_single_command() {
+        let registry = ToolRegistry::builtins();
+        registry
+            .validate(
+                "ssh_operation",
+                &json!({"user":"runner","host":"example.test","port":22,"command":"true","destination":"local-ssh"}),
+            )
+            .unwrap();
+        registry
+            .validate(
+                "ssh_operation",
+                &json!({
+                    "user":"runner",
+                    "host":"example.test",
+                    "port":22,
+                    "command":"",
+                    "commands":["echo one","ls -la /tmp"],
+                    "destination":"local-ssh"
+                }),
+            )
+            .unwrap();
+        assert!(registry
+            .validate(
+                "ssh_operation",
+                &json!({"user":"runner","host":"example.test","port":22,"command":"","destination":"local-ssh"}),
+            )
+            .is_err());
+        let spec = registry.get("ssh_operation").expect("ssh_operation");
+        assert!(spec.definition().function.description.contains("commands"));
+        assert_eq!(spec.schema["properties"]["commands"]["type"], "array");
+        assert_eq!(
+            spec.schema["properties"]["commands"]["items"]["type"],
+            "string"
+        );
     }
 
     #[test]

@@ -1,5 +1,15 @@
 # Next steps
 
+## SSH command batching and connection reuse
+
+Status: Done
+`ssh_operation` accepts optional `commands` and runs related remote steps in one SSH invocation. Every command is permission-checked. ControlMaster reuse falls back when the private control directory is unavailable. The plan is [SSH-batch-controlmaster](docs/exec-plans/completed/SSH-batch-controlmaster.md). This is not the queue.
+
+## xAI OAuth invalid provider stream
+
+Status: Done
+`xai-oauth` turns keep going when the Responses stream matches the documented xAI completed shape, keepalive frames, `[DONE]`, or unknown advisory events. Non-SSE success bodies and HTTP 401 refresh are classified without leaking tokens. The plan is [XAI-oauth-invalid-provider-stream](docs/exec-plans/active/XAI-oauth-invalid-provider-stream.md). This is not the queue.
+
 ## Advisory test-integrity check
 
 Status: Done
@@ -38,7 +48,7 @@ Status: Done
 ## verify-ca skill and frozen reasoning manifest
 
 Status: Done
-`.ca/skills/verify-ca/` is tracked again. The gitignore exception is only that skill. `tests/benchmarks/frozen_suite.v1.json` pins the six reasoning-pilot fixture digests and the target plus two held-out slots. This is not the queue.
+`.ca/skills/verify-ca/` is tracked again. The gitignore exception is only that skill. `tests/benchmarks/frozen_suite.v1.json` pins the six reasoning-pilot fixture digests and the target plus two held-out slots. The offline eval-matrix adapter loads that suite, checks the fixture digests, and keeps `ca.benchmark-manifest.v1` plus the default catalog. This is not the queue.
 
 ## Dashboard attention detail
 

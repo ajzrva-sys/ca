@@ -25,7 +25,14 @@ Cargo writes release executables into `target/release/`. The default application
 is `ca`; native automation and compatibility workspace executables are built
 alongside it. `--all-features` also builds the reasoning-artifact experiment.
 Use `--locked` to retain the checked-in dependency resolution. Add `--offline`
-only after the necessary dependencies have been downloaded.
+only after the necessary dependencies have been downloaded. Release builds strip
+symbols (`[profile.release] strip = "symbols"`).
+
+Tagged GitHub releases (`v*`) attach prebuilt `ca` tarballs for
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and
+`aarch64-apple-darwin`, with `SHA256SUMS.txt`. Verify the checksum, extract `ca`,
+and put it on `PATH`. On macOS, sign the extracted binary before first run if
+Gatekeeper requires it.
 
 On macOS:
 
