@@ -1474,9 +1474,9 @@ fn headless_mcp_is_lazy_namespaced_executes_and_cleans_up() {
             serde_json::json!({"query":"echo", "server":"fake", "limit":1}),
         ),
         tool_sse(
-            "mcp__fake__echo",
+            "use_tool",
             "mcp-call-1",
-            serde_json::json!({"text":"from-mcp"}),
+            serde_json::json!({"name":"mcp__fake__echo", "arguments":{"text":"from-mcp"}}),
         ),
         text_sse("finished"),
     ]);
@@ -1503,18 +1503,15 @@ fn headless_mcp_is_lazy_namespaced_executes_and_cleans_up() {
     assert!(stdout
         .lines()
         .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()));
-    assert!(stdout.contains("mcp__fake__echo"));
+    assert!(stdout.contains("use_tool"));
     assert!(stdout.contains("from-mcp"));
     assert!(!stdout.contains("resolved-secret"));
     let requests = provider.join().unwrap();
     assert!(requests[0].contains("search_mcp_tools"));
-    assert!(!requests[0].contains("mcp__fake__echo"));
+    assert!(requests[0].contains("use_tool"));
+    assert!(!requests[0].contains("\"name\":\"mcp__fake__echo\""));
     assert!(requests[1].contains("mcp__fake__echo"));
-    let echo_at = requests[1].find("mcp__fake__echo").unwrap();
-    eprintln!(
-        "mcp before search echo absent; after search advertises {}",
-        &requests[1][echo_at..echo_at + "mcp__fake__echo".len()]
-    );
+    assert!(requests[1].contains("use_tool"));
     assert!(requests[2].contains("from-mcp"));
     assert!(marker.exists(), "MCP child must close before process exit");
 }
@@ -1926,17 +1923,6 @@ fn loopback_yolo_tool_round_emits_typed_events_and_completes() {
             serde_json::json!({"path": target, "content":"written"}),
         ),
         text_sse("complete"),
-        tool_sse(
-            "report_structured_output",
-            "review-result",
-            serde_json::json!({"value": {
-                "approved": true,
-                "findings": [],
-                "summary": "Exact changed file reviewed.",
-                "verification_ran": false
-            }}),
-        ),
-        text_sse("complete after independent review"),
     ]);
     install_fake_config(home.path(), &base_url, 3);
 
@@ -1961,42 +1947,10 @@ fn loopback_yolo_tool_round_emits_typed_events_and_completes() {
     assert!(stdout.contains("\"status\":\"success\""));
     assert!(stdout.contains("completion"));
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 2);
     assert!(requests[1].contains("\"role\":\"tool\""));
-    let review: serde_json::Value =
-        serde_json::from_str(requests[2].split_once("\r\n\r\n").unwrap().1).unwrap();
-    let review_tools = review["tools"].as_array().unwrap();
-    let review_tool_names = review_tools
-        .iter()
-        .map(|tool| tool["function"]["name"].as_str().unwrap())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        review_tool_names,
-        std::collections::BTreeSet::from([
-            "read_file",
-            "list_dir",
-            "glob",
-            "search_files",
-            "run_command",
-            "execute_code",
-            "report_structured_output",
-        ])
-    );
-    eprintln!(
-        "reviewer tools: {}",
-        review_tool_names
-            .iter()
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    if let Some(start) = requests[2].find("verification_ran") {
-        let end = (start + 24).min(requests[2].len());
-        eprintln!("review request field: {}", &requests[2][start..end]);
-    }
-    assert!(review["messages"].to_string().contains("written.txt"));
-    assert!(requests[3].contains("Host-owned independent review"));
-    assert!(stdout.contains("complete after independent review"));
+    assert!(stdout.contains("complete"));
+    assert!(!stdout.contains("Host-owned independent review"));
 }
 
 #[cfg(target_os = "macos")]
@@ -2061,17 +2015,6 @@ fn headless_native_candidate_verification_keeps_jsonl_clean_and_completes() {
             serde_json::json!({"path":"src/lib.rs", "content":source}),
         ),
         text_sse("implemented and tested"),
-        tool_sse(
-            "report_structured_output",
-            "review-result",
-            serde_json::json!({"value": {
-                "approved": true,
-                "findings": [],
-                "summary": "Exact final source and regression reviewed.",
-                "verification_ran": false
-            }}),
-        ),
-        text_sse("completed after native checks and independent review"),
     ]);
     install_fake_config(home.path(), &base_url, 5);
     let mut command = ca_command(home.path());
@@ -2150,16 +2093,13 @@ fn headless_native_candidate_verification_keeps_jsonl_clean_and_completes() {
         .filter(|event| event["event"]["type"] == "completion")
         .collect();
     assert_eq!(completions.len(), 1);
-    assert_eq!(
-        completions[0]["event"]["message"],
-        "completed after native checks and independent review"
-    );
+    assert_eq!(completions[0]["event"]["message"], "implemented and tested");
     assert_eq!(
         std::fs::read_to_string(workspace.join("src/lib.rs")).unwrap(),
         source
     );
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 3);
     let parent: serde_json::Value =
         serde_json::from_str(requests[2].split_once("\r\n\r\n").unwrap().1).unwrap();
     let context = parent["messages"]
@@ -2177,9 +2117,7 @@ fn headless_native_candidate_verification_keeps_jsonl_clean_and_completes() {
         .as_array()
         .unwrap()
         .is_empty());
-    assert!(requests[3].contains("Independently review the exact turn-owned candidate"));
-    assert!(requests[3].contains("src/lib.rs"));
-    assert!(requests[4].contains("Host-owned independent review"));
+    assert!(!requests[2].contains("Independently review the exact turn-owned candidate"));
 }
 
 #[test]
@@ -2440,13 +2378,18 @@ fn headless_no_session_skill_search_discovers_on_use() {
     .unwrap();
     let (base_url, server) = start_fake_provider(vec![
         tool_sse(
-            "skill_search",
+            "search_tools",
             "call-1",
+            serde_json::json!({"query": "skill_search", "limit": 1}),
+        ),
+        tool_sse(
+            "skill_search",
+            "call-2",
             serde_json::json!({"query": "deploy"}),
         ),
         text_sse("found"),
     ]);
-    install_fake_config(home.path(), &base_url, 3);
+    install_fake_config(home.path(), &base_url, 4);
 
     let output = ca_command(home.path())
         .current_dir(&workspace)
@@ -2468,9 +2411,12 @@ fn headless_no_session_skill_search_discovers_on_use() {
         String::from_utf8_lossy(&output.stderr)
     );
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].contains("deploy"));
-    assert!(!requests[1].contains("SKILL-BODY-SEARCH"));
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].contains("search_tools"));
+    assert!(!requests[0].contains("\"name\":\"skill_search\""));
+    assert!(requests[1].contains("skill_search"));
+    assert!(requests[2].contains("deploy"));
+    assert!(!requests[2].contains("SKILL-BODY-SEARCH"));
 }
 
 #[test]
@@ -2485,17 +2431,6 @@ fn headless_no_session_yolo_write_and_unapproved_write_keep_approval_boundary() 
             serde_json::json!({"path": allowed, "content": "allowed"}),
         ),
         text_sse("wrote"),
-        tool_sse(
-            "report_structured_output",
-            "review-result",
-            serde_json::json!({"value": {
-                "approved": true,
-                "findings": [],
-                "summary": "Exact changed file reviewed.",
-                "verification_ran": false
-            }}),
-        ),
-        text_sse("complete after independent review"),
     ]);
     install_fake_config(home.path(), &base_url, 3);
 
