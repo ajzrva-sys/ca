@@ -616,6 +616,7 @@ mod tests {
             assert!(capabilities.skills);
             assert!(capabilities.hooks);
             assert!(!capabilities.session_persistence);
+            assert!(!capabilities.learning);
             assert!(capabilities.config_writes);
         }
 

@@ -501,6 +501,7 @@ pub struct SkillRegistry {
     availability_inputs: Option<SkillAvailabilityInputs>,
     exact_state_path: Option<PathBuf>,
     refinement_turn: Option<SkillRefinementTurn>,
+    deferred_discovery: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -582,6 +583,7 @@ impl SkillRegistry {
             availability_inputs: None,
             exact_state_path: None,
             refinement_turn: None,
+            deferred_discovery: false,
         };
         let tiers = [
             (
@@ -690,6 +692,7 @@ impl SkillRegistry {
             availability_inputs: None,
             exact_state_path: None,
             refinement_turn: None,
+            deferred_discovery: false,
         };
         recover_portable_skill_journals(&roots, &mut registry.diagnostics);
         collect_portable_instances(
@@ -702,6 +705,45 @@ impl SkillRegistry {
 
         registry.rebuild_portable_entries();
         registry
+    }
+
+    pub fn deferred_portable(roots: Vec<SkillDiscoveryRoot>, disabled: &[String]) -> Self {
+        let disabled = disabled
+            .iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect::<HashSet<_>>();
+        Self {
+            roots: SkillRoots {
+                project: None,
+                project_boundary: None,
+                user: None,
+                compatibility: Vec::new(),
+            },
+            disabled,
+            entries: BTreeMap::new(),
+            search_index: SkillSearchIndex::default(),
+            active: Vec::new(),
+            diagnostics: Vec::new(),
+            instances: BTreeMap::new(),
+            instance_sources: HashMap::new(),
+            portable_roots: Some(roots),
+            catalog_hidden: HashSet::new(),
+            workspace_context_hidden: false,
+            availability_inputs: None,
+            exact_state_path: None,
+            refinement_turn: None,
+            deferred_discovery: true,
+        }
+    }
+
+    pub fn discovery_deferred(&self) -> bool {
+        self.deferred_discovery
+    }
+
+    pub fn ensure_discovered(&mut self) {
+        if self.deferred_discovery {
+            self.refresh_for_search();
+        }
     }
 
     pub fn instances(&self) -> impl Iterator<Item = &SkillInstance> {
@@ -922,6 +964,9 @@ impl SkillRegistry {
     }
 
     pub fn preflight_activation(&self, selector: &str) -> Result<(), SkillError> {
+        if self.deferred_discovery {
+            return Err(SkillError::Unknown(selector.trim().to_string()));
+        }
         if !self.instances.is_empty() {
             self.resolve_instance(selector, true).map(|_| ())
         } else {
@@ -937,6 +982,9 @@ impl SkillRegistry {
     }
 
     pub fn preflight_view(&self, instance_id: &str) -> Result<(), SkillError> {
+        if self.deferred_discovery {
+            return Err(SkillError::Unknown(instance_id.trim().to_string()));
+        }
         let instance = self
             .instances
             .get(instance_id.trim())
@@ -1111,6 +1159,9 @@ impl SkillRegistry {
     }
 
     pub fn skill_view(&self, instance_id: &str, relative_path: &str) -> Result<String, SkillError> {
+        if self.deferred_discovery {
+            return Err(SkillError::Unknown(instance_id.into()));
+        }
         let instance = self
             .instances
             .get(instance_id)
@@ -1156,6 +1207,7 @@ impl SkillRegistry {
         &mut self,
         request: SkillManageRequest,
     ) -> Result<SkillManageReceipt, SkillError> {
+        self.ensure_discovered();
         let refinement_pin = if request.action == SkillManageAction::Create {
             None
         } else {
@@ -1411,6 +1463,7 @@ impl SkillRegistry {
     }
 
     pub(crate) fn refresh_portable(&mut self) {
+        self.ensure_discovered();
         let Some(roots) = self.portable_roots.clone() else {
             return;
         };
@@ -1837,6 +1890,7 @@ impl SkillRegistry {
     }
 
     pub fn activate_exact(&mut self, id: &str) -> Result<(), SkillError> {
+        self.ensure_discovered();
         let selector = id.trim();
         if !self.instances.is_empty() {
             let instance = self.resolve_instance(selector, true)?.clone();
@@ -1947,6 +2001,7 @@ impl SkillRegistry {
     }
 
     pub fn refresh_for_search(&mut self) {
+        self.deferred_discovery = false;
         let references = self.active_refs();
         let enabled = self
             .instances
@@ -6093,5 +6148,24 @@ mod tests {
         let user_prompt = user.task_prompt(&user_loads).unwrap();
         assert!(user_prompt.contains("<skill-instructions"));
         assert!(user_prompt.contains("USER BODY"));
+    }
+
+    #[test]
+    fn deferred_portable_discovers_on_first_skill_use() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("skills");
+        write_portable_skill(&root, "deploy", "DEPLOY BODY");
+        let roots = vec![SkillDiscoveryRoot::new(
+            SkillSourceScope::User,
+            &root,
+            "user",
+        )];
+        let mut registry = SkillRegistry::deferred_portable(roots, &[]);
+        assert!(registry.discovery_deferred());
+        assert!(registry.instances().next().is_none());
+        registry.ensure_discovered();
+        assert!(!registry.discovery_deferred());
+        registry.activate_exact("deploy").unwrap();
+        assert!(!registry.active_refs().is_empty());
     }
 }

@@ -177,10 +177,15 @@ pub struct BrowserManager {
     inner: Arc<BrowserManagerInner>,
 }
 
+static PROCESS_BROWSER_MANAGER: LazyLock<BrowserManager> = LazyLock::new(BrowserManager::new);
+
 impl BrowserManager {
     pub fn process() -> &'static Self {
-        static MANAGER: LazyLock<BrowserManager> = LazyLock::new(BrowserManager::new);
-        &MANAGER
+        &PROCESS_BROWSER_MANAGER
+    }
+
+    pub fn process_started() -> Option<&'static Self> {
+        LazyLock::get(&PROCESS_BROWSER_MANAGER)
     }
 
     fn new() -> Self {

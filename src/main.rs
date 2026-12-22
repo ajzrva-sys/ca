@@ -409,11 +409,15 @@ async fn tokio_main() {
         }
         LaunchArgs::Standard(cli) => run_standard(*cli).await,
     };
-    browser::BrowserManager::process().shutdown().await;
-    process_watch::ProcessWatchManager::process()
-        .shutdown()
-        .await;
-    jobs::JobManager::process().shutdown().await;
+    if let Some(manager) = browser::BrowserManager::process_started() {
+        manager.shutdown().await;
+    }
+    if let Some(manager) = process_watch::ProcessWatchManager::process_started() {
+        manager.shutdown().await;
+    }
+    if let Some(manager) = jobs::JobManager::process_started() {
+        manager.shutdown().await;
+    }
     keep_awake::shutdown_process().await;
     if exit_code != 0 {
         std::process::exit(exit_code);
@@ -436,7 +440,14 @@ async fn run_standard(cli: CliArgs) -> i32 {
     };
     provider_trace::install_process_hub(trace_hub.clone());
     let agent_launch = !cli.list_models && !cli.doctor && cli.test_script.is_none();
-    let runtime_diagnostics = if agent_launch {
+    let headless_no_session = agent_launch
+        && cli.no_session
+        && (cli.one_shot_prompt.is_some()
+            || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+            || cli.check_mode.enabled()
+            || cli.output_schema.is_some()
+            || cli.printenv);
+    let runtime_diagnostics = if agent_launch && !headless_no_session {
         initialize_runtime_diagnostics(&cli.active_profile)
     } else {
         runtime_diagnostics::RuntimeDiagnostics::disabled()
@@ -3385,12 +3396,18 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         }
     };
     scratch::set_active(scratch_store);
+    let defer_skill_discovery = cli.no_session
+        && capabilities.skills
+        && cli.skills.is_empty()
+        && skills::explicit_skill_selectors(&input).is_empty()
+        && !input.trim_start().starts_with('/');
     let mut skill_registry = if capabilities.skills {
-        discover_skill_registry_for_context(
+        skill_registry_for_context(
             &runtime_paths,
             &workspace,
             &config,
             !cli.exclude_workspace_context,
+            !defer_skill_discovery,
         )
     } else {
         skills::SkillRegistry::empty()
@@ -3623,7 +3640,8 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         logical_turn_system.push_str(MECHANISTIC_DELEGATION_GUIDANCE);
         system.push_str(MECHANISTIC_DELEGATION_GUIDANCE);
     }
-    let headless_learning_ledger = (!matches!(cli.active_profile, runtime::ActiveProfile::Bare))
+    let headless_learning_ledger = (!matches!(cli.active_profile, runtime::ActiveProfile::Bare)
+        && !cli.no_session)
         .then(|| {
             learning_journey::LearningLedger::new(
                 base_runtime_paths.learning_ledger_file(&cli.active_profile),
@@ -3899,8 +3917,16 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
     }
     let headless_work_state =
         std::sync::Arc::new(std::sync::Mutex::new(work::WorkState::default()));
-    let (headless_skill_activation_ids, headless_skill_view_ids) =
-        skill_constraint_ids(&skill_registry);
+    let (headless_skill_activation_ids, headless_skill_view_ids) = if skill_registry
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .discovery_deferred()
+    {
+        (None, None)
+    } else {
+        let (activation, view) = skill_constraint_ids(&skill_registry);
+        (Some(activation), Some(view))
+    };
     let headless_native_mechanistic_enabled =
         capabilities.subagents && !cli.scheduled && cli.launch_mode.is_none();
     let headless_mechanistic_config = config.mcp.mechanistic.clone();
@@ -3961,8 +3987,8 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
                     tools_supported,
                     images_supported,
                     skills_enabled: capabilities.skills,
-                    skill_activation_ids: Some(headless_skill_activation_ids),
-                    skill_view_ids: Some(headless_skill_view_ids),
+                    skill_activation_ids: headless_skill_activation_ids,
+                    skill_view_ids: headless_skill_view_ids,
                     mcp_enabled: capabilities.mcp,
                     mechanistic_delegation_enabled: headless_mechanistic_delegation_enabled,
                     native_mechanistic_enabled: headless_native_mechanistic_enabled,
@@ -4369,6 +4395,16 @@ fn discover_skill_registry_for_context(
     config: &CaConfig,
     include_workspace: bool,
 ) -> skills::SkillRegistry {
+    skill_registry_for_context(runtime_paths, workspace, config, include_workspace, true)
+}
+
+fn skill_registry_for_context(
+    runtime_paths: &runtime::RuntimePaths,
+    workspace: &workspace::WorkspaceContext,
+    config: &CaConfig,
+    include_workspace: bool,
+    discover_now: bool,
+) -> skills::SkillRegistry {
     let compatibility = config
         .skills
         .compatibility_roots
@@ -4447,7 +4483,11 @@ fn discover_skill_registry_for_context(
             format!("compatibility-{index}"),
         )
     }));
-    let mut registry = skills::SkillRegistry::discover_portable(roots, &config.skills.disabled);
+    let mut registry = if discover_now {
+        skills::SkillRegistry::discover_portable(roots, &config.skills.disabled)
+    } else {
+        skills::SkillRegistry::deferred_portable(roots, &config.skills.disabled)
+    };
     if let Some(profile_data) = runtime_paths.sessions_dir.parent() {
         registry.apply_exact_state_file(&profile_data.join("skills/state.json"));
     }
@@ -41101,7 +41141,8 @@ async fn execute_pending_tools_in_privacy_context(
             continue;
         }
         let skill_preflight = {
-            let registry = skills.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut registry = skills.lock().unwrap_or_else(|poison| poison.into_inner());
+            registry.ensure_discovered();
             match tc.name.as_str() {
                 "activate_skill" => raw_args
                     .get("id")
