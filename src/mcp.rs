@@ -2966,8 +2966,9 @@ impl McpManager {
             } else {
                 "unchecked"
             };
+            let schema = schema_cost_label(&inner, &status);
             lines.push(format!(
-                "{} [{} {:?}/{:?}] oauth={} tools={} active={} resources={}",
+                "{} [{} {:?}/{:?}] oauth={} tools={} active={} resources={} {}",
                 crate::terminal_text::sanitize_terminal_text(&status.name),
                 transport_label(transport),
                 status.origin,
@@ -2975,7 +2976,8 @@ impl McpManager {
                 oauth,
                 status.tool_count,
                 status.active_tool_count,
-                status.resource_count
+                status.resource_count,
+                schema
             ));
             if let Some(server) = inner.running.get(&status.name) {
                 if verbose {
@@ -3078,6 +3080,45 @@ fn sort_remote_tool_entries(entries: &mut [(&str, &RemoteTool)]) {
             .cmp(right_server)
             .then_with(|| left_tool.exposed_name.cmp(&right_tool.exposed_name))
     });
+}
+
+fn schema_cost_label(inner: &McpManagerInner, status: &McpServerStatus) -> String {
+    if !matches!(status.state, McpServerState::Running) {
+        return "schema_tokens=n/a schema_bytes=n/a active_tokens=n/a".into();
+    }
+    let Some(server) = inner.running.get(&status.name) else {
+        return "schema_tokens=n/a schema_bytes=n/a active_tokens=n/a".into();
+    };
+    let all = server.tools.iter().collect::<Vec<_>>();
+    let active = server
+        .tools
+        .iter()
+        .filter(|tool| inner.activated_tools.contains(&tool.exposed_name))
+        .collect::<Vec<_>>();
+    let (schema_tokens, schema_bytes) = schema_cost_for_tools(&status.name, &all);
+    let (active_tokens, _) = schema_cost_for_tools(&status.name, &active);
+    format!(
+        "schema_tokens={schema_tokens} schema_bytes={schema_bytes} active_tokens={active_tokens}"
+    )
+}
+
+fn schema_cost_for_tools(server_name: &str, tools: &[&RemoteTool]) -> (u64, usize) {
+    let definitions = tools
+        .iter()
+        .filter_map(|tool| {
+            ToolSpec::mcp(
+                &tool.exposed_name,
+                server_name,
+                tool.description.clone(),
+                tool.schema.clone(),
+            )
+            .ok()
+            .map(|spec| spec.definition())
+        })
+        .collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(&definitions).map_or(0, |value| value.len());
+    let tokens = crate::context::estimate_serialized_tokens(&definitions);
+    (tokens, bytes)
 }
 
 fn catalog_snapshot(inner: &McpManagerInner, active_only: bool) -> McpCatalog {
@@ -6983,5 +7024,170 @@ finally:
             serde_json::json!({"$ref":"https://example.invalid/schema.json"}),
         )
         .is_err());
+    }
+
+    fn status_field<'a>(status: &'a str, server: &str, field: &str) -> &'a str {
+        let line = status
+            .lines()
+            .find(|line| line.starts_with(server))
+            .unwrap_or_else(|| panic!("missing status line for {server}: {status}"));
+        let prefix = format!("{field}=");
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {field} on {line}"))
+    }
+
+    #[tokio::test]
+    async fn running_mcp_status_reports_schema_cost_and_active_tokens_increase() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("schema-cost-closed");
+        let manager = McpManager::load(
+            &fake_config(&script, &marker, "normal"),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        let catalog = manager.catalog().await;
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+        let before = manager.status_text(false).await;
+        let verbose = manager.status_text(true).await;
+        let schema_tokens: u64 = status_field(&before, "fake", "schema_tokens")
+            .parse()
+            .unwrap();
+        let schema_bytes: usize = status_field(&before, "fake", "schema_bytes")
+            .parse()
+            .unwrap();
+        let active_before: u64 = status_field(&before, "fake", "active_tokens")
+            .parse()
+            .unwrap();
+        assert!(schema_tokens > 0, "{before}");
+        assert!(schema_bytes > 0, "{before}");
+        assert_eq!(
+            status_field(&verbose, "fake", "schema_tokens"),
+            schema_tokens.to_string()
+        );
+        assert_eq!(
+            status_field(&verbose, "fake", "schema_bytes"),
+            schema_bytes.to_string()
+        );
+        let search = manager.search_tools("echo", Some("fake"), 1).await;
+        assert!(search.is_success(), "{}", search.model_text());
+        let after = manager.status_text(false).await;
+        let active_after: u64 = status_field(&after, "fake", "active_tokens")
+            .parse()
+            .unwrap();
+        assert!(
+            active_after > active_before,
+            "active tokens should increase after activation: before={before} after={after}"
+        );
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stopped_untrusted_and_network_blocked_status_shows_na_without_starting() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("status-na-closed");
+        let stopped = McpManager::load(
+            &fake_config(&script, &marker, "normal"),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        let stopped_status = stopped.status_text(false).await;
+        assert_eq!(
+            status_field(&stopped_status, "fake", "schema_tokens"),
+            "n/a",
+            "{stopped_status}"
+        );
+        assert_eq!(
+            status_field(&stopped_status, "fake", "schema_bytes"),
+            "n/a",
+            "{stopped_status}"
+        );
+        assert_eq!(
+            status_field(&stopped_status, "fake", "active_tokens"),
+            "n/a",
+            "{stopped_status}"
+        );
+        assert_eq!(stopped.statuses().await[0].state, McpServerState::Stopped);
+        assert!(stopped.temporary_directories().await.is_empty());
+        assert!(!marker.exists());
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".ca")).unwrap();
+        std::fs::write(
+            project.path().join(".ca/mcp.toml"),
+            "[servers.project]\ncommand = '/bin/echo'\n",
+        )
+        .unwrap();
+        let untrusted = McpManager::load(
+            &CaConfig::default(),
+            workspace(&project),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        let untrusted_status = untrusted.status_text(true).await;
+        assert_eq!(
+            untrusted.statuses().await[0].state,
+            McpServerState::Untrusted
+        );
+        assert_eq!(
+            status_field(&untrusted_status, "project", "schema_tokens"),
+            "n/a",
+            "{untrusted_status}"
+        );
+        assert!(untrusted.temporary_directories().await.is_empty());
+
+        let (url, mut requests, stop, server) = start_http_mcp_fixture().await;
+        let blocked_temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(blocked_temp.path().join(".ca")).unwrap();
+        std::fs::write(
+            blocked_temp.path().join(".ca/mcp.toml"),
+            format!(
+                "[servers.remote]\ntransport = 'streamable_http'\nurl = '{url}'\nnetwork = true\n"
+            ),
+        )
+        .unwrap();
+        let loader = McpManager::load(
+            &CaConfig::default(),
+            workspace(&blocked_temp),
+            SandboxMode::PolicyOnly,
+            true,
+        )
+        .unwrap();
+        let mut trust = loader.project_trust_record(false).unwrap();
+        trust.network = false;
+        let mut config = CaConfig::default();
+        config.mcp.trusted_projects.push(trust);
+        let blocked = McpManager::load(
+            &config,
+            workspace(&blocked_temp),
+            SandboxMode::PolicyOnly,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            blocked.statuses().await[0].state,
+            McpServerState::NetworkApprovalRequired
+        );
+        let blocked_status = blocked.status_text(false).await;
+        assert_eq!(
+            status_field(&blocked_status, "remote", "schema_tokens"),
+            "n/a",
+            "{blocked_status}"
+        );
+        assert_eq!(
+            blocked.statuses().await[0].state,
+            McpServerState::NetworkApprovalRequired
+        );
+        assert!(requests.try_recv().is_err());
+        assert!(blocked.temporary_directories().await.is_empty());
+        let _ = stop.send(());
+        server.await.unwrap();
     }
 }
