@@ -225,6 +225,24 @@ pub async fn resolve_access_token(store: &XaiOauthStore) -> Result<String, XaiOa
     }
 }
 
+#[cfg(not(test))]
+pub async fn force_refresh_access_token(store: &XaiOauthStore) -> Result<String, XaiOauthError> {
+    let Some(tokens) = store.load()? else {
+        return Err(XaiOauthError::message("xAI Grok is not signed in"));
+    };
+    match refresh_tokens_at(&auth_client()?, TOKEN_URL, &tokens).await {
+        Ok(fresh) => {
+            store.save(&fresh)?;
+            Ok(fresh.access_token)
+        }
+        Err(error) if error.is_invalid_grant() => {
+            let _ = store.clear();
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn request_device_authorization_at(
     client: &reqwest::Client,
     device_url: &str,
