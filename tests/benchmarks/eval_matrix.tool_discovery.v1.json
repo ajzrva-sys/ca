@@ -1,0 +1,21 @@
+{
+  "schema": "ca.eval-matrix.v1",
+  "cells": [
+    {
+      "name": "tool-discovery-eager",
+      "overlay": {
+        "agent": {
+          "tool_discovery": "eager"
+        }
+      }
+    },
+    {
+      "name": "tool-discovery-thin",
+      "overlay": {
+        "agent": {
+          "tool_discovery": "thin"
+        }
+      }
+    }
+  ]
+}
