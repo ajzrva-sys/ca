@@ -1,5 +1,10 @@
 # Next steps
 
+## SSH command batching and connection reuse
+
+Status: Done
+`ssh_operation` accepts optional `commands` and runs related remote steps in one SSH invocation. Every command is permission-checked. ControlMaster reuse falls back when the private control directory is unavailable. The plan is [SSH-batch-controlmaster](docs/exec-plans/completed/SSH-batch-controlmaster.md). This is not the queue.
+
 ## xAI OAuth invalid provider stream
 
 Status: Done
