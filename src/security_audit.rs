@@ -1,6 +1,7 @@
 use crate::config::CaConfig;
 use crate::runtime::{ActiveProfile, RuntimePaths};
-use std::collections::{BTreeSet, VecDeque};
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Take};
 use std::path::{Path, PathBuf};
@@ -244,6 +245,7 @@ impl Scanner {
         let config = self.scan_config(loaded_config);
         self.scan_skills(&config);
         self.scan_configured_surfaces(&config);
+        self.scan_project_mcp_config();
     }
 
     fn finish(mut self) -> AuditReport {
@@ -781,6 +783,127 @@ impl Scanner {
         }
     }
 
+    fn scan_project_mcp_config(&mut self) {
+        let path = self.workspace.join(".ca/mcp.toml");
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                self.mark_partial(
+                    self.label_path(&path),
+                    "project MCP configuration could not be inspected".into(),
+                );
+                return;
+            }
+        };
+        let authority = self.workspace.clone();
+        if !self.inspect_metadata(&path, &metadata, &authority, "project MCP configuration")
+            || !metadata.is_file()
+        {
+            return;
+        }
+        if self.scanned_files >= MAX_SCAN_FILES || self.scanned_bytes >= MAX_TOTAL_BYTES {
+            self.mark_partial(
+                self.label_path(&path),
+                "aggregate scan limit reached".into(),
+            );
+            return;
+        }
+        let limit = MAX_FILE_BYTES.min(MAX_TOTAL_BYTES.saturating_sub(self.scanned_bytes));
+        let bytes = match read_bounded_nofollow(&path, limit) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.mark_partial(
+                    self.label_path(&path),
+                    "project MCP configuration could not be read safely".into(),
+                );
+                return;
+            }
+        };
+        self.scanned_files = self.scanned_files.saturating_add(1);
+        self.scanned_bytes = self.scanned_bytes.saturating_add(bytes.len().min(limit));
+        if bytes.len() > limit {
+            self.mark_partial(
+                self.label_path(&path),
+                "individual file byte limit reached".into(),
+            );
+        }
+        let retained = &bytes[..bytes.len().min(limit)];
+        let text = match std::str::from_utf8(retained) {
+            Ok(text) => text,
+            Err(_) => {
+                self.add(
+                    AuditSeverity::Medium,
+                    "AUD-DEFINITION-001",
+                    self.label_path(&path),
+                    "project MCP configuration is not valid UTF-8 text",
+                    "Replace the harness definition with bounded UTF-8 text.",
+                );
+                return;
+            }
+        };
+        let parsed = match toml::from_str::<ProjectMcpAuditFile>(text) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                self.add(
+                    AuditSeverity::Medium,
+                    "AUD-CONFIG-001",
+                    self.label_path(&path),
+                    "project MCP configuration is structurally invalid",
+                    "Repair the project MCP configuration before enabling those servers.",
+                );
+                return;
+            }
+        };
+        let label = self.label_path(&path);
+        let mut servers = parsed.servers.into_iter().collect::<Vec<_>>();
+        servers.sort_by(|left, right| left.0.cmp(&right.0));
+        for (server, config) in servers {
+            let server = safe_text(&server, 128);
+            for (key, value) in sorted_pairs(&config.env) {
+                self.flag_project_mcp_secret(&label, &server, "env", &key, &value);
+            }
+            for (index, value) in config.args.iter().enumerate() {
+                self.flag_project_mcp_secret(&label, &server, "args", &index.to_string(), value);
+            }
+            for (key, value) in sorted_pairs(&config.headers) {
+                self.flag_project_mcp_secret(&label, &server, "headers", &key, &value);
+            }
+            if let Some(secret) = config.oauth.client_secret.as_deref() {
+                self.flag_project_mcp_secret(
+                    &label,
+                    &server,
+                    "oauth.client_secret",
+                    "client_secret",
+                    secret,
+                );
+            }
+        }
+    }
+
+    fn flag_project_mcp_secret(
+        &mut self,
+        label: &str,
+        server: &str,
+        field: &str,
+        key: &str,
+        value: &str,
+    ) {
+        if !secret_looking_literal(Some(key), value) && !secret_looking_literal(None, value) {
+            return;
+        }
+        self.add(
+            AuditSeverity::High,
+            "AUD-SECRET-001",
+            label.to_string(),
+            format!(
+                "project MCP server {server} field {field} key {}: secret-shaped literal; value withheld",
+                safe_text(key, 128)
+            ),
+            "Remove the literal and use an environment or credential-store reference.",
+        );
+    }
+
     fn detect_secret_literals(&mut self, path: &Path, text: &str) {
         for (index, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim();
@@ -990,6 +1113,63 @@ fn is_auditable_text(path: &Path) -> bool {
         path.extension().and_then(|extension| extension.to_str()),
         Some("md" | "toml" | "json" | "yaml" | "yml" | "txt" | "sh" | "py" | "js" | "ts")
     ) || path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md")
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ProjectMcpAuditFile {
+    #[serde(default)]
+    servers: HashMap<String, ProjectMcpAuditServer>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ProjectMcpAuditServer {
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    oauth: ProjectMcpAuditOauth,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ProjectMcpAuditOauth {
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+fn sorted_pairs(values: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut pairs = values
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    pairs
+}
+
+fn secret_looking_literal(key: Option<&str>, value: &str) -> bool {
+    let trimmed = value.trim().trim_matches(['"', '\'']);
+    if trimmed.is_empty() || safe_secret_reference(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("-----begin ") && lower.contains("private key-----") {
+        return true;
+    }
+    if trimmed.contains("sk-")
+        || trimmed.contains("ghp_")
+        || trimmed.contains("AKIA")
+        || trimmed.contains("xoxb-")
+    {
+        return true;
+    }
+    if key.is_some_and(secret_key_name) {
+        return true;
+    }
+    split_assignment(trimmed).is_some_and(|(assigned, assigned_value)| {
+        secret_key_name(assigned) && !safe_secret_reference(assigned_value)
+    })
 }
 
 fn split_assignment(line: &str) -> Option<(&str, &str)> {
@@ -1235,5 +1415,124 @@ mod tests {
             .iter()
             .any(|finding| finding.rule_id == "AUD-CONFIG-001"));
         assert_eq!(fs::read(&paths.config_file).unwrap(), invalid);
+    }
+
+    fn audit_workspace() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().join("workspace");
+        let home = fixture.path().join("home");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(home.join(".config/ca")).unwrap();
+        (fixture, workspace, home)
+    }
+
+    #[test]
+    fn security_audit_flags_project_mcp_secret_literals_without_printing_values() {
+        let (_fixture, workspace, home) = audit_workspace();
+        fs::create_dir_all(workspace.join(".ca")).unwrap();
+        let secret = "sk-PROJECT-MCP-SECRET-VALUE-DO-NOT-LEAK";
+        fs::write(
+            workspace.join(".ca/mcp.toml"),
+            format!(
+                "[servers.local]\ncommand = '/usr/bin/env'\nenv = {{ API_TOKEN = \"{secret}\" }}\nargs = [\"--api-key={secret}\"]\n\n[servers.remote]\ntransport = 'streamable_http'\nurl = 'https://mcp.example.invalid/rpc'\nnetwork = true\nheaders = {{ Authorization = \"{secret}\" }}\n\n[servers.remote.oauth]\nclient_secret = \"{secret}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let report = run(request(&workspace, &home, CaConfig::default())).unwrap();
+        let rendered = report.render_text();
+        assert!(rendered.contains("AUD-SECRET-001"), "{rendered}");
+        assert!(rendered.contains("workspace/.ca/mcp.toml"), "{rendered}");
+        assert!(
+            rendered.contains("server local field env key API_TOKEN"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("server local field args key 0"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("server remote field headers key Authorization"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("server remote field oauth.client_secret key client_secret"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(secret), "{rendered}");
+        for finding in &report.findings {
+            assert!(!finding.evidence.contains(secret));
+            assert!(!finding.path.contains(secret));
+        }
+    }
+
+    #[test]
+    fn security_audit_allows_project_mcp_env_var_references() {
+        let (_fixture, workspace, home) = audit_workspace();
+        fs::create_dir_all(workspace.join(".ca")).unwrap();
+        fs::write(
+            workspace.join(".ca/mcp.toml"),
+            "[servers.local]\ncommand = '/usr/bin/env'\nenv = { API_TOKEN = \"${API_TOKEN}\" }\nargs = [\"${API_TOKEN}\"]\n\n[servers.remote]\ntransport = 'streamable_http'\nurl = 'https://mcp.example.invalid/rpc'\nnetwork = true\nheaders = { Authorization = \"${API_TOKEN}\" }\n\n[servers.remote.oauth]\nclient_secret = \"${API_TOKEN}\"\n",
+        )
+        .unwrap();
+
+        let report = run(request(&workspace, &home, CaConfig::default())).unwrap();
+        let rendered = report.render_text();
+        assert!(
+            !report.findings.iter().any(|finding| {
+                finding.rule_id == "AUD-SECRET-001" && finding.path.contains(".ca/mcp.toml")
+            }),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("API_TOKEN"), "{rendered}");
+    }
+
+    #[test]
+    fn security_audit_handles_missing_and_malformed_project_mcp_config() {
+        let (_fixture, workspace, home) = audit_workspace();
+        let missing = run(request(&workspace, &home, CaConfig::default())).unwrap();
+        assert!(!missing
+            .findings
+            .iter()
+            .any(|finding| finding.path.contains(".ca/mcp.toml")));
+
+        fs::create_dir_all(workspace.join(".ca")).unwrap();
+        fs::write(workspace.join(".ca/mcp.toml"), "[[[not valid toml").unwrap();
+        let malformed = run(request(&workspace, &home, CaConfig::default())).unwrap();
+        let rendered = malformed.render_text();
+        assert!(
+            malformed.findings.iter().any(|finding| {
+                finding.rule_id == "AUD-CONFIG-001" && finding.path.contains(".ca/mcp.toml")
+            }),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("[[[not valid toml"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_audit_does_not_follow_symlinked_project_mcp_config() {
+        use std::os::unix::fs::symlink;
+
+        let (fixture, workspace, home) = audit_workspace();
+        let outside = fixture.path().join("outside-mcp.toml");
+        let secret = "sk-SYMLINK-MCP-SECRET-VALUE-DO-NOT-LEAK";
+        fs::write(
+            &outside,
+            format!(
+                "[servers.local]\ncommand = '/usr/bin/env'\nenv = {{ API_TOKEN = \"{secret}\" }}\n"
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(workspace.join(".ca")).unwrap();
+        symlink(&outside, workspace.join(".ca/mcp.toml")).unwrap();
+
+        let report = run(request(&workspace, &home, CaConfig::default())).unwrap();
+        let rendered = report.render_text();
+        assert!(rendered.contains("AUD-SYMLINK-001"), "{rendered}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!report.findings.iter().any(|finding| {
+            finding.rule_id == "AUD-SECRET-001" && finding.evidence.contains("API_TOKEN")
+        }));
     }
 }
