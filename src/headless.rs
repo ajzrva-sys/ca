@@ -5894,7 +5894,8 @@ mod tests {
                 "propose_plan",
                 "configure_agent_graph",
                 "edit_plan",
-                "list_agent_routes"
+                "list_agent_routes",
+                "search_tools"
             ]
         );
 
@@ -6558,6 +6559,13 @@ mod tests {
             let mut run = config(temp.path(), OutputFormat::Jsonl);
             run.agents = Some(manager.clone());
             run.approval_mode = HeadlessApprovalMode::Yolo;
+            run.tool_policy = crate::tool_selection::ToolSelectionPolicy::from_cli(
+                None,
+                vec!["task".into()],
+                Vec::new(),
+            )
+            .unwrap()
+            .with_discovery_mode(crate::config::ToolDiscoveryMode::Thin);
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
 
@@ -6763,6 +6771,12 @@ mod tests {
         let mut run_config = config(temp.path(), OutputFormat::Jsonl);
         run_config.approval_mode = HeadlessApprovalMode::Yolo;
         run_config.tool_constraints.images_supported = true;
+        run_config.tool_policy = crate::tool_selection::ToolSelectionPolicy::from_cli(
+            None,
+            vec!["view_image".into()],
+            Vec::new(),
+        )
+        .unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
 
@@ -7705,6 +7719,12 @@ mod tests {
         let mut run_config = config(temp.path(), OutputFormat::Jsonl);
         run_config.approval_mode = HeadlessApprovalMode::RequireApproval;
         run_config.skills = std::sync::Arc::new(std::sync::Mutex::new(registry));
+        run_config.tool_policy = crate::tool_selection::ToolSelectionPolicy::from_cli(
+            None,
+            vec!["activate_skill".into()],
+            Vec::new(),
+        )
+        .unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut skill_messages = messages();
@@ -7770,6 +7790,9 @@ mod tests {
             let backend = FakeBackend::new(vec![tool_turn("call-1", name, arguments)]);
             let mut run_config = config(temp.path(), OutputFormat::Jsonl);
             run_config.approval_mode = HeadlessApprovalMode::Yolo;
+            run_config.tool_policy = run_config
+                .tool_policy
+                .with_discovery_mode(crate::config::ToolDiscoveryMode::Eager);
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let exit =

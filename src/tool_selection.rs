@@ -59,7 +59,7 @@ impl ToolSelectionPolicy {
             replacement: replacement.map(normalize_cli_values).transpose()?,
             include: normalize_cli_values(include)?,
             exclude: normalize_cli_values(exclude)?,
-            discovery_mode: crate::config::ToolDiscoveryMode::Eager,
+            discovery_mode: crate::config::ToolDiscoveryMode::Thin,
         })
     }
 
@@ -710,28 +710,33 @@ mod tests {
     fn eager_schema_defaults_preserve_preview_parity_and_explicit_search_pins() {
         let registry = ToolRegistry::builtins();
         let constraints = ToolSelectionConstraints::default();
-        let eager = resolve_tools(
-            registry,
-            ToolProfile::Main,
-            &ToolSelectionPolicy::default(),
-            &constraints,
-        )
-        .unwrap();
-        let preview = resolve_preview_tools(
-            registry,
-            ToolProfile::Main,
-            &ToolSelectionPolicy::default(),
-            &constraints,
-        )
-        .unwrap();
+        let default_policy = ToolSelectionPolicy::default();
         assert_eq!(
-            serde_json::to_value(eager.definitions()).unwrap(),
+            default_policy.discovery_mode(),
+            crate::config::ToolDiscoveryMode::Thin
+        );
+        let default_set =
+            resolve_tools(registry, ToolProfile::Main, &default_policy, &constraints).unwrap();
+        let preview =
+            resolve_preview_tools(registry, ToolProfile::Main, &default_policy, &constraints)
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(default_set.definitions()).unwrap(),
             serde_json::to_value(preview.definitions()).unwrap()
         );
         assert_eq!(
-            serde_json::to_value(eager.definitions()).unwrap(),
+            serde_json::to_value(default_set.definitions()).unwrap(),
             serde_json::to_value(crate::agent::tools::default_tool_defs()).unwrap()
         );
+        assert!(names(&default_set).contains(&crate::tool_discovery::SEARCH_TOOLS_NAME));
+        let eager = resolve_tools(
+            registry,
+            ToolProfile::Main,
+            &ToolSelectionPolicy::default()
+                .with_discovery_mode(crate::config::ToolDiscoveryMode::Eager),
+            &constraints,
+        )
+        .unwrap();
         assert!(!names(&eager).contains(&crate::tool_discovery::SEARCH_TOOLS_NAME));
         let lazy = resolve_tools(
             registry,

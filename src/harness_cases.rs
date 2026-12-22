@@ -3,18 +3,13 @@
 use anyhow::{bail, Context, Result};
 use codex_team::self_improvement::{canonical_digest, HarnessCase, HarnessPlan};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-#[cfg(test)]
 pub const FROZEN_BENCHMARK_SCHEMA: &str = "ca.frozen-benchmark-suite.v1";
-#[cfg(test)]
 pub const FROZEN_BENCHMARK_MANIFEST: &str = "tests/benchmarks/frozen_suite.v1.json";
-#[cfg(test)]
 const FIXTURE_CONTENT_DOMAIN: &[u8] = b"ca.fixture-content.v1\n";
-#[cfg(test)]
 const REASONING_FIXTURES_ROOT: &str = "tests/fixtures/reasoning_pilot";
 
 #[path = "../tests/reasoning_pilot_hidden/src/lib.rs"]
@@ -228,7 +223,6 @@ pub fn validate_frozen_suite(plan: &HarnessPlan, cases: &[FrozenCodingCase]) -> 
     Ok(())
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenBenchmarkCase {
@@ -242,7 +236,6 @@ pub struct FrozenBenchmarkCase {
 
 /// Counts `validate_frozen_suite` requires: six regressions, one target,
 /// two held-out cases, and three repetitions.
-#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenSuiteShape {
@@ -254,7 +247,6 @@ pub struct FrozenSuiteShape {
 
 /// A target or held-out input that is not one of the six committed fixtures.
 /// Content and verifier stay empty until a freeze supplies the undisclosed bytes.
-#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenBenchmarkSlot {
@@ -265,7 +257,6 @@ pub struct FrozenBenchmarkSlot {
     pub content_sha256: Option<String>,
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenBenchmarkSlots {
@@ -276,7 +267,6 @@ pub struct FrozenBenchmarkSlots {
     pub undisclosed_implementations: bool,
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenBenchmarkManifest {
@@ -287,7 +277,6 @@ pub struct FrozenBenchmarkManifest {
     pub slots: FrozenBenchmarkSlots,
 }
 
-#[cfg(test)]
 pub fn load_frozen_benchmark_manifest(path: &Path) -> Result<FrozenBenchmarkManifest> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("missing frozen benchmark manifest {}", path.display()))?;
@@ -298,7 +287,6 @@ pub fn load_frozen_benchmark_manifest(path: &Path) -> Result<FrozenBenchmarkMani
 /// SHA-256 of a fixture tree. Regular files only, in sorted `/` relative-path
 /// order. Each file contributes its path, a NUL, its little-endian length, its
 /// bytes, and a trailing NUL, after the domain prefix `ca.fixture-content.v1`.
-#[cfg(test)]
 pub fn fixture_content_sha256(directory: &Path) -> Result<String> {
     let files = fixture_files(directory)?;
     let mut hasher = Sha256::new();
@@ -318,7 +306,6 @@ pub fn fixture_content_sha256(directory: &Path) -> Result<String> {
 /// The six regression rows must match the files under `tests/fixtures/reasoning_pilot`.
 /// The slots record the one predicted-fix target and two held-out cases
 /// `validate_frozen_suite` requires. Their bytes are not in this manifest.
-#[cfg(test)]
 pub fn validate_frozen_benchmark_manifest(
     manifest: &FrozenBenchmarkManifest,
     repository: &Path,
@@ -381,7 +368,6 @@ pub fn validate_frozen_benchmark_manifest(
     Ok(())
 }
 
-#[cfg(test)]
 fn validate_benchmark_slots(slots: &FrozenBenchmarkSlots) -> Result<()> {
     if !slots.same_verifier_family
         || !slots.distinct_content_digests
@@ -438,7 +424,6 @@ fn validate_benchmark_slots(slots: &FrozenBenchmarkSlots) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
 fn check_benchmark_slot(
     slot: &FrozenBenchmarkSlot,
     held_out: bool,
@@ -462,7 +447,6 @@ fn check_benchmark_slot(
     Ok(())
 }
 
-#[cfg(test)]
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -470,7 +454,6 @@ fn is_sha256_hex(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-#[cfg(test)]
 fn repo_relative(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
@@ -481,7 +464,6 @@ fn repo_relative(path: &str) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
-#[cfg(test)]
 fn fixture_files(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut files = BTreeMap::new();
     collect_fixture_files(directory, directory, &mut files)?;
@@ -491,7 +473,6 @@ fn fixture_files(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     Ok(files)
 }
 
-#[cfg(test)]
 fn collect_fixture_files(
     root: &Path,
     directory: &Path,
