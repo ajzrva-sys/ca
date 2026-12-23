@@ -20,10 +20,15 @@ Status: Done
 Status: Done
 `xai-oauth` turns keep going when the Responses stream matches the documented xAI completed shape, keepalive frames, `[DONE]`, or unknown advisory events. Non-SSE success bodies and HTTP 401 refresh are classified without leaking tokens. The plan is [XAI-oauth-invalid-provider-stream](docs/exec-plans/active/XAI-oauth-invalid-provider-stream.md). This is not the queue.
 
+## Git-diff test-weakening check
+
+Status: Active
+Before a turn completes, the host inspects uncommitted diffs and commits made during the turn, flags deleted tests, deleted or relaxed assertions, and newly added skips with file and line details, and holds Done. The plan is [TEST-git-diff-weakening](docs/exec-plans/active/TEST-git-diff-weakening.md).
+
 ## Advisory test-integrity check
 
 Status: Done
-Before a turn completes, the host compares turn-owned receipts and shows `Test integrity: N findings` when test assertions were deleted or loosened, skips were added, or tests were deleted. The note is advisory. Independent review approval, findings, refusal, and retries stay on the existing path. The plan is [TEST-integrity-advisory](docs/exec-plans/active/TEST-integrity-advisory.md). This is not the queue.
+Before a turn completes, the host compares turn-owned receipts and shows `Test integrity: N findings` when test assertions were deleted or loosened, skips were added, or tests were deleted. The later git-diff check holds completion. The plan is [TEST-integrity-advisory](docs/exec-plans/active/TEST-integrity-advisory.md). This is not the queue.
 
 ## Request-only tool noise reduction
 

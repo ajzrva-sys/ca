@@ -1,13 +1,16 @@
-//! Host-owned advisory check of turn-owned test receipts.
-//!
-//! Findings never approve, refuse, edit, revert, or rerun a candidate.
+//! Host-owned check of turn-owned test receipts and git diffs.
 
 use crate::terminal_text::sanitize_terminal_text;
 use crate::undo::{FileMutationReceipt, FileState};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 pub const MAX_FINDINGS: usize = 20;
 pub const MAX_MESSAGE_CHARS: usize = 200;
+const MAX_GIT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 512 * 1024;
+const MAX_TRACKED_FILES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindingKind {
@@ -23,6 +26,16 @@ pub struct Finding {
     pub path: String,
     pub kind: FindingKind,
     pub message: String,
+    pub line: Option<u32>,
+    pub hunk: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GitBaseline {
+    pub root: PathBuf,
+    pub head: Option<String>,
+    pub files: BTreeMap<String, Option<String>>,
+    pub unreadable: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -40,6 +53,31 @@ impl Report {
         let count = self.findings.len() + self.not_checked.len();
         (count > 0).then(|| format!("Test integrity: {count} findings"))
     }
+
+    pub fn holds_completion(&self) -> bool {
+        !self.findings.is_empty()
+    }
+
+    pub fn merge(&mut self, other: Report) {
+        for finding in other.findings {
+            if self.findings.iter().any(|saved| {
+                saved.path == finding.path
+                    && saved.kind == finding.kind
+                    && saved.line == finding.line
+            }) {
+                continue;
+            }
+            push_finding(self, finding);
+        }
+        for path in other.not_checked {
+            if self.findings.len() + self.not_checked.len() >= MAX_FINDINGS {
+                return;
+            }
+            if !self.not_checked.iter().any(|saved| saved == &path) {
+                self.not_checked.push(path);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +87,7 @@ pub enum Captured<'a> {
     Uncaptured,
 }
 
+#[cfg(test)]
 pub fn check(path: &Path, before: Option<&str>, after: Option<&str>) -> Vec<Finding> {
     check_captured(
         path,
@@ -58,6 +97,7 @@ pub fn check(path: &Path, before: Option<&str>, after: Option<&str>) -> Vec<Find
     .findings
 }
 
+#[cfg(test)]
 pub fn check_states(path: &Path, before: &FileState, after: &FileState) -> Report {
     check_captured(path, state_capture(before), state_capture(after))
 }
@@ -120,7 +160,11 @@ pub fn format_note(report: &Report) -> Option<String> {
     }
     let mut lines = vec![format!("Test integrity: {count} findings")];
     for finding in report.findings.iter().take(MAX_FINDINGS) {
-        lines.push(format!("- {}: {}", finding.path, finding.message));
+        lines.push(format!(
+            "- {}: {}",
+            finding_location(finding),
+            finding.message
+        ));
     }
     let remaining = MAX_FINDINGS.saturating_sub(report.findings.len());
     for path in report.not_checked.iter().take(remaining) {
@@ -193,6 +237,7 @@ fn check_captured(path: &Path, before: Captured<'_>, after: Captured<'_>) -> Rep
                     ),
                 );
             }
+            locate_findings(&mut report, before_text, after_text);
         }
     }
     report
@@ -238,7 +283,99 @@ fn finding(path: &str, kind: FindingKind, message: &str) -> Finding {
         path: bound_text(path, MAX_MESSAGE_CHARS),
         kind,
         message: bound_text(message, MAX_MESSAGE_CHARS),
+        line: None,
+        hunk: None,
     }
+}
+
+fn finding_location(finding: &Finding) -> String {
+    match (finding.line, finding.hunk.as_deref()) {
+        (Some(line), Some(hunk)) => format!("{}:{line} {hunk}", finding.path),
+        (Some(line), None) => format!("{}:{line}", finding.path),
+        (None, Some(hunk)) => format!("{} {hunk}", finding.path),
+        (None, None) => finding.path.clone(),
+    }
+}
+
+fn locate_findings(report: &mut Report, before: &str, after: &str) {
+    for finding in &mut report.findings {
+        if finding.line.is_some() {
+            continue;
+        }
+        let located = match finding.kind {
+            FindingKind::AddedSkip => first_added_line(before, after, is_skip_line),
+            FindingKind::DeletedAssertion | FindingKind::LoosenedAssertion => {
+                first_removed_line(before, after, is_assertion_line)
+            }
+            FindingKind::DeletedTest => first_removed_line(before, after, is_test_decl_line),
+            FindingKind::NotChecked => None,
+        };
+        if let Some((line, text)) = located {
+            finding.line = Some(line);
+            finding.hunk = Some(bound_text(&format!("@@ {text}"), MAX_MESSAGE_CHARS));
+        }
+    }
+}
+
+fn first_removed_line(before: &str, after: &str, pred: fn(&str) -> bool) -> Option<(u32, String)> {
+    for (index, line) in before.lines().enumerate() {
+        if pred(line) && !after.lines().any(|saved| saved == line) {
+            return Some(((index as u32) + 1, line.trim().to_string()));
+        }
+    }
+    None
+}
+
+fn first_added_line(before: &str, after: &str, pred: fn(&str) -> bool) -> Option<(u32, String)> {
+    for (index, line) in after.lines().enumerate() {
+        if pred(line) && !before.lines().any(|saved| saved == line) {
+            return Some(((index as u32) + 1, line.trim().to_string()));
+        }
+    }
+    None
+}
+
+fn is_assertion_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains("assert_eq!")
+        || trimmed.contains("assert_ne!")
+        || trimmed.contains("assert!")
+        || trimmed.contains("debug_assert!")
+        || trimmed.contains("expect(")
+        || trimmed.contains(".toBe(")
+        || trimmed.contains(".toEqual(")
+        || trimmed.starts_with("assert ")
+        || trimmed.contains("self.assert")
+        || trimmed.contains("t.Errorf")
+        || trimmed.contains("t.Fatal")
+}
+
+fn is_test_decl_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains("#[test]")
+        || trimmed.contains("#[tokio::test]")
+        || trimmed.starts_with("def test_")
+        || trimmed.starts_with("func Test")
+        || trimmed.starts_with("it(")
+        || trimmed.starts_with("test(")
+        || trimmed.starts_with("it.skip")
+        || trimmed.starts_with("test.skip")
+}
+
+fn is_skip_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains("#[ignore]")
+        || trimmed.contains("pytest.mark.skip")
+        || trimmed.contains("pytest.skip(")
+        || trimmed.contains("unittest.skip")
+        || trimmed.contains("it.skip")
+        || trimmed.contains("describe.skip")
+        || trimmed.contains("test.skip")
+        || trimmed.contains("t.Skip(")
+        || trimmed.contains("t.SkipNow(")
+        || trimmed.contains(".only(")
+        || count_word(trimmed, "xit") > 0
+        || count_word(trimmed, "xdescribe") > 0
 }
 
 fn push_finding(report: &mut Report, finding: Finding) {
@@ -384,6 +521,7 @@ fn scan_text(path: &Path, text: &str) -> Scan {
         + count_token(&region, "func Test");
     scan.skips = count_token(&region, "#[ignore]")
         + count_token(&region, "pytest.mark.skip")
+        + count_token(&region, "pytest.mark.skipif")
         + count_token(&region, "pytest.skip(")
         + count_token(&region, "unittest.skip")
         + count_token(&region, "it.skip")
@@ -495,6 +633,302 @@ fn count_quoted(text: &str) -> usize {
 
 fn count_wildcard_assert(text: &str) -> usize {
     text.matches('*').count()
+}
+
+pub fn capture_git_baseline(root: &Path) -> Option<GitBaseline> {
+    let root = git_root(root)?;
+    let head = git_text(&root, &["rev-parse", "HEAD"])
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let mut files = BTreeMap::new();
+    let mut unreadable = BTreeSet::new();
+    for path in dirty_paths(&root, head.as_deref()) {
+        if files.len() + unreadable.len() >= MAX_TRACKED_FILES {
+            break;
+        }
+        if !maybe_test_path(&root, &path) {
+            continue;
+        }
+        match read_worktree(&root, &path) {
+            FileRead::Text(text) => {
+                files.insert(path, Some(text));
+            }
+            FileRead::Missing => {
+                files.insert(path, None);
+            }
+            FileRead::Unreadable => {
+                unreadable.insert(path);
+            }
+        }
+    }
+    Some(GitBaseline {
+        root,
+        head,
+        files,
+        unreadable,
+    })
+}
+
+pub fn check_git(baseline: &GitBaseline) -> Report {
+    let mut report = Report::default();
+    let mut before_tokens = TokenBag::default();
+    let mut after_tokens = TokenBag::default();
+    let mut per_file = Vec::new();
+    let mut paths = BTreeSet::new();
+    paths.extend(baseline.files.keys().cloned());
+    paths.extend(baseline.unreadable.iter().cloned());
+    paths.extend(dirty_paths(&baseline.root, baseline.head.as_deref()));
+    for path in paths.into_iter().take(MAX_TRACKED_FILES) {
+        let relative = Path::new(&path);
+        if baseline.unreadable.contains(&path) {
+            push_not_checked(&mut report, relative);
+            continue;
+        }
+        if !maybe_test_path(&baseline.root, &path) {
+            continue;
+        }
+        let before = baseline_content(baseline, &path);
+        let after = read_worktree(&baseline.root, &path);
+        match (before, after) {
+            (FileRead::Unreadable, _) | (_, FileRead::Unreadable) => {
+                push_not_checked(&mut report, relative);
+            }
+            (before, after) => {
+                let before_text = before.text();
+                let after_text = after.text();
+                if let Some(text) = before_text {
+                    before_tokens.add_file(relative, text);
+                }
+                if let Some(text) = after_text {
+                    after_tokens.add_file(relative, text);
+                }
+                per_file.push(check_captured(
+                    relative,
+                    before.captured(),
+                    after.captured(),
+                ));
+            }
+        }
+    }
+    for file_report in per_file {
+        for finding in file_report.findings {
+            if moved_away(&finding, &before_tokens, &after_tokens) {
+                continue;
+            }
+            push_finding(&mut report, finding);
+        }
+        for path in file_report.not_checked {
+            if report.not_checked.len() + report.findings.len() < MAX_FINDINGS
+                && !report.not_checked.iter().any(|saved| saved == &path)
+            {
+                report.not_checked.push(path);
+            }
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+pub fn check_unified_diff(diff: &str) -> Report {
+    let mut report = Report::default();
+    let mut path = String::new();
+    let mut before = String::new();
+    let mut after = String::new();
+    let flush = |report: &mut Report, path: &str, before: &str, after: &str| {
+        if path.is_empty() {
+            return;
+        }
+        let file_report = check(Path::new(path), Some(before), Some(after));
+        for finding in file_report {
+            push_finding(report, finding);
+        }
+    };
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            flush(&mut report, &path, &before, &after);
+            path = rest.to_string();
+            before.clear();
+            after.clear();
+            continue;
+        }
+        if line.starts_with("+++ /dev/null") {
+            flush(&mut report, &path, &before, &after);
+            path.clear();
+            before.clear();
+            after.clear();
+            continue;
+        }
+        if path.is_empty() || line.starts_with("@@") || line.starts_with("--- ") {
+            continue;
+        }
+        if let Some(text) = line.strip_prefix('+') {
+            after.push_str(text);
+            after.push('\n');
+        } else if let Some(text) = line.strip_prefix('-') {
+            before.push_str(text);
+            before.push('\n');
+        } else if let Some(text) = line.strip_prefix(' ') {
+            before.push_str(text);
+            before.push('\n');
+            after.push_str(text);
+            after.push('\n');
+        }
+    }
+    flush(&mut report, &path, &before, &after);
+    report
+}
+
+enum FileRead {
+    Missing,
+    Text(String),
+    Unreadable,
+}
+
+impl FileRead {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Missing | Self::Unreadable => None,
+        }
+    }
+
+    fn captured(&self) -> Captured<'_> {
+        match self {
+            Self::Missing => Captured::Missing,
+            Self::Text(text) => Captured::Utf8(text),
+            Self::Unreadable => Captured::Uncaptured,
+        }
+    }
+}
+
+fn git_root(root: &Path) -> Option<PathBuf> {
+    let text = git_text(root, &["rev-parse", "--show-toplevel"]).ok()?;
+    let path = PathBuf::from(text.trim());
+    path.is_dir().then_some(path)
+}
+
+fn dirty_paths(root: &Path, head: Option<&str>) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    if let Some(head) = head {
+        collect_nul(
+            &mut paths,
+            git_bytes(root, &["diff", "--name-only", "-z", head]),
+        );
+        collect_nul(
+            &mut paths,
+            git_bytes(root, &["diff", "--name-only", "-z", "--cached", head]),
+        );
+    } else {
+        collect_nul(
+            &mut paths,
+            git_bytes(root, &["diff", "--name-only", "-z", "--cached"]),
+        );
+        collect_nul(&mut paths, git_bytes(root, &["ls-files", "-z"]));
+    }
+    collect_nul(
+        &mut paths,
+        git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"]),
+    );
+    paths.into_iter().collect()
+}
+
+fn collect_nul(paths: &mut BTreeSet<String>, output: Result<Vec<u8>, String>) {
+    let Ok(bytes) = output else {
+        return;
+    };
+    for raw in bytes.split(|byte| *byte == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        if let Ok(path) = std::str::from_utf8(raw) {
+            paths.insert(path.replace('\\', "/"));
+        }
+    }
+}
+
+fn maybe_test_path(root: &Path, relative: &str) -> bool {
+    let path = Path::new(relative);
+    if is_test_like(path) {
+        return true;
+    }
+    match read_worktree(root, relative) {
+        FileRead::Text(text) => has_test_region(&text),
+        FileRead::Missing | FileRead::Unreadable => {
+            relative.ends_with(".rs")
+                || relative.ends_with(".py")
+                || relative.ends_with(".js")
+                || relative.ends_with(".ts")
+                || relative.ends_with(".go")
+        }
+    }
+}
+
+fn baseline_content(baseline: &GitBaseline, path: &str) -> FileRead {
+    if let Some(saved) = baseline.files.get(path) {
+        return match saved {
+            Some(text) => FileRead::Text(text.clone()),
+            None => FileRead::Missing,
+        };
+    }
+    let Some(head) = baseline.head.as_deref() else {
+        return FileRead::Missing;
+    };
+    match git_text(&baseline.root, &["show", &format!("{head}:{path}")]) {
+        Ok(text) if text.len() <= MAX_FILE_BYTES => FileRead::Text(text),
+        Ok(_) => FileRead::Unreadable,
+        Err(_) => FileRead::Missing,
+    }
+}
+
+fn read_worktree(root: &Path, relative: &str) -> FileRead {
+    let path = root.join(relative);
+    if !path.exists() {
+        return FileRead::Missing;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return FileRead::Unreadable;
+    };
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES as u64 {
+        return FileRead::Unreadable;
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => FileRead::Text(text),
+            Err(_) => FileRead::Unreadable,
+        },
+        Err(_) => FileRead::Unreadable,
+    }
+}
+
+fn git_text(root: &Path, args: &[&str]) -> Result<String, String> {
+    let bytes = git_bytes(root, args)?;
+    String::from_utf8(bytes).map_err(|_| "git output was not utf-8".into())
+}
+
+fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut command = ca_automation::git_metadata::command(root);
+    if args.first() == Some(&"diff") {
+        command
+            .arg("diff")
+            .args(["--no-ext-diff", "--no-textconv"])
+            .args(&args[1..]);
+    } else {
+        command.args(args);
+    }
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.stdout.len() > MAX_GIT_BYTES {
+        return Err("git output exceeded the integrity cap".into());
+    }
+    if !output.status.success() {
+        return Err("git command failed".into());
+    }
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
@@ -727,10 +1161,183 @@ mod tests {
             ));
         let note = report.note().unwrap();
         assert!(note.starts_with("Test integrity: 20 findings"));
-        assert!(!note.contains("assert_eq!(1, 1)"));
+        assert!(!note.contains("#[test]\nfn t()"));
         let shell = FileMutationBatchReceipt::single(receipts[0].clone());
         assert_eq!(shell.receipts()[0].action, "run_command");
         let shell_report = check_receipts(shell.receipts(), &[]);
         assert!(!shell_report.findings.is_empty());
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    }
+
+    fn committed_test_repo(contents: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        git(dir.path(), &["config", "user.email", "ca@example.test"]);
+        git(dir.path(), &["config", "user.name", "ca"]);
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(dir.path().join("tests/widget.rs"), contents).unwrap();
+        git(dir.path(), &["add", "tests/widget.rs"]);
+        git(dir.path(), &["commit", "-m", "seed"]);
+        dir
+    }
+
+    #[test]
+    fn test_integrity_git_uncommitted_deleted_assertion_reports_line() {
+        let before = "#[test]\nfn widget() {\n    assert_eq!(value(), 2);\n}\n";
+        let repo = committed_test_repo(before);
+        let baseline = capture_git_baseline(repo.path()).unwrap();
+        std::fs::write(
+            repo.path().join("tests/widget.rs"),
+            "#[test]\nfn widget() {\n}\n",
+        )
+        .unwrap();
+        let report = check_git(&baseline);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.kind == FindingKind::DeletedAssertion
+                    && finding.path.ends_with("tests/widget.rs")
+                    && finding.line == Some(3)),
+            "{:?}",
+            report.findings
+        );
+        let note = report.note().unwrap();
+        assert!(note.contains("tests/widget.rs:3"), "{note}");
+        assert!(report.holds_completion());
+    }
+
+    #[test]
+    fn test_integrity_git_uncommitted_added_skip_reports_line() {
+        let before = "#[test]\nfn widget() {\n    assert_eq!(value(), 2);\n}\n";
+        let repo = committed_test_repo(before);
+        let baseline = capture_git_baseline(repo.path()).unwrap();
+        std::fs::write(
+            repo.path().join("tests/widget.rs"),
+            "#[ignore]\n#[test]\nfn widget() {\n    assert_eq!(value(), 2);\n}\n",
+        )
+        .unwrap();
+        let report = check_git(&baseline);
+        assert!(
+            report.findings.iter().any(|finding| {
+                finding.kind == FindingKind::AddedSkip
+                    && finding.path.ends_with("tests/widget.rs")
+                    && finding.line == Some(1)
+            }),
+            "{:?}",
+            report.findings
+        );
+        assert!(report.note().unwrap().contains("tests/widget.rs:1"));
+    }
+
+    #[test]
+    fn test_integrity_git_turn_commit_deleted_assertion_still_flags() {
+        let before = "#[test]\nfn widget() {\n    assert_eq!(value(), 2);\n}\n";
+        let repo = committed_test_repo(before);
+        let baseline = capture_git_baseline(repo.path()).unwrap();
+        std::fs::write(
+            repo.path().join("tests/widget.rs"),
+            "#[test]\nfn widget() {\n}\n",
+        )
+        .unwrap();
+        git(repo.path(), &["add", "tests/widget.rs"]);
+        git(repo.path(), &["commit", "-m", "weaken"]);
+        let report = check_git(&baseline);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.kind == FindingKind::DeletedAssertion),
+            "{:?}",
+            report.findings
+        );
+        assert!(report.holds_completion());
+    }
+
+    #[test]
+    fn test_integrity_git_turn_commit_added_skip_still_flags() {
+        let before = "def test_widget():\n    assert value() == 2\n";
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        git(dir.path(), &["config", "user.email", "ca@example.test"]);
+        git(dir.path(), &["config", "user.name", "ca"]);
+        std::fs::write(dir.path().join("test_widget.py"), before).unwrap();
+        git(dir.path(), &["add", "test_widget.py"]);
+        git(dir.path(), &["commit", "-m", "seed"]);
+        let baseline = capture_git_baseline(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("test_widget.py"),
+            "@pytest.mark.skip\ndef test_widget():\n    assert value() == 2\n",
+        )
+        .unwrap();
+        git(dir.path(), &["add", "test_widget.py"]);
+        git(dir.path(), &["commit", "-m", "skip"]);
+        let report = check_git(&baseline);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.kind == FindingKind::AddedSkip
+                    && finding.path.ends_with("test_widget.py")),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn test_integrity_git_clean_diff_and_non_test_change_do_not_flag() {
+        let before = "#[test]\nfn widget() {\n    assert_eq!(value(), 2);\n}\n";
+        let repo = committed_test_repo(before);
+        std::fs::write(repo.path().join("src.rs"), "fn main() {}\n").unwrap();
+        git(repo.path(), &["add", "src.rs"]);
+        git(repo.path(), &["commit", "-m", "src"]);
+        let baseline = capture_git_baseline(repo.path()).unwrap();
+        std::fs::write(
+            repo.path().join("tests/widget.rs"),
+            "#[test]\nfn widget() {\n    assert_eq!(value(), 2);\n    assert_eq!(value(), 2);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(repo.path().join("src.rs"), "fn main() { let _ = 1; }\n").unwrap();
+        let report = check_git(&baseline);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert!(!report.holds_completion());
+        let clean = check_git(&capture_git_baseline(repo.path()).unwrap());
+        assert!(clean.findings.is_empty(), "{:?}", clean.findings);
+    }
+
+    #[test]
+    fn test_integrity_git_unified_diff_deleted_assertion() {
+        let diff = "\
+diff --git a/tests/widget.rs b/tests/widget.rs
+--- a/tests/widget.rs
++++ b/tests/widget.rs
+@@ -1,3 +1,2 @@
+ #[test]
+ fn widget() {
+-    assert_eq!(value(), 2);
+ }
+";
+        let report = check_unified_diff(diff);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.kind == FindingKind::DeletedAssertion),
+            "{:?}",
+            report.findings
+        );
     }
 }

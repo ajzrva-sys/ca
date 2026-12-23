@@ -117,6 +117,12 @@ pub fn review_changes_for_headless(
     check_mode.enabled() || check_converge
 }
 
+fn headless_test_weakening_note(
+    tracker: &mut crate::automatic_review::ReviewTracker,
+) -> Option<String> {
+    tracker.hold_for_test_weakening()
+}
+
 fn automatic_review_authority(
     config: &HeadlessRunConfig,
     verification_enabled: bool,
@@ -2087,6 +2093,9 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
         .map_or(config.run_id, |manager| manager.current_parent_turn());
     let mut review_tracker = crate::automatic_review::ReviewTracker::default();
     review_tracker.begin(review_turn);
+    if let Some(root) = config.workspace.primary() {
+        review_tracker.capture_git_baseline(&root.path);
+    }
     let proactive_tracker = crate::proactive_delegation::ProactiveTracker::default();
     proactive_tracker.begin(review_turn);
     if let Some(manager) = &config.agents {
@@ -2841,6 +2850,21 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             if let Some(note) = review_tracker.integrity_report().note() {
                 emit_or_pipe!(HeadlessEventV1::Warning { message: note });
             }
+            if !report.approved {
+                if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+                    if review_tracker.attempts >= 3
+                        || outcome.digest == "no_changes"
+                        || previous_digest.as_deref() == Some(outcome.digest.as_str())
+                    {
+                        emit_or_pipe!(HeadlessEventV1::Failure {
+                            kind: HeadlessFailureKind::Verification,
+                            message: note,
+                            exit_code: 10
+                        });
+                        return finish_with_code(emitter, 10);
+                    }
+                }
+            }
             if outcome.digest != "no_changes"
                 && previous_digest.as_deref() != Some(outcome.digest.as_str())
             {
@@ -3023,6 +3047,14 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                 if let Some(note) = review_tracker.integrity_report().note() {
                     emit_or_pipe!(HeadlessEventV1::Warning { message: note });
                 }
+                if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+                    emit_or_pipe!(HeadlessEventV1::Failure {
+                        kind: HeadlessFailureKind::Verification,
+                        message: note,
+                        exit_code: 10
+                    });
+                    return finish_with_code(emitter, 10);
+                }
                 if let Err(error) = emitter.complete(encoded) {
                     return match error {
                         EmitError::BrokenPipe => HeadlessExit::SUCCESS,
@@ -3120,6 +3152,14 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             }
             if let Some(note) = review_tracker.integrity_report().note() {
                 emit_or_pipe!(HeadlessEventV1::Warning { message: note });
+            }
+            if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+                emit_or_pipe!(HeadlessEventV1::Failure {
+                    kind: HeadlessFailureKind::Verification,
+                    message: note,
+                    exit_code: 10
+                });
+                return finish_with_code(emitter, 10);
             }
             if let Err(error) = emitter.complete(turn.content) {
                 return match error {
@@ -3855,6 +3895,13 @@ async fn review_checked_candidate(
         if let Some(note) = tracker.integrity_report().note() {
             let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
         }
+        if let Some(note) = tracker.hold_for_test_weakening() {
+            return Err(CheckFailure {
+                kind: HeadlessFailureKind::Verification,
+                message: note,
+                code: 10,
+            });
+        }
     } else {
         let batches = tokio::select! {
             result = crate::command_mutations::finish(config.job_owner) => Some(result),
@@ -3874,6 +3921,13 @@ async fn review_checked_candidate(
             tracker.record_aggregate(turn, &batch);
         }
         let _ = crate::command_mutations::take_shell_undo(config.job_owner);
+        if let Some(note) = tracker.hold_for_test_weakening() {
+            return Err(CheckFailure {
+                kind: HeadlessFailureKind::Verification,
+                message: note,
+                code: 10,
+            });
+        }
     }
     Ok(())
 }
@@ -3974,6 +4028,14 @@ async fn finish_after_check<B: ChatBackend + ?Sized>(
     }
     if let Some(note) = review_tracker.integrity_report().note() {
         let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
+    }
+    if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+        let _ = emitter.emit(HeadlessEventV1::Failure {
+            kind: HeadlessFailureKind::Verification,
+            message: note,
+            exit_code: 10,
+        });
+        return finish_with_code(emitter, 10);
     }
     let active = reap_incomplete_subagents(config).await;
     if active > 0 {
@@ -4235,6 +4297,14 @@ async fn finish_after_convergent_check<B: ChatBackend + ?Sized>(
                     exit_code: failure.code,
                 });
                 return finish_with_code(emitter, failure.code);
+            }
+            if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+                let _ = emitter.emit(HeadlessEventV1::Failure {
+                    kind: HeadlessFailureKind::Verification,
+                    message: note,
+                    exit_code: 10,
+                });
+                return finish_with_code(emitter, 10);
             }
             if let Err(error) = emitter.complete(main_message) {
                 return match error {
