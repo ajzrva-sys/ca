@@ -69,7 +69,7 @@ Options:
       --list-models
           List configured models and exit
       --doctor
-          Check local ca readiness and exit without contacting providers
+          Check local ca readiness and exit without contacting providers. The report includes configured MCP servers, schema-token estimates when a catalog is already discovered, and a redacted MCP config secret audit.
       --connect
           Include one isolated provider request per configured provider
       --provider-contract <PROVIDER_CONTRACTS>
@@ -395,7 +395,7 @@ Options:
 ### `ca audit`
 
 ```text
-Audit local agent-harness surfaces without executing them. The scan includes project `.ca/mcp.toml` and reports secret-looking MCP literals by file, server, field, and key without printing the value.
+Audit local agent-harness surfaces without executing them. The scan includes project `.ca/mcp.toml` and reports secret-looking MCP literals by file, server, field, and key without printing the value. `ca --doctor` and `/doctor` run the same redacted MCP secret checks against the profile `config.toml` and workspace `.ca/mcp.toml`.
 
 Usage: ca [OPTIONS]
 
