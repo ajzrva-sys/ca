@@ -5,7 +5,7 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 
  ┌ Multi-run · isolated candidates ───────────────────────────────────────────────────────────────┐
  │judged · 2 candidates · cost estimate shown per route when configured                           │
- │Candidate worktrees and branches remain user-owned; nothing is merged or attached.              │
+ │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
  │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown                                        │
  │  worktree 11111111 · 1 changes · 0 omitted                                                     │
@@ -14,7 +14,7 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
  │                                                                                                │
  │Judge selected candidate-2 · Candidate 2 has the stronger focused diff and test evidence        │
  │                                                                                                │
- │Shift+R refresh · Shift+F fusion proposal · Esc close                                           │
+ │Enter pick selected · Shift+R refresh · Shift+F fusion proposal · Esc close                     │
  │Multi-run judgment ready                                                                        │
  │                                                                                                │
  │                                                                                                │
@@ -37,8 +37,8 @@ c└─────────────────────────�
  ┌ Multi-run · isolated candidates ───────────────────────┐
  │judged · 2 candidates · cost estimate shown per route   │
  │when configured                                         │
- │Candidate worktrees and branches remain user-owned;     │
- │nothing is merged or attached.                          │
+ │Pick one completed candidate to apply it. Unpicked      │
+ │drafts are discarded after confirm.                     │
  │                                                        │
  │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown│
  │  worktree 11111111 · 1 changes · 0 omitted             │
@@ -49,9 +49,9 @@ c└─────────────────────────�
  │Judge selected candidate-2 · Candidate 2 has the        │
  │stronger focused diff and test evidence                 │
  │                                                        │
- │Shift+R refresh · Shift+F fusion proposal · Esc close   │
+ │Enter pick selected · Shift+R refresh · Shift+F fusion  │
+ │proposal · Esc close                                    │
  │Multi-run judgment ready                                │
- │                                                        │
 ╭│                                                        │╮
 ││                                                        ││
 ╰│                                                        │╯

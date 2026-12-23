@@ -30,7 +30,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /workflow	Run, inspect, or manage finite declarative and audited built-in workflows	[templates|inspect builtin:<id>|run <path|builtin:id> [options]|tree [builtin:<id>]|status|pause|resume|clear]	Always
 /automation	Inspect local automations and review an exact definition before enabling it	[list|inspect ID|history [ID]|pause ID|resume ID|run ID|result ID|preview FILE|create TOKEN|update ID TOKEN]	Always
 /worktree	Create, inspect, attach, or clean up isolated Git worktrees	[list|create <label> [base]|status <id>|diff <id>|attach <id>|cleanup <id>]	Always
-/multi-run	Run one request in isolated candidate worktrees	[2-5] [request]	IdleOnly
+/multi-run	Draft one request in isolated candidate worktrees, then pick a winner	[2-5] [request]	IdleOnly
 /reasoning	Show or select configured reasoning effort	[none|minimal|low|medium|high|xhigh|max]	Always
 /thinking	Toggle expanded reasoning display	[on|off]	Always
 /plan	Plan, hand off across providers, inspect the workflow, or execute	[show|run <request>|send [review|revise] [agent|provider/model]|graph|pause|resume|cancel|execute [provider/model|choose]|approve|revise|dismiss|reject|edit <title>|recipes]	IdleOnly

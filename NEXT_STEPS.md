@@ -1,5 +1,10 @@
 # Next steps
 
+## Parallel multi-model drafting with human selection
+
+Status: Done
+`/multi-run` drafts one request with several configured models in isolated worktrees. The user picks one completed candidate; only that draft is applied into the current workspace and opened in `/diff`. Unpicked candidate worktrees are discarded after confirmation. The plan is [RUN-multi-model-human-draft-selection](docs/exec-plans/completed/RUN-multi-model-human-draft-selection.md). This is not the queue.
+
 ## Headless `--no-session` startup skips
 
 Status: Done

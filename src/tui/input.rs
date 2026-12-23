@@ -6015,6 +6015,15 @@ fn handle_multi_run_manager(
                     crate::app::MultiRunConfirmationAction::Fuse => {
                         crate::tui::commands::InputAction::FuseMultiRun
                     }
+                    crate::app::MultiRunConfirmationAction::Pick => {
+                        let candidate = state
+                            .multi_run_manager
+                            .as_ref()
+                            .and_then(|manager| manager.run.as_ref())
+                            .and_then(|run| run.selected_candidate_id())
+                            .unwrap_or(crate::multi_run::CandidateId(0));
+                        crate::tui::commands::InputAction::PickMultiRun { candidate }
+                    }
                 };
                 if let Some(manager) = state.multi_run_manager.as_mut() {
                     manager.confirmation = None;
@@ -6136,6 +6145,21 @@ fn handle_multi_run_manager(
                     state.model_catalog_refresh_requested = true;
                 }
             }
+        }
+        KeyCode::Enter
+            if matches!(
+                run.status,
+                crate::multi_run::MultiRunStatus::ReadyToJudge
+                    | crate::multi_run::MultiRunStatus::Judged
+                    | crate::multi_run::MultiRunStatus::Complete
+            ) && run
+                .selected_candidate_id()
+                .is_some_and(|id| run.candidate_is_pickable(id)) =>
+        {
+            manager.confirmation = Some(crate::app::MultiRunConfirmation {
+                action: crate::app::MultiRunConfirmationAction::Pick,
+                confirm_selected: false,
+            });
         }
         KeyCode::Char('S' | 's')
             if modifiers.contains(KeyModifiers::SHIFT)
@@ -15947,6 +15971,91 @@ mod multi_run_input_tests {
         assert_eq!(
             state.multi_run_stashed.as_ref().unwrap().status,
             crate::multi_run::MultiRunStatus::Running
+        );
+    }
+
+    #[test]
+    fn human_draft_pick_is_cancel_first_and_does_not_apply_on_judge() {
+        let mut state = preview_state();
+        {
+            let run = state
+                .multi_run_manager
+                .as_mut()
+                .unwrap()
+                .run
+                .as_mut()
+                .unwrap();
+            run.status = crate::multi_run::MultiRunStatus::ReadyToJudge;
+            for candidate in run.candidates.iter_mut() {
+                candidate.status = crate::multi_run::CandidateStatus::Completed;
+                candidate.worktree_id = Some(uuid::Uuid::new_v4());
+                candidate.evidence = Some(crate::multi_run::CandidateEvidence::from_bounded_diff(
+                    "diff", 1, 0,
+                ));
+            }
+        }
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Char('J'), KeyModifiers::SHIFT),
+            "/workspace/ca",
+        );
+        assert_eq!(
+            state
+                .multi_run_manager
+                .as_ref()
+                .unwrap()
+                .confirmation
+                .as_ref()
+                .unwrap()
+                .action,
+            crate::app::MultiRunConfirmationAction::Judge
+        );
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Esc, KeyModifiers::NONE),
+            "/workspace/ca",
+        );
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/workspace/ca",
+        );
+        assert!(
+            !state
+                .multi_run_manager
+                .as_ref()
+                .unwrap()
+                .confirmation
+                .as_ref()
+                .unwrap()
+                .confirm_selected
+        );
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/workspace/ca",
+        );
+        assert!(state.pending_input_action.is_none());
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/workspace/ca",
+        );
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Right, KeyModifiers::NONE),
+            "/workspace/ca",
+        );
+        handle_event(
+            &mut state,
+            &Event::Key(KeyCode::Enter, KeyModifiers::NONE),
+            "/workspace/ca",
+        );
+        assert_eq!(
+            state.pending_input_action,
+            Some(crate::tui::commands::InputAction::PickMultiRun {
+                candidate: crate::multi_run::CandidateId(1),
+            })
         );
     }
 }
