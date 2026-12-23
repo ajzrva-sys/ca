@@ -1,5 +1,10 @@
 # Next steps
 
+## Composer image preview
+
+Status: Done
+An unsent image chip draws one framed preview above the transcript: caption, picture, and path. A pane shorter than 24 rows keeps the one-line hint. Installed from check-change receipt `20261223T013655Z-71250`. The plan is [TUI-composer-image-preview](docs/exec-plans/completed/TUI-composer-image-preview.md). This is not the queue.
+
 ## Headless `--no-session` startup skips
 
 Status: Done

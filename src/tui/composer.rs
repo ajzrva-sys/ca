@@ -251,10 +251,98 @@ pub struct ComposerViewport {
     pub hidden_below: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormatLabel {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Tiff,
+}
+
+impl ImageFormatLabel {
+    pub fn from_path(path: &std::path::Path) -> Self {
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "jpg" | "jpeg" => Self::Jpeg,
+            "gif" => Self::Gif,
+            "webp" => Self::Webp,
+            "bmp" => Self::Bmp,
+            "tif" | "tiff" => Self::Tiff,
+            _ => Self::Png,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Gif => "GIF",
+            Self::Webp => "WEBP",
+            Self::Bmp => "BMP",
+            Self::Tiff => "TIFF",
+        }
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            Self::Png => 0,
+            Self::Jpeg => 1,
+            Self::Gif => 2,
+            Self::Webp => 3,
+            Self::Bmp => 4,
+            Self::Tiff => 5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageChipSource {
     Clipboard,
-    File { name: String },
+    File {
+        path: String,
+        format: ImageFormatLabel,
+        bytes: u64,
+    },
+}
+
+impl ImageChipSource {
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Clipboard => "clipboard".to_string(),
+            Self::File { path, .. } => std::path::Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "image".to_string()),
+        }
+    }
+
+    pub fn format_name(&self) -> &'static str {
+        match self {
+            Self::Clipboard => "PNG",
+            Self::File { format, .. } => format.label(),
+        }
+    }
+
+    pub fn byte_len(&self, encoded_png: usize) -> u64 {
+        match self {
+            Self::Clipboard => encoded_png as u64,
+            Self::File { bytes, .. } => *bytes,
+        }
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Clipboard => None,
+            Self::File { path, .. } => Some(path.as_str()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -888,6 +976,50 @@ fn shift_offset(offset: usize, removed_len: usize, inserted_len: usize) -> usize
 
 pub fn image_chip_label(index: usize) -> String {
     format!("[Image #{}]", index + 1)
+}
+
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes < KIB {
+        return format!("{bytes} B");
+    }
+    let (scale, unit) = if bytes < MIB {
+        (KIB, "KB")
+    } else if bytes < GIB {
+        (MIB, "MB")
+    } else {
+        (GIB, "GB")
+    };
+    let tenths = bytes.saturating_mul(10).saturating_add(scale / 2) / scale;
+    let whole = tenths / 10;
+    let fraction = tenths % 10;
+    if fraction == 0 {
+        format!("{whole} {unit}")
+    } else {
+        format!("{whole}.{fraction} {unit}")
+    }
+}
+
+pub fn image_preview_caption(
+    index: usize,
+    total: usize,
+    format: &str,
+    width: u32,
+    height: u32,
+    bytes: u64,
+    name: &str,
+) -> String {
+    let label = if total > 1 {
+        format!("Image #{} of {total}", index + 1)
+    } else {
+        format!("Image #{}", index + 1)
+    };
+    format!(
+        "{label} — {format} · {width}×{height} · {} · {name}",
+        format_byte_size(bytes)
+    )
 }
 
 fn shift_signed(offset: usize, delta: isize) -> usize {
