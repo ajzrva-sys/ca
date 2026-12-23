@@ -139,6 +139,7 @@ mod lsp_nudge_shadow;
 mod markdown;
 mod mcp;
 mod mcp_elicit;
+mod mcp_manifest;
 mod mcp_oauth;
 mod mechanistic_delegation;
 mod mediated_ops;
@@ -11135,8 +11136,22 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                             .map_err(|error| error.to_string())?;
                                                         let _ = manager.catalog().await;
                                                         Ok(())
+                                                    } else if let Some(rest) = request.strip_prefix("trust-manifest ") {
+                                                        let mut parts = rest.split_whitespace();
+                                                        let server = parts.next().unwrap_or("");
+                                                        let sha256 = parts.next().unwrap_or("");
+                                                        if server.is_empty() || sha256.is_empty() || parts.next().is_some() {
+                                                            Err("Usage: /mcp trust-manifest <server> <sha256>".into())
+                                                        } else {
+                                                            manager
+                                                                .trust_manifest(server, sha256)
+                                                                .await
+                                                                .map_err(|error| error.to_string())?;
+                                                            let _ = manager.catalog().await;
+                                                            Ok(())
+                                                        }
                                                     } else {
-                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>]".into())
+                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]".into())
                                                     }
                                                 }
                                                 .await;

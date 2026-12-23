@@ -111,6 +111,11 @@ Linux and FreeBSD confinement is [ISO-338](docs/exec-plans/completed/ISO-338-lin
 Status: Active
 The plan is [BUG-mid-turn-auto-compaction](docs/exec-plans/active/BUG-mid-turn-auto-compaction.md). Focused compaction, checkpoint, context, and token-format tests passed. Remaining: PR review. Live 710K `grok-4.7` replay was not run.
 
+## MCP advertised tool-manifest pinning
+
+Status: Active
+The plan is [MCP-manifest-pinning](docs/exec-plans/active/MCP-manifest-pinning.md). This pins each trusted MCP server's advertised tool names, descriptions, and input schemas. Drift requires `/mcp trust-manifest`. It does not replace SES-292.
+
 ## Queue rules
 
 Local Chrome attach, the screenshot card, and `/browser take|release` are in [brw-local-chrome-attach](docs/exec-plans/active/brw-local-chrome-attach.md).

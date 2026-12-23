@@ -563,7 +563,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "mcp",
         [],
         "Inspect, authorize, or reconnect configured MCP servers",
-        "[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>]",
+        "[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]",
         General,
         IdleOnly,
         State,
