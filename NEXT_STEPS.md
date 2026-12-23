@@ -104,6 +104,11 @@ Fenced code and diff fences use a syntect theme mapped from the active palette. 
 Status: ACTIVE
 The plan is [SES-292-inflight-turn-journal.md](docs/exec-plans/active/SES-292-inflight-turn-journal.md). It is the named task for an fsynced interactive tool-batch journal and crash resume. It does not replace the held queue.
 
+## Stale approval rejection after interrupt
+
+Status: ACTIVE
+The plan is [SES-stale-approval-cancellation.md](docs/exec-plans/active/SES-stale-approval-cancellation.md). Interrupt rejects a late approval from the cancelled batch and pairs unfinished tool calls with cancellation markers in the journal and conversation.
+
 Linux and FreeBSD confinement is [ISO-338](docs/exec-plans/completed/ISO-338-linux-freebsd-confinement.md). Absent `child_execution` stays in-process. The full `./scripts/verify.sh` gate was not run for that change.
 
 ## Mid-turn auto-compaction

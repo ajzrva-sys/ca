@@ -1789,6 +1789,15 @@ impl ApprovalQueue {
         })
     }
 
+    pub fn pending_approvals(&self) -> Vec<PendingApproval> {
+        let mut pending = Vec::new();
+        if let Some(current) = &self.current {
+            pending.push(current.clone());
+        }
+        pending.extend(self.remaining.iter().cloned());
+        pending
+    }
+
     /// Clear all queue state (for reset/reuse).
     pub fn clear(&mut self) {
         self.command_editor = None;

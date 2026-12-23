@@ -31430,6 +31430,8 @@ fn apply_session_state(
                 }
                 state.status_message = Some(plan.notice.clone());
                 state.inflight_resume = Some(plan);
+                let cancelled = turn_journal::cancelled_tool_ids(loaded.id);
+                pair_cancelled_tool_calls(&mut state.messages, &cancelled);
             }
             Ok(None) => {}
             Err(error) => {
@@ -32806,6 +32808,57 @@ fn store_repetition_marker(state: &mut AppState) {
     state.status_message = Some("Stopped a repetition loop".into());
 }
 
+fn interrupted_unfinished_tools(state: &AppState) -> Vec<(String, String, String)> {
+    let mut pending = Vec::new();
+    let start = state
+        .active_turn_start_message_count
+        .unwrap_or(0)
+        .min(state.messages.len());
+    for message in state.messages.iter().skip(start) {
+        let Some(calls) = message.tool_calls.as_ref() else {
+            continue;
+        };
+        for call in calls {
+            if call.output.is_none() || !matches!(call.status, ToolStatus::Done | ToolStatus::Error)
+            {
+                pending.push((call.id.clone(), call.name.clone(), call.arguments.clone()));
+            }
+        }
+    }
+    for approval in state.approval_queue.pending_approvals() {
+        if pending.iter().any(|(id, _, _)| id == &approval.tool_id) {
+            continue;
+        }
+        pending.push((approval.tool_id, approval.tool_name, approval.tool_args));
+    }
+    pending
+}
+
+fn pair_cancelled_tool_calls(messages: &mut [Message], cancelled_ids: &[String]) {
+    if cancelled_ids.is_empty() {
+        return;
+    }
+    for message in messages {
+        let Some(calls) = message.tool_calls.as_mut() else {
+            continue;
+        };
+        let mut paired = false;
+        for call in calls {
+            if cancelled_ids.iter().any(|id| id == &call.id)
+                && (call.output.is_none()
+                    || !matches!(call.status, ToolStatus::Done | ToolStatus::Error))
+            {
+                call.output = Some("Cancelled".into());
+                call.status = ToolStatus::Error;
+                paired = true;
+            }
+        }
+        if paired {
+            message.response_items.clear();
+        }
+    }
+}
+
 fn preserve_interrupted_assistant(state: &mut AppState) {
     let partial = state.streaming.take();
     if let Some(start) = state.active_turn_start_message_count {
@@ -32814,14 +32867,18 @@ fn preserve_interrupted_assistant(state: &mut AppState) {
         for mut message in state.messages.drain(start..) {
             if message.role == Role::Assistant {
                 if let Some(calls) = message.tool_calls.as_mut() {
-                    let original_call_count = calls.len();
-                    calls.retain(|call| {
-                        call.output.is_some()
-                            && matches!(call.status, ToolStatus::Done | ToolStatus::Error)
-                    });
-                    if calls.len() != original_call_count {
+                    let mut interrupted = false;
+                    for call in calls.iter_mut() {
+                        let resolved = call.output.is_some()
+                            && matches!(call.status, ToolStatus::Done | ToolStatus::Error);
+                        if !resolved {
+                            call.output = Some("Cancelled".into());
+                            call.status = ToolStatus::Error;
+                            interrupted = true;
+                        }
+                    }
+                    if interrupted {
                         message.response_items.clear();
-                        message.tool_calls = None;
                     } else if calls.is_empty() {
                         message.tool_calls = None;
                         message.response_items.clear();
@@ -33867,7 +33924,12 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
         }
     }
     if let Some(session_id) = state.current_session.as_ref().map(|session| session.id) {
-        let _ = turn_journal::cancel_started_tools(session_id);
+        let pending = interrupted_unfinished_tools(state);
+        let pending_refs = pending
+            .iter()
+            .map(|(id, name, arguments)| (id.as_str(), name.as_str(), arguments.as_str()))
+            .collect::<Vec<_>>();
+        let _ = turn_journal::cancel_unfinished_tools(session_id, &pending_refs);
     }
     state.plan_execute_requested = None;
     state.plan_execute_route = None;
@@ -56984,7 +57046,14 @@ model = "base"
 
         assert_eq!(state.messages.len(), 3);
         assert_eq!(state.messages[1].content, "I started checking.");
-        assert!(state.messages[1].tool_calls.is_none());
+        let paired = state.messages[1]
+            .tool_calls
+            .as_ref()
+            .expect("interrupted call stays paired");
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].id, "unresolved");
+        assert_eq!(paired[0].output.as_deref(), Some("Cancelled"));
+        assert_eq!(paired[0].status, ToolStatus::Error);
         assert_eq!(state.messages[2].content, "Partial streamed answer");
         assert!(state.messages[2].tool_calls.is_none());
         assert!(agent::AgentClient::build_messages(None, &state.messages, None, &[]).is_ok());
@@ -57492,7 +57561,17 @@ model = "base"
 
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].content, "Partial answer remains visible.");
-        assert!(state.messages[0].tool_calls.is_none());
+        let paired = state.messages[0]
+            .tool_calls
+            .as_ref()
+            .expect("completed and cancelled calls stay paired");
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].id, "completed");
+        assert_eq!(paired[0].output.as_deref(), Some("done"));
+        assert_eq!(paired[0].status, ToolStatus::Done);
+        assert_eq!(paired[1].id, "interrupted");
+        assert_eq!(paired[1].output.as_deref(), Some("Cancelled"));
+        assert_eq!(paired[1].status, ToolStatus::Error);
         assert!(state.messages[0].response_items.is_empty());
         assert!(agent::AgentClient::build_messages(None, &state.messages, None, &[]).is_ok());
     }
@@ -63064,6 +63143,122 @@ tools = ["read_file", "search_files", "list_dir"]
         assert!(text.contains(&turn_journal::arguments_digest(secret)));
         assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
         assert!(!text.contains("echo"));
+        assert!(!state.approval_queue.is_active());
+        turn_journal::close(session_id);
+    }
+
+    #[test]
+    fn interrupt_pairs_unfinished_calls_and_rejects_late_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = session::SessionStore::new(temp.path());
+        let session = session::SessionV2::new("Interrupt", "/workspace", "p", "m", Vec::new());
+        let session_id = session.id;
+        let secret = r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#;
+        turn_journal::begin(
+            store.access_coordinator().scope(),
+            session_id,
+            "0:interrupt",
+        )
+        .unwrap();
+        turn_journal::before_tool(
+            Some(&session_id.to_string()),
+            "done-1",
+            "read_file",
+            r#"{"path":"kept.txt"}"#,
+            turn_journal::ApprovalDecision::ModeAllowed,
+        )
+        .unwrap();
+        turn_journal::after_tool(Some(&session_id.to_string()), "done-1", None).unwrap();
+        let mut state = AppState::new(context::ShellHistory::in_memory());
+        state.turn_lifecycle.begin();
+        state.active_turn_start_message_count = Some(0);
+        state.current_session = Some(session);
+        state.session_store = Some(store.clone());
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "Working.".into(),
+            tool_calls: Some(vec![
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    arguments_retrieved_spans: Vec::new(),
+                    id: "done-1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"kept.txt"}"#.into(),
+                    status: ToolStatus::Done,
+                    output: Some("kept".into()),
+                    started_at: None,
+                },
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    arguments_retrieved_spans: Vec::new(),
+                    id: "pending-1".into(),
+                    name: "run_command".into(),
+                    arguments: secret.into(),
+                    status: ToolStatus::Running,
+                    output: None,
+                    started_at: Some(chrono::Utc::now()),
+                },
+            ]),
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        });
+        state.approval_queue.begin_batch(vec![PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: secret.into(),
+            tool_id: "pending-1".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }]);
+        let mut stream = None;
+        let mut tools = None;
+        let mut approval = None;
+        let mut goal = None;
+        interrupt_active_turn(
+            &mut state,
+            TurnTaskHandles {
+                stream: &mut stream,
+                tools: &mut tools,
+                approval: &mut approval,
+                goal: &mut goal,
+            },
+        );
+        let calls = state.messages[0]
+            .tool_calls
+            .as_ref()
+            .expect("interrupted batch stays paired");
+        assert_eq!(calls[0].output.as_deref(), Some("kept"));
+        assert_eq!(calls[1].output.as_deref(), Some("Cancelled"));
+        assert_eq!(calls[1].status, ToolStatus::Error);
+        let journal = store
+            .access_coordinator()
+            .scope()
+            .join("turn-journal")
+            .join(format!("{session_id}.json"));
+        let text = std::fs::read_to_string(&journal).unwrap();
+        assert!(text.contains("\"phase\":\"finished\""));
+        assert!(text.contains("\"phase\":\"cancelled\""));
+        assert!(text.contains("pending-1"));
+        assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
+        assert!(turn_journal::approval_is_fenced(
+            Some(&session_id.to_string()),
+            "pending-1"
+        ));
+        assert!(matches!(
+            turn_journal::before_tool(
+                Some(&session_id.to_string()),
+                "pending-1",
+                "run_command",
+                secret,
+                turn_journal::ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            turn_journal::ToolGate::Hold { .. }
+        ));
         assert!(!state.approval_queue.is_active());
         turn_journal::close(session_id);
     }
