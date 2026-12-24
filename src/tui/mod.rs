@@ -2,6 +2,7 @@ pub mod commands;
 pub mod composer;
 pub mod dashboard;
 pub mod event;
+pub(crate) mod image_preview;
 pub mod input;
 mod modifiers;
 pub(crate) mod output_layout;

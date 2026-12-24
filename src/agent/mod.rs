@@ -2,6 +2,7 @@ pub mod client;
 pub(crate) mod dsml;
 pub(crate) mod group;
 pub mod lifecycle;
+pub(crate) mod literal_repair;
 pub mod provider;
 pub mod registry;
 pub mod stream;

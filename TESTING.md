@@ -43,6 +43,8 @@ Stuck-shadow selectors: `stuck_shadow_flag_defaults_off_and_parses_on`, `stuck_s
 
 LSP-nudge-shadow selectors: `lsp_nudge_shadow_classifies_identifiers_and_rejects_regex_or_plain_text`, `lsp_nudge_shadow_flag_defaults_off_and_parses_on`, `lsp_nudge_shadow_writes_nothing_below_the_threshold`, `lsp_nudge_shadow_records_once_at_the_threshold_without_raw_query`, `lsp_nudge_shadow_skips_disabled_failed_and_unconfigured_language`, `lsp_nudge_shadow_rotates_when_the_active_log_reaches_its_cap`, `lsp_nudge_shadow_on_and_off_keep_the_same_messages_and_tool_result`.
 
+Literal tool-call repair selectors: `literal_json_read_file_repairs_when_schema_matches`, `xml_and_wrong_wrapper_tags_repair_when_unambiguous`, `literal_repair_rejects_missing_required_argument_and_unknown_tool`, `literal_repair_rejects_two_conflicting_tools`, `truncated_object_brace_repairs_and_open_string_does_not`, `fenced_tool_examples_are_not_repaired`, `literal_json_read_file_repairs_when_schema_matches_loopback`, `repaired_write_file_still_requires_headless_approval`, `literal_repair_falls_back_when_required_argument_is_missing`, `repaired_literal_write_file_still_requires_approval`, `invalid_literal_tool_call_does_not_execute`.
+
 ```sh
 python3 scripts/check-change.py --selector <test-name>
 ```

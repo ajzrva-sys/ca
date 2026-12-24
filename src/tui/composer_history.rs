@@ -79,9 +79,15 @@ fn stamp(draft: &HistoryDraft) -> [u8; 32] {
                 hash.update([4]);
                 match source {
                     ImageChipSource::Clipboard => hash.update([0]),
-                    ImageChipSource::File { name } => {
+                    ImageChipSource::File {
+                        path,
+                        format,
+                        bytes,
+                    } => {
                         hash.update([1]);
-                        hash.update(name.as_bytes());
+                        hash.update(path.as_bytes());
+                        hash.update([format.tag()]);
+                        hash.update(bytes.to_le_bytes());
                     }
                 }
             }
