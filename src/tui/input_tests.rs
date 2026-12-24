@@ -749,7 +749,9 @@ fn image_chip_backspace_removes_that_image_and_renumbers() {
         &mut state,
         second,
         crate::tui::composer::ImageChipSource::File {
-            name: "shot.png".into(),
+            path: "/tmp/shot.png".into(),
+            format: crate::tui::composer::ImageFormatLabel::Png,
+            bytes: 64_205,
         },
     );
     assert_eq!(state.input, "[Image #1][Image #2]");

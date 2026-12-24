@@ -5681,6 +5681,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     }
 
     let mut tui = tui::event::Tui::new(state.mouse_mode)?;
+    if let Some(picker) = tui.take_image_picker() {
+        state.image_preview.borrow_mut().install(picker);
+    }
     tui.set_terminal_progress(
         config.ui.terminal_progress,
         config.ui.terminal_progress_title,
@@ -6468,7 +6471,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         state.composer_ui.viewport_top = composer_viewport.top;
         let queue_rows =
             state.input_queue.len().min(3) as u16 + u16::from(state.input_queue.len() > 3);
-        let attachment_rows = u16::from(state.image_chip_preview().is_some());
+        let attachment_rows = state.image_composer_hint_rows(pane_area.height);
         let paste_preview_rows = u16::from(
             state
                 .composer_ui
@@ -10251,21 +10254,27 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     handle.abort();
                                                 }
                                                 let tx = stream_tx.clone();
-                                                let name = path
-                                                    .file_name()
-                                                    .map(|name| name.to_string_lossy().into_owned())
-                                                    .unwrap_or_else(|| "image".into());
                                                 image_attachment_task_handle = Some(tokio::task::spawn_blocking(
                                                     move || {
-                                                        let result = std::fs::read(&path).map_err(|error| {
+                                                        let format =
+                                                            crate::tui::composer::ImageFormatLabel::from_path(
+                                                                &path,
+                                                            );
+                                                        let read = std::fs::read(&path).map_err(|error| {
                                                             format!("Could not read image: {error}")
-                                                        }).and_then(|bytes| {
-                                                            crate::image_content::normalize_encoded_image(bytes)
+                                                        });
+                                                        let bytes = read.as_ref().map(|buf| buf.len() as u64).unwrap_or(0);
+                                                        let result = read.and_then(|buf| {
+                                                            crate::image_content::normalize_encoded_image(buf)
                                                         });
                                                         let _ = tx.send(StreamMsg::ClipboardImageReady(
                                                             result,
                                                             generation,
-                                                            crate::tui::composer::ImageChipSource::File { name },
+                                                            crate::tui::composer::ImageChipSource::File {
+                                                                path: path.display().to_string(),
+                                                                format,
+                                                                bytes,
+                                                            },
                                                         ));
                                                     },
                                                 ));
