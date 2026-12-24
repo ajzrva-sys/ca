@@ -1,8 +1,11 @@
 use crate::agent::subagent::{AgentId, AgentStatus};
 use crate::app::ModelInfo;
+use crate::undo::{FileMutationBatchReceipt, FileMutationReceipt, FileState};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use uuid::Uuid;
 
 pub const DEFAULT_CANDIDATES: usize = 2;
@@ -11,6 +14,9 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_SUMMARY_BYTES: usize = 32 * 1024;
 const MAX_RATIONALE_BYTES: usize = 16 * 1024;
 const MAX_PLAN_BYTES: usize = 32 * 1024;
+const MAX_DIFF_PREVIEW_BYTES: usize = 8 * 1024;
+const MAX_APPLY_FILES: usize = crate::undo::MAX_MUTATION_BATCH_FILES;
+const MAX_APPLY_FILE_BYTES: usize = crate::undo::MAX_UNDO_FILE_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CandidateRoute {
@@ -71,6 +77,12 @@ pub enum MultiRunError {
     IncompleteResult,
     #[error("multi-run structured result is invalid: {0}")]
     InvalidReport(String),
+    #[error("select a completed candidate before applying a draft")]
+    NoHumanWinner,
+    #[error("only a completed candidate with local evidence can be picked")]
+    CandidateNotPickable,
+    #[error("this multi-run draft was already applied")]
+    AlreadyApplied,
 }
 
 impl MultiRunDefinition {
@@ -157,6 +169,8 @@ pub enum MultiRunStatus {
     Judging,
     Judged,
     Fusing,
+    Applying,
+    Applied,
     Complete,
     Cancelled,
     Failed,
@@ -172,6 +186,8 @@ impl MultiRunStatus {
             Self::Judging => "judging",
             Self::Judged => "judged",
             Self::Fusing => "creating proposal",
+            Self::Applying => "applying selected draft",
+            Self::Applied => "applied",
             Self::Complete => "complete",
             Self::Cancelled => "cancelled",
             Self::Failed => "failed",
@@ -224,6 +240,7 @@ pub struct CandidateState {
     pub summary: Option<String>,
     pub successful_tools: Vec<String>,
     pub evidence: Option<CandidateEvidence>,
+    pub diff_preview: Option<String>,
     pub estimated_cost: String,
 }
 
@@ -274,6 +291,7 @@ pub struct MultiRunState {
     pub error: Option<String>,
     pub judgment: Option<MultiRunJudgment>,
     pub fusion: Option<FusionProposal>,
+    pub human_winner: Option<CandidateId>,
 }
 
 impl MultiRunState {
@@ -294,6 +312,7 @@ impl MultiRunState {
                     summary: None,
                     successful_tools: Vec::new(),
                     evidence: None,
+                    diff_preview: None,
                     estimated_cost: "unknown".into(),
                 })
                 .collect(),
@@ -301,6 +320,7 @@ impl MultiRunState {
             error: None,
             judgment: None,
             fusion: None,
+            human_winner: None,
         }
     }
 
@@ -407,6 +427,7 @@ impl MultiRunState {
         if changed {
             let invalidated_judgment = self.judgment.take().is_some();
             self.fusion = None;
+            self.human_winner = None;
             if invalidated_judgment
                 && self
                     .candidates
@@ -417,6 +438,51 @@ impl MultiRunState {
             }
         }
         Ok(())
+    }
+
+    pub fn set_diff_preview(
+        &mut self,
+        id: CandidateId,
+        preview: String,
+    ) -> Result<(), MultiRunError> {
+        let candidate = self.candidate_mut(id)?;
+        candidate.diff_preview = Some(bound_text(preview, MAX_DIFF_PREVIEW_BYTES));
+        Ok(())
+    }
+
+    pub fn candidate_is_pickable(&self, id: CandidateId) -> bool {
+        self.candidates.iter().any(|candidate| {
+            candidate.definition.id == id
+                && candidate.status == CandidateStatus::Completed
+                && candidate.evidence.is_some()
+                && candidate.worktree_id.is_some()
+        })
+    }
+
+    pub fn pick_candidate(&mut self, id: CandidateId) -> Result<(), MultiRunError> {
+        if matches!(
+            self.status,
+            MultiRunStatus::Applied | MultiRunStatus::Applying
+        ) {
+            return Err(MultiRunError::AlreadyApplied);
+        }
+        if !matches!(
+            self.status,
+            MultiRunStatus::ReadyToJudge | MultiRunStatus::Judged | MultiRunStatus::Complete
+        ) {
+            return Err(MultiRunError::CandidateNotPickable);
+        }
+        if !self.candidate_is_pickable(id) {
+            return Err(MultiRunError::CandidateNotPickable);
+        }
+        self.human_winner = Some(id);
+        Ok(())
+    }
+
+    pub fn selected_candidate_id(&self) -> Option<CandidateId> {
+        self.candidates
+            .get(self.selected_idx)
+            .map(|candidate| candidate.definition.id)
     }
 
     pub fn apply_judgment(&mut self, report: JudgmentReport) -> Result<(), MultiRunError> {
@@ -515,6 +581,282 @@ pub fn parse_judgment(raw: &str) -> Result<JudgmentReport, MultiRunError> {
 
 pub fn parse_fusion(raw: &str) -> Result<FusionReport, MultiRunError> {
     serde_json::from_str(raw).map_err(|_| MultiRunError::InvalidReport("malformed JSON".into()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedDraft {
+    pub winner: CandidateId,
+    pub batch: FileMutationBatchReceipt,
+}
+
+pub fn apply_selected_draft(
+    run: &MultiRunState,
+    parent: &Path,
+    winner_worktree: &Path,
+    base_commit: &str,
+) -> Result<AppliedDraft, String> {
+    let winner = run
+        .human_winner
+        .ok_or_else(|| MultiRunError::NoHumanWinner.to_string())?;
+    if matches!(run.status, MultiRunStatus::Applied) {
+        return Err(MultiRunError::AlreadyApplied.to_string());
+    }
+    if !run.candidate_is_pickable(winner) {
+        return Err(MultiRunError::CandidateNotPickable.to_string());
+    }
+    let files = apply_worktree_files(parent, winner_worktree, base_commit)?;
+    if files.is_empty() {
+        return Err("selected candidate has no file changes to apply".into());
+    }
+    let receipts = files
+        .into_iter()
+        .map(|file| FileMutationReceipt::new(file.path, "multi_run_apply", file.before, file.after))
+        .collect::<Vec<_>>();
+    let batch = FileMutationBatchReceipt::new(receipts)?;
+    Ok(AppliedDraft { winner, batch })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedFile {
+    path: PathBuf,
+    before: FileState,
+    after: FileState,
+}
+
+fn apply_worktree_files(
+    parent: &Path,
+    worktree: &Path,
+    base_commit: &str,
+) -> Result<Vec<AppliedFile>, String> {
+    let parent = canonical_dir(parent)?;
+    let worktree = canonical_dir(worktree)?;
+    if parent == worktree {
+        return Err("candidate worktree cannot be the parent workspace".into());
+    }
+    let changed = changed_relative_paths(&worktree, base_commit)?;
+    if changed.len() > MAX_APPLY_FILES {
+        return Err(format!(
+            "selected draft changes {} files; apply is limited to {MAX_APPLY_FILES}",
+            changed.len()
+        ));
+    }
+    let mut applied = Vec::new();
+    for relative in changed {
+        match apply_one_path(&parent, &worktree, base_commit, &relative) {
+            Ok(Some(file)) => applied.push(file),
+            Ok(None) => {}
+            Err(error) => {
+                restore_applied(&applied);
+                return Err(error);
+            }
+        }
+    }
+    Ok(applied)
+}
+
+fn apply_one_path(
+    parent: &Path,
+    worktree: &Path,
+    base_commit: &str,
+    relative: &Path,
+) -> Result<Option<AppliedFile>, String> {
+    let parent_path = parent.join(relative);
+    let worktree_path = worktree.join(relative);
+    reject_escape(parent, &parent_path)?;
+    reject_escape(worktree, &worktree_path)?;
+    let before = read_file_state(&parent_path)?;
+    let base = read_base_state(parent, base_commit, relative)?;
+    if before != base {
+        return Err(format!(
+            "parent path {} changed since the candidate base",
+            relative.display()
+        ));
+    }
+    let after = read_file_state(&worktree_path)?;
+    if before == after {
+        return Ok(None);
+    }
+    write_file_state(&parent_path, &after)?;
+    Ok(Some(AppliedFile {
+        path: parent_path,
+        before,
+        after,
+    }))
+}
+
+fn restore_applied(applied: &[AppliedFile]) {
+    for file in applied.iter().rev() {
+        let _ = write_file_state(&file.path, &file.before);
+    }
+}
+
+#[cfg(test)]
+pub fn restore_applied_draft(batch: &FileMutationBatchReceipt) -> Result<(), String> {
+    for receipt in batch.receipts().iter().rev() {
+        write_file_state(&receipt.path, &receipt.before)?;
+    }
+    Ok(())
+}
+
+fn changed_relative_paths(worktree: &Path, base_commit: &str) -> Result<Vec<PathBuf>, String> {
+    let mut names = BTreeSet::new();
+    for line in git_stdout(
+        worktree,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=ACDMRTUXB",
+            base_commit,
+            "--",
+        ],
+    )?
+    .lines()
+    {
+        insert_relative(&mut names, line)?;
+    }
+    for line in git_stdout(worktree, &["ls-files", "--others", "--exclude-standard"])?.lines() {
+        insert_relative(&mut names, line)?;
+    }
+    Ok(names.into_iter().collect())
+}
+
+fn insert_relative(names: &mut BTreeSet<PathBuf>, raw: &str) -> Result<(), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    names.insert(safe_relative(raw)?);
+    Ok(())
+}
+
+fn safe_relative(raw: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(raw);
+    if path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+        || raw
+            .split(['/', '\\'])
+            .any(|part| part == ".git" || part.is_empty())
+    {
+        return Err(format!("refusing unsafe draft path {raw}"));
+    }
+    Ok(path)
+}
+
+fn canonical_dir(path: &Path) -> Result<PathBuf, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("{} is not a directory", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+fn reject_escape(root: &Path, path: &Path) -> Result<(), String> {
+    let mut current = path.to_path_buf();
+    while !current.exists() {
+        if !current.pop() {
+            break;
+        }
+    }
+    let canonical = current
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !canonical.starts_with(root) {
+        return Err(format!("draft path escaped {}", root.display()));
+    }
+    Ok(())
+}
+
+fn read_file_state(path: &Path) -> Result<FileState, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(FileState::Missing),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!("refusing symlink {}", path.display()));
+            }
+            if !metadata.is_file() {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+            if metadata.len() > MAX_APPLY_FILE_BYTES as u64 {
+                return Err(format!(
+                    "{} exceeds the {MAX_APPLY_FILE_BYTES} byte apply limit",
+                    path.display()
+                ));
+            }
+            let text = std::fs::read_to_string(path)
+                .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+            FileState::utf8(text)
+        }
+    }
+}
+
+fn read_base_state(repo: &Path, base_commit: &str, relative: &Path) -> Result<FileState, String> {
+    let spec = format!(
+        "{base_commit}:{}",
+        relative.to_string_lossy().replace('\\', "/")
+    );
+    match git_stdout_allow_fail(repo, &["show", &spec]) {
+        Ok(text) => FileState::utf8(text),
+        Err(_) => Ok(FileState::Missing),
+    }
+}
+
+fn write_file_state(path: &Path, state: &FileState) -> Result<(), String> {
+    match state {
+        FileState::Missing => {
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+            }
+            Ok(())
+        }
+        FileState::Utf8(text) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("{}: {error}", parent.display()))?;
+            }
+            std::fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
+        }
+    }
+}
+
+fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    String::from_utf8(output.stdout).map_err(|_| "git output is not UTF-8".into())
+}
+
+fn git_stdout_allow_fail(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    git_stdout(cwd, args)
+}
+
+pub fn unpicked_worktree_ids(run: &MultiRunState) -> Result<Vec<Uuid>, String> {
+    let winner = run
+        .human_winner
+        .ok_or_else(|| MultiRunError::NoHumanWinner.to_string())?;
+    Ok(run
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.definition.id != winner)
+        .filter_map(|candidate| candidate.worktree_id)
+        .collect())
 }
 
 fn checked_text(value: String, max: usize, label: &str) -> Result<String, MultiRunError> {
@@ -647,6 +989,44 @@ mod tests {
         .unwrap();
         assert!(run.judgment.is_none());
         assert_eq!(run.status, MultiRunStatus::ReadyToJudge);
+        assert!(run.human_winner.is_none());
+    }
+
+    #[test]
+    fn human_draft_pick_requires_completed_evidence_and_is_not_set_by_the_judge() {
+        let definition = MultiRunDefinition::build("task", 2, None, &[model("p", "m")]).unwrap();
+        let mut run = MultiRunState::preview(definition, String::new());
+        assert_eq!(
+            run.pick_candidate(CandidateId(1)),
+            Err(MultiRunError::CandidateNotPickable)
+        );
+        for candidate in run.candidates.clone() {
+            run.set_worktree(candidate.definition.id, Uuid::new_v4())
+                .unwrap();
+            run.candidates
+                .iter_mut()
+                .find(|entry| entry.definition.id == candidate.definition.id)
+                .unwrap()
+                .status = CandidateStatus::Completed;
+            run.set_evidence(
+                candidate.definition.id,
+                CandidateEvidence::from_bounded_diff(&candidate.definition.id.label(), 1, 0),
+            )
+            .unwrap();
+        }
+        run.status = MultiRunStatus::ReadyToJudge;
+        run.apply_judgment(JudgmentReport {
+            winner: 1,
+            rationale: "advisory only".into(),
+        })
+        .unwrap();
+        assert!(run.human_winner.is_none());
+        run.pick_candidate(CandidateId(2)).unwrap();
+        assert_eq!(run.human_winner, Some(CandidateId(2)));
+        assert_eq!(
+            run.pick_candidate(CandidateId(9)),
+            Err(MultiRunError::CandidateNotPickable)
+        );
     }
 
     #[test]
@@ -673,5 +1053,187 @@ mod tests {
         assert!(run.candidates[0].estimated_cost.starts_with("~$"));
         assert_ne!(run.candidates[0].estimated_cost, "~$0");
         assert_eq!(run.candidates[1].estimated_cost, "unknown");
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "CA Test")
+            .env("GIT_AUTHOR_EMAIL", "ca@example.invalid")
+            .env("GIT_COMMITTER_NAME", "CA Test")
+            .env("GIT_COMMITTER_EMAIL", "ca@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn repository() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q"]);
+        std::fs::write(root.path().join("tracked.txt"), "base\n").unwrap();
+        git(root.path(), &["add", "tracked.txt"]);
+        git(root.path(), &["commit", "-q", "-m", "base"]);
+        root
+    }
+
+    async fn two_candidate_worktrees() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        crate::worktree::WorktreeStore,
+        crate::worktree::WorktreeRecord,
+        crate::worktree::WorktreeRecord,
+        String,
+    ) {
+        let repository = repository();
+        let data = tempfile::tempdir().unwrap();
+        let store = crate::worktree::WorktreeStore::new(data.path().join("worktrees"), true);
+        let first = store
+            .create(repository.path(), "multi-run-1", Some("HEAD"))
+            .await
+            .unwrap();
+        let second = store
+            .create(repository.path(), "multi-run-2", Some("HEAD"))
+            .await
+            .unwrap();
+        let base = first.base_commit.clone();
+        (repository, data, store, first, second, base)
+    }
+
+    fn ready_run(
+        first: &crate::worktree::WorktreeRecord,
+        second: &crate::worktree::WorktreeRecord,
+    ) -> MultiRunState {
+        let definition = MultiRunDefinition::build(
+            "same task",
+            2,
+            Some(&model("alpha", "one")),
+            &[model("alpha", "one"), model("beta", "two")],
+        )
+        .unwrap();
+        let mut run = MultiRunState::preview(definition, "frozen".into());
+        run.set_worktree(CandidateId(1), first.id).unwrap();
+        run.set_worktree(CandidateId(2), second.id).unwrap();
+        for candidate in run.candidates.iter_mut() {
+            candidate.status = CandidateStatus::Completed;
+        }
+        run.set_evidence(
+            CandidateId(1),
+            CandidateEvidence::from_bounded_diff("winner", 1, 0),
+        )
+        .unwrap();
+        run.set_evidence(
+            CandidateId(2),
+            CandidateEvidence::from_bounded_diff("loser", 1, 0),
+        )
+        .unwrap();
+        run.status = MultiRunStatus::ReadyToJudge;
+        run
+    }
+
+    #[tokio::test]
+    async fn human_draft_candidates_share_base_and_keep_isolated_edits() {
+        let (repository, _data, _store, first, second, base) = two_candidate_worktrees().await;
+        assert_eq!(first.base_commit, second.base_commit);
+        assert_eq!(first.base_commit, base);
+        assert_ne!(first.path, second.path);
+        std::fs::write(first.path.join("tracked.txt"), "from-one\n").unwrap();
+        std::fs::write(second.path.join("tracked.txt"), "from-two\n").unwrap();
+        std::fs::write(first.path.join("only-one.txt"), "one\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
+            "base\n"
+        );
+        assert!(!repository.path().join("only-one.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(second.path.join("tracked.txt")).unwrap(),
+            "from-two\n"
+        );
+        assert!(!second.path.join("only-one.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(first.path.join("tracked.txt")).unwrap(),
+            "from-one\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn human_draft_apply_requires_pick_and_copies_only_the_winner() {
+        let (repository, _data, store, first, second, base) = two_candidate_worktrees().await;
+        std::fs::write(first.path.join("tracked.txt"), "winner\n").unwrap();
+        std::fs::write(second.path.join("tracked.txt"), "loser\n").unwrap();
+        let mut run = ready_run(&first, &second);
+        run.apply_judgment(JudgmentReport {
+            winner: 2,
+            rationale: "judge prefers the other draft".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            apply_selected_draft(&run, repository.path(), &first.path, &base).unwrap_err(),
+            MultiRunError::NoHumanWinner.to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
+            "base\n"
+        );
+        run.pick_candidate(CandidateId(1)).unwrap();
+        let applied = apply_selected_draft(&run, repository.path(), &first.path, &base).unwrap();
+        assert_eq!(applied.winner, CandidateId(1));
+        assert_eq!(
+            std::fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
+            "winner\n"
+        );
+        restore_applied_draft(&applied.batch).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
+            "base\n"
+        );
+        let _ = store;
+    }
+
+    #[tokio::test]
+    async fn human_draft_apply_refuses_a_diverged_parent_path() {
+        let (repository, _data, _store, first, second, base) = two_candidate_worktrees().await;
+        std::fs::write(first.path.join("tracked.txt"), "winner\n").unwrap();
+        std::fs::write(repository.path().join("tracked.txt"), "parent-edit\n").unwrap();
+        let mut run = ready_run(&first, &second);
+        run.pick_candidate(CandidateId(1)).unwrap();
+        let error = apply_selected_draft(&run, repository.path(), &first.path, &base).unwrap_err();
+        assert!(error.contains("changed since the candidate base"));
+        assert_eq!(
+            std::fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
+            "parent-edit\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn human_draft_discard_removes_unpicked_dirty_worktrees_and_keeps_the_winner() {
+        let (_repository, _data, store, first, second, _base) = two_candidate_worktrees().await;
+        std::fs::write(first.path.join("tracked.txt"), "winner\n").unwrap();
+        std::fs::write(second.path.join("tracked.txt"), "loser\n").unwrap();
+        let mut run = ready_run(&first, &second);
+        run.pick_candidate(CandidateId(1)).unwrap();
+        let unpicked = unpicked_worktree_ids(&run).unwrap();
+        assert_eq!(unpicked, vec![second.id]);
+        assert!(matches!(
+            store.cleanup(&second.id.to_string(), None).await,
+            Err(crate::worktree::WorktreeError::Dirty)
+        ));
+        store
+            .discard_dirty(&second.id.to_string(), None)
+            .await
+            .unwrap();
+        assert!(!second.path.exists());
+        assert!(first.path.exists());
+        assert_eq!(
+            std::fs::read_to_string(first.path.join("tracked.txt")).unwrap(),
+            "winner\n"
+        );
+        assert!(store.record(&first.id.to_string()).is_ok());
+        assert!(store.record(&second.id.to_string()).is_err());
     }
 }

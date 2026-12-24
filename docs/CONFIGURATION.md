@@ -144,6 +144,8 @@ The config also supports MCP, LSP, skills, plugins, hooks, permission rules,
 model profiles, route presets, sessions, memory, learning, review, and automation.
 `[agent] review_changes` defaults on for interactive completion. Headless
 `ca -p` starts that review only when `--check` or `--check-converge` is set.
+`mcp.pinned_manifests` stores the last human-accepted SHA-256 of each MCP server's advertised tool names, descriptions, and input schemas. The first successful discovery of a trusted server writes that pin. A later mismatch is drift and is not rewritten until `/mcp trust-manifest <server> <sha256>`. Project `.ca/mcp.toml` trust remains `mcp.trusted_projects`.
+
 `[mcp.mechanistic] automatic_verification` defaults on; a headless workspace
 with no recognized project verifier skips that check instead of failing.
 Configure only the integrations you intend to run. Use their dedicated guides

@@ -5,7 +5,7 @@ expression: "wide_narrow(render_to_text(&preview, 100, 30),\nrender_to_text(&pre
 
  ┌ Multi-run · isolated candidates ───────────────────────────────────────────────────────────────┐
  │preview · 2 candidates · cost estimate shown per route when configured                          │
- │Candidate worktrees and branches remain user-owned; nothing is merged or attached.              │
+ │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
  │▶ candidate-1 · mimo/mimo-v2.5-pro · planned · unknown                                          │
  │  worktree planned · evidence pending                                                           │
@@ -37,8 +37,8 @@ c└─────────────────────────�
  ┌ Multi-run · isolated candidates ───────────────────────┐
  │preview · 2 candidates · cost estimate shown per route  │
  │when configured                                         │
- │Candidate worktrees and branches remain user-owned;     │
- │nothing is merged or attached.                          │
+ │Pick one completed candidate to apply it. Unpicked      │
+ │drafts are discarded after confirm.                     │
  │                                                        │
  │┌ Confirm multi-run action ────────────────────────────┐│
  ││Start candidates                                      ││

@@ -137,6 +137,8 @@ Repository-query and verification tools use the shared local codex-team engine
 without an MCP setup step. Explicit external backends retain their binding.
 Ordinary filesystem tools retain untracked and non-Git scope.
 
+`/multi-run [2-5] [request]` is the explicit parallel drafting flow. Each candidate uses an exact configured `provider/model` route in its own Git worktree. After the drafts finish, inspect the summaries and diffs, press Enter on one completed candidate, and confirm. Only that draft is copied into the current workspace and opened in `/diff`. Unpicked candidate worktrees are discarded after that confirmation. The optional `Shift+J` judge is advisory and never applies a draft. Ordinary chat still uses the session model.
+
 ## Cross-provider plan handoffs
 
 In a persistent interactive session, ask CA to send a plan between named agents
@@ -353,6 +355,7 @@ reviewed with its digest, and `--skip-worktree-setup` skips it. Git metadata is
 required for Git/worktree operations.
 
 Skills, MCP, LSP, hooks, plugins, and managed local runtimes are optional.
+After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin of that canonical tool manifest in the profile config. A later change to tool names, descriptions, or input schemas is reported by `/mcp` and blocks calls until `/mcp trust-manifest <server> <sha256>` confirms the live hash. Key order in a schema does not count as drift.
 `--skill ID` selects an exact filesystem skill; `--plugin-dir DIR` loads a
 validated plugin for this process. Shell integration is available through
 `ca shell-integration zsh` and explicit install/uninstall commands.

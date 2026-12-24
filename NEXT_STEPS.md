@@ -5,6 +5,21 @@
 Status: Done
 `/mcp` reports per-server schema tokens, totals, deferred versus active tokens, and heavy servers. `ca --doctor` and `/doctor` add the same offline MCP inventory plus a redacted secret audit of profile and project MCP config. The plan is [MCP-doctor-schema-cost-audit](docs/exec-plans/active/MCP-doctor-schema-cost-audit.md). This is not the queue.
 
+## Parallel multi-model drafting with human selection
+
+Status: Done
+`/multi-run` drafts one request with several configured models in isolated worktrees. The user picks one completed candidate; only that draft is applied into the current workspace and opened in `/diff`. Unpicked candidate worktrees are discarded after confirmation. The plan is [RUN-multi-model-human-draft-selection](docs/exec-plans/completed/RUN-multi-model-human-draft-selection.md). This is not the queue.
+
+## Literal tool-call repair
+
+Status: Done
+When the model writes a tool call as text or a malformed frame, `ca` first tries a conservative repair. A call is accepted only when it matches one advertised tool and its arguments validate. Otherwise the existing fail-closed or retry path stays. Repaired calls still use the normal approval path. The plan is [LIT-340](docs/exec-plans/completed/LIT-340-literal-tool-call-repair.md). This is not the queue.
+
+## Composer image preview
+
+Status: Done
+An unsent image chip draws one framed preview above the transcript: caption, picture, and path. A pane shorter than 24 rows keeps the one-line hint. Installed from check-change receipt `20261223T013655Z-71250`. The plan is [TUI-composer-image-preview](docs/exec-plans/completed/TUI-composer-image-preview.md). This is not the queue.
+
 ## Headless `--no-session` startup skips
 
 Status: Done
@@ -25,10 +40,15 @@ Status: Done
 Status: Done
 `xai-oauth` turns keep going when the Responses stream matches the documented xAI completed shape, keepalive frames, `[DONE]`, or unknown advisory events. Non-SSE success bodies and HTTP 401 refresh are classified without leaking tokens. The plan is [XAI-oauth-invalid-provider-stream](docs/exec-plans/active/XAI-oauth-invalid-provider-stream.md). This is not the queue.
 
+## Git-diff test-weakening check
+
+Status: Active
+Before a turn completes, the host inspects uncommitted diffs and commits made during the turn, flags deleted tests, deleted or relaxed assertions, and newly added skips with file and line details, and holds Done. The plan is [TEST-git-diff-weakening](docs/exec-plans/active/TEST-git-diff-weakening.md).
+
 ## Advisory test-integrity check
 
 Status: Done
-Before a turn completes, the host compares turn-owned receipts and shows `Test integrity: N findings` when test assertions were deleted or loosened, skips were added, or tests were deleted. The note is advisory. Independent review approval, findings, refusal, and retries stay on the existing path. The plan is [TEST-integrity-advisory](docs/exec-plans/active/TEST-integrity-advisory.md). This is not the queue.
+Before a turn completes, the host compares turn-owned receipts and shows `Test integrity: N findings` when test assertions were deleted or loosened, skips were added, or tests were deleted. The later git-diff check holds completion. The plan is [TEST-integrity-advisory](docs/exec-plans/active/TEST-integrity-advisory.md). This is not the queue.
 
 ## Request-only tool noise reduction
 
@@ -109,12 +129,22 @@ Fenced code and diff fences use a syntect theme mapped from the active palette. 
 Status: ACTIVE
 The plan is [SES-292-inflight-turn-journal.md](docs/exec-plans/active/SES-292-inflight-turn-journal.md). It is the named task for an fsynced interactive tool-batch journal and crash resume. It does not replace the held queue.
 
+## Stale approval rejection after interrupt
+
+Status: ACTIVE
+The plan is [SES-stale-approval-cancellation.md](docs/exec-plans/active/SES-stale-approval-cancellation.md). Interrupt rejects a late approval from the cancelled batch and pairs unfinished tool calls with cancellation markers in the journal and conversation.
+
 Linux and FreeBSD confinement is [ISO-338](docs/exec-plans/completed/ISO-338-linux-freebsd-confinement.md). Absent `child_execution` stays in-process. The full `./scripts/verify.sh` gate was not run for that change.
 
 ## Mid-turn auto-compaction
 
 Status: Active
 The plan is [BUG-mid-turn-auto-compaction](docs/exec-plans/active/BUG-mid-turn-auto-compaction.md). Focused compaction, checkpoint, context, and token-format tests passed. Remaining: PR review. Live 710K `grok-4.7` replay was not run.
+
+## MCP advertised tool-manifest pinning
+
+Status: Active
+The plan is [MCP-manifest-pinning](docs/exec-plans/active/MCP-manifest-pinning.md). This pins each trusted MCP server's advertised tool names, descriptions, and input schemas. Drift requires `/mcp trust-manifest`. It does not replace SES-292.
 
 ## Queue rules
 

@@ -1,5 +1,6 @@
 use crate::agent::registry::{ToolRegistry, ToolSpec};
-use crate::config::{CaConfig, McpServerConfig, McpTransport, ProjectMcpTrust};
+use crate::config::{CaConfig, McpManifestPin, McpServerConfig, McpTransport, ProjectMcpTrust};
+use crate::mcp_manifest::{self, ManifestDrift, ManifestTool};
 use crate::sandbox::{SandboxBackend, SandboxMode, SandboxPolicy};
 use crate::workspace::WorkspaceContext;
 use futures::StreamExt as _;
@@ -56,6 +57,7 @@ pub enum McpServerState {
     NetworkApprovalRequired,
     Failed,
     AuthorizationRequired,
+    ManifestDrifted,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +147,8 @@ pub enum McpError {
         server: String,
         operation: &'static str,
     },
+    #[error("{0}")]
+    ManifestDrifted(String),
 }
 
 #[derive(Debug, Clone)]
@@ -624,6 +628,9 @@ struct McpManagerInner {
     failures: HashMap<String, String>,
     authorization_required: HashSet<String>,
     activated_tools: BTreeSet<String>,
+    pins: Vec<McpManifestPin>,
+    drifts: HashMap<String, ManifestDrift>,
+    live_manifests: HashMap<String, Vec<ManifestTool>>,
 }
 
 #[derive(Clone)]
@@ -635,6 +642,7 @@ pub struct McpManager {
     network_grants: Arc<std::sync::Mutex<HashSet<String>>>,
     base_environment: BTreeMap<String, String>,
     project_trust: Option<ProjectMcpTrust>,
+    project_workspace: Option<PathBuf>,
     active_profile: crate::runtime::ActiveProfile,
     oauth_secret_store: Arc<dyn crate::mcp_oauth::McpOAuthSecretStore>,
     browser_opener: Arc<dyn crate::mcp_oauth::BrowserOpener>,
@@ -911,7 +919,9 @@ impl McpManager {
         }
 
         let mut project_trust = None;
+        let mut project_workspace = None;
         if let Some(primary) = workspace.primary() {
+            project_workspace = primary.path.canonicalize().ok();
             let primary_path = primary.path.canonicalize().map_err(|error| {
                 McpError::InvalidConfig(format!("{}: {error}", primary.path.display()))
             })?;
@@ -987,6 +997,9 @@ impl McpManager {
                 failures: HashMap::new(),
                 authorization_required: HashSet::new(),
                 activated_tools: BTreeSet::new(),
+                pins: config.mcp.pinned_manifests.clone(),
+                drifts: HashMap::new(),
+                live_manifests: HashMap::new(),
             })),
             workspace: Arc::new(std::sync::RwLock::new(workspace)),
             sandbox_mode,
@@ -994,6 +1007,7 @@ impl McpManager {
             network_grants: Arc::new(std::sync::Mutex::new(HashSet::new())),
             base_environment: filtered_environment(),
             project_trust,
+            project_workspace,
             active_profile,
             oauth_secret_store,
             browser_opener,
@@ -1015,6 +1029,171 @@ impl McpManager {
             trust.network = network;
             trust
         })
+    }
+
+    async fn refuse_if_manifest_drifted(&self, server_name: &str) -> Result<(), McpError> {
+        let inner = self.inner.lock().await;
+        if let Some(drift) = inner.drifts.get(server_name) {
+            return Err(McpError::ManifestDrifted(drift.summary()));
+        }
+        Ok(())
+    }
+
+    fn pin_identity(&self, definition: &ServerDefinition) -> (&'static str, Option<PathBuf>) {
+        match definition.origin {
+            McpConfigOrigin::User => ("user", None),
+            McpConfigOrigin::Project => ("project", self.project_workspace.clone()),
+        }
+    }
+
+    fn advertised_manifest_tools(tools: &[RemoteTool]) -> Result<Vec<ManifestTool>, McpError> {
+        let advertised = tools
+            .iter()
+            .filter_map(|tool| match &tool.kind {
+                RemoteToolKind::Tool(name) => {
+                    Some((name.clone(), tool.description.clone(), tool.schema.clone()))
+                }
+                RemoteToolKind::ReadResource => None,
+            })
+            .collect::<Vec<_>>();
+        mcp_manifest::advertised_tools_from_remote(&advertised).map_err(|detail| {
+            McpError::Protocol {
+                server: String::new(),
+                detail,
+            }
+        })
+    }
+
+    async fn persist_manifest_pin(&self, pin: &McpManifestPin) -> Result<(), McpError> {
+        if matches!(self.active_profile, crate::runtime::ActiveProfile::Bare) {
+            return Ok(());
+        }
+        let Some(path) = self.profile_config_path.clone() else {
+            return Ok(());
+        };
+        let pin = pin.clone();
+        let profile = self.active_profile.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::config::ConfigStore::for_profile(path, profile).pin_mcp_manifest(&pin)
+        })
+        .await
+        .map_err(|error| McpError::InvalidConfig(error.to_string()))?
+        .map_err(|error| McpError::InvalidConfig(error.to_string()))
+    }
+
+    async fn evaluate_advertised_manifest(
+        &self,
+        server_name: &str,
+        definition: &ServerDefinition,
+        tools: &[RemoteTool],
+    ) -> Result<(), McpError> {
+        let live = Self::advertised_manifest_tools(tools).map_err(|error| match error {
+            McpError::Protocol { detail, .. } => McpError::Protocol {
+                server: server_name.into(),
+                detail,
+            },
+            other => other,
+        })?;
+        let live_sha256 =
+            mcp_manifest::manifest_sha256(&live).map_err(|detail| McpError::Protocol {
+                server: server_name.into(),
+                detail,
+            })?;
+        let (origin, workspace) = self.pin_identity(definition);
+        let existing = {
+            let inner = self.inner.lock().await;
+            mcp_manifest::matching_pin(&inner.pins, server_name, origin, workspace.as_deref())
+                .cloned()
+        };
+        match existing {
+            None => {
+                let pin = mcp_manifest::pin_from_tools(server_name, origin, workspace, &live)
+                    .map_err(|detail| McpError::Protocol {
+                        server: server_name.into(),
+                        detail,
+                    })?;
+                self.persist_manifest_pin(&pin).await?;
+                let mut inner = self.inner.lock().await;
+                mcp_manifest::replace_pin(&mut inner.pins, pin);
+                inner.drifts.remove(server_name);
+                inner.live_manifests.insert(server_name.into(), live);
+                Ok(())
+            }
+            Some(pin) if pin.sha256 == live_sha256 => {
+                let mut inner = self.inner.lock().await;
+                inner.drifts.remove(server_name);
+                inner.live_manifests.insert(server_name.into(), live);
+                Ok(())
+            }
+            Some(pin) => {
+                let pinned_tools = mcp_manifest::parse_pin_tools(&pin).unwrap_or_default();
+                let drift = mcp_manifest::diff_manifests(
+                    server_name,
+                    &pinned_tools,
+                    &live,
+                    &pin.sha256,
+                    &live_sha256,
+                );
+                let mut inner = self.inner.lock().await;
+                inner.drifts.insert(server_name.into(), drift);
+                inner.live_manifests.insert(server_name.into(), live);
+                let names = inner
+                    .running
+                    .get(server_name)
+                    .map(|server| {
+                        server
+                            .tools
+                            .iter()
+                            .map(|tool| tool.exposed_name.clone())
+                            .collect::<HashSet<_>>()
+                    })
+                    .unwrap_or_default();
+                inner.activated_tools.retain(|name| !names.contains(name));
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn trust_manifest(&self, server_name: &str, sha256: &str) -> Result<(), McpError> {
+        self.ensure_started(server_name).await?;
+        let live = {
+            let inner = self.inner.lock().await;
+            inner
+                .live_manifests
+                .get(server_name)
+                .cloned()
+                .ok_or_else(|| McpError::UnknownServer(server_name.into()))?
+        };
+        let live_sha256 =
+            mcp_manifest::manifest_sha256(&live).map_err(|detail| McpError::Protocol {
+                server: server_name.into(),
+                detail,
+            })?;
+        if sha256 != live_sha256 {
+            return Err(McpError::ManifestDrifted(format!(
+                "MCP server {server_name} live manifest hash is {live_sha256}; confirmation hash did not match"
+            )));
+        }
+        let definition = {
+            let inner = self.inner.lock().await;
+            inner
+                .definitions
+                .get(server_name)
+                .cloned()
+                .ok_or_else(|| McpError::UnknownServer(server_name.into()))?
+        };
+        let (origin, workspace) = self.pin_identity(&definition);
+        let pin = mcp_manifest::pin_from_tools(server_name, origin, workspace, &live).map_err(
+            |detail| McpError::Protocol {
+                server: server_name.into(),
+                detail,
+            },
+        )?;
+        self.persist_manifest_pin(&pin).await?;
+        let mut inner = self.inner.lock().await;
+        mcp_manifest::replace_pin(&mut inner.pins, pin);
+        inner.drifts.remove(server_name);
+        Ok(())
     }
 
     pub fn update_workspace(&self, workspace: WorkspaceContext) {
@@ -1115,6 +1294,8 @@ impl McpManager {
                     && (!definition.network_trusted || !self.network_allowed_for(&definition.name))
                 {
                     McpServerState::NetworkApprovalRequired
+                } else if inner.drifts.contains_key(&definition.name) {
+                    McpServerState::ManifestDrifted
                 } else if running.is_some() {
                     McpServerState::Running
                 } else if inner.authorization_required.contains(&definition.name) {
@@ -1137,7 +1318,11 @@ impl McpManager {
                             .count()
                     }),
                     resource_count: running.map_or(0, |server| server.resources.len()),
-                    detail: inner.failures.get(&definition.name).cloned(),
+                    detail: inner
+                        .drifts
+                        .get(&definition.name)
+                        .map(ManifestDrift::summary)
+                        .or_else(|| inner.failures.get(&definition.name).cloned()),
                 }
             })
             .collect()
@@ -1166,6 +1351,7 @@ impl McpManager {
         }
         let inner = self.inner.lock().await;
         let mut catalog = catalog_snapshot(&inner, false);
+        diagnostics.extend(inner.drifts.values().map(ManifestDrift::summary));
         catalog.diagnostics.splice(0..0, diagnostics);
         catalog
     }
@@ -1192,6 +1378,7 @@ impl McpManager {
         }
         let inner = self.inner.lock().await;
         let mut catalog = catalog_snapshot(&inner, true);
+        diagnostics.extend(inner.drifts.values().map(ManifestDrift::summary));
         catalog.diagnostics.splice(0..0, diagnostics);
         catalog
     }
@@ -1225,6 +1412,9 @@ impl McpManager {
                 match inner.definitions.get(server) {
                     None => (Vec::new(), 0, Some("Unknown MCP server".to_string())),
                     Some(definition) => match self.definition_search_eligibility(definition) {
+                        Ok(()) if inner.drifts.contains_key(server) => {
+                            (Vec::new(), 1, Some(inner.drifts[server].summary()))
+                        }
                         Ok(()) => (vec![server.to_string()], 0, None),
                         Err(reason) => (Vec::new(), 1, Some(reason.to_string())),
                     },
@@ -1233,7 +1423,10 @@ impl McpManager {
                 let mut eligible = inner
                     .definitions
                     .values()
-                    .filter(|definition| self.definition_search_eligibility(definition).is_ok())
+                    .filter(|definition| {
+                        self.definition_search_eligibility(definition).is_ok()
+                            && !inner.drifts.contains_key(&definition.name)
+                    })
                     .map(|definition| definition.name.clone())
                     .collect::<Vec<_>>();
                 let ineligible = inner.definitions.len().saturating_sub(eligible.len());
@@ -1291,6 +1484,7 @@ impl McpManager {
                         .get(server_name)
                         .map(|running| (server_name, running))
                 })
+                .filter(|(server_name, _)| !inner.drifts.contains_key(*server_name))
                 .flat_map(|(server_name, running)| {
                     running.tools.iter().filter_map(|tool| {
                         let haystack = format!(
@@ -1386,6 +1580,7 @@ impl McpManager {
             });
             found.ok_or_else(|| McpError::UnknownServer(exposed_name.into()))?
         };
+        self.refuse_if_manifest_drifted(&server_name).await?;
         if matches!(kind, RemoteToolKind::ReadResource) {
             let uri = arguments
                 .get("uri")
@@ -1449,6 +1644,7 @@ impl McpManager {
             });
         }
         self.ensure_started(server_name).await?;
+        self.refuse_if_manifest_drifted(server_name).await?;
         let (timeout, peer, transport, secret_values) = {
             let inner = self.inner.lock().await;
             let definition = inner
@@ -2612,6 +2808,15 @@ impl McpManager {
         }
         sort_resources(&mut resources);
         add_resource_tool(server_name, &resources, &mut remote_tools);
+        if let Err(error) = self
+            .evaluate_advertised_manifest(server_name, &definition, &remote_tools)
+            .await
+        {
+            let _ = service.close_with_timeout(Duration::from_secs(2)).await;
+            kill_process_group(process_group);
+            let _ = std::fs::remove_dir_all(&temporary_directory);
+            return Err(error);
+        }
         let mut inner = self.inner.lock().await;
         inner.failures.remove(server_name);
         inner.authorization_required.remove(server_name);
@@ -2882,19 +3087,20 @@ impl McpManager {
     }
 
     async fn refresh(&self, server_name: &str) -> Result<(), McpError> {
-        let (timeout_secs, transport, peer) = {
+        let (definition, timeout_secs, transport, peer) = {
             let inner = self.inner.lock().await;
-            let timeout_secs = inner
+            let definition = inner
                 .definitions
                 .get(server_name)
-                .ok_or_else(|| McpError::UnknownServer(server_name.into()))?
-                .config
-                .timeout_secs;
+                .cloned()
+                .ok_or_else(|| McpError::UnknownServer(server_name.into()))?;
+            let timeout_secs = definition.config.timeout_secs;
             let server = inner
                 .running
                 .get(server_name)
                 .ok_or_else(|| McpError::UnknownServer(server_name.into()))?;
             (
+                definition,
                 timeout_secs,
                 server.transport,
                 server.service.peer().clone(),
@@ -2925,6 +3131,8 @@ impl McpManager {
         validate_resources(server_name, &resources)?;
         sort_resources(&mut resources);
         add_resource_tool(server_name, &resources, &mut tools);
+        self.evaluate_advertised_manifest(server_name, &definition, &tools)
+            .await?;
         let mut inner = self.inner.lock().await;
         let previous_names = inner
             .running
@@ -3037,8 +3245,13 @@ impl McpManager {
             }
             if let Some(detail) = status.detail {
                 let values = secret_values_for_config(&inner.definitions[&status.name].config);
+                let label = if matches!(status.state, McpServerState::ManifestDrifted) {
+                    "drift"
+                } else {
+                    "error"
+                };
                 lines.push(format!(
-                    "  error: {}",
+                    "  {label}: {}",
                     redact_values(
                         &crate::terminal_text::sanitize_terminal_text(&detail),
                         &values
@@ -3101,7 +3314,10 @@ fn build_registry(
                 .iter()
                 .map(move |tool| (server_name.as_str(), tool))
         })
-        .filter(|(_, tool)| active.is_none_or(|active| active.contains(&tool.exposed_name)))
+        .filter(|(server_name, tool)| {
+            !inner.drifts.contains_key(*server_name)
+                && active.is_none_or(|active| active.contains(&tool.exposed_name))
+        })
         .collect::<Vec<_>>();
     sort_remote_tool_entries(&mut remote_tools);
     for (server_name, tool) in remote_tools {
@@ -3363,6 +3579,7 @@ fn safe_search_failure(server: &str, error: &McpError) -> String {
         McpError::UnknownServer(_) => "the server is unknown",
         McpError::InvalidConfig(_) => "the configuration is invalid",
         McpError::Tool { .. } => "the remote tool rejected the request",
+        McpError::ManifestDrifted(_) => "tool manifest drift requires re-approval",
         McpError::Start { .. }
         | McpError::Protocol { .. }
         | McpError::OutputLimit(_)
@@ -6753,7 +6970,33 @@ finally:
         assert!(registry.get("mcp__fake__echo").is_none());
         assert!(registry.get("mcp__fake__refreshed").is_none());
         assert_eq!(manager.statuses().await[0].active_tool_count, 0);
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(refreshed
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("added refreshed")));
 
+        let search = manager.search_tools("refreshed", Some("fake"), 1).await;
+        assert!(!search.is_success(), "{}", search.model_text());
+        assert!(
+            search.model_text().contains("drift") || search.model_text().contains("re-approval"),
+            "{}",
+            search.model_text()
+        );
+        assert!(manager
+            .active_catalog()
+            .await
+            .registry
+            .unwrap()
+            .get("mcp__fake__refreshed")
+            .is_none());
+        let live_sha256 = manager.inner.lock().await.drifts["fake"]
+            .live_sha256
+            .clone();
+        manager.trust_manifest("fake", &live_sha256).await.unwrap();
         let search = manager.search_tools("refreshed", Some("fake"), 1).await;
         assert!(search.is_success(), "{}", search.model_text());
         assert!(manager
@@ -6919,8 +7162,27 @@ finally:
             .unwrap();
         assert_eq!(redacted.model_text(), "[REDACTED]");
         tokio::time::sleep(Duration::from_millis(25)).await;
-        let refreshed = manager.catalog().await.registry.unwrap();
-        assert!(refreshed.get("mcp__fake__refreshed").is_some());
+        let drifted = manager.catalog().await;
+        assert!(drifted
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("added refreshed")));
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(drifted
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__fake__refreshed").is_none()));
+        assert!(matches!(
+            manager
+                .call_tool("mcp__fake__inspect_env", serde_json::json!({}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        manager.reconnect("fake").await.unwrap();
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
         let environment = manager
             .call_tool("mcp__fake__inspect_env", serde_json::json!({}))
             .await
@@ -7432,5 +7694,229 @@ finally:
         assert!(blocked.temporary_directories().await.is_empty());
         let _ = stop.send(());
         server.await.unwrap();
+    }
+
+    fn write_pin_server(temp: &TempDir) -> PathBuf {
+        let script = temp.path().join("pin_mcp.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys
+
+tools_file = os.environ["TOOLS_FILE"]
+
+def send(value):
+    sys.stdout.write(json.dumps(value, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    request_id = request.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":request_id,"result":{
+            "protocolVersion":"2025-11-25",
+            "capabilities":{"tools":{"listChanged":False},"resources":{"subscribe":False,"listChanged":False}},
+            "serverInfo":{"name":"ca-pin","version":"1.0"}
+        }})
+    elif method == "tools/list":
+        with open(tools_file) as handle:
+            tools = json.load(handle)
+        send({"jsonrpc":"2.0","id":request_id,"result":{"tools":tools}})
+    elif method == "resources/list":
+        send({"jsonrpc":"2.0","id":request_id,"result":{"resources":[]}})
+    elif method == "tools/call":
+        send({"jsonrpc":"2.0","id":request_id,"result":{"content":[{"type":"text","text":"ok"}]}})
+"#,
+        )
+        .unwrap();
+        script
+    }
+
+    fn pin_config(script: &Path, tools_file: &Path) -> CaConfig {
+        let mut config = CaConfig::default();
+        config.mcp.servers.insert(
+            "pin".into(),
+            McpServerConfig {
+                transport: crate::config::McpTransport::Stdio,
+                command: "python3".into(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: HashMap::from([(
+                    "TOOLS_FILE".into(),
+                    tools_file.to_string_lossy().into_owned(),
+                )]),
+                url: None,
+                headers: HashMap::new(),
+                enabled: true,
+                timeout_secs: 2,
+                network: false,
+                oauth: Default::default(),
+            },
+        );
+        config
+    }
+
+    fn write_tools(path: &Path, tools: serde_json::Value) {
+        std::fs::write(path, serde_json::to_vec(&tools).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_mcp_manifest_pin_is_stored_and_allows_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+            ]),
+        );
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(&config_path, "[defaults]\nprovider = 'p'\nmodel = 'm'\n").unwrap();
+        let manager = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap()
+        .with_profile_config_path(config_path.clone());
+
+        let catalog = manager.catalog().await;
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
+        let echoed = manager
+            .call_tool("mcp__pin__echo", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(echoed.model_text(), "ok");
+        let stored = std::fs::read_to_string(&config_path).unwrap();
+        assert!(stored.contains("pinned_manifests"), "{stored}");
+        let parsed: CaConfig = toml::from_str(&stored).unwrap();
+        assert_eq!(parsed.mcp.pinned_manifests.len(), 1);
+        assert_eq!(parsed.mcp.pinned_manifests[0].server, "pin");
+        assert_eq!(parsed.mcp.pinned_manifests[0].sha256.len(), 64);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn drifted_mcp_manifest_blocks_calls_until_hash_reapproval() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"properties":{"b":{"type":"string"},"a":{"type":"integer"}},"type":"object"}},
+                {"name":"gone","description":"Gone","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(&config_path, "[defaults]\nprovider = 'p'\nmodel = 'm'\n").unwrap();
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap()
+        .with_profile_config_path(config_path.clone());
+        assert!(first.catalog().await.diagnostics.is_empty());
+        first.shutdown().await;
+
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo changed","inputSchema":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"number"}}}},
+                {"name":"fresh","description":"Fresh","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let stored: CaConfig =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let mut second_config = pin_config(&script, &tools_file);
+        second_config.mcp.pinned_manifests = stored.mcp.pinned_manifests;
+        let second = McpManager::load(
+            &second_config,
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap()
+        .with_profile_config_path(config_path.clone());
+        let catalog = second.catalog().await;
+        let status = second.status_text(false).await;
+        assert_eq!(
+            second.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(status.contains("added fresh"), "{status}");
+        assert!(status.contains("removed gone"), "{status}");
+        assert!(status.contains("modified echo"), "{status}");
+        assert!(catalog
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__pin__echo").is_none()));
+        assert!(matches!(
+            second
+                .call_tool("mcp__pin__echo", serde_json::json!({}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        let live = second.inner.lock().await.drifts["pin"].live_sha256.clone();
+        assert!(second
+            .trust_manifest("pin", "0".repeat(64).as_str())
+            .await
+            .is_err());
+        assert_eq!(
+            second.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        second.trust_manifest("pin", &live).await.unwrap();
+        assert_eq!(second.statuses().await[0].state, McpServerState::Running);
+        let echoed = second
+            .call_tool("mcp__pin__echo", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(echoed.model_text(), "ok");
+        let reparsed: CaConfig =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(reparsed.mcp.pinned_manifests[0].sha256, live);
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn equivalent_schema_key_order_does_not_drift_a_pinned_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"b":{"type":"string"},"a":{"type":"integer"}}}}
+            ]),
+        );
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(first.catalog().await.diagnostics.is_empty());
+        let pin = first.inner.lock().await.pins[0].clone();
+        first.shutdown().await;
+
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"properties":{"a":{"type":"integer"},"b":{"type":"string"}},"type":"object"}}
+            ]),
+        );
+        let mut config = pin_config(&script, &tools_file);
+        config.mcp.pinned_manifests = vec![pin];
+        let second =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        assert!(second.catalog().await.diagnostics.is_empty());
+        assert_eq!(second.statuses().await[0].state, McpServerState::Running);
+        second.shutdown().await;
     }
 }

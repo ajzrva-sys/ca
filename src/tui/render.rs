@@ -1799,6 +1799,84 @@ fn provider_copy_text(state: &AppState) -> String {
     }
 }
 
+fn place_composer_image(frame: &mut ratatui::Frame, area: Rect, state: &AppState) -> Rect {
+    let Some(preview) = state.composer_image_frame() else {
+        return area;
+    };
+    let rows = crate::tui::image_preview::frame_rows(area.height);
+    if rows == 0 {
+        if state.show_image_hint_row.get() || area.width == 0 || area.height == 0 {
+            return area;
+        }
+        let theme = palette(state);
+        let hint = crate::tui::selection::truncate_cells(&preview.hint, area.width as usize);
+        frame.render_widget(
+            Paragraph::new(Span::styled(hint, Style::default().fg(theme.muted))),
+            Rect {
+                x: area.x,
+                y: area.y + area.height - 1,
+                width: area.width,
+                height: 1,
+            },
+        );
+        return Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height.saturating_sub(1),
+        };
+    }
+    let theme = palette(state);
+    let frame_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: rows,
+    };
+    let title = crate::tui::selection::truncate_cells(
+        &preview.caption,
+        area.width.saturating_sub(4) as usize,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .title(title)
+        .title_style(Style::default().fg(theme.muted))
+        .title_alignment(Alignment::Center);
+    let mut picture = block.inner(frame_area);
+    frame.render_widget(block, frame_area);
+    if let Some(path) = preview.path.as_deref() {
+        if picture.height > 0 && picture.width > 0 {
+            let text = crate::tui::selection::truncate_cells(
+                &format!("Path: {path}"),
+                picture.width as usize,
+            );
+            frame.render_widget(
+                Paragraph::new(Span::styled(text, Style::default().fg(theme.muted))),
+                Rect {
+                    x: picture.x,
+                    y: picture.y + picture.height - 1,
+                    width: picture.width,
+                    height: 1,
+                },
+            );
+            picture.height = picture.height.saturating_sub(1);
+        }
+    }
+    if let Some(image) = state.pasted_images.get(preview.ordinal) {
+        state
+            .image_preview
+            .borrow_mut()
+            .draw(frame, picture, preview.ordinal, image);
+    }
+    Rect {
+        x: area.x,
+        y: area.y.saturating_add(rows),
+        width: area.width,
+        height: area.height.saturating_sub(rows),
+    }
+}
+
 fn render_pane(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -1893,7 +1971,8 @@ fn render_pane(
                 .top,
         ) as u16;
     let queue_rows = state.input_queue.len().min(3) as u16 + u16::from(state.input_queue.len() > 3);
-    let attachment_rows = u16::from(state.image_chip_preview().is_some());
+    let attachment_rows = state.image_composer_hint_rows(area.height);
+    state.show_image_hint_row.set(attachment_rows > 0);
     let paste_preview_rows = u16::from(
         state
             .composer_ui
@@ -2015,6 +2094,7 @@ fn render_pane(
     next += 1;
     let keys = chunks[next];
 
+    let conversation = place_composer_image(frame, conversation, state);
     let transcript_top = render_conversation(frame, conversation, state, focused);
     if let Some(area) = search_bar {
         render_transcript_search_bar(frame, area, state);
@@ -2663,11 +2743,13 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
                     crate::multi_run::MultiRunStatus::Failed => theme.error,
                     crate::multi_run::MultiRunStatus::ReadyToJudge
                     | crate::multi_run::MultiRunStatus::Judged
+                    | crate::multi_run::MultiRunStatus::Applied
                     | crate::multi_run::MultiRunStatus::Complete => theme.success,
                     crate::multi_run::MultiRunStatus::Running
                     | crate::multi_run::MultiRunStatus::CreatingWorktrees
                     | crate::multi_run::MultiRunStatus::Judging
-                    | crate::multi_run::MultiRunStatus::Fusing => theme.warning,
+                    | crate::multi_run::MultiRunStatus::Fusing
+                    | crate::multi_run::MultiRunStatus::Applying => theme.warning,
                     _ => theme.text,
                 }),
             ),
@@ -2677,7 +2759,7 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
             )),
         ]));
         lines.push(Line::from(Span::styled(
-            "Candidate worktrees and branches remain user-owned; nothing is merged or attached.",
+            "Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.",
             Style::default().fg(theme.muted),
         )));
         lines.push(Line::from(""));
@@ -2722,6 +2804,22 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
                 line
             });
             lines.push(Line::from(format!("  worktree {worktree} · {evidence}")));
+            if selected {
+                if let Some(summary) = candidate.summary.as_deref() {
+                    lines.push(Line::from(format!(
+                        "  summary: {}",
+                        crate::terminal_text::sanitize_terminal_text(summary)
+                    )));
+                }
+                if let Some(preview) = candidate.diff_preview.as_deref() {
+                    for line in preview.lines().take(6) {
+                        lines.push(Line::from(format!(
+                            "  {}",
+                            crate::terminal_text::sanitize_terminal_text(line)
+                        )));
+                    }
+                }
+            }
         }
         if let Some(judgment) = &run.judgment {
             lines.push(Line::from(""));
@@ -2749,10 +2847,10 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
                 "Shift+A/D approve/deny waiting candidate · Shift+C cancel · Esc close"
             }
             crate::multi_run::MultiRunStatus::ReadyToJudge => {
-                "Shift+R refresh evidence · Shift+J judge · Esc close"
+                "Enter pick selected · Shift+R refresh · Shift+J optional judge · Esc close"
             }
             crate::multi_run::MultiRunStatus::Judged => {
-                "Shift+R refresh · Shift+F fusion proposal · Esc close"
+                "Enter pick selected · Shift+R refresh · Shift+F fusion proposal · Esc close"
             }
             _ => "Shift+R refresh evidence · Esc close",
         };
@@ -2784,11 +2882,24 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
             crate::app::MultiRunConfirmationAction::Cancel => "Cancel live candidates",
             crate::app::MultiRunConfirmationAction::Judge => "Run read-only judge",
             crate::app::MultiRunConfirmationAction::Fuse => "Create fusion proposal",
+            crate::app::MultiRunConfirmationAction::Pick => "Apply selected draft",
         };
+        let pick = matches!(
+            confirmation.action,
+            crate::app::MultiRunConfirmationAction::Pick
+        );
         let body = vec![
             Line::from(verb),
-            Line::from("This may use provider tokens."),
-            Line::from("Files are never merged automatically."),
+            Line::from(if pick {
+                "This copies the selected candidate into the current workspace."
+            } else {
+                "This may use provider tokens."
+            }),
+            Line::from(if pick {
+                "Unpicked candidate worktrees are discarded. Nothing is chosen automatically."
+            } else {
+                "Files are never merged automatically."
+            }),
             Line::from(""),
             Line::from(if confirmation.confirm_selected {
                 "  Cancel     [ Confirm ]"
@@ -10563,21 +10674,23 @@ fn render_input(frame: &mut ratatui::Frame, area: Rect, state: &AppState, focuse
     inner.y += preview_rows;
     inner.height = inner.height.saturating_sub(preview_rows);
 
-    if let Some(preview) = state.image_chip_preview() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                crate::tui::selection::truncate_cells(&preview, inner.width as usize),
-                Style::default().fg(palette.muted),
-            )),
-            Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            },
-        );
-        inner.y += 1;
-        inner.height = inner.height.saturating_sub(1);
+    if state.show_image_hint_row.get() {
+        if let Some(preview) = state.image_chip_preview() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    crate::tui::selection::truncate_cells(&preview, inner.width as usize),
+                    Style::default().fg(palette.muted),
+                )),
+                Rect {
+                    x: inner.x,
+                    y: inner.y,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+            inner.y += 1;
+            inner.height = inner.height.saturating_sub(1);
+        }
     }
 
     let paste_index = state
@@ -13467,7 +13580,7 @@ fn composer_popup_rect(area: Rect, state: &AppState, desired_height: u16, max_wi
     );
     let viewport = composer_layout.visible_window(state.composer_ui.viewport_top);
     let queue_rows = state.input_queue.len().min(3) as u16 + u16::from(state.input_queue.len() > 3);
-    let attachment_rows = u16::from(state.image_chip_preview().is_some());
+    let attachment_rows = state.image_composer_hint_rows(area.height);
     let paste_preview_rows = u16::from(
         state
             .composer_ui

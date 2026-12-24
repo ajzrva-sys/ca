@@ -237,6 +237,9 @@ pub enum InputAction {
     RefreshMultiRunEvidence,
     JudgeMultiRun,
     FuseMultiRun,
+    PickMultiRun {
+        candidate: crate::multi_run::CandidateId,
+    },
     ResolveMultiRunApproval {
         candidate: crate::multi_run::CandidateId,
         approved: bool,
@@ -563,7 +566,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "mcp",
         [],
         "Inspect, authorize, or reconnect configured MCP servers",
-        "[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>]",
+        "[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]",
         General,
         IdleOnly,
         State,
@@ -694,7 +697,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         MultiRun,
         "multi-run",
         ["best-of"],
-        "Run one request in isolated candidate worktrees",
+        "Draft one request in isolated candidate worktrees, then pick a winner",
         "[2-5] [request]",
         General,
         IdleOnly,

@@ -18,7 +18,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /bundles	List, inspect, create, delete, or reload task-local skill bundles	[show <name>|create <name> <skill1> <skill2> [...skill5] [--workspace]|delete <name>|reload]	IdleOnly
 /recall	Search privacy-filtered completed CA, Codex, Hermes, and MiMo sessions locally	[query|read <session-ref> [cursor]]	IdleOnly
 /learning	Inspect the metadata-only learning and reusable-asset lifecycle	[skills|memory|runs|graph|suggestions|skill <selector>|<event-id>]	IdleOnly
-/mcp	Inspect, authorize, or reconnect configured MCP servers	[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>]	IdleOnly
+/mcp	Inspect, authorize, or reconnect configured MCP servers	[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]	IdleOnly
 /hooks	Inspect, test, and toggle lifecycle hooks	[filter]	IdleOnly
 /permissions	Inspect permission rules and recent decisions	[filter|why]	IdleOnly
 /memory	Inspect and manage opt-in user or workspace memory	[filter|export <path>]	IdleOnly
@@ -30,7 +30,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /workflow	Run, inspect, or manage finite declarative and audited built-in workflows	[templates|inspect builtin:<id>|run <path|builtin:id> [options]|tree [builtin:<id>]|status|pause|resume|clear]	Always
 /automation	Inspect local automations and review an exact definition before enabling it	[list|inspect ID|history [ID]|pause ID|resume ID|run ID|result ID|preview FILE|create TOKEN|update ID TOKEN]	Always
 /worktree	Create, inspect, attach, or clean up isolated Git worktrees	[list|create <label> [base]|status <id>|diff <id>|attach <id>|cleanup <id>]	Always
-/multi-run	Run one request in isolated candidate worktrees	[2-5] [request]	IdleOnly
+/multi-run	Draft one request in isolated candidate worktrees, then pick a winner	[2-5] [request]	IdleOnly
 /reasoning	Show or select configured reasoning effort	[none|minimal|low|medium|high|xhigh|max]	Always
 /thinking	Toggle expanded reasoning display	[on|off]	Always
 /plan	Plan, hand off across providers, inspect the workflow, or execute	[show|run <request>|send [review|revise] [agent|provider/model]|graph|pause|resume|cancel|execute [provider/model|choose]|approve|revise|dismiss|reject|edit <title>|recipes]	IdleOnly
