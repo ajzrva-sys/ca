@@ -1105,7 +1105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         Doctor,
         "doctor",
         [],
-        "Check local configuration and runtime readiness",
+        "Check local configuration and runtime readiness, including MCP schema cost and config secrets",
         "",
         General,
         IdleOnly,
