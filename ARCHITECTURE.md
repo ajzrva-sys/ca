@@ -20,6 +20,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
+| Literal tool-call repair | `src/prose_recovery.rs`, `src/agent/literal_repair.rs`. Conservative schema-checked recovery of a malformed or textual tool frame before the existing anomaly or retry path. Repaired calls keep the normal approval path. |
 | Host-mediated HTTP, Git, and SSH | `src/mediated_ops.rs`. `ssh_operation` batches related remote commands and reuses a private ControlMaster connection when available. |
 | Child admission | `src/agent/subagent.rs`, `src/execution_grant.rs` |
 | Jobs and environment | `src/jobs.rs` |

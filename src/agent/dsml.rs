@@ -1,4 +1,4 @@
-use crate::agent::stream::{FinishReason, ProviderError, ProviderEvent, StreamAnomalyKind};
+use crate::agent::stream::{FinishReason, ProviderError, ProviderEvent};
 use crate::config::ToolCallFormat;
 use serde_json::{Map, Value};
 
@@ -101,9 +101,14 @@ impl DsmlStreamNormalizer {
                     return Err(protocol_error("mixed native and DSML tool calls"));
                 }
                 if self.format != Some(ToolCallFormat::DeepseekDsml) {
-                    return Err(ProviderError::StreamAnomaly(
-                        StreamAnomalyKind::SuspectedToolEnvelope,
-                    ));
+                    let payload = std::mem::take(self.buffer_mut());
+                    self.text = TextState::Passthrough;
+                    let mut events = Vec::with_capacity(2);
+                    if !payload.is_empty() {
+                        events.push(ProviderEvent::Text(payload));
+                    }
+                    events.push(ProviderEvent::Finish { reason, usage });
+                    return Ok(events);
                 }
                 let payload = std::mem::take(self.buffer_mut());
                 let calls = parse_dsml(&payload)?;
@@ -634,8 +639,8 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(
-            disabled.normalize(finish()).unwrap_err(),
-            ProviderError::StreamAnomaly(StreamAnomalyKind::SuspectedToolEnvelope)
+            disabled.normalize(finish()).unwrap(),
+            vec![ProviderEvent::Text(payload.into()), finish(),]
         );
 
         for malformed in [

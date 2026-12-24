@@ -13088,6 +13088,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             streaming.finish_reasoning_at(std::time::Instant::now());
                                         }
                                         observe_goal_turn_usage(&mut state);
+                                        repair_streamed_literal_tool_calls(&mut state);
                                         let unavailable_tool_recovery_used =
                                             unavailable_tool_recovery_used(&state);
                                         let finalized_tool_calls = state.streaming.as_ref().map(|streaming| {
@@ -32109,6 +32110,9 @@ fn handle_stream_delta(state: &mut AppState, delta: agent::ChatDelta) {
             state
                 .turn_lifecycle
                 .set_phase(activity::ActivityPhase::Tool);
+            if crate::prose_recovery::is_repaired_call_id(&id) {
+                state.status_message = Some(crate::prose_recovery::REPAIR_NOTICE.into());
+            }
             if let Some(ref mut s) = state.streaming {
                 s.observe_generation_at(now);
                 s.finish_reasoning_at(now);
@@ -36408,6 +36412,86 @@ fn unavailable_tool_recovery_used(state: &AppState) -> bool {
         .filter_map(|message| message.tool_calls.as_deref())
         .flatten()
         .any(is_unavailable_tool_result)
+}
+
+fn repair_streamed_literal_tool_calls(state: &mut AppState) {
+    let Some(tools) = state
+        .active_turn_prompt
+        .as_ref()
+        .and_then(|prompt| prompt.canonical_tools.clone())
+    else {
+        return;
+    };
+    let repaired = {
+        let Some(streaming) = state.streaming.as_mut() else {
+            return;
+        };
+        if !streaming.tool_calls.is_empty() {
+            let advertised = tools
+                .iter()
+                .map(|tool| crate::prose_recovery::RepairTool {
+                    name: tool.function.name.as_str(),
+                    schema: &tool.function.parameters,
+                })
+                .collect::<Vec<_>>();
+            let mut repaired = false;
+            for call in &mut streaming.tool_calls {
+                let Some(name) = call.name.as_deref() else {
+                    continue;
+                };
+                if crate::agent::stream::normalized_tool_arguments(&call.arguments).is_ok() {
+                    continue;
+                }
+                let Some(arguments) = crate::prose_recovery::try_repair_tool_arguments(
+                    name,
+                    &call.arguments,
+                    &advertised,
+                ) else {
+                    continue;
+                };
+                call.arguments = arguments;
+                if call
+                    .id
+                    .as_deref()
+                    .is_none_or(|id| !crate::prose_recovery::is_repaired_call_id(id))
+                {
+                    call.id = Some(crate::prose_recovery::repaired_call_id(call.index));
+                }
+                repaired = true;
+            }
+            repaired
+        } else {
+            let mut assembled = crate::agent::stream::AssembledAssistantTurn {
+                content: streaming.content.clone(),
+                provider_content: streaming.content.clone(),
+                retrieved_spans: Vec::new(),
+                reasoning: streaming.thinking.clone(),
+                response_items: streaming.response_items.clone(),
+                tool_calls: Vec::new(),
+                usage: streaming.last_usage.clone(),
+                finish_reason: crate::agent::stream::FinishReason::Stop,
+            };
+            if !crate::agent::literal_repair::repair_assembled_turn(&mut assembled, &tools) {
+                false
+            } else {
+                streaming.content = assembled.content;
+                streaming.tool_calls = assembled
+                    .tool_calls
+                    .into_iter()
+                    .map(|call| PartialToolCall {
+                        index: call.index,
+                        id: Some(call.id),
+                        name: Some(call.name),
+                        arguments: call.arguments,
+                    })
+                    .collect();
+                true
+            }
+        }
+    };
+    if repaired {
+        state.status_message = Some(crate::prose_recovery::REPAIR_NOTICE.into());
+    }
 }
 
 fn streamed_tool_calls_for_finalization(streaming: &StreamingState) -> Vec<PartialToolCall> {
