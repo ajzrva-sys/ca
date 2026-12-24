@@ -7,7 +7,7 @@ use crate::undo::FileMutationBatchReceipt;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -139,11 +139,67 @@ struct OpenJournal {
     repeat_confirmed: bool,
     quarantined: bool,
     recovered: bool,
+    live_fence: HashSet<String>,
 }
 
 fn journals() -> &'static Mutex<HashMap<Uuid, OpenJournal>> {
     static JOURNALS: OnceLock<Mutex<HashMap<Uuid, OpenJournal>>> = OnceLock::new();
     JOURNALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fallback_fence() -> &'static Mutex<HashMap<Uuid, HashSet<String>>> {
+    static FENCE: OnceLock<Mutex<HashMap<Uuid, HashSet<String>>>> = OnceLock::new();
+    FENCE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fence_ids(session_id: Uuid, ids: impl IntoIterator<Item = String>) {
+    if let Ok(mut open) = journals().lock() {
+        if let Some(journal) = open.get_mut(&session_id) {
+            journal.live_fence.extend(ids);
+            return;
+        }
+    }
+    if let Ok(mut fence) = fallback_fence().lock() {
+        fence.entry(session_id).or_default().extend(ids);
+    }
+}
+
+fn clear_fence(session_id: Uuid) {
+    if let Ok(mut fence) = fallback_fence().lock() {
+        fence.remove(&session_id);
+    }
+}
+
+pub(crate) fn approval_is_fenced(session_id: Option<&str>, tool_call_id: &str) -> bool {
+    let Some(session_id) = session_id.and_then(|value| Uuid::parse_str(value).ok()) else {
+        return false;
+    };
+    if let Ok(open) = journals().lock() {
+        if let Some(journal) = open.get(&session_id) {
+            return journal.live_fence.contains(tool_call_id);
+        }
+    }
+    fallback_fence()
+        .lock()
+        .ok()
+        .and_then(|fence| fence.get(&session_id).map(|ids| ids.contains(tool_call_id)))
+        .unwrap_or(false)
+}
+
+pub(crate) fn cancelled_tool_ids(session_id: Uuid) -> Vec<String> {
+    let Ok(open) = journals().lock() else {
+        return Vec::new();
+    };
+    let Some(journal) = open.get(&session_id) else {
+        return Vec::new();
+    };
+    journal
+        .document
+        .tools
+        .iter()
+        .filter(|tool| tool.phase == ToolPhase::Cancelled)
+        .map(|tool| tool.tool_call_id.clone())
+        .collect()
 }
 
 pub(crate) fn user_message_id(index: usize, timestamp: DateTime<Utc>) -> String {
@@ -178,6 +234,7 @@ pub(crate) fn remove_session(scope: &Path, session_id: Uuid) {
     if let Ok(mut open) = journals().lock() {
         open.remove(&session_id);
     }
+    clear_fence(session_id);
     let _ = fs::remove_file(journal_path(scope, session_id));
     let _ = fs::remove_file(quarantine_path(scope, session_id));
     let _ = fs::remove_file(lock_path(scope, session_id));
@@ -562,6 +619,7 @@ pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io
                         repeat_confirmed: false,
                         quarantined: false,
                         recovered: true,
+                        live_fence: HashSet::new(),
                     },
                 );
                 return Err(io::Error::new(
@@ -579,6 +637,7 @@ pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io
                         repeat_confirmed: false,
                         quarantined: false,
                         recovered: false,
+                        live_fence: HashSet::new(),
                     },
                 );
                 return Ok(());
@@ -596,6 +655,7 @@ pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io
                         repeat_confirmed: false,
                         quarantined: true,
                         recovered: true,
+                        live_fence: HashSet::new(),
                     },
                 );
                 return Err(io::Error::new(
@@ -617,6 +677,7 @@ pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io
             repeat_confirmed: false,
             quarantined: false,
             recovered: false,
+            live_fence: HashSet::new(),
         },
     );
     Ok(())
@@ -656,6 +717,7 @@ pub(crate) fn resume(scope: &Path, session_id: Uuid) -> io::Result<Option<Resume
                 repeat_confirmed: false,
                 quarantined: false,
                 recovered: true,
+                live_fence: HashSet::new(),
             };
             let plan = plan_from(&journal);
             open.insert(session_id, journal);
@@ -669,6 +731,7 @@ pub(crate) fn resume(scope: &Path, session_id: Uuid) -> io::Result<Option<Resume
                 repeat_confirmed: false,
                 quarantined: true,
                 recovered: true,
+                live_fence: HashSet::new(),
             };
             let plan = plan_from(&journal);
             open.insert(session_id, journal);
@@ -734,8 +797,19 @@ pub(crate) fn before_tool(
         .lock()
         .map_err(|_| "in-flight turn journal coordinator is unavailable".to_string())?;
     let Some(journal) = open.get_mut(&session_id) else {
+        drop(open);
+        if approval_is_fenced(Some(&session_id.to_string()), tool_call_id) {
+            return Ok(ToolGate::Hold {
+                output: "Cancelled; late approval was rejected".into(),
+            });
+        }
         return Ok(ToolGate::Run);
     };
+    if journal.live_fence.contains(tool_call_id) {
+        return Ok(ToolGate::Hold {
+            output: "Cancelled; late approval was rejected".into(),
+        });
+    }
     if journal.quarantined {
         return Ok(ToolGate::Hold {
             output: "In-flight turn journal could not be read; no command was repeated".into(),
@@ -752,6 +826,9 @@ pub(crate) fn before_tool(
                 output: format!(
                     "Reconciled {name}; the in-flight journal already finished this call"
                 ),
+            },
+            ToolPhase::Cancelled if !journal.repeat_confirmed => ToolGate::Hold {
+                output: "Cancelled; late approval was rejected".into(),
             },
             ToolPhase::Started | ToolPhase::Cancelled
                 if existing.repeat == RepeatClass::Ask && !journal.repeat_confirmed =>
@@ -811,33 +888,94 @@ pub(crate) fn after_tool(
     else {
         return Ok(());
     };
+    if record.phase == ToolPhase::Cancelled {
+        return Ok(());
+    }
     record.phase = ToolPhase::Finished;
     record.mutation = mutation.map(mutation_record);
     journal.document.open = true;
     store_document(&journal.path, &journal.document).map_err(|error| error.to_string())
 }
 
-pub(crate) fn cancel_started_tools(session_id: Uuid) -> Vec<(String, String)> {
-    let Ok(mut open) = journals().lock() else {
-        return Vec::new();
-    };
-    let Some(journal) = open.get_mut(&session_id) else {
-        return Vec::new();
-    };
-    if journal.quarantined {
-        return Vec::new();
-    }
+pub(crate) fn cancel_unfinished_tools(
+    session_id: Uuid,
+    pending: &[(&str, &str, &str)],
+) -> Vec<(String, String)> {
     let mut marked = Vec::new();
-    for tool in &mut journal.document.tools {
-        if tool.phase == ToolPhase::Started {
-            tool.phase = ToolPhase::Cancelled;
-            marked.push((tool.tool_call_id.clone(), tool.arguments_digest.clone()));
+    let mut fenced = Vec::new();
+    if let Ok(mut open) = journals().lock() {
+        if let Some(journal) = open.get_mut(&session_id) {
+            if !journal.quarantined {
+                for tool in &mut journal.document.tools {
+                    if tool.phase == ToolPhase::Started {
+                        tool.phase = ToolPhase::Cancelled;
+                        marked.push((tool.tool_call_id.clone(), tool.arguments_digest.clone()));
+                    }
+                    if unfinished_phase(tool.phase) {
+                        fenced.push(tool.tool_call_id.clone());
+                    }
+                }
+                for (tool_call_id, name, arguments) in pending {
+                    if tool_call_id.is_empty() || name.is_empty() {
+                        continue;
+                    }
+                    fenced.push((*tool_call_id).to_string());
+                    if journal
+                        .document
+                        .tools
+                        .iter()
+                        .any(|tool| tool.tool_call_id == *tool_call_id)
+                    {
+                        if let Some(tool) = journal
+                            .document
+                            .tools
+                            .iter_mut()
+                            .find(|tool| tool.tool_call_id == *tool_call_id)
+                        {
+                            if tool.phase == ToolPhase::Started {
+                                tool.phase = ToolPhase::Cancelled;
+                                marked.push((
+                                    tool.tool_call_id.clone(),
+                                    tool.arguments_digest.clone(),
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    if journal.document.tools.len() == MAX_TOOLS {
+                        continue;
+                    }
+                    let record = ToolRecord {
+                        tool_call_id: tool_call_id.chars().take(256).collect(),
+                        name: bounded_name(name),
+                        arguments_digest: arguments_digest(arguments),
+                        approval: ApprovalDecision::Executing,
+                        repeat: classify(name),
+                        phase: ToolPhase::Cancelled,
+                        mutation: None,
+                    };
+                    marked.push((record.tool_call_id.clone(), record.arguments_digest.clone()));
+                    journal.document.tools.push(record);
+                }
+                journal.live_fence.extend(fenced.iter().cloned());
+                if !marked.is_empty() {
+                    journal.document.open = true;
+                    let _ = store_document(&journal.path, &journal.document);
+                }
+            } else {
+                journal
+                    .live_fence
+                    .extend(pending.iter().map(|(id, _, _)| (*id).to_string()));
+            }
+            return marked;
         }
     }
-    if !marked.is_empty() {
-        journal.document.open = true;
-        let _ = store_document(&journal.path, &journal.document);
-    }
+    let pending_ids = pending
+        .iter()
+        .filter(|(id, _, _)| !id.is_empty())
+        .map(|(id, _, _)| (*id).to_string())
+        .collect::<Vec<_>>();
+    fence_ids(session_id, pending_ids);
     marked
 }
 
@@ -846,8 +984,10 @@ pub(crate) fn close(session_id: Uuid) {
         return;
     };
     let Some(journal) = open.remove(&session_id) else {
+        clear_fence(session_id);
         return;
     };
+    clear_fence(session_id);
     if journal.quarantined {
         return;
     }
@@ -1263,7 +1403,7 @@ mod tests {
         )
         .unwrap();
         after_tool(Some(&session.to_string()), "read-1", None).unwrap();
-        let marked = cancel_started_tools(session);
+        let marked = cancel_unfinished_tools(session, &[]);
         assert_eq!(marked.len(), 1);
         assert_eq!(marked[0].0, "cmd-1");
         assert_eq!(marked[0].1, arguments_digest(secret));
@@ -1288,7 +1428,7 @@ mod tests {
             ApprovalDecision::UserApproved,
         )
         .unwrap();
-        cancel_started_tools(session);
+        cancel_unfinished_tools(session, &[]);
         release_journal_handle(session);
         let plan = resume(dir.path(), session).unwrap().unwrap();
         assert!(plan.needs_confirmation());
@@ -1368,6 +1508,102 @@ mod tests {
     }
 
     #[test]
+    fn late_before_tool_after_cancel_is_rejected() {
+        let (dir, session) = scope();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "read-1",
+            "read_file",
+            r#"{"path":"note.txt"}"#,
+            ApprovalDecision::ModeAllowed,
+        )
+        .unwrap();
+        cancel_unfinished_tools(session, &[]);
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                "read-1",
+                "read_file",
+                r#"{"path":"note.txt"}"#,
+                ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            ToolGate::Hold { .. }
+        ));
+        close(session);
+    }
+
+    #[test]
+    fn interrupt_records_never_started_tools_as_cancelled() {
+        let (dir, session) = scope();
+        let secret = r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#;
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        let marked = cancel_unfinished_tools(session, &[("pending-1", "run_command", secret)]);
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].0, "pending-1");
+        assert_eq!(marked[0].1, arguments_digest(secret));
+        let text = String::from_utf8(fs::read(journal_path(dir.path(), session)).unwrap()).unwrap();
+        assert!(text.contains("\"phase\":\"cancelled\""));
+        assert!(text.contains("pending-1"));
+        assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
+        assert!(!text.contains("echo"));
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                "pending-1",
+                "run_command",
+                secret,
+                ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            ToolGate::Hold { .. }
+        ));
+        close(session);
+    }
+
+    #[test]
+    fn after_tool_does_not_overwrite_cancelled_phase() {
+        let (dir, session) = scope();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "cmd-1",
+            "run_command",
+            r#"{"command":"sleep 1"}"#,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        cancel_unfinished_tools(session, &[]);
+        after_tool(Some(&session.to_string()), "cmd-1", None).unwrap();
+        let text = String::from_utf8(fs::read(journal_path(dir.path(), session)).unwrap()).unwrap();
+        assert!(text.contains("\"phase\":\"cancelled\""));
+        assert!(!text.contains("\"phase\":\"finished\""));
+        close(session);
+    }
+
+    #[test]
+    fn resume_pairs_cancelled_ids_without_reopening_the_live_fence() {
+        let (dir, session) = scope();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "cmd-1",
+            "run_command",
+            r#"{"command":"echo"}"#,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        cancel_unfinished_tools(session, &[]);
+        assert_eq!(cancelled_tool_ids(session), vec!["cmd-1".to_string()]);
+        release_journal_handle(session);
+        let plan = resume(dir.path(), session).unwrap().unwrap();
+        assert!(plan.notice.contains("cancelled by user"));
+        assert_eq!(cancelled_tool_ids(session), vec!["cmd-1".to_string()]);
+        close(session);
+    }
+
+    #[test]
     fn execution_blocked_still_holds_unfinished_ask_tools() {
         let (dir, session) = scope();
         begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
@@ -1392,7 +1628,7 @@ mod tests {
             &[("cmd-1", "run_command"), ("read-1", "read_file")]
         ));
         assert!(!execution_blocked(session, &[("read-1", "read_file")]));
-        cancel_started_tools(session);
+        cancel_unfinished_tools(session, &[]);
         assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
         assert!(!execution_blocked(session, &[("read-1", "read_file")]));
         close(session);

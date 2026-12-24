@@ -3411,6 +3411,54 @@ async fn pseudo_tool_text_is_preserved_but_never_becomes_a_tool_event() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn literal_json_read_file_repairs_when_schema_matches_loopback() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_http_request(&mut stream).await;
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"name\\\":\\\"read_file\\\",\\\"arguments\\\":{\\\"path\\\":\\\"src/main.rs\\\"}}\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let spec = crate::agent::registry::ToolRegistry::builtins()
+        .get("read_file")
+        .unwrap()
+        .definition();
+    let mut receiver = test_client(url, fast_policy())
+        .chat_stream(&[], &[spec])
+        .await
+        .unwrap();
+    let turn = crate::agent::stream::consume_stream(&mut receiver, |_| {})
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].name, "read_file");
+    assert!(crate::prose_recovery::is_repaired_call_id(
+        &turn.tool_calls[0].id
+    ));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&turn.tool_calls[0].arguments).unwrap()["path"],
+        "src/main.rs"
+    );
+}
+
 async fn dsml_loopback(
     provider_id: &str,
     explicit_format: Option<crate::config::ToolCallFormat>,

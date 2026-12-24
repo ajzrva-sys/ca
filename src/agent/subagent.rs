@@ -1172,8 +1172,14 @@ impl AgentRunner for ProviderAgentRunner {
                 }) => result.map_err(|error| error.to_string()),
             };
             let assembled = match assembled_result {
-                Ok(assembled) => {
+                Ok(mut assembled) => {
                     usage_span.complete(assembled.usage.clone());
+                    if crate::agent::literal_repair::repair_assembled_turn(&mut assembled, &tools) {
+                        let _ = context.events.send(RunnerEvent::Progress {
+                            text: crate::prose_recovery::REPAIR_NOTICE.into(),
+                            replace: false,
+                        });
+                    }
                     assembled
                 }
                 Err(error) => {

@@ -1,5 +1,15 @@
 # Next steps
 
+## Literal tool-call repair
+
+Status: Done
+When the model writes a tool call as text or a malformed frame, `ca` first tries a conservative repair. A call is accepted only when it matches one advertised tool and its arguments validate. Otherwise the existing fail-closed or retry path stays. Repaired calls still use the normal approval path. The plan is [LIT-340](docs/exec-plans/completed/LIT-340-literal-tool-call-repair.md). This is not the queue.
+
+## Composer image preview
+
+Status: Done
+An unsent image chip draws one framed preview above the transcript: caption, picture, and path. A pane shorter than 24 rows keeps the one-line hint. Installed from check-change receipt `20261223T013655Z-71250`. The plan is [TUI-composer-image-preview](docs/exec-plans/completed/TUI-composer-image-preview.md). This is not the queue.
+
 ## Headless `--no-session` startup skips
 
 Status: Done
@@ -108,6 +118,11 @@ Fenced code and diff fences use a syntect theme mapped from the active palette. 
 
 Status: ACTIVE
 The plan is [SES-292-inflight-turn-journal.md](docs/exec-plans/active/SES-292-inflight-turn-journal.md). It is the named task for an fsynced interactive tool-batch journal and crash resume. It does not replace the held queue.
+
+## Stale approval rejection after interrupt
+
+Status: ACTIVE
+The plan is [SES-stale-approval-cancellation.md](docs/exec-plans/active/SES-stale-approval-cancellation.md). Interrupt rejects a late approval from the cancelled batch and pairs unfinished tool calls with cancellation markers in the journal and conversation.
 
 Linux and FreeBSD confinement is [ISO-338](docs/exec-plans/completed/ISO-338-linux-freebsd-confinement.md). Absent `child_execution` stays in-process. The full `./scripts/verify.sh` gate was not run for that change.
 
