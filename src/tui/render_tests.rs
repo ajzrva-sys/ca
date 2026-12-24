@@ -8775,6 +8775,21 @@ fn doctor_report_snapshots() {
                 tested_model: Some("local-model".into()),
             },
         ],
+        mcp_servers: vec![crate::doctor::DoctorMcpServer {
+            name: "filesystem".into(),
+            origin: "User".into(),
+            state: "Running".into(),
+            schema_tokens: "2400".into(),
+            active_tokens: "800".into(),
+            deferred_tokens: "1600".into(),
+            heavy: true,
+        }],
+        mcp_secret_findings: vec![crate::doctor::DoctorMcpSecretFinding {
+            path: "profile/config.toml".into(),
+            server: "filesystem".into(),
+            field: "env".into(),
+            key: "API_TOKEN".into(),
+        }],
     };
     let mut state = test_state();
     state.pager_content = report.render_text();

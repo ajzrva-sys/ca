@@ -71,6 +71,29 @@ pub struct McpServerStatus {
     pub detail: Option<String>,
 }
 
+const HEAVY_SCHEMA_TOKENS: u64 = 2_000;
+const HEAVY_SCHEMA_SHARE_FLOOR: u64 = 1_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerSchemaCost {
+    pub name: String,
+    pub origin: McpConfigOrigin,
+    pub state: McpServerState,
+    pub schema_tokens: Option<u64>,
+    pub schema_bytes: Option<usize>,
+    pub active_tokens: Option<u64>,
+    pub deferred_tokens: Option<u64>,
+    pub heavy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSchemaCostBreakdown {
+    pub servers: Vec<McpServerSchemaCost>,
+    pub total_schema_tokens: Option<u64>,
+    pub total_active_tokens: Option<u64>,
+    pub total_deferred_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpResourceInfo {
     pub server: String,
@@ -3156,9 +3179,17 @@ impl McpManager {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub async fn schema_cost_breakdown(&self) -> McpSchemaCostBreakdown {
+        let statuses = self.statuses().await;
+        let inner = self.inner.lock().await;
+        schema_cost_breakdown_locked(&inner, &statuses)
+    }
+
     pub async fn status_text(&self, verbose: bool) -> String {
         let statuses = self.statuses().await;
         let inner = self.inner.lock().await;
+        let breakdown = schema_cost_breakdown_locked(&inner, &statuses);
         let mut lines = vec!["MCP servers".to_string()];
         for status in statuses {
             let transport = inner.definitions[&status.name].config.transport;
@@ -3174,7 +3205,7 @@ impl McpManager {
             } else {
                 "unchecked"
             };
-            let schema = schema_cost_label(&inner, &status);
+            let schema = schema_cost_label(&breakdown, &status.name);
             lines.push(format!(
                 "{} [{} {:?}/{:?}] oauth={} tools={} active={} resources={} {}",
                 crate::terminal_text::sanitize_terminal_text(&status.name),
@@ -3228,6 +3259,27 @@ impl McpManager {
                 ));
             }
         }
+        drop(inner);
+        lines.push(schema_cost_summary(&breakdown));
+        for server in breakdown.servers.iter().filter(|server| server.heavy) {
+            if let Some(tokens) = server.schema_tokens {
+                lines.push(format!(
+                    "heavy: {} schema_tokens={tokens}",
+                    crate::terminal_text::sanitize_terminal_text(&server.name)
+                ));
+            }
+        }
+        let workspace = self
+            .workspace
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .primary()
+            .map(|root| root.path.clone());
+        let audit = crate::security_audit::audit_mcp_config_secrets(
+            self.profile_config_path.as_deref(),
+            workspace.as_deref(),
+        );
+        lines.push(audit.render_text());
         lines.join("\n")
     }
 
@@ -3298,12 +3350,62 @@ fn sort_remote_tool_entries(entries: &mut [(&str, &RemoteTool)]) {
     });
 }
 
-fn schema_cost_label(inner: &McpManagerInner, status: &McpServerStatus) -> String {
+fn schema_cost_breakdown_locked(
+    inner: &McpManagerInner,
+    statuses: &[McpServerStatus],
+) -> McpSchemaCostBreakdown {
+    let mut servers = Vec::new();
+    let mut total_schema = 0u64;
+    let mut total_active = 0u64;
+    let mut measured = false;
+    for status in statuses {
+        let cost = schema_cost_for_status(inner, status);
+        if let (Some(schema_tokens), Some(active_tokens)) = (cost.schema_tokens, cost.active_tokens)
+        {
+            measured = true;
+            total_schema = total_schema.saturating_add(schema_tokens);
+            total_active = total_active.saturating_add(active_tokens);
+        }
+        servers.push(cost);
+    }
+    if measured {
+        let measured_servers = servers
+            .iter()
+            .filter(|server| server.schema_tokens.is_some())
+            .count();
+        for server in &mut servers {
+            if let Some(tokens) = server.schema_tokens {
+                server.heavy = schema_cost_is_heavy(tokens, total_schema, measured_servers);
+            }
+        }
+    }
+    McpSchemaCostBreakdown {
+        servers,
+        total_schema_tokens: measured.then_some(total_schema),
+        total_active_tokens: measured.then_some(total_active),
+        total_deferred_tokens: measured.then_some(total_schema.saturating_sub(total_active)),
+    }
+}
+
+fn schema_cost_for_status(
+    inner: &McpManagerInner,
+    status: &McpServerStatus,
+) -> McpServerSchemaCost {
+    let unavailable = McpServerSchemaCost {
+        name: status.name.clone(),
+        origin: status.origin,
+        state: status.state,
+        schema_tokens: None,
+        schema_bytes: None,
+        active_tokens: None,
+        deferred_tokens: None,
+        heavy: false,
+    };
     if !matches!(status.state, McpServerState::Running) {
-        return "schema_tokens=n/a schema_bytes=n/a active_tokens=n/a".into();
+        return unavailable;
     }
     let Some(server) = inner.running.get(&status.name) else {
-        return "schema_tokens=n/a schema_bytes=n/a active_tokens=n/a".into();
+        return unavailable;
     };
     let all = server.tools.iter().collect::<Vec<_>>();
     let active = server
@@ -3313,9 +3415,57 @@ fn schema_cost_label(inner: &McpManagerInner, status: &McpServerStatus) -> Strin
         .collect::<Vec<_>>();
     let (schema_tokens, schema_bytes) = schema_cost_for_tools(&status.name, &all);
     let (active_tokens, _) = schema_cost_for_tools(&status.name, &active);
-    format!(
-        "schema_tokens={schema_tokens} schema_bytes={schema_bytes} active_tokens={active_tokens}"
-    )
+    McpServerSchemaCost {
+        name: status.name.clone(),
+        origin: status.origin,
+        state: status.state,
+        schema_tokens: Some(schema_tokens),
+        schema_bytes: Some(schema_bytes),
+        active_tokens: Some(active_tokens),
+        deferred_tokens: Some(schema_tokens.saturating_sub(active_tokens)),
+        heavy: false,
+    }
+}
+
+fn schema_cost_label(breakdown: &McpSchemaCostBreakdown, name: &str) -> String {
+    let Some(cost) = breakdown.servers.iter().find(|server| server.name == name) else {
+        return "schema_tokens=n/a schema_bytes=n/a active_tokens=n/a deferred_tokens=n/a".into();
+    };
+    match (
+        cost.schema_tokens,
+        cost.schema_bytes,
+        cost.active_tokens,
+        cost.deferred_tokens,
+    ) {
+        (Some(schema_tokens), Some(schema_bytes), Some(active_tokens), Some(deferred_tokens)) => {
+            let heavy = if cost.heavy { " heavy" } else { "" };
+            format!(
+                "schema_tokens={schema_tokens} schema_bytes={schema_bytes} active_tokens={active_tokens} deferred_tokens={deferred_tokens}{heavy}"
+            )
+        }
+        _ => "schema_tokens=n/a schema_bytes=n/a active_tokens=n/a deferred_tokens=n/a".into(),
+    }
+}
+
+fn schema_cost_is_heavy(tokens: u64, total: u64, measured_servers: usize) -> bool {
+    tokens >= HEAVY_SCHEMA_TOKENS
+        || (measured_servers > 1
+            && total >= HEAVY_SCHEMA_SHARE_FLOOR
+            && tokens.saturating_mul(2) >= total)
+}
+
+fn schema_cost_summary(breakdown: &McpSchemaCostBreakdown) -> String {
+    match (
+        breakdown.total_schema_tokens,
+        breakdown.total_active_tokens,
+        breakdown.total_deferred_tokens,
+    ) {
+        (Some(schema), Some(active), Some(deferred)) => format!(
+            "MCP schema cost total_schema_tokens={schema} total_active_tokens={active} total_deferred_tokens={deferred}"
+        ),
+        _ => "MCP schema cost total_schema_tokens=n/a total_active_tokens=n/a total_deferred_tokens=n/a"
+            .into(),
+    }
 }
 
 fn schema_cost_for_tools(server_name: &str, tools: &[&RemoteTool]) -> (u64, usize) {
@@ -7344,7 +7494,100 @@ finally:
             active_after > active_before,
             "active tokens should increase after activation: before={before} after={after}"
         );
+        let deferred_before: u64 = status_field(&before, "fake", "deferred_tokens")
+            .parse()
+            .unwrap();
+        let deferred_after: u64 = status_field(&after, "fake", "deferred_tokens")
+            .parse()
+            .unwrap();
+        assert_eq!(deferred_before, schema_tokens.saturating_sub(active_before));
+        assert!(deferred_after < deferred_before, "{after}");
+        assert!(
+            before.contains(&format!(
+                "MCP schema cost total_schema_tokens={schema_tokens} total_active_tokens={active_before} total_deferred_tokens={deferred_before}"
+            )),
+            "{before}"
+        );
         manager.shutdown().await;
+    }
+
+    #[test]
+    fn mcp_schema_cost_heavy_threshold_flags_large_or_majority_servers() {
+        assert!(schema_cost_is_heavy(2_000, 2_000, 1));
+        assert!(!schema_cost_is_heavy(1_999, 1_999, 1));
+        assert!(schema_cost_is_heavy(600, 1_000, 2));
+        assert!(!schema_cost_is_heavy(400, 1_000, 2));
+        assert!(!schema_cost_is_heavy(600, 900, 2));
+    }
+
+    #[tokio::test]
+    async fn mcp_status_secret_audit_redacts_profile_and_project_literals() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("status-secret-closed");
+        let secret = "sk-MCP-STATUS-SECRET-VALUE-DO-NOT-LEAK";
+        let profile = temp.path().join("config.toml");
+        std::fs::write(
+            &profile,
+            format!(
+                "[mcp.servers.fake]\ncommand = 'python3'\nenv = {{ API_TOKEN = \"{secret}\" }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(temp.path().join(".ca")).unwrap();
+        std::fs::write(
+            temp.path().join(".ca/mcp.toml"),
+            format!(
+                "[servers.project]\ncommand = '/usr/bin/env'\nargs = [\"--api-key={secret}\"]\n"
+            ),
+        )
+        .unwrap();
+        let manager = McpManager::load(
+            &fake_config(&script, &marker, "normal"),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap()
+        .with_profile_config_path(profile);
+        let status = manager.status_text(false).await;
+        assert!(
+            status.contains("profile/config.toml server fake field env key API_TOKEN"),
+            "{status}"
+        );
+        assert!(
+            status.contains("workspace/.ca/mcp.toml server project field args key 0"),
+            "{status}"
+        );
+        assert!(!status.contains(secret), "{status}");
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Stopped);
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn mcp_status_secret_audit_allows_env_var_references() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("status-secret-ref-closed");
+        let profile = temp.path().join("config.toml");
+        std::fs::write(
+            &profile,
+            "[mcp.servers.fake]\ncommand = 'python3'\nenv = { API_TOKEN = \"${API_TOKEN}\" }\n",
+        )
+        .unwrap();
+        let manager = McpManager::load(
+            &fake_config(&script, &marker, "normal"),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap()
+        .with_profile_config_path(profile);
+        let status = manager.status_text(false).await;
+        assert!(status.contains("MCP config secret audit"), "{status}");
+        assert!(status.contains("no secret-shaped literals"), "{status}");
+        assert!(!status.contains("API_TOKEN"), "{status}");
+        assert!(!marker.exists());
     }
 
     #[tokio::test]

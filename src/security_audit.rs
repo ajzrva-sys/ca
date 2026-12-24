@@ -1248,6 +1248,201 @@ fn safe_text(value: &str, maximum: usize) -> String {
     output
 }
 
+const MAX_MCP_AUDIT_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpSecretFinding {
+    pub path: String,
+    pub server: String,
+    pub field: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpSecretAudit {
+    pub findings: Vec<McpSecretFinding>,
+    pub notes: Vec<String>,
+}
+
+impl McpSecretAudit {
+    pub fn render_text(&self) -> String {
+        let mut lines = vec!["MCP config secret audit".to_string()];
+        if self.findings.is_empty() && self.notes.is_empty() {
+            lines.push("no secret-shaped literals".into());
+            return lines.join("\n");
+        }
+        for note in &self.notes {
+            lines.push(note.clone());
+        }
+        for finding in &self.findings {
+            lines.push(format!(
+                "{} server {} field {} key {}: secret-shaped literal; value withheld",
+                finding.path, finding.server, finding.field, finding.key
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+pub fn audit_mcp_config_secrets(
+    profile_config: Option<&Path>,
+    workspace: Option<&Path>,
+) -> McpSecretAudit {
+    let mut audit = McpSecretAudit::default();
+    if let Some(path) = profile_config {
+        scan_mcp_secret_file(
+            path,
+            "profile/config.toml",
+            McpSecretFileKind::Profile,
+            &mut audit,
+        );
+    }
+    if let Some(workspace) = workspace {
+        scan_mcp_secret_file(
+            &workspace.join(".ca/mcp.toml"),
+            "workspace/.ca/mcp.toml",
+            McpSecretFileKind::Project,
+            &mut audit,
+        );
+    }
+    audit
+}
+
+#[derive(Clone, Copy)]
+enum McpSecretFileKind {
+    Profile,
+    Project,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ProfileMcpAuditFile {
+    #[serde(default)]
+    mcp: ProfileMcpAuditSection,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ProfileMcpAuditSection {
+    #[serde(default)]
+    servers: HashMap<String, ProjectMcpAuditServer>,
+}
+
+fn scan_mcp_secret_file(
+    path: &Path,
+    label: &str,
+    kind: McpSecretFileKind,
+    audit: &mut McpSecretAudit,
+) {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            audit
+                .notes
+                .push(format!("{label}: MCP configuration could not be inspected"));
+            return;
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        audit.notes.push(format!(
+            "{label}: MCP configuration is a symlink; target was not read"
+        ));
+        return;
+    }
+    if !metadata.is_file() {
+        audit
+            .notes
+            .push(format!("{label}: MCP configuration is not a regular file"));
+        return;
+    }
+    let bytes = match read_bounded_nofollow(path, MAX_MCP_AUDIT_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            audit.notes.push(format!(
+                "{label}: MCP configuration could not be read safely"
+            ));
+            return;
+        }
+    };
+    if bytes.len() > MAX_MCP_AUDIT_BYTES {
+        audit.notes.push(format!(
+            "{label}: MCP configuration exceeds the audit byte limit"
+        ));
+        return;
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            audit.notes.push(format!(
+                "{label}: MCP configuration is not valid UTF-8 text"
+            ));
+            return;
+        }
+    };
+    let servers = match kind {
+        McpSecretFileKind::Profile => match toml::from_str::<ProfileMcpAuditFile>(text) {
+            Ok(parsed) => parsed.mcp.servers,
+            Err(_) => {
+                audit.notes.push(format!(
+                    "{label}: MCP configuration is structurally invalid"
+                ));
+                return;
+            }
+        },
+        McpSecretFileKind::Project => match toml::from_str::<ProjectMcpAuditFile>(text) {
+            Ok(parsed) => parsed.servers,
+            Err(_) => {
+                audit.notes.push(format!(
+                    "{label}: MCP configuration is structurally invalid"
+                ));
+                return;
+            }
+        },
+    };
+    let mut servers = servers.into_iter().collect::<Vec<_>>();
+    servers.sort_by(|left, right| left.0.cmp(&right.0));
+    for (server, config) in servers {
+        let server = safe_text(&server, 128);
+        for (key, value) in sorted_pairs(&config.env) {
+            push_mcp_secret_finding(audit, label, &server, "env", &key, &value);
+        }
+        for (index, value) in config.args.iter().enumerate() {
+            push_mcp_secret_finding(audit, label, &server, "args", &index.to_string(), value);
+        }
+        for (key, value) in sorted_pairs(&config.headers) {
+            push_mcp_secret_finding(audit, label, &server, "headers", &key, &value);
+        }
+        if let Some(secret) = config.oauth.client_secret.as_deref() {
+            push_mcp_secret_finding(
+                audit,
+                label,
+                &server,
+                "oauth.client_secret",
+                "client_secret",
+                secret,
+            );
+        }
+    }
+}
+
+fn push_mcp_secret_finding(
+    audit: &mut McpSecretAudit,
+    label: &str,
+    server: &str,
+    field: &str,
+    key: &str,
+    value: &str,
+) {
+    if !secret_looking_literal(Some(key), value) && !secret_looking_literal(None, value) {
+        return;
+    }
+    audit.findings.push(McpSecretFinding {
+        path: label.to_string(),
+        server: server.to_string(),
+        field: field.to_string(),
+        key: safe_text(key, 128),
+    });
+}
+
 fn bound_report(mut output: String) -> String {
     if output.len() <= MAX_REPORT_BYTES {
         return output;
@@ -1534,5 +1729,64 @@ mod tests {
         assert!(!report.findings.iter().any(|finding| {
             finding.rule_id == "AUD-SECRET-001" && finding.evidence.contains("API_TOKEN")
         }));
+    }
+
+    #[test]
+    fn mcp_config_secret_audit_flags_profile_and_project_literals_without_printing_values() {
+        let (_fixture, workspace, home) = audit_workspace();
+        let profile = home.join(".config/ca/config.toml");
+        let secret = "sk-DOCTOR-MCP-SECRET-VALUE-DO-NOT-LEAK";
+        fs::write(
+            &profile,
+            format!(
+                "[mcp.servers.local]\ncommand = '/usr/bin/env'\nenv = {{ API_TOKEN = \"{secret}\" }}\nargs = [\"--api-key={secret}\"]\n"
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(workspace.join(".ca")).unwrap();
+        fs::write(
+            workspace.join(".ca/mcp.toml"),
+            format!(
+                "[servers.remote]\ntransport = 'streamable_http'\nurl = 'https://mcp.example.invalid/rpc'\nheaders = {{ Authorization = \"{secret}\" }}\n\n[servers.remote.oauth]\nclient_secret = \"{secret}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let audit = audit_mcp_config_secrets(Some(&profile), Some(&workspace));
+        let rendered = audit.render_text();
+        assert!(rendered.contains("profile/config.toml server local field env key API_TOKEN"));
+        assert!(rendered.contains("profile/config.toml server local field args key 0"));
+        assert!(rendered
+            .contains("workspace/.ca/mcp.toml server remote field headers key Authorization"));
+        assert!(rendered.contains(
+            "workspace/.ca/mcp.toml server remote field oauth.client_secret key client_secret"
+        ));
+        assert!(!rendered.contains(secret), "{rendered}");
+        for finding in &audit.findings {
+            assert!(!finding.path.contains(secret));
+            assert!(!finding.server.contains(secret));
+            assert!(!finding.key.contains(secret));
+        }
+    }
+
+    #[test]
+    fn mcp_config_secret_audit_allows_env_var_references() {
+        let (_fixture, workspace, home) = audit_workspace();
+        let profile = home.join(".config/ca/config.toml");
+        fs::write(
+            &profile,
+            "[mcp.servers.local]\ncommand = '/usr/bin/env'\nenv = { API_TOKEN = \"${API_TOKEN}\" }\nargs = [\"${API_TOKEN}\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(workspace.join(".ca")).unwrap();
+        fs::write(
+            workspace.join(".ca/mcp.toml"),
+            "[servers.remote]\nheaders = { Authorization = \"${API_TOKEN}\" }\n\n[servers.remote.oauth]\nclient_secret = \"${API_TOKEN}\"\n",
+        )
+        .unwrap();
+
+        let audit = audit_mcp_config_secrets(Some(&profile), Some(&workspace));
+        assert!(audit.findings.is_empty(), "{}", audit.render_text());
+        assert!(!audit.render_text().contains("API_TOKEN"));
     }
 }

@@ -1,5 +1,10 @@
 # Next steps
 
+## MCP doctor schema cost and secret audit
+
+Status: Done
+`/mcp` reports per-server schema tokens, totals, deferred versus active tokens, and heavy servers. `ca --doctor` and `/doctor` add the same offline MCP inventory plus a redacted secret audit of profile and project MCP config. The plan is [MCP-doctor-schema-cost-audit](docs/exec-plans/active/MCP-doctor-schema-cost-audit.md). This is not the queue.
+
 ## Parallel multi-model drafting with human selection
 
 Status: Done

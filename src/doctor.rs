@@ -40,12 +40,35 @@ pub struct DoctorProvider {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorMcpServer {
+    pub name: String,
+    pub origin: String,
+    pub state: String,
+    pub schema_tokens: String,
+    pub active_tokens: String,
+    pub deferred_tokens: String,
+    pub heavy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorMcpSecretFinding {
+    pub path: String,
+    pub server: String,
+    pub field: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
     pub schema: &'static str,
     pub profile: String,
     pub ready: bool,
     pub checks: Vec<DoctorCheck>,
     pub providers: Vec<DoctorProvider>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<DoctorMcpServer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_secret_findings: Vec<DoctorMcpSecretFinding>,
 }
 
 impl DoctorReport {
@@ -94,6 +117,58 @@ impl DoctorReport {
             }
         }
         lines.push(String::new());
+        lines.push("MCP schema cost".into());
+        if self.mcp_servers.is_empty() {
+            lines.push("(none configured or discovered)".into());
+        } else {
+            let mut total_schema = 0u64;
+            let mut total_active = 0u64;
+            let mut measured = false;
+            for server in &self.mcp_servers {
+                let heavy = if server.heavy { " heavy" } else { "" };
+                lines.push(format!(
+                    "- {} [{}/{}] schema_tokens={} active_tokens={} deferred_tokens={}{heavy}",
+                    server.name,
+                    server.origin,
+                    server.state,
+                    server.schema_tokens,
+                    server.active_tokens,
+                    server.deferred_tokens
+                ));
+                if let (Ok(schema), Ok(active)) = (
+                    server.schema_tokens.parse::<u64>(),
+                    server.active_tokens.parse::<u64>(),
+                ) {
+                    measured = true;
+                    total_schema = total_schema.saturating_add(schema);
+                    total_active = total_active.saturating_add(active);
+                }
+            }
+            if measured {
+                lines.push(format!(
+                    "total_schema_tokens={total_schema} total_active_tokens={total_active} total_deferred_tokens={}",
+                    total_schema.saturating_sub(total_active)
+                ));
+            } else {
+                lines.push(
+                    "total_schema_tokens=n/a total_active_tokens=n/a total_deferred_tokens=n/a"
+                        .into(),
+                );
+            }
+        }
+        lines.push(String::new());
+        lines.push("MCP config secret audit".into());
+        if self.mcp_secret_findings.is_empty() {
+            lines.push("no secret-shaped literals".into());
+        } else {
+            for finding in &self.mcp_secret_findings {
+                lines.push(format!(
+                    "- {} server {} field {} key {}: secret-shaped literal; value withheld",
+                    finding.path, finding.server, finding.field, finding.key
+                ));
+            }
+        }
+        lines.push(String::new());
         lines.push(if self.ready {
             "Ready".into()
         } else {
@@ -108,7 +183,22 @@ pub async fn diagnose(
     config_store: &ConfigStore,
     connect: bool,
 ) -> DoctorReport {
-    let (mut report, snapshot) = diagnose_offline(paths, config_store);
+    diagnose_with_workspace(
+        paths,
+        config_store,
+        connect,
+        std::env::current_dir().ok().as_deref(),
+    )
+    .await
+}
+
+pub async fn diagnose_with_workspace(
+    paths: &RuntimePaths,
+    config_store: &ConfigStore,
+    connect: bool,
+    workspace: Option<&std::path::Path>,
+) -> DoctorReport {
+    let (mut report, snapshot) = diagnose_offline_with_workspace(paths, config_store, workspace);
     if connect {
         add_connection_checks(&mut report, snapshot.as_ref(), config_store).await;
     }
@@ -122,6 +212,14 @@ pub async fn diagnose(
 pub fn diagnose_offline(
     paths: &RuntimePaths,
     config_store: &ConfigStore,
+) -> (DoctorReport, Option<ProviderManagementSnapshot>) {
+    diagnose_offline_with_workspace(paths, config_store, std::env::current_dir().ok().as_deref())
+}
+
+pub fn diagnose_offline_with_workspace(
+    paths: &RuntimePaths,
+    config_store: &ConfigStore,
+    workspace: Option<&std::path::Path>,
 ) -> (DoctorReport, Option<ProviderManagementSnapshot>) {
     let mut checks = Vec::new();
     checks.push(path_check("Runtime home", &paths.home, true));
@@ -245,6 +343,9 @@ pub fn diagnose_offline(
         Err(()) => fail("Terminal render", "first frame could not be rendered"),
     });
 
+    let (mcp_servers, mcp_secret_findings) =
+        offline_mcp_diagnostics(config_store.path(), workspace, &mut checks);
+
     let ready = !checks.iter().any(|check| check.level == CheckLevel::Fail);
     (
         DoctorReport {
@@ -253,9 +354,165 @@ pub fn diagnose_offline(
             ready,
             checks,
             providers,
+            mcp_servers,
+            mcp_secret_findings,
         },
         snapshot,
     )
+}
+
+#[cfg(test)]
+pub async fn attach_live_mcp_schema_costs(
+    report: &mut DoctorReport,
+    manager: &crate::mcp::McpManager,
+) {
+    let breakdown = manager.schema_cost_breakdown().await;
+    report.mcp_servers = breakdown
+        .servers
+        .iter()
+        .map(|server| DoctorMcpServer {
+            name: safe_text(&server.name),
+            origin: format!("{:?}", server.origin),
+            state: format!("{:?}", server.state),
+            schema_tokens: option_u64_label(server.schema_tokens),
+            active_tokens: option_u64_label(server.active_tokens),
+            deferred_tokens: option_u64_label(server.deferred_tokens),
+            heavy: server.heavy,
+        })
+        .collect();
+    report
+        .checks
+        .retain(|check| check.name != "MCP schema cost");
+    report
+        .checks
+        .push(mcp_schema_cost_check(&report.mcp_servers));
+}
+
+fn offline_mcp_diagnostics(
+    profile_config: &std::path::Path,
+    workspace: Option<&std::path::Path>,
+    checks: &mut Vec<DoctorCheck>,
+) -> (Vec<DoctorMcpServer>, Vec<DoctorMcpSecretFinding>) {
+    let mut servers = configured_mcp_servers(profile_config, workspace);
+    let audit = crate::security_audit::audit_mcp_config_secrets(Some(profile_config), workspace);
+    let findings = audit
+        .findings
+        .iter()
+        .map(|finding| DoctorMcpSecretFinding {
+            path: finding.path.clone(),
+            server: finding.server.clone(),
+            field: finding.field.clone(),
+            key: finding.key.clone(),
+        })
+        .collect::<Vec<_>>();
+    checks.push(mcp_schema_cost_check(&servers));
+    checks.push(if findings.is_empty() && audit.notes.is_empty() {
+        pass(
+            "MCP config secrets",
+            "no secret-shaped literals in profile or project MCP config",
+        )
+    } else if findings.is_empty() {
+        warning("MCP config secrets", &audit.notes.join("; "))
+    } else {
+        warning(
+            "MCP config secrets",
+            &format!(
+                "{} secret-shaped literal(s); values withheld",
+                findings.len()
+            ),
+        )
+    });
+    servers.sort_by(|left, right| left.name.cmp(&right.name));
+    (servers, findings)
+}
+
+fn configured_mcp_servers(
+    profile_config: &std::path::Path,
+    workspace: Option<&std::path::Path>,
+) -> Vec<DoctorMcpServer> {
+    let mut servers = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(profile_config) {
+        if let Ok(value) = toml::from_str::<toml::Value>(&text) {
+            if let Some(table) = value
+                .get("mcp")
+                .and_then(|mcp| mcp.get("servers"))
+                .and_then(toml::Value::as_table)
+            {
+                for name in table.keys() {
+                    servers.push(offline_mcp_server(name, "User"));
+                }
+            }
+        }
+    }
+    if let Some(workspace) = workspace {
+        let path = workspace.join(".ca/mcp.toml");
+        if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+            if metadata.is_file() && !metadata.file_type().is_symlink() {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Ok(value) = toml::from_str::<toml::Value>(&text) {
+                        if let Some(table) = value.get("servers").and_then(toml::Value::as_table) {
+                            for name in table.keys() {
+                                if !servers.iter().any(|server| server.name == *name) {
+                                    servers.push(offline_mcp_server(name, "Project"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    servers
+}
+
+fn offline_mcp_server(name: &str, origin: &str) -> DoctorMcpServer {
+    DoctorMcpServer {
+        name: safe_text(name),
+        origin: origin.into(),
+        state: "Stopped".into(),
+        schema_tokens: "n/a".into(),
+        active_tokens: "n/a".into(),
+        deferred_tokens: "n/a".into(),
+        heavy: false,
+    }
+}
+
+fn mcp_schema_cost_check(servers: &[DoctorMcpServer]) -> DoctorCheck {
+    if servers.is_empty() {
+        return pass("MCP schema cost", "no MCP servers configured");
+    }
+    let measured = servers
+        .iter()
+        .filter(|server| server.schema_tokens != "n/a")
+        .count();
+    if measured == 0 {
+        return pass(
+            "MCP schema cost",
+            &format!(
+                "{} configured server(s); schema tokens are n/a until a catalog is discovered",
+                servers.len()
+            ),
+        );
+    }
+    let heavy = servers.iter().filter(|server| server.heavy).count();
+    if heavy == 0 {
+        pass(
+            "MCP schema cost",
+            &format!("{measured} connected server(s) measured; none marked heavy"),
+        )
+    } else {
+        warning(
+            "MCP schema cost",
+            &format!("{heavy} connected server(s) marked heavy"),
+        )
+    }
+}
+
+#[cfg(test)]
+fn option_u64_label(value: Option<u64>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "n/a".into())
 }
 
 pub fn write_report(
@@ -720,6 +977,8 @@ models = ["safe-model"]
             ready: true,
             checks: vec![pass("Config", "ready")],
             providers: Vec::new(),
+            mcp_servers: Vec::new(),
+            mcp_secret_findings: Vec::new(),
         };
         let mut output = Vec::new();
         write_report(&report, crate::headless::OutputFormat::Json, &mut output).unwrap();
@@ -830,5 +1089,182 @@ models = ["deepseek-v4-flash", "deepseek-v4-pro"]
         assert!(!custom
             .render_text()
             .contains("deepseek-secret-never-render"));
+    }
+
+    #[test]
+    fn doctor_reports_configured_mcp_schema_cost_as_na_without_starting_servers() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (paths, store) = write_config(home.path(), "literal-secret-must-not-escape");
+        let mut raw = std::fs::read_to_string(&paths.config_file).unwrap();
+        raw.push_str(
+            "\n[mcp.servers.local]\ncommand = '/usr/bin/env'\nenv = { API_TOKEN = \"${API_TOKEN}\" }\n",
+        );
+        std::fs::write(&paths.config_file, raw).unwrap();
+        std::fs::create_dir_all(workspace.path().join(".ca")).unwrap();
+        std::fs::write(
+            workspace.path().join(".ca/mcp.toml"),
+            "[servers.project]\ncommand = '/bin/echo'\n",
+        )
+        .unwrap();
+
+        let (report, _) = diagnose_offline_with_workspace(&paths, &store, Some(workspace.path()));
+        let text = report.render_text();
+        assert!(text.contains("MCP schema cost"), "{text}");
+        assert!(
+            text.contains(
+                "- local [User/Stopped] schema_tokens=n/a active_tokens=n/a deferred_tokens=n/a"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("- project [Project/Stopped] schema_tokens=n/a active_tokens=n/a deferred_tokens=n/a"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "total_schema_tokens=n/a total_active_tokens=n/a total_deferred_tokens=n/a"
+            ),
+            "{text}"
+        );
+        assert!(report.ready, "{text}");
+        assert!(!workspace.path().join("started").exists());
+    }
+
+    #[test]
+    fn doctor_flags_mcp_secret_literals_without_printing_values() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (paths, store) = write_config(home.path(), "provider-secret-must-not-escape");
+        let secret = "sk-DOCTOR-MCP-SECRET-VALUE-DO-NOT-LEAK";
+        let mut raw = std::fs::read_to_string(&paths.config_file).unwrap();
+        raw.push_str(&format!(
+            "\n[mcp.servers.local]\ncommand = '/usr/bin/env'\nenv = {{ API_TOKEN = \"{secret}\" }}\nargs = [\"--api-key={secret}\"]\n\n[mcp.servers.remote]\ntransport = 'streamable_http'\nurl = 'https://mcp.example.invalid/rpc'\nheaders = {{ Authorization = \"{secret}\" }}\n\n[mcp.servers.remote.oauth]\nclient_secret = \"{secret}\"\n"
+        ));
+        std::fs::write(&paths.config_file, raw).unwrap();
+        std::fs::create_dir_all(workspace.path().join(".ca")).unwrap();
+        std::fs::write(
+            workspace.path().join(".ca/mcp.toml"),
+            format!(
+                "[servers.project]\ncommand = '/usr/bin/env'\nenv = {{ PROJECT_TOKEN = \"{secret}\" }}\n"
+            ),
+        )
+        .unwrap();
+
+        let (report, _) = diagnose_offline_with_workspace(&paths, &store, Some(workspace.path()));
+        let text = report.render_text();
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(
+            text.contains("profile/config.toml server local field env key API_TOKEN"),
+            "{text}"
+        );
+        assert!(
+            text.contains("workspace/.ca/mcp.toml server project field env key PROJECT_TOKEN"),
+            "{text}"
+        );
+        assert!(text.contains("value withheld"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+        assert!(!json.contains(secret), "{json}");
+        assert!(report
+            .checks
+            .iter()
+            .any(|check| check.name == "MCP config secrets"
+                && check.level == CheckLevel::Warning
+                && !check.message.contains(secret)));
+        assert!(report.ready, "{text}");
+        assert_eq!(
+            std::fs::read_to_string(&paths.config_file)
+                .unwrap()
+                .matches(secret)
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn doctor_allows_mcp_env_var_references() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (paths, store) = write_config(home.path(), "provider-secret-must-not-escape");
+        let mut raw = std::fs::read_to_string(&paths.config_file).unwrap();
+        raw.push_str(
+            "\n[mcp.servers.local]\ncommand = '/usr/bin/env'\nenv = { API_TOKEN = \"${API_TOKEN}\" }\nargs = [\"${API_TOKEN}\"]\n",
+        );
+        std::fs::write(&paths.config_file, raw).unwrap();
+
+        let (report, _) = diagnose_offline_with_workspace(&paths, &store, Some(workspace.path()));
+        let text = report.render_text();
+        assert!(text.contains("no secret-shaped literals"), "{text}");
+        assert!(report.mcp_secret_findings.is_empty(), "{text}");
+        assert!(!text.contains("API_TOKEN"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn doctor_overlays_live_mcp_schema_costs_from_a_discovered_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (paths, store) = write_config(home.path(), "provider-secret-must-not-escape");
+        let script = workspace.path().join("fake_mcp.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    request_id = request.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":request_id,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"ca-fake","version":"1.0"}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":request_id,"result":{"tools":[{"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}}) + "\n")
+        sys.stdout.flush()
+    elif method == "resources/list":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":request_id,"result":{"resources":[]}}) + "\n")
+        sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let mut config = crate::config::CaConfig::default();
+        config.mcp.servers.insert(
+            "fake".into(),
+            crate::config::McpServerConfig {
+                transport: crate::config::McpTransport::Stdio,
+                command: "python3".into(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: Default::default(),
+                url: None,
+                headers: Default::default(),
+                enabled: true,
+                timeout_secs: 5,
+                network: false,
+                oauth: Default::default(),
+            },
+        );
+        let manager = crate::mcp::McpManager::load(
+            &config,
+            crate::workspace::WorkspaceContext::from_primary(
+                workspace.path().to_path_buf(),
+                workspace.path().to_path_buf(),
+            ),
+            crate::sandbox::SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        let catalog = manager.catalog().await;
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+
+        let (mut report, _) =
+            diagnose_offline_with_workspace(&paths, &store, Some(workspace.path()));
+        attach_live_mcp_schema_costs(&mut report, &manager).await;
+        let text = report.render_text();
+        let fake = report
+            .mcp_servers
+            .iter()
+            .find(|server| server.name == "fake")
+            .unwrap();
+        assert_ne!(fake.schema_tokens, "n/a", "{text}");
+        assert!(fake.schema_tokens.parse::<u64>().unwrap() > 0, "{text}");
+        assert!(text.contains("MCP schema cost"), "{text}");
+        manager.shutdown().await;
     }
 }

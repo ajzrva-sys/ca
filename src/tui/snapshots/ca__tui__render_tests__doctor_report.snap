@@ -1,5 +1,6 @@
 ---
 source: src/tui/render_tests.rs
+assertion_line: 8798
 expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state, 60, 24))"
 ---
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -16,17 +17,17 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 │- local: 1 configured · 1 available · credential none · working · model local-model               │
 │  pricing unknown · billing unsupported billing mode · capability unknown · routing ineligible    │
 │                                                                                                  │
+│MCP schema cost                                                                                   │
+│- filesystem [User/Running] schema_tokens=2400 active_tokens=800 deferred_tokens=1600 heavy       │
+│total_schema_tokens=2400 total_active_tokens=800 total_deferred_tokens=1600                       │
+│                                                                                                  │
+│MCP config secret audit                                                                           │
+│- profile/config.toml server filesystem field env key API_TOKEN: secret-shaped literal; value     │
+│withheld                                                                                          │
+│                                                                                                  │
 │Not ready — fix the failed checks above                                                           │
 │                                                                                                  │
-│ j/k ↓↑ · g/G top/bottom · space/f page · q/Esc close | 1/13                                      │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
+│ j/k ↓↑ · g/G top/bottom · space/f page · q/Esc close | 1/20                                      │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
@@ -51,9 +52,9 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 │  pricing unknown · billing unsupported billing mode ·    │
 │capability unknown · routing ineligible                   │
 │                                                          │
-│Not ready — fix the failed checks above                   │
-│                                                          │
-│ j/k ↓↑ · g/G top/bottom · space/f page · q/Esc close |   │
-│1/13                                                      │
-│                                                          │
+│MCP schema cost                                           │
+│- filesystem [User/Running] schema_tokens=2400            │
+│active_tokens=800 deferred_tokens=1600 heavy              │
+│total_schema_tokens=2400 total_active_tokens=800          │
+│total_deferred_tokens=1600                                │
 └──────────────────────────────────────────────────────────┘

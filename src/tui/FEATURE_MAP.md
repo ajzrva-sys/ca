@@ -68,7 +68,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /history	Search process input history	[filter]	Always
 /stash	Save or restore explicit composer drafts	[save]	Always
 /feedback	Record explicit feedback for this task	accepted|rejected|unknown	IdleOnly
-/doctor	Check local configuration and runtime readiness		IdleOnly
+/doctor	Check local configuration, MCP schema cost, and MCP config secrets		IdleOnly
 /audit	Audit local agent-harness security boundaries		IdleOnly
 /raw	Open a copy-friendly transcript in native scrollback		IdleOnly
 /output	Rerun the latest semantic command with full native output	full	IdleOnly

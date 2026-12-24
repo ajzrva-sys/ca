@@ -23354,7 +23354,12 @@ fn execute_command_action(
             .map(|paths| paths.for_profile(&state.active_profile))
         {
             Ok(paths) => {
-                let (report, _) = doctor::diagnose_offline(&paths, config_store);
+                let workspace = state.workspace.primary().map(|root| root.path.clone());
+                let (report, _) = doctor::diagnose_offline_with_workspace(
+                    &paths,
+                    config_store,
+                    workspace.as_deref(),
+                );
                 state.pager_content = report.render_text();
                 state.pager_scroll = 0;
                 state.pager_open = true;
