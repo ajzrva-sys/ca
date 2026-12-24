@@ -2743,11 +2743,13 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
                     crate::multi_run::MultiRunStatus::Failed => theme.error,
                     crate::multi_run::MultiRunStatus::ReadyToJudge
                     | crate::multi_run::MultiRunStatus::Judged
+                    | crate::multi_run::MultiRunStatus::Applied
                     | crate::multi_run::MultiRunStatus::Complete => theme.success,
                     crate::multi_run::MultiRunStatus::Running
                     | crate::multi_run::MultiRunStatus::CreatingWorktrees
                     | crate::multi_run::MultiRunStatus::Judging
-                    | crate::multi_run::MultiRunStatus::Fusing => theme.warning,
+                    | crate::multi_run::MultiRunStatus::Fusing
+                    | crate::multi_run::MultiRunStatus::Applying => theme.warning,
                     _ => theme.text,
                 }),
             ),
@@ -2757,7 +2759,7 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
             )),
         ]));
         lines.push(Line::from(Span::styled(
-            "Candidate worktrees and branches remain user-owned; nothing is merged or attached.",
+            "Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.",
             Style::default().fg(theme.muted),
         )));
         lines.push(Line::from(""));
@@ -2802,6 +2804,22 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
                 line
             });
             lines.push(Line::from(format!("  worktree {worktree} · {evidence}")));
+            if selected {
+                if let Some(summary) = candidate.summary.as_deref() {
+                    lines.push(Line::from(format!(
+                        "  summary: {}",
+                        crate::terminal_text::sanitize_terminal_text(summary)
+                    )));
+                }
+                if let Some(preview) = candidate.diff_preview.as_deref() {
+                    for line in preview.lines().take(6) {
+                        lines.push(Line::from(format!(
+                            "  {}",
+                            crate::terminal_text::sanitize_terminal_text(line)
+                        )));
+                    }
+                }
+            }
         }
         if let Some(judgment) = &run.judgment {
             lines.push(Line::from(""));
@@ -2829,10 +2847,10 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
                 "Shift+A/D approve/deny waiting candidate · Shift+C cancel · Esc close"
             }
             crate::multi_run::MultiRunStatus::ReadyToJudge => {
-                "Shift+R refresh evidence · Shift+J judge · Esc close"
+                "Enter pick selected · Shift+R refresh · Shift+J optional judge · Esc close"
             }
             crate::multi_run::MultiRunStatus::Judged => {
-                "Shift+R refresh · Shift+F fusion proposal · Esc close"
+                "Enter pick selected · Shift+R refresh · Shift+F fusion proposal · Esc close"
             }
             _ => "Shift+R refresh evidence · Esc close",
         };
@@ -2864,11 +2882,24 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
             crate::app::MultiRunConfirmationAction::Cancel => "Cancel live candidates",
             crate::app::MultiRunConfirmationAction::Judge => "Run read-only judge",
             crate::app::MultiRunConfirmationAction::Fuse => "Create fusion proposal",
+            crate::app::MultiRunConfirmationAction::Pick => "Apply selected draft",
         };
+        let pick = matches!(
+            confirmation.action,
+            crate::app::MultiRunConfirmationAction::Pick
+        );
         let body = vec![
             Line::from(verb),
-            Line::from("This may use provider tokens."),
-            Line::from("Files are never merged automatically."),
+            Line::from(if pick {
+                "This copies the selected candidate into the current workspace."
+            } else {
+                "This may use provider tokens."
+            }),
+            Line::from(if pick {
+                "Unpicked candidate worktrees are discarded. Nothing is chosen automatically."
+            } else {
+                "Files are never merged automatically."
+            }),
             Line::from(""),
             Line::from(if confirmation.confirm_selected {
                 "  Cancel     [ Confirm ]"

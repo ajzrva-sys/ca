@@ -12441,7 +12441,13 @@ fn multi_run_running_failure_cancelled_and_ready_snapshots() {
             0,
         ));
     }
-    ready_manager.notice = Some("Candidate evidence is ready; press Shift+J to judge".into());
+    ready_manager.notice = Some("Candidate evidence is ready; press Enter to pick a draft".into());
+    for candidate in ready_manager.run.as_mut().unwrap().candidates.iter_mut() {
+        candidate.diff_preview = Some(format!(
+            "diff --git a/tracked.txt b/tracked.txt\n+{}",
+            candidate.summary.as_deref().unwrap_or("changed")
+        ));
+    }
     insta::assert_snapshot!(
         "multi_run_ready",
         wide_narrow(

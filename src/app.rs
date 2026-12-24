@@ -2220,6 +2220,7 @@ pub enum MultiRunConfirmationAction {
     Cancel,
     Judge,
     Fuse,
+    Pick,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

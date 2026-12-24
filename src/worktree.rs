@@ -491,6 +491,49 @@ impl WorktreeStore {
         })
     }
 
+    pub async fn discard_dirty(
+        &self,
+        raw_id: &str,
+        attached: Option<Uuid>,
+    ) -> Result<WorktreeCleanupResult, WorktreeError> {
+        require_writable(self.writable)?;
+        if let Err(message) = crate::parallel_parts::discard_recorded(raw_id) {
+            return Err(WorktreeError::Git(message));
+        }
+        let _guard = self.mutation.lock().await;
+        let mut manifest = self.load_manifest()?;
+        let record = resolve_record(&manifest.records, raw_id)?;
+        if attached == Some(record.id) {
+            return Err(WorktreeError::Git(
+                "the attached worktree cannot be cleaned up".into(),
+            ));
+        }
+        let directory_removed = if record.path.exists() {
+            let status = status_record(&self.root, record.clone()).await?;
+            if status.health != WorktreeHealth::Ready {
+                return Err(WorktreeError::IdentityMismatch);
+            }
+            let target = record.path.to_string_lossy().into_owned();
+            run_git(
+                &record.repository_root,
+                &["worktree", "remove", "--force", "--", &target],
+                64 * 1024,
+            )
+            .await?;
+            true
+        } else {
+            false
+        };
+        manifest
+            .records
+            .retain(|candidate| candidate.id != record.id);
+        self.save_manifest(&manifest)?;
+        Ok(WorktreeCleanupResult {
+            record,
+            directory_removed,
+        })
+    }
+
     fn manifest_path(&self) -> PathBuf {
         self.root.join("manifest.json")
     }
@@ -1323,6 +1366,35 @@ mod tests {
                 .trim(),
             branch_head.trim()
         );
+    }
+
+    #[tokio::test]
+    async fn discard_dirty_removes_a_dirty_worktree_and_keeps_the_branch() {
+        let repository = repository();
+        let data = tempfile::tempdir().unwrap();
+        let store = WorktreeStore::new(data.path().join("worktrees"), true);
+        let record = store
+            .create(repository.path(), "draft", None)
+            .await
+            .unwrap();
+        std::fs::write(record.path.join("tracked.txt"), "dirty\n").unwrap();
+        assert!(matches!(
+            store.cleanup(&record.label, None).await,
+            Err(WorktreeError::Dirty)
+        ));
+        let discarded = store
+            .discard_dirty(&record.id.to_string(), None)
+            .await
+            .unwrap();
+        assert!(discarded.directory_removed);
+        assert!(!record.path.exists());
+        assert!(store.records().unwrap().is_empty());
+        let output = StdCommand::new("git")
+            .args(["branch", "--list", &record.branch])
+            .current_dir(repository.path())
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&record.branch));
     }
 
     #[tokio::test]

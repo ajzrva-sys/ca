@@ -9514,6 +9514,53 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     }));
                                                 }
                                             }
+                                            tui::commands::InputAction::PickMultiRun { candidate } => {
+                                                if multi_run_task_handle.is_some() {
+                                                    continue;
+                                                }
+                                                let run = state
+                                                    .multi_run_manager
+                                                    .as_ref()
+                                                    .and_then(|manager| manager.run.clone());
+                                                let store = state.worktree_store.clone();
+                                                let parent = state
+                                                    .workspace
+                                                    .primary()
+                                                    .map(|root| root.path.clone());
+                                                let attached = state
+                                                    .attached_worktree
+                                                    .as_ref()
+                                                    .map(|record| record.id);
+                                                if let (Some(run), Some(store), Some(parent)) =
+                                                    (run, store, parent)
+                                                {
+                                                    state.multi_run_generation =
+                                                        state.multi_run_generation.wrapping_add(1);
+                                                    let generation = state.multi_run_generation;
+                                                    if let Some(view) = state.multi_run_manager.as_mut() {
+                                                        if let Some(run) = view.run.as_mut() {
+                                                            run.status = crate::multi_run::MultiRunStatus::Applying;
+                                                        }
+                                                    }
+                                                    let tx = stream_tx.clone();
+                                                    multi_run_task_handle = Some(tokio::spawn(async move {
+                                                        let result = perform_multi_run_pick(
+                                                            run, candidate, parent, store, attached,
+                                                        )
+                                                        .await;
+                                                        let _ = tx.send(StreamMsg::MultiRun(MultiRunTaskResult {
+                                                            generation,
+                                                            outcome: MultiRunTaskOutcome::Picked(result),
+                                                        }));
+                                                    }));
+                                                } else if let Some(view) = state.multi_run_manager.as_mut() {
+                                                    view.busy = false;
+                                                    view.error = Some(
+                                                        "Applying a draft requires a Git workspace and worktree store"
+                                                            .into(),
+                                                    );
+                                                }
+                                            }
                                             tui::commands::InputAction::JudgeMultiRun
                                             | tui::commands::InputAction::FuseMultiRun => {
                                                 if multi_run_task_handle.is_some() {
@@ -15331,6 +15378,33 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 "Multi-run cancelled; worktrees preserved",
                                                 crate::multi_run::MultiRunStatus::Running,
                                             ),
+                                            MultiRunTaskOutcome::Picked(outcome) => match outcome {
+                                                Ok((run, batch)) => {
+                                                    retain_file_mutation_receipt(
+                                                        &mut state,
+                                                        "multi_run_apply",
+                                                        &batch,
+                                                    );
+                                                    let notice = run.error.clone().unwrap_or_else(|| {
+                                                        "Selected draft applied; review the working tree. Unpicked candidate worktrees were discarded."
+                                                            .into()
+                                                    });
+                                                    state.multi_run_manager = None;
+                                                    state.multi_run_stashed = Some(run);
+                                                    state.change_review = changes::ChangeReviewState::open_for(
+                                                        changes::ChangeReviewPurpose::Inspect,
+                                                    );
+                                                    state.changes_load_requested = true;
+                                                    state.status_message = Some(notice);
+                                                    tui.draw(&state)?;
+                                                    continue;
+                                                }
+                                                Err(error) => (
+                                                    Err(error),
+                                                    "Draft apply failed",
+                                                    crate::multi_run::MultiRunStatus::ReadyToJudge,
+                                                ),
+                                            },
                                         };
                                         match outcome {
                                             Ok(run) => {
@@ -15339,7 +15413,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         "Candidates are running in isolated worktrees"
                                                     }
                                                     crate::multi_run::MultiRunStatus::ReadyToJudge => {
-                                                        "Candidate evidence is ready; press Shift+J to judge"
+                                                        "Candidate evidence is ready; press Enter to pick a draft"
                                                     }
                                                     crate::multi_run::MultiRunStatus::Failed => run
                                                         .error
@@ -18346,6 +18420,7 @@ fn execute_input_action(
         | InputAction::RefreshMultiRunEvidence
         | InputAction::JudgeMultiRun
         | InputAction::FuseMultiRun
+        | InputAction::PickMultiRun { .. }
         | InputAction::ResolveMultiRunApproval { .. } => {
             if let Some(manager) = state.multi_run_manager.as_mut() {
                 manager.busy = false;
@@ -46159,6 +46234,15 @@ enum MultiRunTaskOutcome {
     Judged(Result<crate::multi_run::MultiRunState, String>),
     Fused(Result<crate::multi_run::MultiRunState, String>),
     Cancelled(Result<crate::multi_run::MultiRunState, String>),
+    Picked(
+        Result<
+            (
+                crate::multi_run::MultiRunState,
+                crate::undo::FileMutationBatchReceipt,
+            ),
+            String,
+        >,
+    ),
 }
 
 struct MultiRunTaskResult {
@@ -46372,6 +46456,8 @@ async fn collect_multi_run_evidence(
         );
         run.set_evidence(candidate.definition.id, evidence.clone())
             .map_err(|error| error.to_string())?;
+        run.set_diff_preview(candidate.definition.id, bounded.clone())
+            .map_err(|error| error.to_string())?;
         let section = format!(
             "\n## {} · {}\nstatus changes: {} · omitted bytes: {} · digest: {}\nsummary: {}\nsuccessful tools: {}\n\n{}\n",
             candidate.definition.id.label(),
@@ -46501,6 +46587,56 @@ async fn perform_multi_run_judge(
     run.apply_judgment(report)
         .map_err(|error| error.to_string())?;
     Ok(run)
+}
+
+async fn perform_multi_run_pick(
+    mut run: crate::multi_run::MultiRunState,
+    candidate: crate::multi_run::CandidateId,
+    parent: std::path::PathBuf,
+    store: worktree::WorktreeStore,
+    attached: Option<uuid::Uuid>,
+) -> Result<
+    (
+        crate::multi_run::MultiRunState,
+        crate::undo::FileMutationBatchReceipt,
+    ),
+    String,
+> {
+    run.pick_candidate(candidate)
+        .map_err(|error| error.to_string())?;
+    let winner = run
+        .candidates
+        .iter()
+        .find(|entry| entry.definition.id == candidate)
+        .ok_or_else(|| "selected candidate disappeared".to_string())?;
+    let worktree_id = winner
+        .worktree_id
+        .ok_or_else(|| "selected candidate has no worktree".to_string())?;
+    let record = store
+        .record(&worktree_id.to_string())
+        .map_err(|error| error.to_string())?;
+    run.status = crate::multi_run::MultiRunStatus::Applying;
+    let applied =
+        crate::multi_run::apply_selected_draft(&run, &parent, &record.path, &record.base_commit)?;
+    let mut discard_errors = Vec::new();
+    for worktree_id in crate::multi_run::unpicked_worktree_ids(&run)? {
+        if let Err(error) = store
+            .discard_dirty(&worktree_id.to_string(), attached)
+            .await
+        {
+            discard_errors.push(format!("{worktree_id}: {error}"));
+        }
+    }
+    run.status = crate::multi_run::MultiRunStatus::Applied;
+    run.error = if discard_errors.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "selected draft was applied, but some unpicked worktrees remain: {}",
+            discard_errors.join("; ")
+        ))
+    };
+    Ok((run, applied.batch))
 }
 
 async fn perform_multi_run_fusion(

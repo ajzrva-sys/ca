@@ -5,7 +5,7 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 
  ┌ Multi-run · isolated candidates ───────────────────────────────────────────────────────────────┐
  │complete · 2 candidates · cost estimate shown per route when configured                         │
- │Candidate worktrees and branches remain user-owned; nothing is merged or attached.              │
+ │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
  │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown                                        │
  │  worktree 11111111 · 1 changes · 0 omitted                                                     │
@@ -37,8 +37,8 @@ c└─────────────────────────�
  ┌ Multi-run · isolated candidates ───────────────────────┐
  │complete · 2 candidates · cost estimate shown per route │
  │when configured                                         │
- │Candidate worktrees and branches remain user-owned;     │
- │nothing is merged or attached.                          │
+ │Pick one completed candidate to apply it. Unpicked      │
+ │drafts are discarded after confirm.                     │
  │                                                        │
  │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown│
  │  worktree 11111111 · 1 changes · 0 omitted             │

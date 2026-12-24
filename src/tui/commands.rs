@@ -237,6 +237,9 @@ pub enum InputAction {
     RefreshMultiRunEvidence,
     JudgeMultiRun,
     FuseMultiRun,
+    PickMultiRun {
+        candidate: crate::multi_run::CandidateId,
+    },
     ResolveMultiRunApproval {
         candidate: crate::multi_run::CandidateId,
         approved: bool,
@@ -694,7 +697,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         MultiRun,
         "multi-run",
         ["best-of"],
-        "Run one request in isolated candidate worktrees",
+        "Draft one request in isolated candidate worktrees, then pick a winner",
         "[2-5] [request]",
         General,
         IdleOnly,
