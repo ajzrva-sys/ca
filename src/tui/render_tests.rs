@@ -10952,6 +10952,101 @@ fn multiline_overflow_and_atomic_chip_snapshots() {
     );
 }
 
+fn file_image(width: u32, height: u32) -> crate::image_content::ModelImage {
+    let pixels = vec![9_u8, 8, 7, 255].repeat((width as usize).saturating_mul(height as usize));
+    crate::image_content::normalize_rgba(width, height, pixels).unwrap()
+}
+
+fn attach_file_image(state: &mut AppState, width: u32, height: u32, path: &str, bytes: u64) {
+    crate::tui::input::insert_image_chip(
+        state,
+        file_image(width, height),
+        crate::tui::composer::ImageChipSource::File {
+            path: path.into(),
+            format: crate::tui::composer::ImageFormatLabel::from_path(std::path::Path::new(path)),
+            bytes,
+        },
+    );
+}
+
+#[test]
+fn composer_image_frame_follows_the_caret_and_falls_back_to_the_latest() {
+    let mut state = test_state();
+    attach_file_image(&mut state, 8, 6, "/tmp/one.png", 64_205);
+    attach_file_image(&mut state, 4, 2, "/tmp/two.jpg", 1_536);
+    let first = "[Image #1]".len();
+    state.input_cursor = first;
+    let on_first = state.composer_image_frame().unwrap();
+    assert!(on_first.caption.starts_with("Image #1 of 2"));
+    assert!(on_first.caption.contains("PNG"));
+    assert!(on_first.caption.contains("62.7 KB"));
+    assert_eq!(on_first.path.as_deref(), Some("/tmp/one.png"));
+    state.input.push_str(" hello");
+    state.input_cursor = state.input.len();
+    let latest = state.composer_image_frame().unwrap();
+    assert!(latest.caption.starts_with("Image #2 of 2"));
+    assert!(latest.caption.contains("JPEG"));
+    assert!(latest.caption.contains("1.5 KB"));
+    assert_eq!(latest.path.as_deref(), Some("/tmp/two.jpg"));
+}
+
+#[test]
+fn composer_image_preview_shows_caption_and_path_above_the_transcript() {
+    let mut state = test_state();
+    let path = "/Users/aji/Downloads/Screenshot 2026-12-22 at 7.56.11 PM.png";
+    attach_file_image(&mut state, 8, 6, path, 64_205);
+    let text = render_to_text(&state, 100, 30);
+    let caption = "Image #1 — PNG · 8×6 · 62.7 KB · Screenshot 2026-12-22 at 7.56.11 PM.png";
+    let caption_at = text.find(caption).expect(&text);
+    let chip_at = text.find("[Image #1]").expect(&text);
+    assert!(caption_at < chip_at, "{text}");
+    assert!(text.contains(&format!("Path: {path}")), "{text}");
+    assert!(text.contains('›'), "{text}");
+    assert!(!text.contains("#1 · 8×6"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+}
+
+#[test]
+fn short_terminal_keeps_the_one_line_image_hint() {
+    let mut state = test_state();
+    let path = "/Users/aji/Downloads/Screenshot 2026-12-22 at 7.56.11 PM.png";
+    attach_file_image(&mut state, 8, 6, path, 64_205);
+    let text = render_to_text(&state, 80, 12);
+    assert!(
+        text.contains("#1 · 8×6 · Screenshot 2026-12-22 at 7.56.11 PM.png"),
+        "{text}"
+    );
+    assert!(text.contains("[Image #1]"), "{text}");
+    assert!(!text.contains("Path:"), "{text}");
+    assert!(!text.contains("Image #1 —"), "{text}");
+}
+
+#[test]
+fn clipboard_image_preview_omits_the_path() {
+    let mut state = test_state();
+    crate::tui::input::insert_image_chip(
+        &mut state,
+        file_image(8, 6),
+        crate::tui::composer::ImageChipSource::Clipboard,
+    );
+    let text = render_to_text(&state, 100, 30);
+    assert!(text.contains("Image #1 — PNG"), "{text}");
+    assert!(text.contains("clipboard"), "{text}");
+    assert!(!text.contains("Path:"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+}
+
+#[test]
+fn busy_image_attachment_keeps_the_processing_hint() {
+    let mut state = test_state();
+    attach_file_image(&mut state, 8, 6, "/tmp/one.png", 64_205);
+    state.image_attachment_busy = true;
+    let text = render_to_text(&state, 100, 30);
+    assert!(text.contains("Processing clipboard image…"), "{text}");
+    assert!(!text.contains("Path:"), "{text}");
+    assert!(!text.contains("Image #1 —"), "{text}");
+}
+
 #[test]
 fn structured_choice_interaction_snapshots() {
     let mut state = test_state();

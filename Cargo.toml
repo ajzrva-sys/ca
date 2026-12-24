@@ -121,6 +121,7 @@ url = "2"
 percent-encoding = "2"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 google-cloud-auth = "=1.17.0"
+ratatui-image = { version = "=9.0.0", default-features = false, features = ["crossterm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
