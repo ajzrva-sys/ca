@@ -10,7 +10,7 @@ Module ownership for the current tree. The previous long map is archived at
 | CLI and turn loop | `src/main.rs` |
 | In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt fences late approvals and writes a `Cancelled` marker for every unfinished call. `src/turn_recovery.rs` stays process-local. |
 | Finished-turn receipt | `src/turn_receipt.rs`. Idle host card. Not a session field and not a model message. |
-| Advisory test integrity | `src/test_integrity.rs`. Host note over turn receipts. Does not change the review verdict. |
+| Test integrity | `src/test_integrity.rs`. Turn-start git baseline plus receipts. Deleted tests, deleted or relaxed assertions, and new skips hold Done with file and line details. |
 | Conversation and UI state | `src/app.rs`, `src/tui/` |
 | Loop-guard shadow log | `src/stuck_shadow.rs`. Append-only digest JSONL under the session state directory. `[agent] stuck_shadow` stays off. The dialog and approvals stay on the existing path. |
 | LSP lookup shadow log | `src/lsp_nudge_shadow.rs`. Append-only digest JSONL of repeated symbol lookups while a matching language server is running. `[agent] lsp_nudge_shadow` stays off. Messages, tools, and approvals stay on the existing path. |

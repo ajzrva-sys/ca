@@ -39141,6 +39141,9 @@ fn begin_interactive_parent_task(state: &mut AppState) {
     );
     let turn = state.active_agent_turn_id.expect("parent task allocated");
     state.automatic_review.begin(turn);
+    if let Some(root) = state.workspace.primary() {
+        state.automatic_review.capture_git_baseline(&root.path);
+    }
     state.host_evidence.begin(turn);
     crate::command_mutations::bind_turn(state.job_owner, turn);
 }
@@ -39541,6 +39544,7 @@ fn user_just_answered_choice(messages: &[Message]) -> bool {
 }
 
 fn note_test_integrity(state: &mut AppState) {
+    state.automatic_review.refresh_git_integrity();
     let Some(note) = state.automatic_review.integrity_report().note() else {
         return;
     };
@@ -39767,16 +39771,27 @@ fn apply_interactive_final_review(
     state.automatic_review = result.tracker;
     state.automatic_review.pending = false;
     note_test_integrity(state);
+    if state.automatic_review.integrity_report().holds_completion() {
+        if result.integrate {
+            state.status_message = Some("Test weakening remains; repair before Done".into());
+        } else {
+            block_interactive_final_review(state, "test weakening remains");
+            return InteractiveReviewDisposition::Blocked;
+        }
+    }
     if let Some(verification) = &result.outcome.verification {
         state.outcome_tracker.record_host_verification(verification);
     }
-    let report = match result.outcome.result {
+    let mut report = match result.outcome.result {
         Ok(report) => report,
         Err(error) => {
             block_interactive_final_review(state, &error);
             return InteractiveReviewDisposition::Blocked;
         }
     };
+    if state.automatic_review.integrity_report().holds_completion() {
+        report.approved = false;
+    }
     if !report.approved && state.automatic_review.attempts >= 3 {
         block_interactive_final_review(
             state,
@@ -40188,6 +40203,13 @@ mod hrs293_tests {
             apply_interactive_final_review(&mut state, exhausted),
             InteractiveReviewDisposition::Blocked
         );
+        state.automatic_review.pending = true;
+        state.automatic_review.finalization_ready = true;
+        let finalize = response(&state, true, false, 1);
+        assert_eq!(
+            apply_interactive_final_review(&mut state, finalize),
+            InteractiveReviewDisposition::Blocked
+        );
     }
 
     #[test]
@@ -40462,6 +40484,10 @@ fn finalize_completed_plain_response(
             return;
         }
         note_test_integrity(state);
+        if state.automatic_review.integrity_report().holds_completion() {
+            block_interactive_final_review(state, "test weakening remains");
+            return;
+        }
     }
     let keep_loop_guard = config.agent.loop_refine
         && state
