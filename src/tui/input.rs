@@ -113,6 +113,46 @@ mod composer_undo_regressions {
     }
 
     #[test]
+    fn composer_undo_restores_image_path_format_and_byte_count() {
+        let mut state = crate::app::AppState::new(crate::context::ShellHistory::in_memory());
+        let before = state.capture_composer_draft();
+        let image = crate::image_content::normalize_rgba(2, 2, [1, 2, 3, 255].repeat(4)).unwrap();
+        insert_image_chip(
+            &mut state,
+            image,
+            crate::tui::composer::ImageChipSource::File {
+                path: "/tmp/shot.png".into(),
+                format: crate::tui::composer::ImageFormatLabel::Png,
+                bytes: 64_205,
+            },
+        );
+        state.record_composer_edit(before);
+        key(&mut state, KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(state.pasted_images.is_empty());
+        state.undo_composer();
+        let frame = state.composer_image_frame().expect("restored image frame");
+        assert_eq!(frame.path.as_deref(), Some("/tmp/shot.png"));
+        assert!(frame.caption.contains("PNG"));
+        assert!(frame.caption.contains("62.7 KB"));
+        assert!(frame.caption.contains("shot.png"));
+        match &state.composer_ui.atomic_elements[0].kind {
+            crate::tui::composer::AtomicKind::Image {
+                source:
+                    crate::tui::composer::ImageChipSource::File {
+                        path,
+                        format,
+                        bytes,
+                    },
+            } => {
+                assert_eq!(path, "/tmp/shot.png");
+                assert_eq!(*format, crate::tui::composer::ImageFormatLabel::Png);
+                assert_eq!(*bytes, 64_205);
+            }
+            other => panic!("file image chip, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn composer_undo_external_replacement_redo_and_new_edit_are_separate_actions() {
         let mut state = crate::app::AppState::new(crate::context::ShellHistory::in_memory());
         key(&mut state, KeyCode::Char('a'), KeyModifiers::NONE);

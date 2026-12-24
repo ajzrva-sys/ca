@@ -5681,6 +5681,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     }
 
     let mut tui = tui::event::Tui::new(state.mouse_mode)?;
+    if let Some(picker) = tui.take_image_picker() {
+        state.image_preview.borrow_mut().install(picker);
+    }
     tui.set_terminal_progress(
         config.ui.terminal_progress,
         config.ui.terminal_progress_title,
@@ -6468,7 +6471,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         state.composer_ui.viewport_top = composer_viewport.top;
         let queue_rows =
             state.input_queue.len().min(3) as u16 + u16::from(state.input_queue.len() > 3);
-        let attachment_rows = u16::from(state.image_chip_preview().is_some());
+        let attachment_rows = state.image_composer_hint_rows(pane_area.height);
         let paste_preview_rows = u16::from(
             state
                 .composer_ui
@@ -10298,21 +10301,27 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     handle.abort();
                                                 }
                                                 let tx = stream_tx.clone();
-                                                let name = path
-                                                    .file_name()
-                                                    .map(|name| name.to_string_lossy().into_owned())
-                                                    .unwrap_or_else(|| "image".into());
                                                 image_attachment_task_handle = Some(tokio::task::spawn_blocking(
                                                     move || {
-                                                        let result = std::fs::read(&path).map_err(|error| {
+                                                        let format =
+                                                            crate::tui::composer::ImageFormatLabel::from_path(
+                                                                &path,
+                                                            );
+                                                        let read = std::fs::read(&path).map_err(|error| {
                                                             format!("Could not read image: {error}")
-                                                        }).and_then(|bytes| {
-                                                            crate::image_content::normalize_encoded_image(bytes)
+                                                        });
+                                                        let bytes = read.as_ref().map(|buf| buf.len() as u64).unwrap_or(0);
+                                                        let result = read.and_then(|buf| {
+                                                            crate::image_content::normalize_encoded_image(buf)
                                                         });
                                                         let _ = tx.send(StreamMsg::ClipboardImageReady(
                                                             result,
                                                             generation,
-                                                            crate::tui::composer::ImageChipSource::File { name },
+                                                            crate::tui::composer::ImageChipSource::File {
+                                                                path: path.display().to_string(),
+                                                                format,
+                                                                bytes,
+                                                            },
                                                         ));
                                                     },
                                                 ));
@@ -13135,6 +13144,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             streaming.finish_reasoning_at(std::time::Instant::now());
                                         }
                                         observe_goal_turn_usage(&mut state);
+                                        repair_streamed_literal_tool_calls(&mut state);
                                         let unavailable_tool_recovery_used =
                                             unavailable_tool_recovery_used(&state);
                                         let finalized_tool_calls = state.streaming.as_ref().map(|streaming| {
@@ -31505,6 +31515,8 @@ fn apply_session_state(
                 }
                 state.status_message = Some(plan.notice.clone());
                 state.inflight_resume = Some(plan);
+                let cancelled = turn_journal::cancelled_tool_ids(loaded.id);
+                pair_cancelled_tool_calls(&mut state.messages, &cancelled);
             }
             Ok(None) => {}
             Err(error) => {
@@ -32184,6 +32196,9 @@ fn handle_stream_delta(state: &mut AppState, delta: agent::ChatDelta) {
             state
                 .turn_lifecycle
                 .set_phase(activity::ActivityPhase::Tool);
+            if crate::prose_recovery::is_repaired_call_id(&id) {
+                state.status_message = Some(crate::prose_recovery::REPAIR_NOTICE.into());
+            }
             if let Some(ref mut s) = state.streaming {
                 s.observe_generation_at(now);
                 s.finish_reasoning_at(now);
@@ -32881,6 +32896,57 @@ fn store_repetition_marker(state: &mut AppState) {
     state.status_message = Some("Stopped a repetition loop".into());
 }
 
+fn interrupted_unfinished_tools(state: &AppState) -> Vec<(String, String, String)> {
+    let mut pending = Vec::new();
+    let start = state
+        .active_turn_start_message_count
+        .unwrap_or(0)
+        .min(state.messages.len());
+    for message in state.messages.iter().skip(start) {
+        let Some(calls) = message.tool_calls.as_ref() else {
+            continue;
+        };
+        for call in calls {
+            if call.output.is_none() || !matches!(call.status, ToolStatus::Done | ToolStatus::Error)
+            {
+                pending.push((call.id.clone(), call.name.clone(), call.arguments.clone()));
+            }
+        }
+    }
+    for approval in state.approval_queue.pending_approvals() {
+        if pending.iter().any(|(id, _, _)| id == &approval.tool_id) {
+            continue;
+        }
+        pending.push((approval.tool_id, approval.tool_name, approval.tool_args));
+    }
+    pending
+}
+
+fn pair_cancelled_tool_calls(messages: &mut [Message], cancelled_ids: &[String]) {
+    if cancelled_ids.is_empty() {
+        return;
+    }
+    for message in messages {
+        let Some(calls) = message.tool_calls.as_mut() else {
+            continue;
+        };
+        let mut paired = false;
+        for call in calls {
+            if cancelled_ids.iter().any(|id| id == &call.id)
+                && (call.output.is_none()
+                    || !matches!(call.status, ToolStatus::Done | ToolStatus::Error))
+            {
+                call.output = Some("Cancelled".into());
+                call.status = ToolStatus::Error;
+                paired = true;
+            }
+        }
+        if paired {
+            message.response_items.clear();
+        }
+    }
+}
+
 fn preserve_interrupted_assistant(state: &mut AppState) {
     let partial = state.streaming.take();
     if let Some(start) = state.active_turn_start_message_count {
@@ -32889,14 +32955,18 @@ fn preserve_interrupted_assistant(state: &mut AppState) {
         for mut message in state.messages.drain(start..) {
             if message.role == Role::Assistant {
                 if let Some(calls) = message.tool_calls.as_mut() {
-                    let original_call_count = calls.len();
-                    calls.retain(|call| {
-                        call.output.is_some()
-                            && matches!(call.status, ToolStatus::Done | ToolStatus::Error)
-                    });
-                    if calls.len() != original_call_count {
+                    let mut interrupted = false;
+                    for call in calls.iter_mut() {
+                        let resolved = call.output.is_some()
+                            && matches!(call.status, ToolStatus::Done | ToolStatus::Error);
+                        if !resolved {
+                            call.output = Some("Cancelled".into());
+                            call.status = ToolStatus::Error;
+                            interrupted = true;
+                        }
+                    }
+                    if interrupted {
                         message.response_items.clear();
-                        message.tool_calls = None;
                     } else if calls.is_empty() {
                         message.tool_calls = None;
                         message.response_items.clear();
@@ -33942,7 +34012,12 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
         }
     }
     if let Some(session_id) = state.current_session.as_ref().map(|session| session.id) {
-        let _ = turn_journal::cancel_started_tools(session_id);
+        let pending = interrupted_unfinished_tools(state);
+        let pending_refs = pending
+            .iter()
+            .map(|(id, name, arguments)| (id.as_str(), name.as_str(), arguments.as_str()))
+            .collect::<Vec<_>>();
+        let _ = turn_journal::cancel_unfinished_tools(session_id, &pending_refs);
     }
     state.plan_execute_requested = None;
     state.plan_execute_route = None;
@@ -36483,6 +36558,86 @@ fn unavailable_tool_recovery_used(state: &AppState) -> bool {
         .filter_map(|message| message.tool_calls.as_deref())
         .flatten()
         .any(is_unavailable_tool_result)
+}
+
+fn repair_streamed_literal_tool_calls(state: &mut AppState) {
+    let Some(tools) = state
+        .active_turn_prompt
+        .as_ref()
+        .and_then(|prompt| prompt.canonical_tools.clone())
+    else {
+        return;
+    };
+    let repaired = {
+        let Some(streaming) = state.streaming.as_mut() else {
+            return;
+        };
+        if !streaming.tool_calls.is_empty() {
+            let advertised = tools
+                .iter()
+                .map(|tool| crate::prose_recovery::RepairTool {
+                    name: tool.function.name.as_str(),
+                    schema: &tool.function.parameters,
+                })
+                .collect::<Vec<_>>();
+            let mut repaired = false;
+            for call in &mut streaming.tool_calls {
+                let Some(name) = call.name.as_deref() else {
+                    continue;
+                };
+                if crate::agent::stream::normalized_tool_arguments(&call.arguments).is_ok() {
+                    continue;
+                }
+                let Some(arguments) = crate::prose_recovery::try_repair_tool_arguments(
+                    name,
+                    &call.arguments,
+                    &advertised,
+                ) else {
+                    continue;
+                };
+                call.arguments = arguments;
+                if call
+                    .id
+                    .as_deref()
+                    .is_none_or(|id| !crate::prose_recovery::is_repaired_call_id(id))
+                {
+                    call.id = Some(crate::prose_recovery::repaired_call_id(call.index));
+                }
+                repaired = true;
+            }
+            repaired
+        } else {
+            let mut assembled = crate::agent::stream::AssembledAssistantTurn {
+                content: streaming.content.clone(),
+                provider_content: streaming.content.clone(),
+                retrieved_spans: Vec::new(),
+                reasoning: streaming.thinking.clone(),
+                response_items: streaming.response_items.clone(),
+                tool_calls: Vec::new(),
+                usage: streaming.last_usage.clone(),
+                finish_reason: crate::agent::stream::FinishReason::Stop,
+            };
+            if !crate::agent::literal_repair::repair_assembled_turn(&mut assembled, &tools) {
+                false
+            } else {
+                streaming.content = assembled.content;
+                streaming.tool_calls = assembled
+                    .tool_calls
+                    .into_iter()
+                    .map(|call| PartialToolCall {
+                        index: call.index,
+                        id: Some(call.id),
+                        name: Some(call.name),
+                        arguments: call.arguments,
+                    })
+                    .collect();
+                true
+            }
+        }
+    };
+    if repaired {
+        state.status_message = Some(crate::prose_recovery::REPAIR_NOTICE.into());
+    }
 }
 
 fn streamed_tool_calls_for_finalization(streaming: &StreamingState) -> Vec<PartialToolCall> {
@@ -39061,6 +39216,9 @@ fn begin_interactive_parent_task(state: &mut AppState) {
     );
     let turn = state.active_agent_turn_id.expect("parent task allocated");
     state.automatic_review.begin(turn);
+    if let Some(root) = state.workspace.primary() {
+        state.automatic_review.capture_git_baseline(&root.path);
+    }
     state.host_evidence.begin(turn);
     crate::command_mutations::bind_turn(state.job_owner, turn);
 }
@@ -39461,6 +39619,7 @@ fn user_just_answered_choice(messages: &[Message]) -> bool {
 }
 
 fn note_test_integrity(state: &mut AppState) {
+    state.automatic_review.refresh_git_integrity();
     let Some(note) = state.automatic_review.integrity_report().note() else {
         return;
     };
@@ -39687,16 +39846,27 @@ fn apply_interactive_final_review(
     state.automatic_review = result.tracker;
     state.automatic_review.pending = false;
     note_test_integrity(state);
+    if state.automatic_review.integrity_report().holds_completion() {
+        if result.integrate {
+            state.status_message = Some("Test weakening remains; repair before Done".into());
+        } else {
+            block_interactive_final_review(state, "test weakening remains");
+            return InteractiveReviewDisposition::Blocked;
+        }
+    }
     if let Some(verification) = &result.outcome.verification {
         state.outcome_tracker.record_host_verification(verification);
     }
-    let report = match result.outcome.result {
+    let mut report = match result.outcome.result {
         Ok(report) => report,
         Err(error) => {
             block_interactive_final_review(state, &error);
             return InteractiveReviewDisposition::Blocked;
         }
     };
+    if state.automatic_review.integrity_report().holds_completion() {
+        report.approved = false;
+    }
     if !report.approved && state.automatic_review.attempts >= 3 {
         block_interactive_final_review(
             state,
@@ -40108,6 +40278,13 @@ mod hrs293_tests {
             apply_interactive_final_review(&mut state, exhausted),
             InteractiveReviewDisposition::Blocked
         );
+        state.automatic_review.pending = true;
+        state.automatic_review.finalization_ready = true;
+        let finalize = response(&state, true, false, 1);
+        assert_eq!(
+            apply_interactive_final_review(&mut state, finalize),
+            InteractiveReviewDisposition::Blocked
+        );
     }
 
     #[test]
@@ -40382,6 +40559,10 @@ fn finalize_completed_plain_response(
             return;
         }
         note_test_integrity(state);
+        if state.automatic_review.integrity_report().holds_completion() {
+            block_interactive_final_review(state, "test weakening remains");
+            return;
+        }
     }
     let keep_loop_guard = config.agent.loop_refine
         && state
@@ -57120,7 +57301,14 @@ model = "base"
 
         assert_eq!(state.messages.len(), 3);
         assert_eq!(state.messages[1].content, "I started checking.");
-        assert!(state.messages[1].tool_calls.is_none());
+        let paired = state.messages[1]
+            .tool_calls
+            .as_ref()
+            .expect("interrupted call stays paired");
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].id, "unresolved");
+        assert_eq!(paired[0].output.as_deref(), Some("Cancelled"));
+        assert_eq!(paired[0].status, ToolStatus::Error);
         assert_eq!(state.messages[2].content, "Partial streamed answer");
         assert!(state.messages[2].tool_calls.is_none());
         assert!(agent::AgentClient::build_messages(None, &state.messages, None, &[]).is_ok());
@@ -57628,7 +57816,17 @@ model = "base"
 
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].content, "Partial answer remains visible.");
-        assert!(state.messages[0].tool_calls.is_none());
+        let paired = state.messages[0]
+            .tool_calls
+            .as_ref()
+            .expect("completed and cancelled calls stay paired");
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].id, "completed");
+        assert_eq!(paired[0].output.as_deref(), Some("done"));
+        assert_eq!(paired[0].status, ToolStatus::Done);
+        assert_eq!(paired[1].id, "interrupted");
+        assert_eq!(paired[1].output.as_deref(), Some("Cancelled"));
+        assert_eq!(paired[1].status, ToolStatus::Error);
         assert!(state.messages[0].response_items.is_empty());
         assert!(agent::AgentClient::build_messages(None, &state.messages, None, &[]).is_ok());
     }
@@ -63200,6 +63398,122 @@ tools = ["read_file", "search_files", "list_dir"]
         assert!(text.contains(&turn_journal::arguments_digest(secret)));
         assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
         assert!(!text.contains("echo"));
+        assert!(!state.approval_queue.is_active());
+        turn_journal::close(session_id);
+    }
+
+    #[test]
+    fn interrupt_pairs_unfinished_calls_and_rejects_late_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = session::SessionStore::new(temp.path());
+        let session = session::SessionV2::new("Interrupt", "/workspace", "p", "m", Vec::new());
+        let session_id = session.id;
+        let secret = r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#;
+        turn_journal::begin(
+            store.access_coordinator().scope(),
+            session_id,
+            "0:interrupt",
+        )
+        .unwrap();
+        turn_journal::before_tool(
+            Some(&session_id.to_string()),
+            "done-1",
+            "read_file",
+            r#"{"path":"kept.txt"}"#,
+            turn_journal::ApprovalDecision::ModeAllowed,
+        )
+        .unwrap();
+        turn_journal::after_tool(Some(&session_id.to_string()), "done-1", None).unwrap();
+        let mut state = AppState::new(context::ShellHistory::in_memory());
+        state.turn_lifecycle.begin();
+        state.active_turn_start_message_count = Some(0);
+        state.current_session = Some(session);
+        state.session_store = Some(store.clone());
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "Working.".into(),
+            tool_calls: Some(vec![
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    arguments_retrieved_spans: Vec::new(),
+                    id: "done-1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"kept.txt"}"#.into(),
+                    status: ToolStatus::Done,
+                    output: Some("kept".into()),
+                    started_at: None,
+                },
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    arguments_retrieved_spans: Vec::new(),
+                    id: "pending-1".into(),
+                    name: "run_command".into(),
+                    arguments: secret.into(),
+                    status: ToolStatus::Running,
+                    output: None,
+                    started_at: Some(chrono::Utc::now()),
+                },
+            ]),
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        });
+        state.approval_queue.begin_batch(vec![PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: secret.into(),
+            tool_id: "pending-1".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }]);
+        let mut stream = None;
+        let mut tools = None;
+        let mut approval = None;
+        let mut goal = None;
+        interrupt_active_turn(
+            &mut state,
+            TurnTaskHandles {
+                stream: &mut stream,
+                tools: &mut tools,
+                approval: &mut approval,
+                goal: &mut goal,
+            },
+        );
+        let calls = state.messages[0]
+            .tool_calls
+            .as_ref()
+            .expect("interrupted batch stays paired");
+        assert_eq!(calls[0].output.as_deref(), Some("kept"));
+        assert_eq!(calls[1].output.as_deref(), Some("Cancelled"));
+        assert_eq!(calls[1].status, ToolStatus::Error);
+        let journal = store
+            .access_coordinator()
+            .scope()
+            .join("turn-journal")
+            .join(format!("{session_id}.json"));
+        let text = std::fs::read_to_string(&journal).unwrap();
+        assert!(text.contains("\"phase\":\"finished\""));
+        assert!(text.contains("\"phase\":\"cancelled\""));
+        assert!(text.contains("pending-1"));
+        assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
+        assert!(turn_journal::approval_is_fenced(
+            Some(&session_id.to_string()),
+            "pending-1"
+        ));
+        assert!(matches!(
+            turn_journal::before_tool(
+                Some(&session_id.to_string()),
+                "pending-1",
+                "run_command",
+                secret,
+                turn_journal::ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            turn_journal::ToolGate::Hold { .. }
+        ));
         assert!(!state.approval_queue.is_active());
         turn_journal::close(session_id);
     }

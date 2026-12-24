@@ -2371,6 +2371,8 @@ async fn consume_provider_body_attempt(
         }
     };
     let mut dsml_normalizer = crate::agent::dsml::DsmlStreamNormalizer::new(tool_call_format);
+    let mut literal_repair =
+        crate::agent::literal_repair::LiteralRepairNormalizer::new(&request.tools);
     let mut trace_frames = crate::provider_trace::RawTraceFrameBuffer::default();
     let mut buffered = Vec::new();
     let mut committed = false;
@@ -2448,6 +2450,7 @@ async fn consume_provider_body_attempt(
         if let Err(abort) = process_provider_events(
             events,
             &mut dsml_normalizer,
+            &mut literal_repair,
             &mut anomaly_guard,
             &mut buffered,
             &mut committed,
@@ -2481,6 +2484,7 @@ async fn consume_provider_body_attempt(
     if let Err(abort) = process_provider_events(
         events,
         &mut dsml_normalizer,
+        &mut literal_repair,
         &mut anomaly_guard,
         &mut buffered,
         &mut committed,
@@ -2505,6 +2509,7 @@ async fn consume_provider_body_attempt(
 fn process_provider_events(
     events: Vec<ProviderEvent>,
     dsml_normalizer: &mut crate::agent::dsml::DsmlStreamNormalizer,
+    literal_repair: &mut crate::agent::literal_repair::LiteralRepairNormalizer,
     anomaly_guard: &mut crate::agent::stream_anomaly::StreamAnomalyGuard,
     buffered: &mut Vec<ProviderEvent>,
     committed: &mut bool,
@@ -2525,7 +2530,15 @@ fn process_provider_events(
         let normalized = dsml_normalizer
             .normalize(event)
             .map_err(BodyAttemptAbort::Provider)?;
+        let mut repaired = Vec::new();
         for event in normalized {
+            repaired.extend(
+                literal_repair
+                    .normalize(event)
+                    .map_err(BodyAttemptAbort::Provider)?,
+            );
+        }
+        for event in repaired {
             anomaly_guard
                 .inspect(&event)
                 .map_err(BodyAttemptAbort::Provider)?;

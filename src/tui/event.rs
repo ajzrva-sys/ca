@@ -520,6 +520,7 @@ pub struct Tui {
     detected_progress: crate::terminal_awareness::Osc94Support,
     last_draw: std::time::Instant,
     pending_draw: bool,
+    image_picker: Option<ratatui_image::picker::Picker>,
 }
 
 impl Tui {
@@ -527,6 +528,7 @@ impl Tui {
         let lifecycle = TerminalLifecycle::enter(CrosstermControl, mouse_mode)?;
         let backend = CrosstermBackend::new(stdout());
         let terminal = Terminal::new(backend)?;
+        let image_picker = crate::tui::image_preview::query_picker();
 
         // Spawn a dedicated blocking thread for crossterm event polling
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -660,7 +662,12 @@ impl Tui {
             // Set to past so the first draw always goes through immediately.
             last_draw: std::time::Instant::now() - MIN_FRAME_DURATION,
             pending_draw: false,
+            image_picker,
         })
+    }
+
+    pub fn take_image_picker(&mut self) -> Option<ratatui_image::picker::Picker> {
+        self.image_picker.take()
     }
 
     pub fn set_terminal_progress(

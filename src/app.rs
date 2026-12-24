@@ -1789,6 +1789,15 @@ impl ApprovalQueue {
         })
     }
 
+    pub fn pending_approvals(&self) -> Vec<PendingApproval> {
+        let mut pending = Vec::new();
+        if let Some(current) = &self.current {
+            pending.push(current.clone());
+        }
+        pending.extend(self.remaining.iter().cloned());
+        pending
+    }
+
     /// Clear all queue state (for reset/reuse).
     pub fn clear(&mut self) {
         self.command_editor = None;
@@ -3164,6 +3173,8 @@ pub struct AppState {
     pub transient_tool_images: std::collections::HashMap<String, crate::image_content::ModelImage>,
     pub image_attachment_busy: bool,
     pub image_attachment_generation: u64,
+    pub image_preview: std::cell::RefCell<crate::tui::image_preview::ImagePreviewState>,
+    pub show_image_hint_row: std::cell::Cell<bool>,
     pub workspace_trust_prompt: bool,
     pub hook_context: Vec<String>,
     pub memory_recall: crate::memory::MemoryRecall,
@@ -3202,6 +3213,15 @@ pub struct AppState {
     pub provider_pane: crate::tui::provider_pane::ProviderPane,
     pub task_map_collapsed: bool,
     pub automatic_task_breakdown: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerImageFrame {
+    pub ordinal: usize,
+    pub total: usize,
+    pub caption: String,
+    pub path: Option<String>,
+    pub hint: String,
 }
 
 impl AppState {
@@ -3258,38 +3278,102 @@ impl AppState {
         self.composer_ui.expanded_text(&self.input)
     }
 
+    fn image_chip_entries(
+        &self,
+    ) -> Vec<(
+        std::ops::Range<usize>,
+        &crate::tui::composer::ImageChipSource,
+    )> {
+        self.composer_ui
+            .atomic_elements
+            .iter()
+            .filter_map(|element| match &element.kind {
+                crate::tui::composer::AtomicKind::Image { source } => {
+                    Some((element.range.clone(), source))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn image_ordinal_at_cursor(
+        &self,
+        chips: &[(
+            std::ops::Range<usize>,
+            &crate::tui::composer::ImageChipSource,
+        )],
+    ) -> Option<usize> {
+        let cursor = self.input_cursor;
+        chips.iter().position(|(range, _)| {
+            cursor == range.end || (range.start <= cursor && cursor < range.end)
+        })
+    }
+
     /// One-line preview while an image chip is processing or the caret is on it.
     pub fn image_chip_preview(&self) -> Option<String> {
         if self.image_attachment_busy {
             return Some("Processing clipboard image…".into());
         }
-        let cursor = self.input_cursor;
-        let mut chips = Vec::new();
-        for element in &self.composer_ui.atomic_elements {
-            if let crate::tui::composer::AtomicKind::Image { source } = &element.kind {
-                chips.push((chips.len(), element.range.clone(), source));
-            }
-        }
-        let chosen = chips
-            .iter()
-            .find(|(_, range, _)| cursor == range.end)
-            .or_else(|| {
-                chips
-                    .iter()
-                    .find(|(_, range, _)| range.start <= cursor && cursor < range.end)
-            })?;
-        let (ordinal, _, source) = chosen;
-        let image = self.pasted_images.get(*ordinal)?;
-        let origin = match source {
-            crate::tui::composer::ImageChipSource::Clipboard => "clipboard".to_string(),
-            crate::tui::composer::ImageChipSource::File { name } => name.clone(),
-        };
+        let chips = self.image_chip_entries();
+        let ordinal = self.image_ordinal_at_cursor(&chips)?;
+        let (_, source) = chips.get(ordinal)?;
+        let image = self.pasted_images.get(ordinal)?;
         Some(format!(
-            "#{} · {}×{} · {origin}",
+            "#{} · {}×{} · {}",
             ordinal + 1,
             image.width(),
-            image.height()
+            image.height(),
+            source.display_name()
         ))
+    }
+
+    /// The picture shown above the transcript while an image chip is still unsent.
+    pub fn composer_image_frame(&self) -> Option<ComposerImageFrame> {
+        if self.image_attachment_busy {
+            return None;
+        }
+        let chips = self.image_chip_entries();
+        if chips.is_empty() {
+            return None;
+        }
+        let ordinal = self
+            .image_ordinal_at_cursor(&chips)
+            .unwrap_or(chips.len().saturating_sub(1));
+        let (_, source) = chips.get(ordinal)?;
+        let image = self.pasted_images.get(ordinal)?;
+        let total = chips.len();
+        Some(ComposerImageFrame {
+            ordinal,
+            total,
+            caption: crate::tui::composer::image_preview_caption(
+                ordinal,
+                total,
+                source.format_name(),
+                image.width(),
+                image.height(),
+                source.byte_len(image.encoded_len()),
+                &source.display_name(),
+            ),
+            path: source.path().map(str::to_string),
+            hint: format!(
+                "#{} · {}×{} · {}",
+                ordinal + 1,
+                image.width(),
+                image.height(),
+                source.display_name()
+            ),
+        })
+    }
+
+    /// Composer rows reserved for the one-line hint. The picture frame replaces that hint.
+    pub fn image_composer_hint_rows(&self, pane_height: u16) -> u16 {
+        let frame_fits = self.composer_image_frame().is_some()
+            && pane_height >= crate::tui::image_preview::PANE_MIN_HEIGHT;
+        if frame_fits {
+            0
+        } else {
+            u16::from(self.image_chip_preview().is_some())
+        }
     }
 
     pub fn capture_composer_draft(&self) -> crate::tui::composer::HistoryDraft {
@@ -3947,6 +4031,10 @@ impl AppState {
             transient_tool_images: std::collections::HashMap::new(),
             image_attachment_busy: false,
             image_attachment_generation: 0,
+            image_preview: std::cell::RefCell::new(
+                crate::tui::image_preview::ImagePreviewState::halfblocks(),
+            ),
+            show_image_hint_row: std::cell::Cell::new(false),
             workspace_trust_prompt: false,
             hook_context: Vec::new(),
             memory_recall: crate::memory::MemoryRecall::default(),

@@ -47,6 +47,8 @@ pub(crate) struct ReviewTracker {
     pub(crate) merge_batch: Option<crate::parallel_parts::MergeBatch>,
     pub(crate) parallel_child_running: bool,
     pub(crate) merge_undone: bool,
+    git_baseline: Option<crate::test_integrity::GitBaseline>,
+    git_report: crate::test_integrity::Report,
 }
 
 impl ReviewTracker {
@@ -253,8 +255,65 @@ impl ReviewTracker {
         self.unchecked.iter().cloned().collect()
     }
 
+    pub fn capture_git_baseline(&mut self, root: &Path) {
+        self.git_baseline = crate::test_integrity::capture_git_baseline(root);
+        self.git_report = crate::test_integrity::Report::default();
+    }
+
+    pub fn refresh_git_integrity(&mut self) {
+        self.git_report = self
+            .git_baseline
+            .as_ref()
+            .map(crate::test_integrity::check_git)
+            .unwrap_or_default();
+    }
+
     pub fn integrity_report(&self) -> crate::test_integrity::Report {
-        crate::test_integrity::check_receipts(self.recorded_receipts(), &self.unchecked_paths())
+        let mut report = crate::test_integrity::check_receipts(
+            self.recorded_receipts(),
+            &self.unchecked_paths(),
+        );
+        report.merge(self.git_report.clone());
+        report
+    }
+
+    pub fn hold_for_test_weakening(&mut self) -> Option<String> {
+        self.refresh_git_integrity();
+        let report = self.integrity_report();
+        report.holds_completion().then(|| {
+            report
+                .note()
+                .unwrap_or_else(|| "Test integrity findings remain".into())
+        })
+    }
+
+    pub fn apply_host_test_gate(&mut self, report: &mut ReviewReport) {
+        if self.hold_for_test_weakening().is_none() {
+            return;
+        }
+        let was_approved = report.approved;
+        report.approved = false;
+        if was_approved || report.summary.is_empty() {
+            report.summary = "Test weakening remains".into();
+        } else if !report.summary.contains("Test weakening") {
+            report.summary = format!("{}; Test weakening remains", report.summary);
+        }
+        for finding in self.integrity_report().findings {
+            if report.findings.len() >= 32 {
+                break;
+            }
+            report.findings.push(ReviewFinding {
+                path: finding.path,
+                message: match (finding.line, finding.hunk) {
+                    (Some(line), Some(hunk)) => {
+                        format!("line {line} {hunk}: {}", finding.message)
+                    }
+                    (Some(line), None) => format!("line {line}: {}", finding.message),
+                    (None, Some(hunk)) => format!("{hunk}: {}", finding.message),
+                    (None, None) => finding.message,
+                },
+            });
+        }
     }
 
     fn remember_unchecked(&mut self, batch: &FileMutationBatchReceipt) {
@@ -1068,12 +1127,17 @@ pub(crate) async fn run_barrier(
     }
     .await;
     tracker.pending = false;
-    let outcome = result.unwrap_or_else(|error: String| ReviewOutcome {
+    let mut outcome = result.unwrap_or_else(|error: String| ReviewOutcome {
         turn,
         digest: String::new(),
         verification: None,
         result: Err(error),
     });
+    if let Ok(report) = outcome.result.as_mut() {
+        tracker.apply_host_test_gate(report);
+    } else {
+        tracker.refresh_git_integrity();
+    }
     (tracker, outcome)
 }
 

@@ -117,6 +117,12 @@ pub fn review_changes_for_headless(
     check_mode.enabled() || check_converge
 }
 
+fn headless_test_weakening_note(
+    tracker: &mut crate::automatic_review::ReviewTracker,
+) -> Option<String> {
+    tracker.hold_for_test_weakening()
+}
+
 fn automatic_review_authority(
     config: &HeadlessRunConfig,
     verification_enabled: bool,
@@ -2087,6 +2093,9 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
         .map_or(config.run_id, |manager| manager.current_parent_turn());
     let mut review_tracker = crate::automatic_review::ReviewTracker::default();
     review_tracker.begin(review_turn);
+    if let Some(root) = config.workspace.primary() {
+        review_tracker.capture_git_baseline(&root.path);
+    }
     let proactive_tracker = crate::proactive_delegation::ProactiveTracker::default();
     proactive_tracker.begin(review_turn);
     if let Some(manager) = &config.agents {
@@ -2323,7 +2332,7 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             config.provider.clone(),
             config.model.clone(),
             request_messages,
-            turn_tools,
+            turn_tools.clone(),
             config.chat_options.clone(),
         )
         .with_structured_output(config.structured_output.as_ref())
@@ -2461,7 +2470,7 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                 }
             }
         }
-        let turn = match stream_error.map_or_else(|| assembler.finish(), Err) {
+        let mut turn = match stream_error.map_or_else(|| assembler.finish(), Err) {
             Ok(turn) => turn,
             Err(error) => {
                 let (code, kind) = provider_failure(&error);
@@ -2477,6 +2486,13 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                 return finish_with_code(emitter, code);
             }
         };
+        let repaired = crate::agent::literal_repair::repair_assembled_turn(&mut turn, &turn_tools)
+            || crate::agent::literal_repair::turn_was_repaired(&turn);
+        if repaired {
+            emit_or_pipe!(HeadlessEventV1::Warning {
+                message: crate::prose_recovery::REPAIR_NOTICE.into()
+            });
+        }
         if buffer_filename_output {
             if config.structured_output.is_none() && !turn.content.is_empty() {
                 emit_or_pipe!(HeadlessEventV1::AssistantOutput {
@@ -2841,6 +2857,21 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             if let Some(note) = review_tracker.integrity_report().note() {
                 emit_or_pipe!(HeadlessEventV1::Warning { message: note });
             }
+            if !report.approved {
+                if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+                    if review_tracker.attempts >= 3
+                        || outcome.digest == "no_changes"
+                        || previous_digest.as_deref() == Some(outcome.digest.as_str())
+                    {
+                        emit_or_pipe!(HeadlessEventV1::Failure {
+                            kind: HeadlessFailureKind::Verification,
+                            message: note,
+                            exit_code: 10
+                        });
+                        return finish_with_code(emitter, 10);
+                    }
+                }
+            }
             if outcome.digest != "no_changes"
                 && previous_digest.as_deref() != Some(outcome.digest.as_str())
             {
@@ -3023,6 +3054,14 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                 if let Some(note) = review_tracker.integrity_report().note() {
                     emit_or_pipe!(HeadlessEventV1::Warning { message: note });
                 }
+                if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+                    emit_or_pipe!(HeadlessEventV1::Failure {
+                        kind: HeadlessFailureKind::Verification,
+                        message: note,
+                        exit_code: 10
+                    });
+                    return finish_with_code(emitter, 10);
+                }
                 if let Err(error) = emitter.complete(encoded) {
                     return match error {
                         EmitError::BrokenPipe => HeadlessExit::SUCCESS,
@@ -3120,6 +3159,14 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             }
             if let Some(note) = review_tracker.integrity_report().note() {
                 emit_or_pipe!(HeadlessEventV1::Warning { message: note });
+            }
+            if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+                emit_or_pipe!(HeadlessEventV1::Failure {
+                    kind: HeadlessFailureKind::Verification,
+                    message: note,
+                    exit_code: 10
+                });
+                return finish_with_code(emitter, 10);
             }
             if let Err(error) = emitter.complete(turn.content) {
                 return match error {
@@ -3855,6 +3902,13 @@ async fn review_checked_candidate(
         if let Some(note) = tracker.integrity_report().note() {
             let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
         }
+        if let Some(note) = tracker.hold_for_test_weakening() {
+            return Err(CheckFailure {
+                kind: HeadlessFailureKind::Verification,
+                message: note,
+                code: 10,
+            });
+        }
     } else {
         let batches = tokio::select! {
             result = crate::command_mutations::finish(config.job_owner) => Some(result),
@@ -3874,6 +3928,13 @@ async fn review_checked_candidate(
             tracker.record_aggregate(turn, &batch);
         }
         let _ = crate::command_mutations::take_shell_undo(config.job_owner);
+        if let Some(note) = tracker.hold_for_test_weakening() {
+            return Err(CheckFailure {
+                kind: HeadlessFailureKind::Verification,
+                message: note,
+                code: 10,
+            });
+        }
     }
     Ok(())
 }
@@ -3974,6 +4035,14 @@ async fn finish_after_check<B: ChatBackend + ?Sized>(
     }
     if let Some(note) = review_tracker.integrity_report().note() {
         let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
+    }
+    if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+        let _ = emitter.emit(HeadlessEventV1::Failure {
+            kind: HeadlessFailureKind::Verification,
+            message: note,
+            exit_code: 10,
+        });
+        return finish_with_code(emitter, 10);
     }
     let active = reap_incomplete_subagents(config).await;
     if active > 0 {
@@ -4236,6 +4305,14 @@ async fn finish_after_convergent_check<B: ChatBackend + ?Sized>(
                 });
                 return finish_with_code(emitter, failure.code);
             }
+            if let Some(note) = headless_test_weakening_note(&mut review_tracker) {
+                let _ = emitter.emit(HeadlessEventV1::Failure {
+                    kind: HeadlessFailureKind::Verification,
+                    message: note,
+                    exit_code: 10,
+                });
+                return finish_with_code(emitter, 10);
+            }
             if let Err(error) = emitter.complete(main_message) {
                 return match error {
                     EmitError::BrokenPipe => HeadlessExit::SUCCESS,
@@ -4467,7 +4544,7 @@ async fn run_verification<B: ChatBackend + ?Sized>(
             config.provider.clone(),
             config.model.clone(),
             messages.clone(),
-            tools,
+            tools.clone(),
             config.chat_options.clone(),
         )
         .with_prompt_cache(
@@ -4514,7 +4591,16 @@ async fn run_verification<B: ChatBackend + ?Sized>(
             }
             assembler.push(&event).map_err(check_provider_failure)?;
         }
-        let turn = assembler.finish().map_err(check_provider_failure)?;
+        let mut turn = assembler.finish().map_err(check_provider_failure)?;
+        let repaired = crate::agent::literal_repair::repair_assembled_turn(&mut turn, &tools)
+            || crate::agent::literal_repair::turn_was_repaired(&turn);
+        if repaired {
+            emitter
+                .emit(HeadlessEventV1::Warning {
+                    message: crate::prose_recovery::REPAIR_NOTICE.into(),
+                })
+                .map_err(check_emit_failure)?;
+        }
         let report_calls = turn
             .tool_calls
             .iter()
@@ -7618,6 +7704,58 @@ mod tests {
         let output = String::from_utf8(stdout).unwrap();
         assert!(output.contains("src/lib.rs"), "{output}");
         assert!(output.contains("done"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn repaired_write_file_still_requires_headless_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("repaired-blocked.txt");
+        let payload = serde_json::json!({
+            "name": "write_file",
+            "arguments": {"path": target, "content": "blocked"}
+        })
+        .to_string();
+        let backend = FakeBackend::new(vec![text_turn(&payload)]);
+        let run_config = config(temp.path(), OutputFormat::Jsonl);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let exit =
+            run_with_backend(&backend, messages(), run_config, &mut stdout, &mut stderr).await;
+
+        assert_eq!(exit.code, 4);
+        assert!(!target.exists());
+        let output = String::from_utf8(stdout).unwrap();
+        assert!(output.contains("approval_required"), "{output}");
+        assert!(
+            output.contains(crate::prose_recovery::REPAIR_NOTICE),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn literal_repair_falls_back_when_required_argument_is_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = FakeBackend::new(vec![text_turn(
+            r#"{"name":"write_file","arguments":{"content":"blocked"}}"#,
+        )]);
+        let mut run_config = config(temp.path(), OutputFormat::Jsonl);
+        run_config.approval_mode = HeadlessApprovalMode::Yolo;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let exit =
+            run_with_backend(&backend, messages(), run_config, &mut stdout, &mut stderr).await;
+
+        assert_eq!(exit.code, 0, "{}", String::from_utf8_lossy(&stdout));
+        let output = String::from_utf8(stdout).unwrap();
+        let err = String::from_utf8(stderr).unwrap();
+        assert!(
+            !output.contains(crate::prose_recovery::REPAIR_NOTICE)
+                && !err.contains(crate::prose_recovery::REPAIR_NOTICE),
+            "{output}\n{err}"
+        );
+        assert!(std::fs::read_dir(temp.path()).unwrap().next().is_none());
     }
 
     #[tokio::test]
