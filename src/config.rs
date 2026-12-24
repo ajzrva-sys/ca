@@ -750,6 +750,8 @@ pub struct McpConfig {
     pub servers: HashMap<String, McpServerConfig>,
     #[serde(default)]
     pub trusted_projects: Vec<ProjectMcpTrust>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_manifests: Vec<McpManifestPin>,
     #[serde(default)]
     pub mechanistic: MechanisticMcpConfig,
 }
@@ -1122,6 +1124,16 @@ pub struct ProjectMcpTrust {
     pub sha256: String,
     #[serde(default)]
     pub network: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpManifestPin {
+    pub server: String,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+    pub sha256: String,
+    pub manifest: String,
 }
 
 fn default_true() -> bool {
@@ -5086,6 +5098,32 @@ impl ConfigStore {
         self.atomic_write(&document.to_string())
     }
 
+    pub fn pin_mcp_manifest(&self, pin: &McpManifestPin) -> anyhow::Result<()> {
+        let raw = self.raw_text()?;
+        let mut document = raw.parse::<toml_edit::DocumentMut>()?;
+        let mut config: CaConfig = toml::from_str(&raw)?;
+        config.mcp.pinned_manifests.retain(|current| {
+            !(current.server == pin.server
+                && current.origin == pin.origin
+                && current.workspace == pin.workspace)
+        });
+        config.mcp.pinned_manifests.push(pin.clone());
+        #[derive(Serialize)]
+        struct McpPatch<'a> {
+            pinned_manifests: &'a [McpManifestPin],
+        }
+        let mut replacement = toml_edit::ser::to_document(&McpPatch {
+            pinned_manifests: &config.mcp.pinned_manifests,
+        })?;
+        if !document.as_table().contains_key("mcp") {
+            document["mcp"] = toml_edit::table();
+        }
+        document["mcp"]["pinned_manifests"] = replacement
+            .remove("pinned_manifests")
+            .ok_or_else(|| anyhow::anyhow!("failed to serialize MCP manifest pin"))?;
+        self.atomic_write(&document.to_string())
+    }
+
     pub fn trust_workspace(&self, workspace_path: &str) -> anyhow::Result<()> {
         let raw = self.raw_text()?;
         let mut document = raw.parse::<toml_edit::DocumentMut>()?;
@@ -7824,6 +7862,7 @@ scopes = ["tools.read"]
         let config: CaConfig = toml::from_str("[defaults]\nprovider = 'p'\nmodel = 'm'\n").unwrap();
         assert!(config.mcp.servers.is_empty());
         assert!(config.mcp.trusted_projects.is_empty());
+        assert!(config.mcp.pinned_manifests.is_empty());
     }
 
     #[test]

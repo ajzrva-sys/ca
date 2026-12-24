@@ -18,7 +18,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /bundles	List, inspect, create, delete, or reload task-local skill bundles	[show <name>|create <name> <skill1> <skill2> [...skill5] [--workspace]|delete <name>|reload]	IdleOnly
 /recall	Search privacy-filtered completed CA, Codex, Hermes, and MiMo sessions locally	[query|read <session-ref> [cursor]]	IdleOnly
 /learning	Inspect the metadata-only learning and reusable-asset lifecycle	[skills|memory|runs|graph|suggestions|skill <selector>|<event-id>]	IdleOnly
-/mcp	Inspect, authorize, or reconnect configured MCP servers	[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>]	IdleOnly
+/mcp	Inspect, authorize, or reconnect configured MCP servers	[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]	IdleOnly
 /hooks	Inspect, test, and toggle lifecycle hooks	[filter]	IdleOnly
 /permissions	Inspect permission rules and recent decisions	[filter|why]	IdleOnly
 /memory	Inspect and manage opt-in user or workspace memory	[filter|export <path>]	IdleOnly

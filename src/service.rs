@@ -3426,7 +3426,8 @@ impl ProductionFactory {
                     self.active_profile.clone(),
                     crate::mcp_oauth::secret_store_for_profile(&self.active_profile),
                 )
-                .map_err(|error| error.to_string())?,
+                .map_err(|error| error.to_string())?
+                .with_profile_config_path(paths.config_file.clone()),
             ))
         } else {
             None
