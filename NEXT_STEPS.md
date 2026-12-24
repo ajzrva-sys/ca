@@ -1,5 +1,10 @@
 # Next steps
 
+## Literal tool-call repair
+
+Status: Done
+When the model writes a tool call as text or a malformed frame, `ca` first tries a conservative repair. A call is accepted only when it matches one advertised tool and its arguments validate. Otherwise the existing fail-closed or retry path stays. Repaired calls still use the normal approval path. The plan is [LIT-340](docs/exec-plans/completed/LIT-340-literal-tool-call-repair.md). This is not the queue.
+
 ## Composer image preview
 
 Status: Done
