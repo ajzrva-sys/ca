@@ -17,6 +17,9 @@ use std::time::Duration;
 pub const WARM_BUDGET: u32 = 3;
 pub const MIN_CACHEABLE_PREFIX_TOKENS: u32 = 1024;
 pub const KEEPALIVE_OUTPUT_CAP: u32 = 16;
+/// Conservative TTL used only to decide whether observed cached tokens still
+/// count as warm for tool-body offload. Keep-alive still requires a configured TTL.
+pub const OFFLOAD_DEFAULT_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pace {
@@ -64,6 +67,7 @@ pub struct Controller {
     now: Duration,
     generation: u64,
     routes: HashMap<String, Route>,
+    offload_ttls: HashMap<String, Duration>,
 }
 
 impl Default for Controller {
@@ -78,6 +82,7 @@ impl Controller {
             now: Duration::ZERO,
             generation: 1,
             routes: HashMap::new(),
+            offload_ttls: HashMap::new(),
         }
     }
 
@@ -295,6 +300,41 @@ impl Controller {
         })
     }
 
+    pub fn set_offload_ttl(&mut self, route: &str, ttl: Duration) {
+        if ttl.is_zero() {
+            self.offload_ttls.remove(route);
+        } else {
+            self.offload_ttls.insert(route.to_string(), ttl);
+        }
+    }
+
+    pub fn clear_offload_ttls(&mut self) {
+        self.offload_ttls.clear();
+    }
+
+    /// True when cached tokens were observed and the offload TTL has not elapsed.
+    /// This does not change keep-alive temperature or Cold offload.
+    pub fn observed_warm_for_offload(&self, route: &str) -> bool {
+        let Some(entry) = self.routes.get(route) else {
+            return false;
+        };
+        if entry.cached_tokens == 0 {
+            return false;
+        }
+        self.now.saturating_sub(entry.anchor) < self.offload_ttl(route)
+    }
+
+    fn offload_ttl(&self, route: &str) -> Duration {
+        if let Some(ttl) = self.offload_ttls.get(route).copied() {
+            return ttl;
+        }
+        self.routes
+            .get(route)
+            .map(|entry| entry.ttl)
+            .filter(|ttl| !ttl.is_zero())
+            .unwrap_or(OFFLOAD_DEFAULT_TTL)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -410,6 +450,12 @@ fn lock() -> std::sync::MutexGuard<'static, Controller> {
 
 pub fn install(config: &CaConfig) {
     let mut controller = lock();
+    controller.clear_offload_ttls();
+    for (key, cache) in &config.model_prompt_cache {
+        if let Some(ttl) = cache.ttl_seconds.filter(|seconds| *seconds > 0) {
+            controller.set_offload_ttl(key, Duration::from_secs(ttl));
+        }
+    }
     for (key, pricing) in &config.pricing {
         let Some(read) = pricing.cached_input_per_million_usd else {
             continue;
@@ -480,6 +526,18 @@ pub fn cache_prices(provider: &str, model: &str) -> Option<CachePrices> {
     controller
         .cache_prices(&exact)
         .or_else(|| controller.cache_prices(model))
+}
+
+/// Offload-only warm observation. Keep-alive and `temperature()` stay unchanged.
+pub fn observed_warm_for_offload(provider: &str, model: &str) -> bool {
+    let mut controller = lock();
+    controller.sync_real_clock();
+    let exact = format!("{provider}/{model}");
+    if controller.routes.contains_key(&exact) {
+        controller.observed_warm_for_offload(&exact)
+    } else {
+        controller.observed_warm_for_offload(model)
+    }
 }
 
 #[cfg(test)]
@@ -716,5 +774,52 @@ mod tests {
         controller.set_route("unpriced/model", Some(Duration::from_secs(60)), None);
         assert!(controller.cache_prices("unpriced/model").is_none());
         assert_eq!(controller.temperature("prices/exact"), Temperature::Unknown);
+    }
+
+    #[test]
+    fn observed_cached_usage_warms_offload_without_changing_keepalive() {
+        let mut controller = Controller::new();
+        controller.note_usage("xai-oauth/default-observe", 4_000, 100);
+        assert_eq!(
+            controller.temperature("xai-oauth/default-observe"),
+            Temperature::Unknown
+        );
+        assert_eq!(
+            controller.decide("xai-oauth/default-observe", Pace::Human, false),
+            Decision::Skip {
+                reason: "unknown ttl"
+            }
+        );
+        assert!(controller.observed_warm_for_offload("xai-oauth/default-observe"));
+        controller.advance(OFFLOAD_DEFAULT_TTL);
+        assert!(!controller.observed_warm_for_offload("xai-oauth/default-observe"));
+        assert_eq!(
+            controller.temperature("xai-oauth/default-observe"),
+            Temperature::Unknown
+        );
+        assert_eq!(
+            controller.decide("xai-oauth/default-observe", Pace::Human, false),
+            Decision::Skip {
+                reason: "unknown ttl"
+            }
+        );
+
+        controller.note_usage("xai-oauth/no-cache", 0, 100);
+        assert!(!controller.observed_warm_for_offload("xai-oauth/no-cache"));
+        assert!(!controller.observed_warm_for_offload("missing/route"));
+
+        controller.set_offload_ttl("xai-oauth/explicit-ttl", Duration::from_secs(30));
+        controller.note_usage("xai-oauth/explicit-ttl", 4_000, 100);
+        controller.advance(Duration::from_secs(29));
+        assert!(controller.observed_warm_for_offload("xai-oauth/explicit-ttl"));
+        controller.advance(Duration::from_secs(1));
+        assert!(!controller.observed_warm_for_offload("xai-oauth/explicit-ttl"));
+        assert_eq!(
+            controller.decide("xai-oauth/explicit-ttl", Pace::Human, false),
+            Decision::Skip {
+                reason: "unknown ttl"
+            }
+        );
+        assert_eq!(WARM_BUDGET, 3);
     }
 }

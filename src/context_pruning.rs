@@ -154,6 +154,9 @@ pub fn project_request(
         crate::prompt_cache_warm::Temperature::Warm if !disabled => {
             offload_warm_tool_bodies(messages, &cold_spill_dir(), provider, model)
         }
+        _ if !disabled && crate::prompt_cache_warm::observed_warm_for_offload(provider, model) => {
+            offload_warm_tool_bodies(messages, &cold_spill_dir(), provider, model)
+        }
         _ => PruningStats::default(),
     };
     let pruned = project(messages, !disabled, window);
@@ -2060,5 +2063,89 @@ mod tests {
         assert!(tool_text(&messages, "old").contains("cache for this route had expired"));
         assert_eq!(tool_text(&messages, "latest"), large);
         assert_eq!(spilled_body(&large), large);
+    }
+
+    #[test]
+    fn default_config_offloads_after_observed_cached_usage() {
+        let _restore = isolate_pruning();
+        crate::prompt_cache_warm::install(&CaConfig::default());
+        let large = format!("warm-default-{} ", std::process::id()).repeat(400);
+        assert!(large.len() >= 1024);
+        let mut unused = warm_conversation(
+            "default unused cache",
+            "old",
+            "read_file",
+            "{}",
+            &large,
+            true,
+            24,
+            "short suffix",
+        );
+        project_request(
+            &mut unused,
+            RequestKind::MainTurn,
+            "xai-oauth",
+            "default-unused",
+        );
+        assert_eq!(tool_text(&unused, "old"), large);
+
+        crate::prompt_cache_warm::note_usage("xai-oauth/default-observed", 4_000, 5_000);
+        assert_eq!(
+            crate::prompt_cache_warm::temperature("xai-oauth", "default-observed"),
+            crate::prompt_cache_warm::Temperature::Unknown
+        );
+        assert_eq!(
+            crate::prompt_cache_warm::decide(
+                "xai-oauth/default-observed",
+                crate::prompt_cache_warm::Pace::Human,
+                false
+            ),
+            crate::prompt_cache_warm::Decision::Skip {
+                reason: "unknown ttl"
+            }
+        );
+        let mut observed = warm_conversation(
+            "default observed cache",
+            "old",
+            "read_file",
+            "{}",
+            &large,
+            true,
+            24,
+            "short suffix",
+        );
+        project_request(
+            &mut observed,
+            RequestKind::MainTurn,
+            "xai-oauth",
+            "default-observed",
+        );
+        assert!(tool_text(&observed, "old").contains("saved at"));
+        assert_eq!(spilled_body(&large), large);
+        assert_eq!(tool_text(&observed, "latest"), "latest-body");
+
+        let mut config = CaConfig::default();
+        config.context_pruning.enabled = false;
+        config.context.tool_noise_reduction = false;
+        install(&config);
+        crate::prompt_cache_warm::note_usage("xai-oauth/default-disabled", 4_000, 5_000);
+        let mut disabled = warm_conversation(
+            "default disabled pruning",
+            "old",
+            "read_file",
+            "{}",
+            &large,
+            true,
+            24,
+            "short suffix",
+        );
+        project_request(
+            &mut disabled,
+            RequestKind::MainTurn,
+            "xai-oauth",
+            "default-disabled",
+        );
+        assert_eq!(tool_text(&disabled, "old"), large);
+        assert_eq!(crate::prompt_cache_warm::WARM_BUDGET, 3);
     }
 }

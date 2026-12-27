@@ -1,5 +1,10 @@
 # Next steps
 
+## Default-config warm-cache offload from observed usage
+
+Status: Done
+Under default configuration, observed cached tokens can run the warm cost cutoff. Keep-alive and Cold offload stay unchanged. The plan is [CTX-warm-cache-offload-default-usage](docs/exec-plans/completed/CTX-warm-cache-offload-default-usage.md). This is not the queue.
+
 ## Warm-cache tool-body offload
 
 Status: Done
