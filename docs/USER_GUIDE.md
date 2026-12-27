@@ -379,7 +379,7 @@ CA automatically omits eligible older tool-result bodies from model requests whi
 
 Older successful tool and MCP results also drop generated-path listings, lockfile bodies, minified lines, and long base64 blobs from the request copy. Stored history and Ctrl+O still show the original output. Disable that request-only cleanup with `[context] tool_noise_reduction = false`.
 
-`[agent] command_output = "semantic"` collapses recognized `git status`, `git diff`, `cargo test`, `cargo clippy`, pytest, Jest, Vitest, tsc, `go test`, `gh pr checks`, and `gh run view` results to a short summary. The default remains bounded. Ctrl+O still expands the original captured output. Unrecognized output stays on the bounded text.
+`[agent] command_output` defaults to bounded. Passing recognized `cargo test`, `cargo clippy`, pytest, Jest, Vitest, tsc, and `go test` results with zero failures are shortened to the existing semantic summary when that summary is shorter. Failures, Git, `gh`, and unrecognized output stay on the bounded text. `[agent] command_output = "semantic"` collapses recognized `git status`, `git diff`, `cargo test`, `cargo clippy`, pytest, Jest, Vitest, tsc, `go test`, `gh pr checks`, and `gh run view` results to a short summary. Ctrl+O still expands the original captured output.
 
 Task-map workers additionally omit older, already-seen successful file/search
 results when needed to fit their remaining shared budget. The latest tool batch,

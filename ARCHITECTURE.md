@@ -17,7 +17,7 @@ Module ownership for the current tree. The previous long map is archived at
 | LSP lookup shadow log | `src/lsp_nudge_shadow.rs`. Append-only digest JSONL of repeated symbol lookups while a matching language server is running. `[agent] lsp_nudge_shadow` stays off. Messages, tools, and approvals stay on the existing path. |
 | Provider preparation | `src/agent/client.rs`, `src/agent/provider.rs`, `src/request.rs` |
 | Request-only tool noise reduction | `src/tool_noise.rs`, called from `src/context_pruning.rs` `project_request`. Canonical history is not edited. |
-| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Canonical history and Ctrl+O expansion stay exact. |
+| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Default Bounded shortens passing recognized verification summaries when they are shorter than the bounded text. Failures and unrecognized output stay on the bounded text. |
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
