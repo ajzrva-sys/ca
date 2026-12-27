@@ -5,8 +5,8 @@ use crate::config::CaConfig;
 use crate::request::RequestKind;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::{HashMap, HashSet};
-use std::sync::{OnceLock, RwLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 // The qualification control ablates this one semantic feature boundary.
 const SEMANTIC_EVIDENCE: bool = true;
@@ -146,12 +146,15 @@ pub fn project_request(
     let disabled = settings.disabled;
     let noise_reduction = settings.noise_reduction;
     drop(settings);
-    let cold = crate::prompt_cache_warm::temperature(provider, model)
-        == crate::prompt_cache_warm::Temperature::Cold;
-    let mut stats = if cold {
-        offload_cold_tool_bodies(messages, &cold_spill_dir(), true)
-    } else {
-        PruningStats::default()
+    let temperature = crate::prompt_cache_warm::temperature(provider, model);
+    let mut stats = match temperature {
+        crate::prompt_cache_warm::Temperature::Cold => {
+            offload_cold_tool_bodies(messages, &cold_spill_dir(), true)
+        }
+        crate::prompt_cache_warm::Temperature::Warm if !disabled => {
+            offload_warm_tool_bodies(messages, &cold_spill_dir(), provider, model)
+        }
+        _ => PruningStats::default(),
     };
     let pruned = project(messages, !disabled, window);
     stats.results += pruned.results;
@@ -280,13 +283,9 @@ pub fn offload_cold_tool_bodies(
         if Some(*batch) == latest_batch || incomplete.contains(batch) {
             continue;
         }
-        let digest = format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
-        let path = spill_dir.join(format!("{digest}.txt"));
-        if !path.exists()
-            && (std::fs::create_dir_all(spill_dir).is_err() || std::fs::write(&path, text).is_err())
-        {
+        let Some(path) = spill_tool_body(spill_dir, text) else {
             continue;
-        }
+        };
         let marker = format!(
             "[Earlier tool result saved at {}. The cache for this route had expired, so this request keeps the path instead of the body.]",
             path.display()
@@ -302,6 +301,364 @@ pub fn offload_cold_tool_bodies(
         stats.results += 1;
         stats.saved_tokens += before.saturating_sub(after);
         stats.added_tokens += after.saturating_sub(before);
+    }
+    stats
+}
+
+fn spill_tool_body(spill_dir: &std::path::Path, text: &str) -> Option<std::path::PathBuf> {
+    let digest = format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
+    let path = spill_dir.join(format!("{digest}.txt"));
+    if !path.exists()
+        && (std::fs::create_dir_all(spill_dir).is_err() || std::fs::write(&path, text).is_err())
+    {
+        return None;
+    }
+    Some(path)
+}
+
+const RELATIVE_CACHED: u128 = 1;
+const RELATIVE_CACHE_WRITE: u128 = 12;
+const RELATIVE_INPUT: u128 = 10;
+const RELATIVE_OUTPUT: u128 = 50;
+const STICKY_SCOPE_LIMIT: usize = 32;
+const STICKY_KEY_LIMIT: usize = 128;
+const RELOAD_OUTPUT_TOKENS: u128 = 200;
+
+#[derive(Default)]
+struct StickyOffloads {
+    scopes: HashMap<String, HashSet<String>>,
+    order: VecDeque<String>,
+}
+
+fn sticky_offloads() -> &'static Mutex<StickyOffloads> {
+    static STATE: OnceLock<Mutex<StickyOffloads>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(StickyOffloads::default()))
+}
+
+fn conversation_scope(messages: &[ChatMessage], provider: &str, model: &str) -> String {
+    let first = messages
+        .iter()
+        .find(|message| message.role == "user")
+        .and_then(|message| message.content.as_str())
+        .unwrap_or("");
+    format!(
+        "{provider}/{model}:{:x}",
+        sha2::Sha256::digest(first.as_bytes())
+    )
+}
+
+fn sticky_key(id: &str, text: &str) -> String {
+    format!("{id}:{:x}", sha2::Sha256::digest(text.as_bytes()))
+}
+
+fn remember_sticky(scope: &str, key: String) {
+    let mut state = sticky_offloads()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if !state.scopes.contains_key(scope) {
+        state.order.push_back(scope.to_string());
+        while state.order.len() > STICKY_SCOPE_LIMIT {
+            if let Some(old) = state.order.pop_front() {
+                state.scopes.remove(&old);
+            }
+        }
+    }
+    let keys = state.scopes.entry(scope.to_string()).or_default();
+    if keys.len() >= STICKY_KEY_LIMIT && !keys.contains(&key) {
+        return;
+    }
+    keys.insert(key);
+}
+
+fn sticky_contains(scope: &str, key: &str) -> bool {
+    sticky_offloads()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .scopes
+        .get(scope)
+        .is_some_and(|keys| keys.contains(key))
+}
+
+#[cfg(test)]
+fn clear_warm_offload_state() {
+    *sticky_offloads()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = StickyOffloads::default();
+}
+
+fn seeded_cache_prices(
+    provider: &str,
+    model: &str,
+) -> Option<crate::prompt_cache_warm::CachePrices> {
+    let catalog = crate::pricing::OfficialPriceCatalog::seeded();
+    let card = catalog.find(provider, model)?;
+    match &card.pricing {
+        crate::pricing::CardPricing::MeteredUsd {
+            input_per_million_usd,
+            cached_input_per_million_usd,
+            cache_write_billing,
+            output_per_million_usd,
+            ..
+        } => {
+            let cache_write = match cache_write_billing {
+                crate::usage::CacheWriteBilling::Replacement { rate }
+                | crate::usage::CacheWriteBilling::Surcharge { rate } => *rate,
+                crate::usage::CacheWriteBilling::Included => *input_per_million_usd,
+            };
+            crate::prompt_cache_warm::CachePrices::from_usd(
+                *cached_input_per_million_usd,
+                cache_write,
+                *input_per_million_usd,
+                *output_per_million_usd,
+            )
+        }
+        crate::pricing::CardPricing::MimoTokenPlan { .. } => None,
+    }
+}
+
+fn warm_cache_prices(provider: &str, model: &str) -> crate::prompt_cache_warm::CachePrices {
+    crate::prompt_cache_warm::cache_prices(provider, model)
+        .or_else(|| seeded_cache_prices(provider, model))
+        .unwrap_or(crate::prompt_cache_warm::CachePrices {
+            cached_per_million_micros: RELATIVE_CACHED,
+            cache_write_per_million_micros: RELATIVE_CACHE_WRITE,
+            input_per_million_micros: RELATIVE_INPUT,
+            output_per_million_micros: RELATIVE_OUTPUT,
+        })
+}
+
+fn message_tokens(message: &ChatMessage) -> u64 {
+    message
+        .content
+        .as_str()
+        .map(crate::context::estimate_text_tokens)
+        .unwrap_or(0)
+}
+
+fn keep_from_index(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, message)| {
+            message.role == "user" && message.content.tool_result_success().is_none()
+        })
+        .nth(1)
+        .map_or(0, |(index, _)| index)
+}
+
+fn frozen_tool_indices(messages: &[ChatMessage]) -> HashSet<usize> {
+    let mut probe = messages.to_vec();
+    let evidence = crate::context_observation::project_deferred(&mut probe, SEMANTIC_EVIDENCE);
+    (0..messages.len())
+        .filter(|index| evidence.frozen(*index))
+        .collect()
+}
+
+fn warm_marker(path: &std::path::Path) -> String {
+    format!(
+        "[Earlier tool result saved at {}. This warm cached request keeps the path instead of the body.]",
+        path.display()
+    )
+}
+
+fn apply_tool_marker(messages: &mut [ChatMessage], index: usize, marker: String, success: bool) {
+    messages[index].content =
+        crate::image_content::ModelContent::context_marker(marker).with_tool_result_status(success);
+}
+
+struct WarmPiece {
+    index: usize,
+    gone: u64,
+    sent: u64,
+    body: String,
+    id: String,
+    success: bool,
+}
+
+fn warm_unloadable_pieces(messages: &[ChatMessage], spill_dir: &std::path::Path) -> Vec<WarmPiece> {
+    let calls = paired(messages);
+    let incomplete = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message.tool_calls.as_ref().is_some_and(|batch| {
+                batch
+                    .iter()
+                    .any(|call| !calls.contains_key(call.id.as_str()))
+            })
+        })
+        .map(|(index, _)| index)
+        .collect::<HashSet<_>>();
+    let latest_batch = calls.values().map(|(_, index)| *index).max();
+    let keep_from = keep_from_index(messages);
+    let frozen = frozen_tool_indices(messages);
+    let mut pieces = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != "tool"
+            || message.content.is_context_marker()
+            || !message.content.is_prunable_tool_result()
+            || message.content.tool_result_success() != Some(true)
+            || index >= keep_from
+            || frozen.contains(&index)
+        {
+            continue;
+        }
+        let Some(text) = message.content.as_str() else {
+            continue;
+        };
+        if text.len() < COLD_BODY_BYTES || crate::tool_noise::withheld_or_secret_scan(text) {
+            continue;
+        }
+        let Some(id) = message.tool_call_id.as_deref() else {
+            continue;
+        };
+        let Some((call, batch)) = calls.get(id) else {
+            continue;
+        };
+        if Some(*batch) == latest_batch
+            || incomplete.contains(batch)
+            || !qualified_result(&call.function.name, &call.function.arguments, true)
+        {
+            continue;
+        }
+        let marker = warm_marker(&spill_dir.join(format!("{}.txt", "0".repeat(64))));
+        let tokens = crate::context::estimate_text_tokens(text);
+        let gone = tokens.saturating_sub(crate::context::estimate_text_tokens(&marker));
+        if gone == 0 {
+            continue;
+        }
+        let sent = messages[index + 1..]
+            .iter()
+            .filter(|later| later.role == "assistant")
+            .count() as u64;
+        pieces.push(WarmPiece {
+            index,
+            gone,
+            sent,
+            body: text.to_string(),
+            id: id.to_string(),
+            success: true,
+        });
+    }
+    pieces
+}
+
+fn suffix_tokens(messages: &[ChatMessage], from: usize) -> u64 {
+    messages[from..]
+        .iter()
+        .map(message_tokens)
+        .fold(0_u64, u64::saturating_add)
+}
+
+fn request_tokens(messages: &[ChatMessage]) -> u64 {
+    messages
+        .iter()
+        .map(message_tokens)
+        .fold(0_u64, u64::saturating_add)
+}
+
+fn warm_cut_gain(
+    pieces: &[WarmPiece],
+    suffix: u64,
+    total: u64,
+    prices: crate::prompt_cache_warm::CachePrices,
+) -> Option<i128> {
+    let count = u128::try_from(pieces.len()).ok()?;
+    if count == 0 {
+        return None;
+    }
+    let cached = prices.cached_per_million_micros;
+    let cache_write = prices.cache_write_per_million_micros;
+    let output = prices.output_per_million_micros;
+    let mut freed = 0_u128;
+    let mut savings = 0_u128;
+    for piece in pieces {
+        let gone = u128::from(piece.gone);
+        freed = freed.checked_add(gone)?;
+        let term = gone
+            .checked_mul(u128::from(piece.sent))?
+            .checked_mul(cached)?;
+        savings = savings.checked_add(term)?;
+    }
+    let rest = u128::from(suffix).saturating_sub(freed);
+    let delta = cache_write.saturating_sub(cached);
+    let rewrite = rest.checked_mul(delta)?;
+    let again = u128::from(total)
+        .checked_mul(cached)?
+        .checked_add(RELOAD_OUTPUT_TOKENS.checked_mul(output)?)?
+        .checked_add((freed / count).checked_mul(cache_write)?)?;
+    let savings = i128::try_from(savings).ok()?;
+    let rewrite = i128::try_from(rewrite).ok()?;
+    let again = i128::try_from(again).ok()?;
+    Some(savings - rewrite - again)
+}
+
+fn offload_warm_piece(
+    messages: &mut [ChatMessage],
+    spill_dir: &std::path::Path,
+    piece: &WarmPiece,
+    stats: &mut PruningStats,
+) -> bool {
+    let Some(path) = spill_tool_body(spill_dir, &piece.body) else {
+        return false;
+    };
+    let marker = warm_marker(&path);
+    let before = crate::context::estimate_text_tokens(&piece.body);
+    let after = crate::context::estimate_text_tokens(&marker);
+    apply_tool_marker(messages, piece.index, marker, piece.success);
+    stats.results += 1;
+    stats.saved_tokens += before.saturating_sub(after);
+    stats.added_tokens += after.saturating_sub(before);
+    true
+}
+
+/// On a warm cached route, unload old tool bodies when later cached reads beat
+/// the one-time cost of rewriting the suffix. Canonical history is not this slice.
+fn offload_warm_tool_bodies(
+    messages: &mut [ChatMessage],
+    spill_dir: &std::path::Path,
+    provider: &str,
+    model: &str,
+) -> PruningStats {
+    let scope = conversation_scope(messages, provider, model);
+    let mut stats = PruningStats::default();
+    let sticky_pieces = warm_unloadable_pieces(messages, spill_dir);
+    for piece in &sticky_pieces {
+        if sticky_contains(&scope, &sticky_key(&piece.id, &piece.body))
+            && offload_warm_piece(messages, spill_dir, piece, &mut stats)
+        {
+            remember_sticky(&scope, sticky_key(&piece.id, &piece.body));
+        }
+    }
+    let pieces = warm_unloadable_pieces(messages, spill_dir);
+    if pieces.is_empty() {
+        return stats;
+    }
+    let prices = warm_cache_prices(provider, model);
+    let total = request_tokens(messages);
+    let mut best: Option<(i128, usize)> = None;
+    for start in 0..pieces.len() {
+        let suffix = suffix_tokens(messages, pieces[start].index);
+        let Some(gain) = warm_cut_gain(&pieces[start..], suffix, total, prices) else {
+            continue;
+        };
+        if gain <= 0 {
+            continue;
+        }
+        match best {
+            Some((best_gain, _)) if gain < best_gain => {}
+            Some((best_gain, best_start)) if gain == best_gain && start < best_start => {}
+            _ => best = Some((gain, start)),
+        }
+    }
+    let Some((_, start)) = best else {
+        return stats;
+    };
+    for piece in &pieces[start..] {
+        if offload_warm_piece(messages, spill_dir, piece, &mut stats) {
+            remember_sticky(&scope, sticky_key(&piece.id, &piece.body));
+        }
     }
     stats
 }
@@ -1264,5 +1621,440 @@ mod tests {
         let parsed: CaConfig = toml::from_str("[context]\ntool_noise_reduction = false\n").unwrap();
         assert!(!parsed.context.tool_noise_reduction);
         assert!(CaConfig::default().context.tool_noise_reduction);
+    }
+
+    fn warm_prices(cached: &str, write: &str, output: &str) -> crate::prompt_cache_warm::WarmRates {
+        crate::prompt_cache_warm::WarmRates {
+            read_per_million_usd: cached.parse().unwrap(),
+            rewrite_per_million_usd: write.parse().unwrap(),
+            input_per_million_usd: write.parse().unwrap(),
+            output_per_million_usd: output.parse().unwrap(),
+        }
+    }
+
+    fn arm_warm_route(
+        provider: &str,
+        model: &str,
+        rates: Option<crate::prompt_cache_warm::WarmRates>,
+    ) {
+        crate::prompt_cache_warm::install_route_for_test(
+            &format!("{provider}/{model}"),
+            3_600,
+            rates,
+        );
+        crate::prompt_cache_warm::note_usage(&format!("{provider}/{model}"), 4_000, 5_000);
+        assert_eq!(
+            crate::prompt_cache_warm::temperature(provider, model),
+            crate::prompt_cache_warm::Temperature::Warm
+        );
+    }
+
+    fn warm_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    struct WarmTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _restore: RestorePolicy,
+    }
+
+    fn isolate_pruning() -> WarmTestGuard {
+        let lock = warm_test_lock();
+        let mut config = CaConfig::default();
+        config.context.tool_noise_reduction = false;
+        install(&config);
+        clear_warm_offload_state();
+        WarmTestGuard {
+            _lock: lock,
+            _restore: RestorePolicy,
+        }
+    }
+
+    fn tool_text<'a>(messages: &'a [ChatMessage], id: &str) -> &'a str {
+        messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some(id))
+            .unwrap()
+            .content
+            .as_str()
+            .unwrap()
+    }
+
+    fn assistant_text(text: &str) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            content: crate::image_content::ModelContent::text(text),
+            tool_calls: None,
+            tool_call_id: None,
+            response_items: vec![],
+        }
+    }
+
+    fn warm_conversation(
+        first_user: &str,
+        old_id: &str,
+        old_name: &str,
+        old_args: &str,
+        old_body: &str,
+        old_success: bool,
+        extra_assistants: usize,
+        suffix: &str,
+    ) -> Vec<ChatMessage> {
+        let mut messages = Vec::new();
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: crate::image_content::ModelContent::text(first_user),
+            tool_calls: None,
+            tool_call_id: None,
+            response_items: vec![],
+        });
+        messages.extend(
+            named_tool_turn(old_id, old_name, old_args, old_body, old_success)
+                .into_iter()
+                .skip(1),
+        );
+        for i in 0..extra_assistants {
+            messages.push(assistant_text(&format!("carry {i}")));
+        }
+        messages.push(assistant_text(suffix));
+        messages.extend(named_tool_turn("mid", "read_file", "{}", "mid-body", true));
+        messages.extend(named_tool_turn(
+            "latest",
+            "read_file",
+            "{}",
+            "latest-body",
+            true,
+        ));
+        messages
+    }
+
+    fn spilled_body(body: &str) -> String {
+        let digest = format!("{:x}", sha2::Sha256::digest(body.as_bytes()));
+        let path = cold_spill_dir().join(format!("{digest}.txt"));
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn warm_route_offloads_a_large_old_result_carried_many_times() {
+        let _restore = isolate_pruning();
+        arm_warm_route(
+            "warm-offload",
+            "many-sends",
+            Some(warm_prices("0.10", "1.25", "5")),
+        );
+        let large = format!("warm-many-{} ", std::process::id()).repeat(400);
+        assert!(large.len() >= 1024);
+        let mut messages = warm_conversation(
+            "warm many sends",
+            "old",
+            "read_file",
+            "{}",
+            &large,
+            true,
+            24,
+            "short suffix",
+        );
+        let canonical = messages.clone();
+        let stats = project_request(
+            &mut messages,
+            RequestKind::MainTurn,
+            "warm-offload",
+            "many-sends",
+        );
+        assert!(stats.results >= 1);
+        let marker = tool_text(&messages, "old");
+        assert!(marker.contains("saved at"));
+        assert!(marker.contains("warm cached request"));
+        assert_eq!(spilled_body(&large), large);
+        assert_eq!(tool_text(&canonical, "old"), large);
+        assert_eq!(tool_text(&messages, "latest"), "latest-body");
+        assert_eq!(
+            messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("old"))
+                .unwrap()
+                .content
+                .tool_result_success(),
+            Some(true)
+        );
+        for (before, after) in canonical.iter().zip(&messages) {
+            assert_eq!(before.tool_call_id, after.tool_call_id);
+            assert_eq!(
+                serde_json::to_value(&before.tool_calls).unwrap(),
+                serde_json::to_value(&after.tool_calls).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn warm_route_keeps_a_large_result_with_few_sends() {
+        let _restore = isolate_pruning();
+        arm_warm_route(
+            "warm-offload",
+            "few-sends",
+            Some(warm_prices("0.10", "1.25", "5")),
+        );
+        let large = format!("warm-few-{} ", std::process::id()).repeat(400);
+        let mut messages = warm_conversation(
+            "warm few sends",
+            "old",
+            "read_file",
+            "{}",
+            &large,
+            true,
+            0,
+            "short suffix",
+        );
+        project_request(
+            &mut messages,
+            RequestKind::MainTurn,
+            "warm-offload",
+            "few-sends",
+        );
+        assert_eq!(tool_text(&messages, "old"), large);
+    }
+
+    #[test]
+    fn warm_route_keeps_a_small_result_before_a_long_suffix() {
+        let _restore = isolate_pruning();
+        arm_warm_route(
+            "warm-offload",
+            "long-suffix",
+            Some(warm_prices("0.10", "1.25", "5")),
+        );
+        let small = format!("warm-small-{} ", std::process::id()).repeat(80);
+        assert!(small.len() >= 1024);
+        let suffix = "long suffix token ".repeat(4_000);
+        let mut messages = warm_conversation(
+            "warm long suffix",
+            "old",
+            "read_file",
+            "{}",
+            &small,
+            true,
+            24,
+            &suffix,
+        );
+        project_request(
+            &mut messages,
+            RequestKind::MainTurn,
+            "warm-offload",
+            "long-suffix",
+        );
+        assert_eq!(tool_text(&messages, "old"), small);
+    }
+
+    #[test]
+    fn unknown_temperature_and_disabled_pruning_skip_warm_offload() {
+        let _restore = isolate_pruning();
+        let large = format!("warm-unknown-{} ", std::process::id()).repeat(400);
+        let mut unknown = warm_conversation(
+            "unknown temperature",
+            "old",
+            "read_file",
+            "{}",
+            &large,
+            true,
+            24,
+            "short suffix",
+        );
+        project_request(
+            &mut unknown,
+            RequestKind::MainTurn,
+            "no-such-provider",
+            "no-such-model",
+        );
+        assert_eq!(tool_text(&unknown, "old"), large);
+
+        arm_warm_route(
+            "warm-offload",
+            "disabled",
+            Some(warm_prices("0.10", "1.25", "5")),
+        );
+        let mut config = CaConfig::default();
+        config.context_pruning.enabled = false;
+        config.context.tool_noise_reduction = false;
+        install(&config);
+        let mut disabled = warm_conversation(
+            "disabled pruning",
+            "old",
+            "read_file",
+            "{}",
+            &large,
+            true,
+            24,
+            "short suffix",
+        );
+        project_request(
+            &mut disabled,
+            RequestKind::MainTurn,
+            "warm-offload",
+            "disabled",
+        );
+        assert_eq!(tool_text(&disabled, "old"), large);
+    }
+
+    #[test]
+    fn unknown_prices_use_the_relative_fallback_on_a_warm_route() {
+        let _restore = isolate_pruning();
+        arm_warm_route("warm-offload", "unknown-prices", None);
+        assert!(crate::prompt_cache_warm::cache_prices("warm-offload", "unknown-prices").is_none());
+        let large = format!("warm-fallback-{} ", std::process::id()).repeat(400);
+        let mut messages = warm_conversation(
+            "unknown prices",
+            "old",
+            "read_file",
+            "{}",
+            &large,
+            true,
+            24,
+            "short suffix",
+        );
+        project_request(
+            &mut messages,
+            RequestKind::MainTurn,
+            "warm-offload",
+            "unknown-prices",
+        );
+        assert!(tool_text(&messages, "old").contains("saved at"));
+        assert_eq!(spilled_body(&large), large);
+    }
+
+    #[test]
+    fn seeded_prices_apply_when_config_prices_are_absent() {
+        let _restore = isolate_pruning();
+        arm_warm_route("openai", "gpt-5.6-luna", None);
+        assert!(crate::prompt_cache_warm::cache_prices("openai", "gpt-5.6-luna").is_none());
+        let prices = warm_cache_prices("openai", "gpt-5.6-luna");
+        assert_eq!(prices.cached_per_million_micros, 20_000);
+        assert_eq!(prices.cache_write_per_million_micros, 250_000);
+    }
+
+    #[test]
+    fn warm_offload_protects_latest_incomplete_failed_skill_secret_and_recent() {
+        let _restore = isolate_pruning();
+        arm_warm_route(
+            "warm-offload",
+            "protected",
+            Some(warm_prices("0.10", "1.25", "5")),
+        );
+        let large = format!("warm-protect-{} ", std::process::id()).repeat(400);
+        let withheld = crate::provider_filter::withheld_message(
+            &crate::agent::stream::ProviderError::Protocol("scan".into()),
+        );
+        let withheld_body = format!("{withheld} {}", "pad ".repeat(400));
+        let mut messages = warm_conversation(
+            "warm protections",
+            "failed",
+            "read_file",
+            "{}",
+            &large,
+            false,
+            8,
+            "short suffix",
+        );
+        messages.extend(named_tool_turn(
+            "skill",
+            "read_file",
+            r#"{"path":"skills/demo/SKILL.md"}"#,
+            &large,
+            true,
+        ));
+        messages.extend(named_tool_turn(
+            "secret",
+            "read_file",
+            "{}",
+            &withheld_body,
+            true,
+        ));
+        let mut incomplete = named_tool_turn("partial", "read_file", "{}", &large, true);
+        let pending = incomplete[1].tool_calls.as_ref().unwrap()[0].clone();
+        incomplete[1]
+            .tool_calls
+            .as_mut()
+            .unwrap()
+            .push(ToolCallMsg {
+                id: "missing".into(),
+                ..pending
+            });
+        messages.extend(incomplete);
+        messages.extend(named_tool_turn("newest", "read_file", "{}", &large, true));
+        let recent = tool_text(&messages, "mid").to_string();
+        project_request(
+            &mut messages,
+            RequestKind::MainTurn,
+            "warm-offload",
+            "protected",
+        );
+        assert_eq!(tool_text(&messages, "failed"), large);
+        assert_eq!(tool_text(&messages, "skill"), large);
+        assert_eq!(tool_text(&messages, "secret"), withheld_body);
+        assert_eq!(tool_text(&messages, "partial"), large);
+        assert_eq!(tool_text(&messages, "newest"), large);
+        assert_eq!(tool_text(&messages, "mid"), recent);
+    }
+
+    #[test]
+    fn warm_offload_is_sticky_and_leaves_canonical_input_unchanged() {
+        let _restore = isolate_pruning();
+        arm_warm_route(
+            "warm-offload",
+            "sticky",
+            Some(warm_prices("0.10", "1.25", "5")),
+        );
+        let large = format!("warm-sticky-{} ", std::process::id()).repeat(400);
+        let canonical = warm_conversation(
+            "warm sticky",
+            "old",
+            "read_file",
+            "{}",
+            &large,
+            true,
+            24,
+            "short suffix",
+        );
+        let before = serde_json::to_vec(&canonical).unwrap();
+        let mut first = canonical.clone();
+        project_request(&mut first, RequestKind::MainTurn, "warm-offload", "sticky");
+        assert!(tool_text(&first, "old").contains("saved at"));
+        let mut later = canonical.clone();
+        later.push(assistant_text(&"grown suffix token ".repeat(4_000)));
+        project_request(&mut later, RequestKind::MainTurn, "warm-offload", "sticky");
+        assert!(tool_text(&later, "old").contains("saved at"));
+        assert_eq!(serde_json::to_vec(&canonical).unwrap(), before);
+        assert_eq!(tool_text(&canonical, "old"), large);
+    }
+
+    #[test]
+    fn existing_cold_offload_still_runs_on_an_expired_route() {
+        let _restore = isolate_pruning();
+        crate::prompt_cache_warm::install_route_for_test(
+            "cold-offload/expired",
+            1,
+            Some(warm_prices("0.10", "1.25", "5")),
+        );
+        crate::prompt_cache_warm::note_usage("cold-offload/expired", 4_000, 5_000);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert_eq!(
+            crate::prompt_cache_warm::temperature("cold-offload", "expired"),
+            crate::prompt_cache_warm::Temperature::Cold
+        );
+        let large = format!("cold-still-{} ", std::process::id()).repeat(200);
+        assert!(large.len() >= 1024);
+        let mut messages = Vec::new();
+        messages.extend(tool_turn("old", &large));
+        messages.extend(tool_turn("latest", &large));
+        project_request(
+            &mut messages,
+            RequestKind::MainTurn,
+            "cold-offload",
+            "expired",
+        );
+        assert!(tool_text(&messages, "old").contains("cache for this route had expired"));
+        assert_eq!(tool_text(&messages, "latest"), large);
+        assert_eq!(spilled_body(&large), large);
     }
 }

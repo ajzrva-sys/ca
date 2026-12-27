@@ -284,6 +284,17 @@ impl Controller {
         }
     }
 
+    pub fn cache_prices(&self, route: &str) -> Option<CachePrices> {
+        self.routes.get(route).and_then(|entry| {
+            entry.rates.map(|rates| CachePrices {
+                cached_per_million_micros: rates.read_micros,
+                cache_write_per_million_micros: rates.rewrite_micros,
+                input_per_million_micros: rates.input_micros,
+                output_per_million_micros: rates.output_micros,
+            })
+        })
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -297,6 +308,30 @@ impl Controller {
             entry.logged = Some(reason);
         }
         Decision::Skip { reason }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachePrices {
+    pub cached_per_million_micros: u128,
+    pub cache_write_per_million_micros: u128,
+    pub input_per_million_micros: u128,
+    pub output_per_million_micros: u128,
+}
+
+impl CachePrices {
+    pub fn from_usd(
+        cached: DecimalUsd,
+        cache_write: DecimalUsd,
+        input: DecimalUsd,
+        output: DecimalUsd,
+    ) -> Option<Self> {
+        Some(Self {
+            cached_per_million_micros: micros(cached)?,
+            cache_write_per_million_micros: micros(cache_write)?,
+            input_per_million_micros: micros(input)?,
+            output_per_million_micros: micros(output)?,
+        })
     }
 }
 
@@ -437,6 +472,19 @@ pub fn temperature(provider: &str, model: &str) -> Temperature {
         Temperature::Unknown => controller.temperature(model),
         temperature => temperature,
     }
+}
+
+pub fn cache_prices(provider: &str, model: &str) -> Option<CachePrices> {
+    let controller = lock();
+    let exact = format!("{provider}/{model}");
+    controller
+        .cache_prices(&exact)
+        .or_else(|| controller.cache_prices(model))
+}
+
+#[cfg(test)]
+pub fn install_route_for_test(route: &str, ttl_seconds: u64, rates: Option<WarmRates>) {
+    lock().set_route(route, Some(Duration::from_secs(ttl_seconds)), rates);
 }
 
 /// Replay the last request after the priced delay. The replay is not a transcript
@@ -625,5 +673,48 @@ mod tests {
             Some(Duration::from_secs(3_000))
         );
         assert_eq!(warming_delay(Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn cache_prices_resolves_provider_model_then_model() {
+        let mut controller = Controller::new();
+        controller.set_route(
+            "prices/exact",
+            Some(Duration::from_secs(300)),
+            Some(rates("0.30", "3.75")),
+        );
+        controller.set_route(
+            "fallback-model",
+            Some(Duration::from_secs(300)),
+            Some(rates("0.10", "1.25")),
+        );
+        let exact = controller.cache_prices("prices/exact").unwrap();
+        assert_eq!(exact.cached_per_million_micros, 300_000);
+        assert_eq!(exact.cache_write_per_million_micros, 3_750_000);
+        assert_eq!(exact.input_per_million_micros, 3_000_000);
+        assert_eq!(exact.output_per_million_micros, 15_000_000);
+        assert!(controller.cache_prices("missing/model").is_none());
+        assert_eq!(
+            controller
+                .cache_prices("fallback-model")
+                .unwrap()
+                .cached_per_million_micros,
+            100_000
+        );
+
+        install_route_for_test(
+            "cache-prices-provider/cache-prices-model",
+            300,
+            Some(rates("0.30", "3.75")),
+        );
+        install_route_for_test("cache-prices-model-only", 300, Some(rates("0.10", "1.25")));
+        let resolved = cache_prices("cache-prices-provider", "cache-prices-model").unwrap();
+        assert_eq!(resolved.cached_per_million_micros, 300_000);
+        let model_only = cache_prices("other-provider", "cache-prices-model-only").unwrap();
+        assert_eq!(model_only.cached_per_million_micros, 100_000);
+        assert!(cache_prices("missing-provider", "missing-model").is_none());
+        controller.set_route("unpriced/model", Some(Duration::from_secs(60)), None);
+        assert!(controller.cache_prices("unpriced/model").is_none());
+        assert_eq!(controller.temperature("prices/exact"), Temperature::Unknown);
     }
 }

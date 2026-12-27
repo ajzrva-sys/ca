@@ -1,5 +1,10 @@
 # Next steps
 
+## Warm-cache tool-body offload
+
+Status: Done
+On a warm cached route with pruning enabled, old successful tool bodies can leave the request copy when later cached reads save more than rewriting the suffix. Unknown and cold routes keep the previous rule. The plan is [CTX-warm-cache-tool-offload](docs/exec-plans/completed/CTX-warm-cache-tool-offload.md). This is not the queue.
+
 ## MCP doctor schema cost and secret audit
 
 Status: Done
