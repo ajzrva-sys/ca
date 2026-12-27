@@ -1942,10 +1942,8 @@ mod tests {
             Some(warm_prices("0.10", "1.25", "5")),
         );
         let large = format!("warm-protect-{} ", std::process::id()).repeat(400);
-        let withheld = crate::provider_filter::withheld_message(
-            &crate::agent::stream::ProviderError::Protocol("scan".into()),
-        );
-        let withheld_body = format!("{withheld} {}", "pad ".repeat(400));
+        let withheld_body = format!("secret-shaped {}", "pad ".repeat(400));
+        let recent_body = format!("warm-recent-{} ", std::process::id()).repeat(400);
         let mut messages = warm_conversation(
             "warm protections",
             "failed",
@@ -1981,8 +1979,14 @@ mod tests {
                 ..pending
             });
         messages.extend(incomplete);
+        messages.extend(named_tool_turn(
+            "recent",
+            "read_file",
+            "{}",
+            &recent_body,
+            true,
+        ));
         messages.extend(named_tool_turn("newest", "read_file", "{}", &large, true));
-        let recent = tool_text(&messages, "mid").to_string();
         project_request(
             &mut messages,
             RequestKind::MainTurn,
@@ -1993,8 +1997,8 @@ mod tests {
         assert_eq!(tool_text(&messages, "skill"), large);
         assert_eq!(tool_text(&messages, "secret"), withheld_body);
         assert_eq!(tool_text(&messages, "partial"), large);
+        assert_eq!(tool_text(&messages, "recent"), recent_body);
         assert_eq!(tool_text(&messages, "newest"), large);
-        assert_eq!(tool_text(&messages, "mid"), recent);
     }
 
     #[test]
