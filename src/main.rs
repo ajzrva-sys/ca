@@ -23263,6 +23263,7 @@ fn execute_command_action(
             state.file_activity_presentations.clear();
             state.artifact_ledger = session_artifacts::SessionArtifactLedger::default();
             state.transcript_scroll = tui::transcript::TranscriptScrollState::default();
+            state.omitted_tool_call_ids.clear();
             let cursor = state
                 .usage_ledger
                 .lock()
@@ -23776,11 +23777,7 @@ fn execute_command_action(
                 state.status_message = Some("Usage: /tools [coding|full|status]".into());
             }
         },
-        CommandId::Context => {
-            state.pager_content = context_dashboard(state, config);
-            state.pager_scroll = 0;
-            state.pager_open = true;
-        }
+        CommandId::Context => execute_context_command(state, config, action.args.trim()),
         CommandId::Session => {
             if action.args.trim().is_empty() {
                 state.pager_content = session_report(state, config);
@@ -31272,6 +31269,7 @@ fn apply_session_state(
     state.checkpoint_generation = state.checkpoint_generation.wrapping_add(1);
     state.checkpoint_in_flight = false;
     state.messages = loaded.messages.clone();
+    state.omitted_tool_call_ids.clear();
     if let Some(manager) = &state.mcp {
         mechanistic_delegation::restore_from_tool_receipts(manager, &state.messages);
     }
@@ -35210,6 +35208,131 @@ fn apply_usage_limit_graph(
     modal.limit_reset = graph.caption;
 }
 
+fn execute_context_command(state: &mut AppState, config: &CaConfig, args: &str) {
+    if args.is_empty() {
+        state.pager_content = context_dashboard(state, config);
+        state.pager_scroll = 0;
+        state.pager_open = true;
+        return;
+    }
+    if args == "omitted" {
+        state.status_message = Some(omitted_tool_results_list(state));
+        return;
+    }
+    let mut parts = args.split_whitespace();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("omit"), Some(id), None) => match omit_session_tool_result(state, id) {
+            Ok(()) => {
+                state.status_message = Some(format!(
+                    "Omitted tool result {id} from future requests. Full output remains in session history."
+                ));
+            }
+            Err(error) => state.status_message = Some(error),
+        },
+        (Some("restore"), Some(id), None) => {
+            if state.omitted_tool_call_ids.remove(id) {
+                state.status_message =
+                    Some(format!("Restored tool result {id} for future requests."));
+            } else {
+                state.status_message = Some(format!("Tool result {id} is not omitted."));
+            }
+        }
+        _ => {
+            state.status_message =
+                Some("Usage: /context [omit <tool-call-id>|restore <tool-call-id>|omitted]".into());
+        }
+    }
+}
+
+fn omitted_tool_results_list(state: &AppState) -> String {
+    if state.omitted_tool_call_ids.is_empty() {
+        return "No tool results are omitted from future requests.".into();
+    }
+    let mut lines = vec!["Omitted tool results:".to_string()];
+    for id in &state.omitted_tool_call_ids {
+        let name = session_tool_call(state, id)
+            .map(|call| call.name.as_str())
+            .unwrap_or("unknown");
+        lines.push(format!("- {id} ({name})"));
+    }
+    lines.join("\n")
+}
+
+fn omit_session_tool_result(state: &mut AppState, id: &str) -> Result<(), String> {
+    if state.omitted_tool_call_ids.contains(id) {
+        return Ok(());
+    }
+    if state.omitted_tool_call_ids.len() >= crate::context_pruning::OMITTED_TOOL_RESULT_LIMIT {
+        return Err(format!(
+            "At most {} tool results can be omitted in this session.",
+            crate::context_pruning::OMITTED_TOOL_RESULT_LIMIT
+        ));
+    }
+    match classify_session_tool_result(state, id) {
+        SessionToolResult::Unknown => Err(format!("No tool result with id {id} in this session.")),
+        SessionToolResult::Incomplete => Err(format!(
+            "Tool result {id} is in an incomplete tool batch and cannot be omitted."
+        )),
+        SessionToolResult::Latest => Err(format!(
+            "Tool result {id} is in the latest tool batch and cannot be omitted."
+        )),
+        SessionToolResult::Omittable => {
+            state.omitted_tool_call_ids.insert(id.to_string());
+            Ok(())
+        }
+    }
+}
+
+enum SessionToolResult {
+    Unknown,
+    Incomplete,
+    Latest,
+    Omittable,
+}
+
+fn session_tool_call<'a>(state: &'a AppState, id: &str) -> Option<&'a ToolCall> {
+    state.messages.iter().find_map(|message| {
+        message
+            .tool_calls
+            .as_ref()
+            .and_then(|calls| calls.iter().find(|call| call.id == id))
+    })
+}
+
+fn classify_session_tool_result(state: &AppState, id: &str) -> SessionToolResult {
+    let mut found = None;
+    let mut latest_batch = None;
+    for (index, message) in state.messages.iter().enumerate() {
+        let Some(calls) = message.tool_calls.as_ref() else {
+            continue;
+        };
+        if calls.is_empty() {
+            continue;
+        }
+        latest_batch = Some(index);
+        if calls.iter().any(|call| call.id == id) {
+            found = Some(index);
+        }
+    }
+    let Some(batch_index) = found else {
+        return SessionToolResult::Unknown;
+    };
+    let calls = state.messages[batch_index]
+        .tool_calls
+        .as_ref()
+        .expect("classified tool batch");
+    let Some(call) = calls.iter().find(|call| call.id == id) else {
+        return SessionToolResult::Unknown;
+    };
+    if call.output.is_none() || calls.iter().any(|call| call.output.is_none()) {
+        return SessionToolResult::Incomplete;
+    }
+    if latest_batch == Some(batch_index) {
+        return SessionToolResult::Latest;
+    }
+    SessionToolResult::Omittable
+}
+
 pub(crate) fn context_dashboard(state: &AppState, config: &CaConfig) -> String {
     let model = state
         .current_model
@@ -35272,8 +35395,16 @@ pub(crate) fn context_dashboard(state: &AppState, config: &CaConfig) -> String {
             pruning.results, pruning.saved_tokens
         )
     };
+    let omitted_text = if state.omitted_tool_call_ids.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nOmitted tool results: {}",
+            state.omitted_tool_call_ids.len()
+        )
+    };
     format!(
-        "Context\n\nModel: {model}\nEstimate source: {source}\nEstimator: {estimator}\nRequest context: {occupancy}\n\nContext map (5×20 cells)\n{grid}\nC Conversation · B Built-in tools · I Instructions · S Skills\nM MCP tools · K Checkpoint · A Attachments · · Empty\n\nCategories (estimated tokens)\nInstructions: {}\nSkills: {}\nBuilt-in tools: {}\nMCP tools: {mcp}\nCheckpoint: {}\nConversation: {}\nAttachments: {}\n\nAutomatic threshold: {}\nCheckpoint coverage: {checkpoint}\nSession usage total: {session_total} tokens\nCanonical transcript: {} messages (preserved){pruning_text}\n\nThis sitting\n{usage}\n\nWorkspace\n{workspace}\n\nLSP\n{lsp}\n\nTasks\n{tasks}{summary}",
+        "Context\n\nModel: {model}\nEstimate source: {source}\nEstimator: {estimator}\nRequest context: {occupancy}\n\nContext map (5×20 cells)\n{grid}\nC Conversation · B Built-in tools · I Instructions · S Skills\nM MCP tools · K Checkpoint · A Attachments · · Empty\n\nCategories (estimated tokens)\nInstructions: {}\nSkills: {}\nBuilt-in tools: {}\nMCP tools: {mcp}\nCheckpoint: {}\nConversation: {}\nAttachments: {}\n\nAutomatic threshold: {}\nCheckpoint coverage: {checkpoint}\nSession usage total: {session_total} tokens\nCanonical transcript: {} messages (preserved){pruning_text}{omitted_text}\n\nThis sitting\n{usage}\n\nWorkspace\n{workspace}\n\nLSP\n{lsp}\n\nTasks\n{tasks}{summary}",
         breakdown.instructions,
         breakdown.skills,
         breakdown.built_in_tools,
@@ -36245,6 +36376,7 @@ fn start_btw(
         model_id.clone(),
     );
     let request_store = state.request_store.clone();
+    let omitted_tool_call_ids = state.omitted_tool_call_ids.clone();
     let tx = stream_tx.clone();
     Some(tokio::spawn(async move {
         let mut usage_span = usage_recorder.begin();
@@ -36261,13 +36393,14 @@ fn start_btw(
                     "could not prepare side question: {error}"
                 ))
             })?;
-            let mut prepared = crate::request::PreparedModelRequest::new(
+            let mut prepared = crate::request::PreparedModelRequest::new_with_omissions(
                 crate::request::RequestKind::SideQuestion,
                 provider_id.clone(),
                 model_id.clone(),
                 assembly.messages,
                 Vec::new(),
                 options,
+                &omitted_tool_call_ids,
             );
             if let Some(scope) = prompt_cache_scope {
                 prepared = prepared.with_prompt_cache(scope, assembly.stable_prefix_messages);
@@ -38216,6 +38349,7 @@ fn start_llm_turn(
     }
     let tx = stream_tx.clone();
     let request_store = state.request_store.clone();
+    let omitted_tool_call_ids = state.omitted_tool_call_ids.clone();
     let active_profile = state.active_profile.clone();
     let inference_owner = state.job_owner;
     let inference_recorder = usage::UsageRecorder::new(
@@ -38415,13 +38549,14 @@ fn start_llm_turn(
                     context_checkpoint.as_ref(),
                     &image_extents,
                 );
-                let prepared = crate::request::PreparedModelRequest::new(
+                let prepared = crate::request::PreparedModelRequest::new_with_omissions(
                     request_kind,
                     attempt_provider,
                     attempt_model,
                     messages.clone(),
                     tools,
                     attempt_options.clone(),
+                    &omitted_tool_call_ids,
                 )
                 .with_harness_component(crate::harness_registry::HarnessComponent::ActiveSkills, skill_prompt.as_bytes())
                 .with_harness_component(crate::harness_registry::HarnessComponent::MemoryStore, harness_memory.as_bytes())
@@ -53241,6 +53376,287 @@ mod tests {
         assert!(rendered.contains("No enabled servers"));
         assert!(rendered.contains("Pending 1"));
         assert!(rendered.contains("/tasks to inspect or manage"));
+    }
+
+    fn context_command_fixture() -> (
+        tempfile::TempDir,
+        ConfigStore,
+        CaConfig,
+        session::SessionStore,
+        AppState,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(&config_path, "# context omit test\n").unwrap();
+        let config_store = ConfigStore::new(&config_path);
+        let config = config_store.load().unwrap();
+        let sessions = session::SessionStore::new(temp.path().join("sessions"));
+        let mut state = AppState::new(context::ShellHistory::in_memory());
+        state.cwd = temp.path().to_string_lossy().into_owned();
+        (temp, config_store, config, sessions, state)
+    }
+
+    fn session_tool_turn(id: &str, output: Option<&str>) -> Message {
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![ToolCall {
+                observation: None,
+                output_source: None,
+                arguments_retrieved_spans: Vec::new(),
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+                status: if output.is_some() {
+                    ToolStatus::Done
+                } else {
+                    ToolStatus::Running
+                },
+                output: output.map(str::to_string),
+                started_at: None,
+            }]),
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        }
+    }
+
+    fn run_context_command(
+        state: &mut AppState,
+        sessions: &session::SessionStore,
+        config: &CaConfig,
+        store: &ConfigStore,
+        args: &str,
+    ) {
+        execute_command_action(
+            state,
+            tui::commands::CommandAction {
+                id: tui::commands::CommandId::Context,
+                args: args.into(),
+            },
+            sessions,
+            config,
+            store,
+        );
+    }
+
+    #[test]
+    fn context_without_args_keeps_the_existing_dashboard() {
+        let (_temp, store, config, sessions, mut state) = context_command_fixture();
+        let before = context_dashboard(&state, &config);
+        run_context_command(&mut state, &sessions, &config, &store, "");
+        assert!(state.pager_open);
+        assert_eq!(state.pager_content, before);
+        assert!(!before.contains("Omitted tool results"));
+        assert!(command_help_text()
+            .contains("/context [omit <tool-call-id>|restore <tool-call-id>|omitted]"));
+    }
+
+    #[test]
+    fn context_omit_restore_and_list_are_reversible_and_leave_history() {
+        let (_temp, store, config, sessions, mut state) = context_command_fixture();
+        state.messages = vec![
+            session_tool_turn("old", Some("secret-old-body")),
+            session_tool_turn("latest", Some("latest-body")),
+        ];
+        let canonical = state.messages.clone();
+        run_context_command(&mut state, &sessions, &config, &store, "omit old");
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Omitted tool result old from future requests. Full output remains in session history.")
+        );
+        assert!(state.omitted_tool_call_ids.contains("old"));
+        assert_eq!(state.messages, canonical);
+        run_context_command(&mut state, &sessions, &config, &store, "omitted");
+        assert!(state
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("- old (read_file)"));
+        let dashboard = context_dashboard(&state, &config);
+        assert!(dashboard.contains("Omitted tool results: 1"));
+        let omitted = state.omitted_tool_call_ids.clone();
+        let mut request =
+            agent::AgentClient::build_messages(None, &state.messages, None, &[]).unwrap();
+        let prepared = request::PreparedModelRequest::new_with_omissions(
+            request::RequestKind::MainTurn,
+            "local",
+            "model",
+            request.clone(),
+            Vec::new(),
+            Default::default(),
+            &omitted,
+        );
+        let old = prepared
+            .messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("old"))
+            .unwrap();
+        assert_eq!(
+            old.content.as_str(),
+            Some(context_pruning::omitted_tool_result_marker("old").as_str())
+        );
+        assert_eq!(
+            prepared
+                .messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("latest"))
+                .unwrap()
+                .content
+                .as_str(),
+            Some("latest-body")
+        );
+        let wire = agent::provider::chat_completions_json_for_test(&prepared).to_string();
+        assert!(wire.contains("omitted from this request at your request"));
+        assert!(!wire.contains("secret-old-body"));
+        run_context_command(&mut state, &sessions, &config, &store, "restore old");
+        assert!(state.omitted_tool_call_ids.is_empty());
+        request = agent::AgentClient::build_messages(None, &state.messages, None, &[]).unwrap();
+        let restored = request::PreparedModelRequest::new_with_omissions(
+            request::RequestKind::MainTurn,
+            "local",
+            "model",
+            request,
+            Vec::new(),
+            Default::default(),
+            &state.omitted_tool_call_ids,
+        );
+        assert_eq!(
+            restored
+                .messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("old"))
+                .unwrap()
+                .content
+                .as_str(),
+            Some("secret-old-body")
+        );
+        assert_eq!(state.messages, canonical);
+    }
+
+    #[test]
+    fn context_omit_rejects_unknown_latest_and_incomplete_ids() {
+        let (_temp, store, config, sessions, mut state) = context_command_fixture();
+        state.messages = vec![
+            session_tool_turn("old", Some("old-body")),
+            session_tool_turn("latest", Some("latest-body")),
+        ];
+        run_context_command(&mut state, &sessions, &config, &store, "omit missing");
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("No tool result with id missing in this session.")
+        );
+        run_context_command(&mut state, &sessions, &config, &store, "omit latest");
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Tool result latest is in the latest tool batch and cannot be omitted.")
+        );
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    arguments_retrieved_spans: Vec::new(),
+                    id: "done".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                    status: ToolStatus::Done,
+                    output: Some("partial".into()),
+                    started_at: None,
+                },
+                ToolCall {
+                    observation: None,
+                    output_source: None,
+                    arguments_retrieved_spans: Vec::new(),
+                    id: "pending".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                    status: ToolStatus::Running,
+                    output: None,
+                    started_at: None,
+                },
+            ]),
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        });
+        run_context_command(&mut state, &sessions, &config, &store, "omit done");
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Tool result done is in an incomplete tool batch and cannot be omitted.")
+        );
+        assert!(state.omitted_tool_call_ids.is_empty());
+    }
+
+    #[test]
+    fn context_omit_bound_is_enforced_and_new_or_switch_clears_omissions() {
+        let (_temp, store, config, sessions, mut state) = context_command_fixture();
+        state.messages = vec![
+            session_tool_turn("old", Some("old-body")),
+            session_tool_turn("latest", Some("latest-body")),
+        ];
+        for index in 0..context_pruning::OMITTED_TOOL_RESULT_LIMIT {
+            state
+                .omitted_tool_call_ids
+                .insert(format!("filler-{index}"));
+        }
+        run_context_command(&mut state, &sessions, &config, &store, "omit old");
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("At most 256 tool results can be omitted in this session.")
+        );
+        state.omitted_tool_call_ids.clear();
+        run_context_command(&mut state, &sessions, &config, &store, "omit old");
+        assert!(state.omitted_tool_call_ids.contains("old"));
+        state.current_session = Some(current_session_snapshot(&state));
+        assert!(finish_new_session_for_test(&mut state, &sessions));
+        assert!(state.omitted_tool_call_ids.is_empty());
+
+        state.messages = vec![
+            session_tool_turn("old", Some("old-body")),
+            session_tool_turn("latest", Some("latest-body")),
+        ];
+        run_context_command(&mut state, &sessions, &config, &store, "omit old");
+        let first = save_current_session(&mut state, &sessions).unwrap();
+        let mut other = session::SessionV2::new("", &state.cwd, "local", "model", Vec::new());
+        sessions.save(&mut other).unwrap();
+        apply_loaded_session(&mut state, sessions.load(&other.id.to_string()).unwrap());
+        assert!(state.omitted_tool_call_ids.is_empty());
+        apply_loaded_session(&mut state, sessions.load(&first.to_string()).unwrap());
+        assert!(state.omitted_tool_call_ids.is_empty());
+    }
+
+    #[test]
+    fn model_cannot_invoke_context_omit_restore_or_omitted() {
+        let registry = agent::registry::ToolRegistry::builtins();
+        for name in ["context", "omit", "restore", "omitted", "/context"] {
+            assert!(
+                registry.get(name).is_none(),
+                "{name} must not be a model tool"
+            );
+        }
+        let (_temp, store, config, sessions, mut state) = context_command_fixture();
+        state.messages = vec![
+            session_tool_turn("old", Some("old-body")),
+            session_tool_turn("latest", Some("latest-body")),
+            Message {
+                retrieved_spans: Some(Vec::new()),
+                role: Role::Assistant,
+                content: "/context omit old".into(),
+                tool_calls: None,
+                thinking: None,
+                timestamp: chrono::Utc::now(),
+                response_items: Vec::new(),
+            },
+        ];
+        assert!(state.omitted_tool_call_ids.is_empty());
+        assert_eq!(state.messages.last().unwrap().content, "/context omit old");
+        run_context_command(&mut state, &sessions, &config, &store, "omit old");
+        assert!(state.omitted_tool_call_ids.contains("old"));
     }
 
     #[test]

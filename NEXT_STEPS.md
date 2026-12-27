@@ -1,5 +1,10 @@
 # Next steps
 
+## Reversible omission of one tool result from future requests
+
+Status: Done
+`/context omit <tool-call-id>` drops one completed older tool result from future request copies without editing session history. `/context restore` reverses it. The omission set is in-memory, bounded, and cleared on `/new` and session switch. This is not the queue.
+
 ## MCP doctor schema cost and secret audit
 
 Status: Done

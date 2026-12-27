@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -62,6 +62,47 @@ impl NativeHistory {
         } else {
             Err("Imported native history requires its declared provider, protocol and model".into())
         }
+    }
+
+    pub(crate) fn with_omitted_tool_outputs(&self, omitted: &BTreeSet<String>) -> Arc<Self> {
+        if omitted.is_empty() {
+            return Arc::new(Self {
+                provider: self.provider.clone(),
+                protocol: self.protocol.clone(),
+                model: self.model.clone(),
+                input: self.input.clone(),
+                text: self.text.clone(),
+            });
+        }
+        let mut input = Vec::with_capacity(self.input.len());
+        let mut text = Vec::new();
+        let mut calls = HashMap::<String, &'static str>::new();
+        let mut outputs = HashSet::new();
+        for raw in &self.input {
+            let mut value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+            if matches!(
+                value.get("type").and_then(Value::as_str),
+                Some("function_call_output" | "custom_tool_call_output")
+            ) {
+                if let Some(call_id) = value.get("call_id").and_then(Value::as_str) {
+                    if omitted.contains(call_id) {
+                        value["output"] = Value::String(
+                            crate::context_pruning::omitted_tool_result_marker(call_id),
+                        );
+                    }
+                }
+            }
+            let rewritten = serde_json::value::to_raw_value(&value).unwrap_or_else(|_| raw.clone());
+            let _ = validate_item(&value, &mut calls, &mut outputs, &mut text);
+            input.push(rewritten);
+        }
+        Arc::new(Self {
+            provider: self.provider.clone(),
+            protocol: self.protocol.clone(),
+            model: self.model.clone(),
+            input,
+            text,
+        })
     }
 }
 
@@ -493,6 +534,35 @@ mod tests {
         }
         store.set_imported_history(owner, None);
         assert!(store.imported_history(owner).is_none());
+    }
+
+    #[test]
+    fn omitted_tool_outputs_replace_imported_history_bodies_only() {
+        let items = serde_json::json!([
+            {"type":"function_call","call_id":"old","name":"read_file","arguments":"{}"},
+            {"type":"function_call_output","call_id":"old","output":"secret-old-body"},
+            {"type":"custom_tool_call","call_id":"keep","name":"exec","input":"code"},
+            {"type":"custom_tool_call_output","call_id":"keep","output":"keep-this-body"}
+        ]);
+        let history = parse_native(&envelope(items)).unwrap().unwrap();
+        let omitted = history.with_omitted_tool_outputs(&BTreeSet::from(["old".into()]));
+        let rewritten: Vec<Value> = omitted
+            .items()
+            .iter()
+            .map(|item| serde_json::from_str(item.get()).unwrap())
+            .collect();
+        assert_eq!(
+            rewritten[1]["output"],
+            crate::context_pruning::omitted_tool_result_marker("old")
+        );
+        assert_eq!(rewritten[1]["call_id"], "old");
+        assert_eq!(rewritten[3]["output"], "keep-this-body");
+        let original: Vec<Value> = history
+            .items()
+            .iter()
+            .map(|item| serde_json::from_str(item.get()).unwrap())
+            .collect();
+        assert_eq!(original[1]["output"], "secret-old-body");
     }
 
     #[test]

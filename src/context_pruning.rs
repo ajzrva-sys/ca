@@ -5,7 +5,7 @@ use crate::config::CaConfig;
 use crate::request::RequestKind;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{OnceLock, RwLock};
 
 // The qualification control ablates this one semantic feature boundary.
@@ -128,14 +128,32 @@ pub fn install(config: &CaConfig) {
         noise_reduction: config.context.tool_noise_reduction,
     };
 }
+pub const OMITTED_TOOL_RESULT_LIMIT: usize = 256;
+
+pub fn omitted_tool_result_marker(id: &str) -> String {
+    format!(
+        "[Tool result {id} omitted from this request at your request. Full output remains in session history.]"
+    )
+}
+
 pub fn project_request(
     messages: &mut [ChatMessage],
     kind: RequestKind,
     provider: &str,
     model: &str,
 ) -> PruningStats {
+    project_request_with_omissions(messages, kind, provider, model, &BTreeSet::new())
+}
+
+pub fn project_request_with_omissions(
+    messages: &mut [ChatMessage],
+    kind: RequestKind,
+    provider: &str,
+    model: &str,
+    omitted: &BTreeSet<String>,
+) -> PruningStats {
     if !coding_request(kind) {
-        return PruningStats::default();
+        return omit_user_tool_results(messages, omitted);
     }
     let settings = policy().read().unwrap_or_else(|p| p.into_inner());
     let window = settings
@@ -163,7 +181,103 @@ pub fn project_request(
         stats.saved_tokens += noise.saved_tokens;
         stats.added_tokens += noise.added_tokens;
     }
+    let omitted_stats = omit_user_tool_results(messages, omitted);
+    stats.results += omitted_stats.results;
+    stats.saved_tokens += omitted_stats.saved_tokens;
+    stats.added_tokens += omitted_stats.added_tokens;
     stats
+}
+
+pub fn omit_user_tool_results(
+    messages: &mut [ChatMessage],
+    omitted: &BTreeSet<String>,
+) -> PruningStats {
+    if omitted.is_empty() {
+        return PruningStats::default();
+    }
+    let mut stats = PruningStats::default();
+    for message in messages.iter_mut() {
+        if message.role == "tool" {
+            let Some(id) = message.tool_call_id.clone() else {
+                continue;
+            };
+            if !omitted.contains(&id) {
+                continue;
+            }
+            replace_omitted_body(message, &id, &mut stats);
+            continue;
+        }
+        if message.role == "user" {
+            if let Some(id) = omitted_tool_image_id(message, omitted) {
+                replace_omitted_body(message, &id, &mut stats);
+            }
+        }
+        if message.role == "assistant" {
+            scrub_hosted_replay_outputs(message, omitted);
+        }
+    }
+    stats
+}
+
+fn omitted_tool_image_id(message: &ChatMessage, omitted: &BTreeSet<String>) -> Option<String> {
+    let caption = match message.content.blocks().first() {
+        Some(crate::image_content::ModelContentBlock::Text(text)) => text.as_str(),
+        _ => return None,
+    };
+    omitted.iter().find_map(|id| {
+        caption
+            .starts_with(&format!("Image returned by view_image call {id}."))
+            .then(|| id.clone())
+    })
+}
+
+fn replace_omitted_body(message: &mut ChatMessage, id: &str, stats: &mut PruningStats) {
+    let marker = omitted_tool_result_marker(id);
+    if message.content.as_str() == Some(marker.as_str()) && message.content.is_context_marker() {
+        return;
+    }
+    let before = message
+        .content
+        .as_str()
+        .map(crate::context::estimate_text_tokens)
+        .unwrap_or(0);
+    let after = crate::context::estimate_text_tokens(&marker);
+    let status = message.content.tool_result_success();
+    message.content = crate::image_content::ModelContent::context_marker(marker);
+    if let Some(success) = status {
+        message.content = message.content.clone().with_tool_result_status(success);
+    }
+    stats.results += 1;
+    stats.saved_tokens += before.saturating_sub(after);
+    stats.added_tokens += after.saturating_sub(before);
+}
+
+fn scrub_hosted_replay_outputs(message: &mut ChatMessage, omitted: &BTreeSet<String>) {
+    for item in &mut message.response_items {
+        let crate::agent::stream::ProviderResponseItem::ResponsesOutput { item, .. } = item else {
+            continue;
+        };
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        if object.get("type").and_then(|value| value.as_str()) != Some("mcp_call") {
+            continue;
+        }
+        let call_id = object
+            .get("call_id")
+            .or_else(|| object.get("id"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+        let Some(call_id) = call_id.filter(|id| omitted.contains(id)) else {
+            continue;
+        };
+        if object.contains_key("output") {
+            object.insert(
+                "output".into(),
+                serde_json::Value::String(omitted_tool_result_marker(&call_id)),
+            );
+        }
+    }
 }
 
 fn reduce_request_noise(messages: &mut [ChatMessage]) -> PruningStats {
@@ -1264,5 +1378,107 @@ mod tests {
         let parsed: CaConfig = toml::from_str("[context]\ntool_noise_reduction = false\n").unwrap();
         assert!(!parsed.context.tool_noise_reduction);
         assert!(CaConfig::default().context.tool_noise_reduction);
+    }
+
+    #[test]
+    fn omit_replaces_only_that_result_on_the_request_copy() {
+        let mut messages = Vec::new();
+        messages.extend(tool_turn("old", "secret-old-body"));
+        messages.extend(tool_turn("keep", "keep-this-body"));
+        messages.extend(tool_turn("latest", "latest-body"));
+        let canonical = messages.clone();
+        let omitted = BTreeSet::from(["old".into()]);
+        let stats = project_request_with_omissions(
+            &mut messages,
+            RequestKind::MainTurn,
+            "unknown-provider",
+            "unknown-model",
+            &omitted,
+        );
+        assert!(stats.results >= 1);
+        let old = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("old"))
+            .unwrap();
+        assert_eq!(
+            old.content.as_str(),
+            Some(omitted_tool_result_marker("old").as_str())
+        );
+        assert!(old.content.is_context_marker());
+        assert_eq!(old.tool_call_id.as_deref(), Some("old"));
+        assert_eq!(
+            messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("keep"))
+                .unwrap()
+                .content
+                .as_str(),
+            Some("keep-this-body")
+        );
+        assert_eq!(
+            canonical
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("old"))
+                .unwrap()
+                .content
+                .as_str(),
+            Some("secret-old-body")
+        );
+        for (before, after) in canonical.iter().zip(&messages) {
+            assert_eq!(before.tool_call_id, after.tool_call_id);
+            assert_eq!(
+                serde_json::to_value(&before.tool_calls).unwrap(),
+                serde_json::to_value(&after.tool_calls).unwrap()
+            );
+        }
+        let restored = canonical.clone();
+        let mut restored_request = restored.clone();
+        project_request_with_omissions(
+            &mut restored_request,
+            RequestKind::MainTurn,
+            "unknown-provider",
+            "unknown-model",
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            restored_request
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("old"))
+                .unwrap()
+                .content
+                .as_str(),
+            Some("secret-old-body")
+        );
+    }
+
+    #[test]
+    fn omit_scrubs_hosted_mcp_replay_output_for_the_same_id() {
+        let mut messages = tool_turn("mcp-1", "hosted-secret");
+        messages[1].response_items.push(
+            crate::agent::stream::ProviderResponseItem::ResponsesOutput {
+                source: crate::agent::stream::ProviderStateSourceV1::for_test(
+                    "openai",
+                    crate::agent::ProviderProtocol::OpenAiResponses,
+                ),
+                output_index: 0,
+                privacy_prefix_sha256: None,
+                item: serde_json::json!({
+                    "type": "mcp_call",
+                    "id": "mcp-1",
+                    "call_id": "mcp-1",
+                    "output": "hosted-secret"
+                }),
+            },
+        );
+        omit_user_tool_results(&mut messages, &BTreeSet::from(["mcp-1".into()]));
+        let replay = match &messages[1].response_items[0] {
+            crate::agent::stream::ProviderResponseItem::ResponsesOutput { item, .. } => item,
+            other => panic!("expected hosted replay, got {other:?}"),
+        };
+        assert_eq!(
+            replay["output"].as_str(),
+            Some(omitted_tool_result_marker("mcp-1").as_str())
+        );
+        assert!(!replay.to_string().contains("hosted-secret"));
     }
 }

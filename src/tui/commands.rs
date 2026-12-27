@@ -1471,8 +1471,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         Context,
         "context",
         [],
-        "Show context usage and checkpoint coverage",
-        "",
+        "Show context usage and checkpoint coverage, or omit a tool result from future requests",
+        "[omit <tool-call-id>|restore <tool-call-id>|omitted]",
         Session,
         Always,
         ReadOnly,
@@ -3252,5 +3252,24 @@ mod tests {
         assert_eq!(off.args, "off");
         assert!(parse_command_line("/checkpoint go").is_some());
         assert_eq!(parse_command_line("/checkpoint go").unwrap().args, "go");
+    }
+
+    #[test]
+    fn context_omit_restore_and_omitted_parse_as_context_arguments() {
+        let omit = parse_command_line("/context omit call-1").unwrap();
+        assert_eq!(omit.id, CommandId::Context);
+        assert_eq!(omit.args, "omit call-1");
+        let restore = parse_command_line("/context restore call-1").unwrap();
+        assert_eq!(restore.args, "restore call-1");
+        let omitted = parse_command_line("/context omitted").unwrap();
+        assert_eq!(omitted.args, "omitted");
+        let plain = parse_command_line("/context").unwrap();
+        assert_eq!(plain.id, CommandId::Context);
+        assert!(plain.args.is_empty());
+        let spec = find_command("context").unwrap();
+        assert_eq!(
+            spec.usage,
+            "[omit <tool-call-id>|restore <tool-call-id>|omitted]"
+        );
     }
 }
