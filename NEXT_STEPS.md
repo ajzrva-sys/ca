@@ -1,5 +1,10 @@
 # Next steps
 
+## Memory recall manifest
+
+Status: Done
+`/memory recall [query]` shows which scoped records prompt recall includes or leaves out, why, and their estimated token cost. The command is read-only and does not change prompt text. The plan is [MEM-recall-manifest](docs/exec-plans/completed/MEM-recall-manifest.md). This is not the queue.
+
 ## MCP doctor schema cost and secret audit
 
 Status: Done

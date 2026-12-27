@@ -22816,11 +22816,33 @@ fn execute_command_action(
         }
         CommandId::Hooks => open_hook_manager(state, action.args),
         CommandId::Permissions => open_permission_manager(state, config, action.args),
-        CommandId::Memory => {
-            if let Some(path) = action.args.trim().strip_prefix("export ") {
+        CommandId::Memory => match memory::parse_memory_command(&action.args) {
+            memory::MemoryCommandRoute::Recall { query } => {
+                let user_enabled = config.memory.user.recall;
+                let workspace_enabled =
+                    config.memory.workspace.recall && !state.exclude_workspace_context;
+                let workspace_records = if state.exclude_workspace_context {
+                    &[]
+                } else {
+                    state.workspace_memory_records.as_slice()
+                };
+                let manifest = memory::recall_manifest(
+                    user_enabled,
+                    workspace_enabled,
+                    &state.user_memory_records,
+                    workspace_records,
+                    &query,
+                );
+                state.pager_content = memory::render_recall_manifest(&manifest);
+                state.pager_scroll = 0;
+                state.pager_open = true;
+                state.memory_manager = None;
+                state.status_message = Some("Memory recall manifest".into());
+            }
+            memory::MemoryCommandRoute::Export { path } => {
                 match state
                     .workspace
-                    .resolve(path.trim(), crate::workspace::PathOperation::Create)
+                    .resolve(&path, crate::workspace::PathOperation::Create)
                 {
                     Ok(path) => {
                         state.pending_input_action =
@@ -22831,10 +22853,11 @@ fn execute_command_action(
                         state.status_message = Some(format!("Memory export failed: {error}"));
                     }
                 }
-            } else {
-                open_memory_manager(state, config, action.args);
             }
-        }
+            memory::MemoryCommandRoute::Manager { filter } => {
+                open_memory_manager(state, config, filter);
+            }
+        },
         CommandId::Learn => {
             if !state.run_capabilities.learning {
                 state.status_message =
@@ -49287,6 +49310,77 @@ mod tests {
                 deletions: Some(1),
             }],
         }
+    }
+
+    #[test]
+    fn memory_recall_command_opens_pager_and_keeps_export_and_filter_routes() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(&config_path, "# memory recall command test\n").unwrap();
+        let config_store = ConfigStore::new(&config_path);
+        let config = config_store.load().unwrap();
+        let sessions = session::SessionStore::new(temp.path().join("sessions"));
+        let mut state = AppState::new(context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        state.user_memory_records = vec![memory::MemoryRecord::new(
+            memory::MemoryScope::User,
+            memory::MemoryKind::UserPreference,
+            "Keep final answers concise and outcome-first.",
+            memory::MemoryProvenance::Manual,
+        )
+        .unwrap()];
+
+        execute_command_action(
+            &mut state,
+            tui::commands::CommandAction {
+                id: tui::commands::CommandId::Memory,
+                args: "recall x".into(),
+            },
+            &sessions,
+            &config,
+            &config_store,
+        );
+        assert!(state.pager_open);
+        assert!(state.memory_manager.is_none());
+        assert!(state.pager_content.contains("Memory recall manifest"));
+        assert!(state.pager_content.contains("Query: x"));
+        assert!(state.pending_input_action.is_none());
+
+        execute_command_action(
+            &mut state,
+            tui::commands::CommandAction {
+                id: tui::commands::CommandId::Memory,
+                args: "export p".into(),
+            },
+            &sessions,
+            &config,
+            &config_store,
+        );
+        assert!(matches!(
+            state.pending_input_action,
+            Some(tui::commands::InputAction::ExportMemory(_))
+        ));
+
+        state.pending_input_action = None;
+        state.pager_open = false;
+        execute_command_action(
+            &mut state,
+            tui::commands::CommandAction {
+                id: tui::commands::CommandId::Memory,
+                args: "filter".into(),
+            },
+            &sessions,
+            &config,
+            &config_store,
+        );
+        assert_eq!(
+            state
+                .memory_manager
+                .as_ref()
+                .map(|manager| manager.filter.as_str()),
+            Some("filter")
+        );
+        assert!(!state.pager_open);
     }
 
     #[test]

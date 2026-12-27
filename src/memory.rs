@@ -960,18 +960,64 @@ pub fn select_memory_for_query<'a>(
     select_memory_for_query_with_always(scope, records, query, true)
 }
 
+struct RankedMemoryQuery<'a> {
+    matches: Vec<MemoryRecallMatch<'a>>,
+    always_count_capped: HashSet<Uuid>,
+    always_byte_capped: HashSet<Uuid>,
+}
+
 fn select_memory_for_query_with_always<'a>(
     scope: MemoryScope,
     records: &'a [MemoryRecord],
     query: &str,
     include_always: bool,
 ) -> Vec<MemoryRecallMatch<'a>> {
+    apply_recall_index_budget(
+        scope,
+        rank_memory_for_query_with_always(scope, records, query, include_always).matches,
+    )
+    .0
+}
+
+fn apply_recall_index_budget<'a>(
+    scope: MemoryScope,
+    mut selected: Vec<MemoryRecallMatch<'a>>,
+) -> (Vec<MemoryRecallMatch<'a>>, HashSet<Uuid>) {
+    let mut bytes = recall_header(scope).len();
+    let mut lines = 1usize;
+    let mut dropped = HashSet::new();
+    selected.retain(|candidate| {
+        let rendered = render_memory_record(candidate.record);
+        let record_lines = rendered.lines().count();
+        if lines.saturating_add(record_lines) > MAX_INDEX_LINES
+            || bytes.saturating_add(rendered.len()) > MAX_INDEX_BYTES
+        {
+            dropped.insert(candidate.record.id);
+            return false;
+        }
+        bytes += rendered.len();
+        lines += record_lines;
+        true
+    });
+    (selected, dropped)
+}
+
+fn rank_memory_for_query_with_always<'a>(
+    scope: MemoryScope,
+    records: &'a [MemoryRecord],
+    query: &str,
+    include_always: bool,
+) -> RankedMemoryQuery<'a> {
     let scoped = records
         .iter()
         .filter(|record| record.scope == scope)
         .collect::<Vec<_>>();
     if scoped.is_empty() {
-        return Vec::new();
+        return RankedMemoryQuery {
+            matches: Vec::new(),
+            always_count_capped: HashSet::new(),
+            always_byte_capped: HashSet::new(),
+        };
     }
 
     let mut broad = scoped
@@ -987,10 +1033,17 @@ fn select_memory_for_query_with_always<'a>(
     });
     let mut selected = Vec::<MemoryRecallMatch>::new();
     let mut selected_ids = HashSet::new();
+    let mut always_count_capped = HashSet::new();
+    let mut always_byte_capped = HashSet::new();
     let mut broad_bytes = 0usize;
-    for record in broad.into_iter().take(MAX_ALWAYS_RECALL_RECORDS) {
+    for (index, record) in broad.into_iter().enumerate() {
+        if index >= MAX_ALWAYS_RECALL_RECORDS {
+            always_count_capped.insert(record.id);
+            continue;
+        }
         let rendered = render_memory_record(record);
         if broad_bytes.saturating_add(rendered.len()) > MAX_ALWAYS_RECALL_BYTES {
+            always_byte_capped.insert(record.id);
             continue;
         }
         broad_bytes = broad_bytes.saturating_add(rendered.len());
@@ -1075,21 +1128,11 @@ fn select_memory_for_query_with_always<'a>(
         }));
     }
 
-    let mut bytes = recall_header(scope).len();
-    let mut lines = 1usize;
-    selected.retain(|candidate| {
-        let rendered = render_memory_record(candidate.record);
-        let record_lines = rendered.lines().count();
-        if lines.saturating_add(record_lines) > MAX_INDEX_LINES
-            || bytes.saturating_add(rendered.len()) > MAX_INDEX_BYTES
-        {
-            return false;
-        }
-        bytes += rendered.len();
-        lines += record_lines;
-        true
-    });
-    selected
+    RankedMemoryQuery {
+        matches: selected,
+        always_count_capped,
+        always_byte_capped,
+    }
 }
 
 fn broadly_applicable(record: &MemoryRecord) -> bool {
@@ -1103,6 +1146,539 @@ fn broadly_applicable(record: &MemoryRecord) -> bool {
             MemoryKind::WorkspaceConvention | MemoryKind::WorkspaceDecision
         )
     )
+}
+
+const RECALL_MANIFEST_PREVIEW_CHARS: usize = 96;
+const DEFAULT_MEMORY_SEARCH_LIMIT: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryRecallManifestReason {
+    Always,
+    Query,
+    Hybrid,
+    NoQueryMatch,
+    AlwaysCountCap,
+    AlwaysByteCap,
+    IndexBudget,
+    ResultByteBudget,
+    Limit,
+}
+
+impl MemoryRecallManifestReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Query => "query",
+            Self::Hybrid => "hybrid",
+            Self::NoQueryMatch => "no query match",
+            Self::AlwaysCountCap => "always-recall count cap",
+            Self::AlwaysByteCap => "always-recall byte cap",
+            Self::IndexBudget => "index line/byte budget",
+            Self::ResultByteBudget => "result byte budget",
+            Self::Limit => "limit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryRecallManifestEntry {
+    pub included: bool,
+    pub reason: MemoryRecallManifestReason,
+    pub score: f64,
+    pub matched_terms: usize,
+    pub estimated_tokens: u64,
+    pub scope: MemoryScope,
+    pub kind: MemoryKind,
+    pub provenance: MemoryProvenance,
+    pub id: Uuid,
+    pub preview: Option<String>,
+    pub search_included: bool,
+    pub search_reason: Option<MemoryRecallManifestReason>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryRecallManifest {
+    pub query: String,
+    pub user_enabled: bool,
+    pub workspace_enabled: bool,
+    pub entries: Vec<MemoryRecallManifestEntry>,
+    pub included_count: usize,
+    pub excluded_count: usize,
+    pub included_tokens: u64,
+    pub excluded_tokens: u64,
+    pub total_tokens: u64,
+}
+
+pub fn recall_manifest(
+    user_enabled: bool,
+    workspace_enabled: bool,
+    user_records: &[MemoryRecord],
+    workspace_records: &[MemoryRecord],
+    query: &str,
+) -> MemoryRecallManifest {
+    recall_manifest_with_semantic(
+        user_enabled,
+        workspace_enabled,
+        user_records,
+        workspace_records,
+        query,
+        None,
+    )
+}
+
+pub fn recall_manifest_with_semantic(
+    user_enabled: bool,
+    workspace_enabled: bool,
+    user_records: &[MemoryRecord],
+    workspace_records: &[MemoryRecord],
+    query: &str,
+    semantic: Option<&[(Uuid, f64)]>,
+) -> MemoryRecallManifest {
+    let mut entries = Vec::new();
+    if user_enabled {
+        entries.extend(recall_manifest_for_scope(
+            MemoryScope::User,
+            user_records,
+            query,
+            semantic,
+        ));
+    }
+    if workspace_enabled {
+        entries.extend(recall_manifest_for_scope(
+            MemoryScope::Workspace,
+            workspace_records,
+            query,
+            semantic,
+        ));
+    }
+    apply_search_disposition(
+        user_enabled,
+        workspace_enabled,
+        user_records,
+        workspace_records,
+        query,
+        &mut entries,
+    );
+    let included_count = entries.iter().filter(|entry| entry.included).count();
+    let excluded_count = entries.len().saturating_sub(included_count);
+    let included_tokens = entries
+        .iter()
+        .filter(|entry| entry.included)
+        .map(|entry| entry.estimated_tokens)
+        .sum();
+    let excluded_tokens = entries
+        .iter()
+        .filter(|entry| !entry.included)
+        .map(|entry| entry.estimated_tokens)
+        .sum();
+    MemoryRecallManifest {
+        query: query.to_string(),
+        user_enabled,
+        workspace_enabled,
+        entries,
+        included_count,
+        excluded_count,
+        included_tokens,
+        excluded_tokens,
+        total_tokens: included_tokens.saturating_add(excluded_tokens),
+    }
+}
+
+fn recall_manifest_for_scope(
+    scope: MemoryScope,
+    records: &[MemoryRecord],
+    query: &str,
+    semantic: Option<&[(Uuid, f64)]>,
+) -> Vec<MemoryRecallManifestEntry> {
+    let ranked = rank_memory_for_query_with_always(scope, records, query, true);
+    let (lexical_kept, lexical_dropped) = apply_recall_index_budget(scope, ranked.matches.clone());
+    let selected = if let Some(semantic) = semantic.filter(|_| !query.trim().is_empty()) {
+        let hybrid = select_hybrid_memory(scope, records, query, semantic);
+        let hybrid_ids = hybrid
+            .iter()
+            .map(|candidate| candidate.record.id)
+            .collect::<HashSet<_>>();
+        let rendered_ids = rendered_recall_ids(
+            scope,
+            hybrid.iter().map(|candidate| candidate.record).collect(),
+        );
+        records
+            .iter()
+            .filter(|record| record.scope == scope)
+            .map(|record| {
+                manifest_entry_for_record(
+                    record,
+                    query,
+                    ManifestDecision {
+                        ranked: ranked
+                            .matches
+                            .iter()
+                            .find(|candidate| candidate.record.id == record.id),
+                        selected: hybrid
+                            .iter()
+                            .find(|candidate| candidate.record.id == record.id),
+                        included: rendered_ids.contains(&record.id),
+                        always_count_capped: ranked.always_count_capped.contains(&record.id),
+                        always_byte_capped: ranked.always_byte_capped.contains(&record.id),
+                        hybrid_limited: !hybrid_ids.contains(&record.id)
+                            && (semantic.iter().any(|(id, _)| *id == record.id)
+                                || ranked.matches.iter().any(|candidate| {
+                                    candidate.record.id == record.id
+                                        && candidate.reason != MemoryRecallReason::Always
+                                })),
+                        index_dropped: hybrid_ids.contains(&record.id)
+                            && !rendered_ids.contains(&record.id),
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    } else {
+        let rendered_ids = rendered_recall_ids(
+            scope,
+            lexical_kept
+                .iter()
+                .map(|candidate| candidate.record)
+                .collect(),
+        );
+        records
+            .iter()
+            .filter(|record| record.scope == scope)
+            .map(|record| {
+                let included = rendered_ids.contains(&record.id);
+                manifest_entry_for_record(
+                    record,
+                    query,
+                    ManifestDecision {
+                        ranked: ranked
+                            .matches
+                            .iter()
+                            .find(|candidate| candidate.record.id == record.id),
+                        selected: lexical_kept
+                            .iter()
+                            .find(|candidate| candidate.record.id == record.id),
+                        included,
+                        always_count_capped: ranked.always_count_capped.contains(&record.id),
+                        always_byte_capped: ranked.always_byte_capped.contains(&record.id),
+                        hybrid_limited: false,
+                        index_dropped: lexical_dropped.contains(&record.id)
+                            || (lexical_kept
+                                .iter()
+                                .any(|candidate| candidate.record.id == record.id)
+                                && !included),
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    selected
+}
+
+struct ManifestDecision<'a> {
+    ranked: Option<&'a MemoryRecallMatch<'a>>,
+    selected: Option<&'a MemoryRecallMatch<'a>>,
+    included: bool,
+    always_count_capped: bool,
+    always_byte_capped: bool,
+    hybrid_limited: bool,
+    index_dropped: bool,
+}
+
+fn manifest_entry_for_record(
+    record: &MemoryRecord,
+    query: &str,
+    decision: ManifestDecision<'_>,
+) -> MemoryRecallManifestEntry {
+    let reason = if decision.included {
+        match decision
+            .selected
+            .map(|candidate| candidate.reason)
+            .or(decision.ranked.map(|candidate| candidate.reason))
+        {
+            Some(MemoryRecallReason::Always) => MemoryRecallManifestReason::Always,
+            Some(MemoryRecallReason::HybridQuery) => MemoryRecallManifestReason::Hybrid,
+            Some(MemoryRecallReason::Query) | None => MemoryRecallManifestReason::Query,
+        }
+    } else if decision.index_dropped {
+        MemoryRecallManifestReason::IndexBudget
+    } else if decision.hybrid_limited {
+        MemoryRecallManifestReason::Limit
+    } else if decision.always_count_capped {
+        MemoryRecallManifestReason::AlwaysCountCap
+    } else if decision.always_byte_capped {
+        MemoryRecallManifestReason::AlwaysByteCap
+    } else {
+        MemoryRecallManifestReason::NoQueryMatch
+    };
+    let (score, matched_terms) = decision
+        .selected
+        .or(decision.ranked)
+        .map(|candidate| (candidate.score, candidate.matched_terms))
+        .unwrap_or_else(|| query_overlap(record, query));
+    MemoryRecallManifestEntry {
+        included: decision.included,
+        reason,
+        score,
+        matched_terms,
+        estimated_tokens: crate::context::estimate_text_tokens(&render_memory_record(record)),
+        scope: record.scope,
+        kind: record.kind,
+        provenance: record.provenance,
+        id: record.id,
+        preview: recall_manifest_preview(&record.text),
+        search_included: false,
+        search_reason: None,
+    }
+}
+
+fn query_overlap(record: &MemoryRecord, query: &str) -> (f64, usize) {
+    let query_terms = unique_memory_terms(query);
+    if query_terms.is_empty() {
+        return (0.0, 0);
+    }
+    let document = weighted_memory_terms(record);
+    let matched = query_terms
+        .iter()
+        .filter(|term| document.iter().any(|candidate| candidate == *term))
+        .count();
+    (0.0, matched)
+}
+
+fn rendered_recall_ids(scope: MemoryScope, records: Vec<&MemoryRecord>) -> HashSet<Uuid> {
+    if records.is_empty() {
+        return HashSet::new();
+    }
+    let mut ids = HashSet::new();
+    let mut output_len = recall_header(scope).len();
+    let mut lines = 1usize;
+    for record in records {
+        let rendered = render_memory_record(record);
+        let record_lines = rendered.lines().count();
+        if lines.saturating_add(record_lines) > MAX_INDEX_LINES
+            || output_len.saturating_add(rendered.len()) > MAX_INDEX_BYTES
+        {
+            continue;
+        }
+        output_len = output_len.saturating_add(rendered.len());
+        lines = lines.saturating_add(record_lines);
+        ids.insert(record.id);
+    }
+    ids
+}
+
+fn apply_search_disposition(
+    user_enabled: bool,
+    workspace_enabled: bool,
+    user_records: &[MemoryRecord],
+    workspace_records: &[MemoryRecord],
+    query: &str,
+    entries: &mut [MemoryRecallManifestEntry],
+) {
+    if unique_memory_terms(query).is_empty() {
+        return;
+    }
+    let mut ranked = Vec::new();
+    if workspace_enabled {
+        ranked.extend(select_memory_for_query_with_always(
+            MemoryScope::Workspace,
+            workspace_records,
+            query,
+            false,
+        ));
+    }
+    if user_enabled {
+        ranked.extend(select_memory_for_query_with_always(
+            MemoryScope::User,
+            user_records,
+            query,
+            false,
+        ));
+    }
+    ranked.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| right.matched_terms.cmp(&left.matched_terms))
+            .then_with(|| {
+                (left.record.scope != MemoryScope::Workspace)
+                    .cmp(&(right.record.scope != MemoryScope::Workspace))
+            })
+            .then_with(|| right.record.updated_at.cmp(&left.record.updated_at))
+            .then_with(|| left.record.id.cmp(&right.record.id))
+    });
+    let mut output_len =
+        "Memory search results (historical evidence; may be stale; reverify before use):\n".len();
+    let mut included = 0usize;
+    let mut dispositions = HashMap::<Uuid, (bool, Option<MemoryRecallManifestReason>)>::new();
+    for found in ranked {
+        if included >= DEFAULT_MEMORY_SEARCH_LIMIT {
+            dispositions.insert(
+                found.record.id,
+                (false, Some(MemoryRecallManifestReason::Limit)),
+            );
+            continue;
+        }
+        let scope_label = match found.record.scope {
+            MemoryScope::User => "global",
+            MemoryScope::Workspace => "current_project",
+        };
+        let provenance = memory_provenance_label(found.record.provenance);
+        let entry = format!(
+            "- scope={scope_label} id={} provenance={provenance} kind={}\n  {}\n",
+            found.record.id,
+            found.record.kind.label(),
+            found.record.text.replace('\n', "\n  ")
+        );
+        if output_len.saturating_add(entry.len()) <= MAX_SEARCH_RESULT_BYTES {
+            output_len = output_len.saturating_add(entry.len());
+            included += 1;
+            dispositions.insert(found.record.id, (true, None));
+        } else {
+            dispositions.insert(
+                found.record.id,
+                (false, Some(MemoryRecallManifestReason::ResultByteBudget)),
+            );
+        }
+    }
+    for entry in entries {
+        if let Some((search_included, search_reason)) = dispositions.get(&entry.id) {
+            entry.search_included = *search_included;
+            entry.search_reason = *search_reason;
+        } else {
+            entry.search_included = false;
+            entry.search_reason = Some(MemoryRecallManifestReason::NoQueryMatch);
+        }
+    }
+}
+
+fn recall_manifest_preview(text: &str) -> Option<String> {
+    let sanitized = crate::learning::sanitized_recall_text(text, MAX_RECORD_BYTES)?;
+    let mut preview = sanitized.replace('\n', " ");
+    if preview.chars().count() > RECALL_MANIFEST_PREVIEW_CHARS {
+        preview = preview
+            .chars()
+            .take(RECALL_MANIFEST_PREVIEW_CHARS)
+            .collect::<String>();
+        preview.push('…');
+    }
+    Some(preview)
+}
+
+fn memory_provenance_label(provenance: MemoryProvenance) -> &'static str {
+    match provenance {
+        MemoryProvenance::Manual => "manual",
+        MemoryProvenance::ApprovedProposal => "approved_proposal",
+        MemoryProvenance::Import => "import",
+        MemoryProvenance::Dream => "dream",
+    }
+}
+
+pub fn render_recall_manifest(manifest: &MemoryRecallManifest) -> String {
+    let query = crate::learning::sanitized_recall_text(&manifest.query, MAX_RECORD_BYTES)
+        .unwrap_or_else(|| "(query withheld)".to_string());
+    let mut output = String::from("Memory recall manifest\n");
+    if manifest.query.trim().is_empty() {
+        output.push_str("Query: (always-recall only)\n");
+    } else {
+        output.push_str(&format!("Query: {query}\n"));
+    }
+    output.push_str(&format!(
+        "User recall: {}\nWorkspace recall: {}\n",
+        if manifest.user_enabled { "on" } else { "off" },
+        if manifest.workspace_enabled {
+            "on"
+        } else {
+            "off"
+        },
+    ));
+    output.push_str(&format!(
+        "Totals: included {} · excluded {} · included tokens {} · excluded tokens {} · total tokens {}\n",
+        manifest.included_count,
+        manifest.excluded_count,
+        manifest.included_tokens,
+        manifest.excluded_tokens,
+        manifest.total_tokens
+    ));
+    output.push_str("\nIncluded\n");
+    let mut wrote_included = false;
+    for entry in manifest.entries.iter().filter(|entry| entry.included) {
+        wrote_included = true;
+        output.push_str(&render_recall_manifest_entry(entry));
+    }
+    if !wrote_included {
+        output.push_str("(none)\n");
+    }
+    output.push_str("\nExcluded\n");
+    let mut wrote_excluded = false;
+    for entry in manifest.entries.iter().filter(|entry| !entry.included) {
+        wrote_excluded = true;
+        output.push_str(&render_recall_manifest_entry(entry));
+    }
+    if !wrote_excluded {
+        output.push_str("(none)\n");
+    }
+    output
+}
+
+fn render_recall_manifest_entry(entry: &MemoryRecallManifestEntry) -> String {
+    let mut output = format!(
+        "- {} scope={} id={} provenance={} kind={} reason={} score={:.3} matched_terms={} tokens={}\n",
+        if entry.included { "included" } else { "excluded" },
+        entry.scope.label(),
+        entry.id,
+        memory_provenance_label(entry.provenance),
+        entry.kind.label(),
+        entry.reason.label(),
+        entry.score,
+        entry.matched_terms,
+        entry.estimated_tokens
+    );
+    if let Some(search_reason) = entry.search_reason {
+        output.push_str(&format!(
+            "  search={} reason={}\n",
+            if entry.search_included {
+                "included"
+            } else {
+                "excluded"
+            },
+            search_reason.label()
+        ));
+    } else if entry.search_included {
+        output.push_str("  search=included\n");
+    }
+    match &entry.preview {
+        Some(preview) => output.push_str(&format!("  {preview}\n")),
+        None => output.push_str("  (preview withheld)\n"),
+    }
+    output
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryCommandRoute {
+    Manager { filter: String },
+    Export { path: String },
+    Recall { query: String },
+}
+
+pub fn parse_memory_command(args: &str) -> MemoryCommandRoute {
+    let trimmed = args.trim();
+    if trimmed == "recall" {
+        return MemoryCommandRoute::Recall {
+            query: String::new(),
+        };
+    }
+    if let Some(query) = trimmed.strip_prefix("recall ") {
+        return MemoryCommandRoute::Recall {
+            query: query.trim().to_string(),
+        };
+    }
+    if let Some(path) = trimmed.strip_prefix("export ") {
+        return MemoryCommandRoute::Export {
+            path: path.trim().to_string(),
+        };
+    }
+    MemoryCommandRoute::Manager {
+        filter: args.to_string(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -3825,5 +4401,384 @@ mod tests {
         .unwrap();
         assert_eq!(recall.render(), "");
         assert!(!paths.data_dir.exists());
+    }
+
+    fn stamp_record(mut record: MemoryRecord, offset_secs: i64) -> MemoryRecord {
+        record.updated_at =
+            DateTime::<Utc>::from_timestamp(1_700_000_000 + offset_secs, 0).unwrap();
+        record
+    }
+
+    fn rendered_record_ids(
+        scope: MemoryScope,
+        records: &[MemoryRecord],
+        query: &str,
+    ) -> HashSet<Uuid> {
+        let rendered = render_recall_index_for_query(scope, records, query);
+        records
+            .iter()
+            .filter(|record| record.scope == scope && rendered.contains(&record.text))
+            .map(|record| record.id)
+            .collect()
+    }
+
+    #[test]
+    fn recall_manifest_included_set_matches_rendered_query_recall() {
+        let preference = stamp_record(
+            MemoryRecord::new(
+                MemoryScope::User,
+                MemoryKind::UserPreference,
+                "Keep final answers concise and outcome-first.",
+                MemoryProvenance::Manual,
+            )
+            .unwrap(),
+            3,
+        );
+        let matched = stamp_record(
+            MemoryRecord::new(
+                MemoryScope::User,
+                MemoryKind::ExternalFact,
+                "Saffron compiler diagnostics preserve the exact error identifier.",
+                MemoryProvenance::Manual,
+            )
+            .unwrap(),
+            2,
+        );
+        let unmatched = stamp_record(
+            MemoryRecord::new(
+                MemoryScope::User,
+                MemoryKind::ExternalFact,
+                "The favorite garden flower is a yellow tulip.",
+                MemoryProvenance::Import,
+            )
+            .unwrap(),
+            1,
+        );
+        let workspace = stamp_record(
+            MemoryRecord::new(
+                MemoryScope::Workspace,
+                MemoryKind::WorkspaceConvention,
+                "Use hermetic loopback fixtures for provider checks.",
+                MemoryProvenance::ApprovedProposal,
+            )
+            .unwrap(),
+            4,
+        );
+        let records = vec![
+            preference.clone(),
+            matched.clone(),
+            unmatched.clone(),
+            workspace.clone(),
+        ];
+        for query in [
+            "",
+            "saffron compiler",
+            "provider loopback",
+            "yellow tulip",
+            "unrelated zebra",
+        ] {
+            let manifest = recall_manifest(true, true, &records, &records, query);
+            let mut expected = rendered_record_ids(MemoryScope::User, &records, query);
+            expected.extend(rendered_record_ids(MemoryScope::Workspace, &records, query));
+            let included = manifest
+                .entries
+                .iter()
+                .filter(|entry| entry.included)
+                .map(|entry| entry.id)
+                .collect::<HashSet<_>>();
+            assert_eq!(included, expected, "query={query:?}");
+        }
+        let always_only = recall_manifest(true, true, &records, &records, "");
+        assert!(always_only
+            .entries
+            .iter()
+            .any(|entry| entry.id == preference.id
+                && entry.included
+                && entry.reason == MemoryRecallManifestReason::Always));
+        assert!(always_only.entries.iter().any(|entry| {
+            entry.id == unmatched.id
+                && !entry.included
+                && entry.reason == MemoryRecallManifestReason::NoQueryMatch
+        }));
+        let disabled_workspace = recall_manifest(true, false, &records, &records, "provider");
+        assert!(disabled_workspace
+            .entries
+            .iter()
+            .all(|entry| entry.scope == MemoryScope::User));
+    }
+
+    #[test]
+    fn recall_manifest_reports_count_cap_byte_cap_and_no_match() {
+        let mut count_records = (0..9)
+            .map(|index| {
+                stamp_record(
+                    MemoryRecord::new(
+                        MemoryScope::User,
+                        MemoryKind::UserPreference,
+                        format!("Preference {index}: keep output deterministic."),
+                        MemoryProvenance::Manual,
+                    )
+                    .unwrap(),
+                    index,
+                )
+            })
+            .collect::<Vec<_>>();
+        let unmatched = stamp_record(
+            MemoryRecord::new(
+                MemoryScope::User,
+                MemoryKind::ExternalFact,
+                "The favorite garden flower is a yellow tulip.",
+                MemoryProvenance::Manual,
+            )
+            .unwrap(),
+            20,
+        );
+        count_records.push(unmatched.clone());
+        let count_manifest = recall_manifest(true, false, &count_records, &[], "unrelated zebra");
+        let oldest = count_records
+            .iter()
+            .filter(|record| record.kind == MemoryKind::UserPreference)
+            .min_by_key(|record| record.updated_at)
+            .unwrap();
+        let oldest_entry = count_manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == oldest.id)
+            .unwrap();
+        assert!(!oldest_entry.included);
+        assert_eq!(
+            oldest_entry.reason,
+            MemoryRecallManifestReason::AlwaysCountCap
+        );
+        assert_eq!(
+            count_manifest
+                .entries
+                .iter()
+                .find(|entry| entry.id == unmatched.id)
+                .unwrap()
+                .reason,
+            MemoryRecallManifestReason::NoQueryMatch
+        );
+
+        let large_a = stamp_record(
+            MemoryRecord::new(
+                MemoryScope::User,
+                MemoryKind::UserPreference,
+                format!("Prefer concise notes. {}", "alpha ".repeat(400)),
+                MemoryProvenance::Manual,
+            )
+            .unwrap(),
+            2,
+        );
+        let large_b = stamp_record(
+            MemoryRecord::new(
+                MemoryScope::User,
+                MemoryKind::UserPreference,
+                format!("Prefer focused checks. {}", "bravo ".repeat(400)),
+                MemoryProvenance::Manual,
+            )
+            .unwrap(),
+            1,
+        );
+        let byte_manifest =
+            recall_manifest(true, false, &[large_a.clone(), large_b.clone()], &[], "");
+        let newer = byte_manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == large_a.id)
+            .unwrap();
+        let older = byte_manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == large_b.id)
+            .unwrap();
+        assert!(newer.included);
+        assert_eq!(newer.reason, MemoryRecallManifestReason::Always);
+        assert!(!older.included);
+        assert_eq!(older.reason, MemoryRecallManifestReason::AlwaysByteCap);
+
+        let budget_records = (0..220)
+            .map(|index| {
+                stamp_record(
+                    MemoryRecord::new(
+                        MemoryScope::Workspace,
+                        MemoryKind::ExternalFact,
+                        format!("Loopback fixture note {index} keeps provider continuation deterministic."),
+                        MemoryProvenance::Manual,
+                    )
+                    .unwrap(),
+                    index,
+                )
+            })
+            .collect::<Vec<_>>();
+        let budget_manifest = recall_manifest(
+            false,
+            true,
+            &[],
+            &budget_records,
+            "loopback fixture provider continuation",
+        );
+        assert!(budget_manifest.entries.iter().any(|entry| {
+            !entry.included && entry.reason == MemoryRecallManifestReason::IndexBudget
+        }));
+        let rendered = render_recall_index_for_query(
+            MemoryScope::Workspace,
+            &budget_records,
+            "loopback fixture provider continuation",
+        );
+        let included = budget_manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.included)
+            .map(|entry| entry.id)
+            .collect::<HashSet<_>>();
+        let expected = budget_records
+            .iter()
+            .filter(|record| rendered.contains(&record.text))
+            .map(|record| record.id)
+            .collect::<HashSet<_>>();
+        assert_eq!(included, expected);
+    }
+
+    #[test]
+    fn recall_manifest_token_totals_match_entry_estimates() {
+        let records = vec![
+            MemoryRecord::new(
+                MemoryScope::User,
+                MemoryKind::UserPreference,
+                "Keep final answers concise and outcome-first.",
+                MemoryProvenance::Manual,
+            )
+            .unwrap(),
+            MemoryRecord::new(
+                MemoryScope::User,
+                MemoryKind::ExternalFact,
+                "Saffron compiler diagnostics preserve the exact error identifier.",
+                MemoryProvenance::Dream,
+            )
+            .unwrap(),
+        ];
+        let manifest = recall_manifest(true, false, &records, &[], "saffron compiler");
+        let included_tokens = manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.included)
+            .map(|entry| entry.estimated_tokens)
+            .sum::<u64>();
+        let excluded_tokens = manifest
+            .entries
+            .iter()
+            .filter(|entry| !entry.included)
+            .map(|entry| entry.estimated_tokens)
+            .sum::<u64>();
+        assert_eq!(manifest.included_tokens, included_tokens);
+        assert_eq!(manifest.excluded_tokens, excluded_tokens);
+        assert_eq!(
+            manifest.total_tokens,
+            included_tokens.saturating_add(excluded_tokens)
+        );
+        for entry in &manifest.entries {
+            let record = records.iter().find(|record| record.id == entry.id).unwrap();
+            assert_eq!(
+                entry.estimated_tokens,
+                crate::context::estimate_text_tokens(&render_memory_record(record))
+            );
+        }
+    }
+
+    #[test]
+    fn recall_manifest_does_not_change_prompt_recall_output() {
+        let records = vec![
+            MemoryRecord::new(
+                MemoryScope::User,
+                MemoryKind::UserPreference,
+                "Keep final answers concise and outcome-first.",
+                MemoryProvenance::Manual,
+            )
+            .unwrap(),
+            MemoryRecord::new(
+                MemoryScope::Workspace,
+                MemoryKind::ExternalFact,
+                "Use hermetic loopback transport for provider continuation fixtures.",
+                MemoryProvenance::Manual,
+            )
+            .unwrap(),
+        ];
+        let recall = MemoryRecall::from_records(true, true, &records, &records);
+        let before = recall.render_for_query("provider loopback");
+        let _manifest = recall_manifest(true, true, &records, &records, "provider loopback");
+        let after = recall.render_for_query("provider loopback");
+        assert_eq!(before, after);
+        assert_eq!(
+            before,
+            MemoryRecall::from_records(true, true, &records, &records)
+                .render_for_query("provider loopback")
+        );
+    }
+
+    #[test]
+    fn recall_manifest_withholds_preview_when_sanitization_rejects() {
+        let visible = MemoryRecord::new(
+            MemoryScope::User,
+            MemoryKind::UserPreference,
+            "Keep final answers concise and outcome-first.",
+            MemoryProvenance::Manual,
+        )
+        .unwrap();
+        let mut rejected = visible.clone();
+        rejected.id = Uuid::new_v4();
+        rejected.text = "authorization: bearer hidden-token-value".into();
+        let manifest = recall_manifest(true, false, &[visible.clone(), rejected.clone()], &[], "");
+        let visible_entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == visible.id)
+            .unwrap();
+        let rejected_entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == rejected.id)
+            .unwrap();
+        assert!(visible_entry
+            .preview
+            .as_deref()
+            .unwrap()
+            .contains("concise"));
+        assert!(rejected_entry.preview.is_none());
+        let rendered = render_recall_manifest(&manifest);
+        assert!(rendered.contains("concise"));
+        assert!(!rendered.contains("hidden-token-value"));
+        assert!(!rendered.contains("authorization: bearer"));
+        assert!(rendered.contains("(preview withheld)"));
+    }
+
+    #[test]
+    fn memory_command_parses_recall_export_and_filter() {
+        assert_eq!(
+            parse_memory_command("recall x"),
+            MemoryCommandRoute::Recall { query: "x".into() }
+        );
+        assert_eq!(
+            parse_memory_command("recall"),
+            MemoryCommandRoute::Recall {
+                query: String::new()
+            }
+        );
+        assert_eq!(
+            parse_memory_command("export p"),
+            MemoryCommandRoute::Export { path: "p".into() }
+        );
+        assert_eq!(
+            parse_memory_command("filter"),
+            MemoryCommandRoute::Manager {
+                filter: "filter".into()
+            }
+        );
+        assert_eq!(
+            parse_memory_command(""),
+            MemoryCommandRoute::Manager {
+                filter: String::new()
+            }
+        );
     }
 }

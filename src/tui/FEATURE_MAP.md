@@ -21,7 +21,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /mcp	Inspect, authorize, or reconnect configured MCP servers	[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]	IdleOnly
 /hooks	Inspect, test, and toggle lifecycle hooks	[filter]	IdleOnly
 /permissions	Inspect permission rules and recent decisions	[filter|why]	IdleOnly
-/memory	Inspect and manage opt-in user or workspace memory	[filter|export <path>]	IdleOnly
+/memory	Inspect and manage opt-in user or workspace memory	[filter|recall [query]|export <path>]	IdleOnly
 /learn	Learn directly from recent work and publish validated reusable assets	[focus text|status [run-id]|sync|undo <run-id>]	IdleOnly
 /personality	Answer guided questions to customize how CA works and communicates		IdleOnly
 /dream	Manage conservative memory maintenance	[run|status|on|off|undo <run-id>]	IdleOnly
