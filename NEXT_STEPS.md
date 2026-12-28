@@ -1,5 +1,10 @@
 # Next steps
 
+## Code-mode subagents
+
+Status: Done
+Default thin and lazy Main prompts omit `spawn_agent` and `spawn_agent_batch`. Helpers start through `execute_code`. The plan is [CODE-MODE-subagents](docs/exec-plans/completed/CODE-MODE-subagents.md). This is not the queue.
+
 ## MCP doctor schema cost and secret audit
 
 Status: Done
