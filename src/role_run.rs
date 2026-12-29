@@ -406,6 +406,8 @@ async fn run_role(cli: RoleRunCli) -> i32 {
             native_mechanistic: false,
             proactive_delegation: false,
             review_changes: false,
+            mutation_sensitivity: false,
+            mutation_sensitivity_timeout_secs: 60,
             lsp: None,
             email: None,
             tool_policy,
