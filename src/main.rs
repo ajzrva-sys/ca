@@ -8505,6 +8505,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 state.change_review.diff_content.clear();
                                                 state.change_review.scroll = 0;
                                                 state.change_review.hunk_index = 0;
+                                                state.change_review.reset_diff_cursor();
                                                 state.change_review.generation =
                                                     state.change_review.generation.wrapping_add(1);
                                                 let generation = state.change_review.generation;
@@ -14691,10 +14692,12 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             Ok(diff) => {
                                                 state.change_review.diff_content = diff;
                                                 state.change_review.error = None;
+                                                state.change_review.reset_diff_cursor();
                                             }
                                             Err(error) => {
                                                 state.change_review.diff_content.clear();
                                                 state.change_review.error = Some(error);
+                                                state.change_review.reset_diff_cursor();
                                             }
                                         }
                                         tui.draw(&state)?;

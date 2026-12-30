@@ -1,5 +1,10 @@
 # Next steps
 
+## Inline `/diff` review comments
+
+Status: Done
+`/diff` inspect mode can select a line range, queue comments, and send them as one user message. Commit review keys stay the same. This is not the queue.
+
 ## Untrusted `web_fetch` URL approval
 
 Status: Done

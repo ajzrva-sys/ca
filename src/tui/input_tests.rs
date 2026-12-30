@@ -3694,6 +3694,187 @@ fn review_diff_jumps_hunks_files_and_marks_reviewed() {
     assert_eq!(state.change_review.selected_index, 0);
 }
 
+fn inspect_diff_comment_state() -> AppState {
+    let mut state = state_with_input("", 0);
+    state.change_review.open = true;
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.diff_content =
+        "@@ -1,3 +1,3 @@\n-a\n-b\n+c\n+d\n context\n@@ -20 +20 @@\n+z\n".into();
+    state.change_review.diff_path = Some("src/foo.rs".into());
+    state.change_review.files = vec![tracked_change("src/foo.rs")];
+    state.change_review.review_columns.set(100);
+    state.diff_view = crate::ui_settings::DiffView::Unified;
+    state.change_review.review_body_height.set(10);
+    state
+}
+
+#[test]
+fn inspect_diff_selects_range_and_stores_comment() {
+    let mut state = inspect_diff_comment_state();
+    press(&mut state, KeyCode::Char('j'));
+    press(&mut state, KeyCode::Char('j'));
+    press(&mut state, KeyCode::Char('j'));
+    press(&mut state, KeyCode::Char('v'));
+    press(&mut state, KeyCode::Char('j'));
+    assert_eq!(state.change_review.select_anchor, Some(3));
+    assert_eq!(state.change_review.cursor, 4);
+    press(&mut state, KeyCode::Char('c'));
+    assert!(state.change_review.comment_editor.is_some());
+    for character in "Rename x to count.".chars() {
+        press(&mut state, KeyCode::Char(character));
+    }
+    press(&mut state, KeyCode::Enter);
+    assert!(state.change_review.comment_editor.is_none());
+    assert_eq!(state.change_review.comments.len(), 1);
+    let comment = &state.change_review.comments[0];
+    assert_eq!(comment.path, "src/foo.rs");
+    assert_eq!(comment.body, "Rename x to count.");
+    assert_eq!(comment.start_line, Some(1));
+    assert_eq!(comment.end_line, Some(2));
+    assert_eq!(comment.side, crate::changes::ReviewCommentSide::New);
+    assert!(comment.excerpt.contains("+c"));
+    assert!(comment.excerpt.contains("+d"));
+}
+
+#[test]
+fn inspect_diff_comment_on_hunk_header_attaches_to_hunk() {
+    let mut state = inspect_diff_comment_state();
+    press(&mut state, KeyCode::Char('c'));
+    for character in "Split this hunk.".chars() {
+        press(&mut state, KeyCode::Char(character));
+    }
+    press(&mut state, KeyCode::Enter);
+    assert_eq!(state.change_review.comments.len(), 1);
+    assert_eq!(state.change_review.comments[0].hunk, Some(0));
+    assert_eq!(state.change_review.comments[0].start_line, None);
+    assert_eq!(state.change_review.comments[0].end_line, None);
+    assert!(state.change_review.comments[0].excerpt.starts_with("@@"));
+}
+
+#[test]
+fn inspect_diff_send_comments_submits_one_user_message() {
+    let mut state = inspect_diff_comment_state();
+    press(&mut state, KeyCode::Char('j'));
+    press(&mut state, KeyCode::Char('c'));
+    for character in "Drop this removal.".chars() {
+        press(&mut state, KeyCode::Char(character));
+    }
+    press(&mut state, KeyCode::Enter);
+    press(&mut state, KeyCode::Char(']'));
+    press(&mut state, KeyCode::Char('c'));
+    for character in "Keep the addition.".chars() {
+        press(&mut state, KeyCode::Char(character));
+    }
+    press(&mut state, KeyCode::Enter);
+    handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('S'), KeyModifiers::SHIFT),
+        "/tmp/ca-uni004-test",
+    );
+    assert!(!state.change_review.open);
+    assert!(state.pending_composer_submit);
+    assert!(state
+        .input
+        .starts_with("Review comments on the working-tree diff:\n"));
+    assert!(state.input.contains("src/foo.rs"));
+    assert!(state.input.contains("Drop this removal."));
+    assert!(state.input.contains("Keep the addition."));
+    let first = state.input.find("Drop this removal.").unwrap();
+    let second = state.input.find("Keep the addition.").unwrap();
+    assert!(first < second);
+}
+
+#[test]
+fn inspect_diff_send_without_comments_stays_open() {
+    let mut state = inspect_diff_comment_state();
+    handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('S'), KeyModifiers::SHIFT),
+        "/tmp/ca-uni004-test",
+    );
+    assert!(state.change_review.open);
+    assert!(!state.pending_composer_submit);
+    assert!(state.input.is_empty());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("No review comments to send")
+    );
+}
+
+#[test]
+fn inspect_diff_send_queues_when_a_turn_is_running() {
+    let mut state = inspect_diff_comment_state();
+    press(&mut state, KeyCode::Char('c'));
+    for character in "Queue this review.".chars() {
+        press(&mut state, KeyCode::Char(character));
+    }
+    press(&mut state, KeyCode::Enter);
+    state.turn_lifecycle.begin();
+    handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('S'), KeyModifiers::SHIFT),
+        "/tmp/ca-uni004-test",
+    );
+    assert!(!state.change_review.open);
+    assert!(!state.pending_composer_submit);
+    assert!(state.input.is_empty());
+    assert_eq!(state.input_queue.len(), 1);
+    assert!(state
+        .input_queue
+        .front()
+        .is_some_and(|item| item.text.contains("Queue this review.")));
+    assert_eq!(
+        state.pending_input_action,
+        Some(crate::tui::commands::InputAction::PersistSessionQueue)
+    );
+}
+
+#[test]
+fn inspect_diff_x_deletes_comment_and_escape_cancels_editor() {
+    let mut state = inspect_diff_comment_state();
+    press(&mut state, KeyCode::Char('j'));
+    press(&mut state, KeyCode::Char('c'));
+    for character in "Temporary note.".chars() {
+        press(&mut state, KeyCode::Char(character));
+    }
+    press(&mut state, KeyCode::Esc);
+    assert!(state.change_review.comment_editor.is_none());
+    assert!(state.change_review.comments.is_empty());
+    assert!(state.change_review.open);
+    press(&mut state, KeyCode::Char('c'));
+    for character in "Temporary note.".chars() {
+        press(&mut state, KeyCode::Char(character));
+    }
+    press(&mut state, KeyCode::Enter);
+    assert_eq!(state.change_review.comments.len(), 1);
+    press(&mut state, KeyCode::Char('x'));
+    assert!(state.change_review.comments.is_empty());
+}
+
+#[test]
+fn commit_diff_keys_keep_stage_unstage_and_commit() {
+    let mut state = commit_review_state();
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    press(&mut state, KeyCode::Char('s'));
+    assert!(matches!(
+        state.pending_input_action.take(),
+        Some(crate::tui::commands::InputAction::StageChange(_))
+    ));
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    press(&mut state, KeyCode::Char('u'));
+    assert!(matches!(
+        state.pending_input_action.take(),
+        Some(crate::tui::commands::InputAction::UnstageChange(_))
+    ));
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    press(&mut state, KeyCode::Char('c'));
+    assert_eq!(
+        state.change_review.mode,
+        crate::changes::ChangeViewMode::Subject
+    );
+    assert!(state.change_review.comment_editor.is_none());
+}
+
 #[test]
 fn review_hide_filters_skip_matching_files_and_keep_selection() {
     let mut state = state_with_input("", 0);
