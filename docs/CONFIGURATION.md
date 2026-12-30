@@ -144,6 +144,10 @@ The config also supports MCP, LSP, skills, plugins, hooks, permission rules,
 model profiles, route presets, sessions, memory, learning, review, and automation.
 `[agent] review_changes` defaults on for interactive completion. Headless
 `ca -p` starts that review only when `--check` or `--check-converge` is set.
+`[agent] mutation_sensitivity` defaults on. When a turn changes both source and
+tests, ca reverts the source in an isolated worktree and reruns the changed
+tests. If those tests still pass, Done is held. Set `mutation_sensitivity = false`
+to disable the gate. `mutation_sensitivity_timeout_secs` defaults to 60.
 `mcp.pinned_manifests` stores the last human-accepted SHA-256 of each MCP server's advertised tool names, descriptions, and input schemas. The first successful discovery of a trusted server writes that pin. A later mismatch is drift and is not rewritten until `/mcp trust-manifest <server> <sha256>`. Project `.ca/mcp.toml` trust remains `mcp.trusted_projects`.
 
 `[mcp.mechanistic] automatic_verification` defaults on; a headless workspace
@@ -277,15 +281,22 @@ task map. Explicit Plan mode keeps plan review. This setting does not disable
 
 `[agent] tool_discovery` defaults to `"thin"`. Thin keeps a smaller first
 request: `read_file`, `list_dir`, `search_files`, `glob`, `write_file`,
-`edit_file`, `run_command`, `request_user_input`, `spawn_agent`, `await_agent`,
+`edit_file`, `run_command`, `request_user_input`, `execute_code`, `await_agent`,
 and `search_tools`. When MCP is enabled, `search_mcp_tools` and `use_tool` stay
 on that first request. `"eager"` sends the eligible tool list and omits
-`search_tools` unless that name is pinned. `"lazy"` keeps the current 31-name
+`search_tools` unless that name is pinned. `"lazy"` keeps the current 30-name
 core and reaches the rest through `search_tools` on the next request.
 
-Other registered tools, including `execute_code`, stay available through
-`search_tools` after the current batch commits. A match cannot run in the same
-batch. An explicit replacement list is sent as given. Plan mode keeps its
+On a Main catalog, `spawn_agent` and `spawn_agent_batch` stay registered and
+authorized, but their schemas stay out of the thin and lazy prompts.
+`search_tools` does not activate them. Start those helpers through
+`execute_code` `ca_tool`. Eager mode and an explicit replacement list still
+send the authorized catalog as given. A granted child catalog that includes
+`spawn_agent` and does not include `task` still advertises that nested spawn
+tool.
+
+Other registered tools stay available through `search_tools` after the current
+batch commits. A match cannot run in the same batch. Plan mode keeps its
 proposal tools on the first request.
 
 `[agent] stuck_shadow` defaults to `false`. When `true`, ca appends loop-guard

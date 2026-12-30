@@ -153,6 +153,7 @@ mod model_meter;
 mod model_preferences;
 mod monitor_automation;
 mod multi_run;
+mod mutation_sensitivity;
 mod narrow_worker;
 mod network_broker;
 mod owned_tools;
@@ -3979,6 +3980,8 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
                     cli.check_mode,
                     cli.check_converge,
                 ),
+                mutation_sensitivity: config.agent.mutation_sensitivity,
+                mutation_sensitivity_timeout_secs: config.agent.mutation_sensitivity_timeout_secs,
                 lsp: lsp_manager.clone(),
                 email: email_manager,
                 tool_policy: cli
@@ -12056,6 +12059,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     | StreamMsg::AutomaticVerificationStarted(_, g)
                                     | StreamMsg::AutomaticVerificationFinished(_, g)
                                     | StreamMsg::AutomaticReviewFinished(_, g)
+                                    | StreamMsg::MutationSensitivityFinished(_, g)
                                     | StreamMsg::AutomaticDiagnosisFinished(_, g)
                                     | StreamMsg::ToolApproved(_, _, g)
                                     | StreamMsg::ApprovalAmendmentPrepared(_, g)
@@ -13984,6 +13988,34 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             profile: state.active_profile.label().to_string(),
                                             changed_paths: started.changed_paths,
                                         });
+                                        let _ = save_current_session(&mut state, &session_store);
+                                        tui.draw(&state)?;
+                                    }
+                                    StreamMsg::MutationSensitivityFinished(tracker, _) => {
+                                        if !state.automatic_review.mutation_pending {
+                                            continue;
+                                        }
+                                        cancel_handle = None;
+                                        state.automatic_review = *tracker;
+                                        state.automatic_review.mutation_pending = false;
+                                        note_mutation_sensitivity(&mut state);
+                                        if state.automatic_review.mutation_report().holds_completion()
+                                        {
+                                            block_interactive_final_review(
+                                                &mut state,
+                                                "mutation sensitivity remains unproven",
+                                            );
+                                        } else {
+                                            finalize_completed_plain_response_or_pause(
+                                                &mut state,
+                                                &config,
+                                                &session_store,
+                                                &stream_tx,
+                                                &mut cancel_handle,
+                                                &mut checkpoint_task_handle,
+                                                &mut goal_task_handle,
+                                            );
+                                        }
                                         let _ = save_current_session(&mut state, &session_store);
                                         tui.draw(&state)?;
                                     }
@@ -39638,6 +39670,49 @@ fn user_just_answered_choice(messages: &[Message]) -> bool {
     false
 }
 
+fn mutation_options(config: &CaConfig) -> crate::mutation_sensitivity::Options {
+    crate::mutation_sensitivity::Options::from_config(
+        config.agent.mutation_sensitivity,
+        config.agent.mutation_sensitivity_timeout_secs,
+    )
+}
+
+fn note_mutation_sensitivity(state: &mut AppState) {
+    let report = state.automatic_review.mutation_report();
+    let Some(note) = report.note() else {
+        return;
+    };
+    if matches!(report.status, crate::mutation_sensitivity::Status::Skipped)
+        && matches!(
+            report.reason.as_str(),
+            "no changed tests" | "no changed source" | "not run" | "disabled"
+        )
+    {
+        return;
+    }
+    if state
+        .messages
+        .iter()
+        .rev()
+        .take(12)
+        .any(|message| message.role == Role::System && message.content == note)
+    {
+        return;
+    }
+    if report.holds_completion() {
+        state.status_message = Some("Mutation sensitivity: 1 finding".into());
+    }
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::System,
+        content: note,
+        tool_calls: None,
+        thinking: None,
+        timestamp: chrono::Utc::now(),
+        response_items: Vec::new(),
+    });
+}
+
 fn note_test_integrity(state: &mut AppState) {
     state.automatic_review.refresh_git_integrity();
     let Some(note) = state.automatic_review.integrity_report().note() else {
@@ -39770,6 +39845,9 @@ fn start_interactive_final_review(
     };
     let workspace = state.workspace.clone();
     let original_request = latest_memory_query(&state.messages).to_string();
+    state
+        .automatic_review
+        .set_mutation_options(mutation_options(config));
     let mut tracker = state.automatic_review.clone();
     let previous_digest = tracker.approved_digest.clone();
     let generation = state.stream_generation;
@@ -39807,6 +39885,20 @@ fn start_interactive_final_review(
             ),
         };
         outcome.acknowledge_receipts(&manager).await;
+        let pending = tracker.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            let mut tracker = pending;
+            tracker.refresh_mutation_sensitivity();
+            tracker
+        })
+        .await;
+        match checked {
+            Ok(updated) => tracker = updated,
+            Err(_) => {
+                tracker.mutation_ready = true;
+                tracker.mutation_pending = false;
+            }
+        }
         let approved = outcome.result.as_ref().is_ok_and(|report| report.approved);
         if approved {
             tracker.accept(outcome.digest.clone());
@@ -39850,6 +39942,48 @@ fn start_interactive_final_review(
     true
 }
 
+fn start_interactive_mutation_sensitivity(
+    state: &mut AppState,
+    config: &CaConfig,
+    stream_tx: &mpsc::UnboundedSender<StreamMsg>,
+    cancel_handle: &mut Option<tokio::task::JoinHandle<()>>,
+) -> bool {
+    if state.automatic_review.mutation_ready {
+        return false;
+    }
+    if state.automatic_review.mutation_pending {
+        return true;
+    }
+    state
+        .automatic_review
+        .set_mutation_options(mutation_options(config));
+    let mut tracker = state.automatic_review.clone();
+    let generation = state.stream_generation;
+    let tx = stream_tx.clone();
+    state.automatic_review.mutation_pending = true;
+    state.status_message = Some("Checking mutation sensitivity…".into());
+    *cancel_handle = Some(tokio::spawn(async move {
+        let checked = tokio::task::spawn_blocking(move || {
+            tracker.refresh_mutation_sensitivity();
+            tracker
+        })
+        .await;
+        let tracker = match checked {
+            Ok(updated) => updated,
+            Err(_) => {
+                let mut tracker = automatic_review::ReviewTracker::default();
+                tracker.mutation_ready = true;
+                tracker
+            }
+        };
+        let _ = tx.send(StreamMsg::MutationSensitivityFinished(
+            Box::new(tracker),
+            generation,
+        ));
+    }));
+    true
+}
+
 fn apply_interactive_final_review(
     state: &mut AppState,
     result: InteractiveReviewResult,
@@ -39874,6 +40008,15 @@ fn apply_interactive_final_review(
             return InteractiveReviewDisposition::Blocked;
         }
     }
+    note_mutation_sensitivity(state);
+    if state.automatic_review.mutation_report().holds_completion() {
+        if result.integrate {
+            state.status_message = Some("Mutation sensitivity remains; repair before Done".into());
+        } else {
+            block_interactive_final_review(state, "mutation sensitivity remains unproven");
+            return InteractiveReviewDisposition::Blocked;
+        }
+    }
     if let Some(verification) = &result.outcome.verification {
         state.outcome_tracker.record_host_verification(verification);
     }
@@ -39885,6 +40028,9 @@ fn apply_interactive_final_review(
         }
     };
     if state.automatic_review.integrity_report().holds_completion() {
+        report.approved = false;
+    }
+    if state.automatic_review.mutation_report().holds_completion() {
         report.approved = false;
     }
     if !report.approved && state.automatic_review.attempts >= 3 {
@@ -40308,6 +40454,63 @@ mod hrs293_tests {
     }
 
     #[test]
+    fn mutation_sensitivity_unproven_holds_done_even_if_review_approved() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "ca@example.test"]);
+        git(&["config", "user.name", "ca"]);
+        std::fs::write(
+            root.path().join("add.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("test_add.py"),
+            "import unittest\nfrom add import add\n\nclass AddTest(unittest.TestCase):\n    def test_add(self):\n        self.assertTrue(True)\n",
+        )
+        .unwrap();
+        git(&["add", "add.py", "test_add.py"]);
+        git(&["commit", "-m", "seed"]);
+        let mut state = state_at(root.path());
+        std::fs::write(
+            root.path().join("add.py"),
+            "def add(a, b):\n    return a + b\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("test_add.py"),
+            "import unittest\nfrom add import add\n\nclass AddTest(unittest.TestCase):\n    def test_add(self):\n        add(1, 2)\n        self.assertTrue(True)\n",
+        )
+        .unwrap();
+        state.automatic_review.refresh_mutation_sensitivity();
+        assert!(state.automatic_review.mutation_report().holds_completion());
+        state.automatic_review.pending = true;
+        state.automatic_review.finalization_ready = true;
+        let approved = response(&state, true, false, 1);
+        assert_eq!(
+            apply_interactive_final_review(&mut state, approved),
+            InteractiveReviewDisposition::Blocked
+        );
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Completion held: mutation sensitivity remains unproven")
+        );
+    }
+
+    #[test]
     fn hrs293_review_disabled_and_plan_mode_preserve_existing_completion() {
         let root = tempfile::tempdir().unwrap();
         let mut state = state_at(root.path());
@@ -40581,6 +40784,14 @@ fn finalize_completed_plain_response(
         note_test_integrity(state);
         if state.automatic_review.integrity_report().holds_completion() {
             block_interactive_final_review(state, "test weakening remains");
+            return;
+        }
+        if start_interactive_mutation_sensitivity(state, config, stream_tx, cancel_handle) {
+            return;
+        }
+        note_mutation_sensitivity(state);
+        if state.automatic_review.mutation_report().holds_completion() {
+            block_interactive_final_review(state, "mutation sensitivity remains unproven");
             return;
         }
     }
@@ -40895,7 +41106,16 @@ async fn execute_pending_tools_in_privacy_context(
     session_id: Option<&str>,
     exact_invocations: Option<&[crate::permission::PermissionMatcher]>,
 ) -> crate::interaction::ToolBatchOutcome {
-    let _script_approval = crate::execute_code::bind_approval(job_owner.run_id, approval.clone());
+    let _script_approval = crate::execute_code::bind_script_runtime(
+        job_owner.run_id,
+        approval.clone(),
+        agents.cloned(),
+        Some(work_state.clone()),
+        approval_rules.to_vec(),
+        permission_rules.to_vec(),
+        session_grants.to_vec(),
+        session_id.map(str::to_string),
+    );
     use crate::app::{ResolvedToolResult, ResolvedToolStatus};
     use crate::interaction::{
         InteractionRequest, PendingExecution, PendingInteraction, PendingManualResolution,
@@ -45754,6 +45974,7 @@ enum StreamMsg {
         result: Box<PrivacyEditorResult>,
     },
     AutomaticReviewFinished(Box<InteractiveReviewResult>, u64),
+    MutationSensitivityFinished(Box<automatic_review::ReviewTracker>, u64),
     AutomationUi(Box<automation_ui::AutomationUiResult>),
     SessionActionReady {
         session_id: uuid::Uuid,

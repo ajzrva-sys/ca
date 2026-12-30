@@ -49,6 +49,11 @@ pub(crate) struct ReviewTracker {
     pub(crate) merge_undone: bool,
     git_baseline: Option<crate::test_integrity::GitBaseline>,
     git_report: crate::test_integrity::Report,
+    mutation_baseline: Option<crate::mutation_sensitivity::GitBaseline>,
+    mutation_options: crate::mutation_sensitivity::Options,
+    mutation_report: crate::mutation_sensitivity::Report,
+    pub mutation_pending: bool,
+    pub mutation_ready: bool,
 }
 
 impl ReviewTracker {
@@ -258,6 +263,38 @@ impl ReviewTracker {
     pub fn capture_git_baseline(&mut self, root: &Path) {
         self.git_baseline = crate::test_integrity::capture_git_baseline(root);
         self.git_report = crate::test_integrity::Report::default();
+        self.mutation_baseline = crate::mutation_sensitivity::capture_git_baseline(root);
+        self.mutation_report = crate::mutation_sensitivity::Report::default();
+        self.mutation_pending = false;
+        self.mutation_ready = false;
+    }
+
+    pub fn set_mutation_options(&mut self, options: crate::mutation_sensitivity::Options) {
+        self.mutation_options = options;
+    }
+
+    pub fn refresh_mutation_sensitivity(&mut self) {
+        self.mutation_report = self
+            .mutation_baseline
+            .as_ref()
+            .map(|baseline| crate::mutation_sensitivity::check(baseline, self.mutation_options))
+            .unwrap_or_else(|| {
+                crate::mutation_sensitivity::Report::skipped("workspace is not a git repository")
+            });
+        self.mutation_pending = false;
+        self.mutation_ready = true;
+    }
+
+    pub fn mutation_report(&self) -> &crate::mutation_sensitivity::Report {
+        &self.mutation_report
+    }
+
+    pub fn hold_for_mutation_sensitivity(&mut self) -> Option<String> {
+        self.mutation_report.holds_completion().then(|| {
+            self.mutation_report
+                .note()
+                .unwrap_or_else(|| "Mutation sensitivity findings remain".into())
+        })
     }
 
     pub fn refresh_git_integrity(&mut self) {
@@ -288,30 +325,57 @@ impl ReviewTracker {
     }
 
     pub fn apply_host_test_gate(&mut self, report: &mut ReviewReport) {
-        if self.hold_for_test_weakening().is_none() {
+        if self.hold_for_test_weakening().is_some() {
+            let was_approved = report.approved;
+            report.approved = false;
+            if was_approved || report.summary.is_empty() {
+                report.summary = "Test weakening remains".into();
+            } else if !report.summary.contains("Test weakening") {
+                report.summary = format!("{}; Test weakening remains", report.summary);
+            }
+            for finding in self.integrity_report().findings {
+                if report.findings.len() >= 32 {
+                    break;
+                }
+                report.findings.push(ReviewFinding {
+                    path: finding.path,
+                    message: match (finding.line, finding.hunk) {
+                        (Some(line), Some(hunk)) => {
+                            format!("line {line} {hunk}: {}", finding.message)
+                        }
+                        (Some(line), None) => format!("line {line}: {}", finding.message),
+                        (None, Some(hunk)) => format!("{hunk}: {}", finding.message),
+                        (None, None) => finding.message,
+                    },
+                });
+            }
+        }
+        self.apply_host_mutation_gate(report);
+    }
+
+    pub fn apply_host_mutation_gate(&mut self, report: &mut ReviewReport) {
+        if self.hold_for_mutation_sensitivity().is_none() {
             return;
         }
         let was_approved = report.approved;
         report.approved = false;
         if was_approved || report.summary.is_empty() {
-            report.summary = "Test weakening remains".into();
-        } else if !report.summary.contains("Test weakening") {
-            report.summary = format!("{}; Test weakening remains", report.summary);
+            report.summary = "Mutation sensitivity remains unproven".into();
+        } else if !report.summary.contains("Mutation sensitivity") {
+            report.summary = format!("{}; Mutation sensitivity remains unproven", report.summary);
         }
-        for finding in self.integrity_report().findings {
-            if report.findings.len() >= 32 {
-                break;
-            }
+        if report.findings.len() < 32 {
             report.findings.push(ReviewFinding {
-                path: finding.path,
-                message: match (finding.line, finding.hunk) {
-                    (Some(line), Some(hunk)) => {
-                        format!("line {line} {hunk}: {}", finding.message)
-                    }
-                    (Some(line), None) => format!("line {line}: {}", finding.message),
-                    (None, Some(hunk)) => format!("{hunk}: {}", finding.message),
-                    (None, None) => finding.message,
-                },
+                path: self
+                    .mutation_report
+                    .source_files
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "mutation sensitivity".into()),
+                message: self
+                    .mutation_report
+                    .note()
+                    .unwrap_or_else(|| "tests still passed after reverting source".into()),
             });
         }
     }
@@ -1133,6 +1197,20 @@ pub(crate) async fn run_barrier(
         verification: None,
         result: Err(error),
     });
+    let pending = tracker.clone();
+    let refreshed = tokio::task::spawn_blocking(move || {
+        let mut tracker = pending;
+        tracker.refresh_mutation_sensitivity();
+        tracker
+    })
+    .await;
+    if let Ok(updated) = refreshed {
+        tracker = updated;
+    } else {
+        tracker.mutation_ready = true;
+        tracker.mutation_report =
+            crate::mutation_sensitivity::Report::skipped("mutation check worker stopped");
+    }
     if let Ok(report) = outcome.result.as_mut() {
         tracker.apply_host_test_gate(report);
     } else {
