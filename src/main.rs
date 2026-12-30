@@ -32851,11 +32851,7 @@ fn compact_tool_continuation(messages: &mut Vec<Message>, used: u64, token_limit
     {
         return;
     }
-    let seed = crate::parity_backend::local_compaction_summary(
-        messages[..keep]
-            .iter()
-            .map(|message| message.content.as_str()),
-    );
+    let seed = crate::parity_backend::local_compaction_summary_with_calls(&messages[..keep]);
     let summary = crate::parity_backend::model_compaction_prompt(&seed);
     let mut kept = vec![Message {
         retrieved_spans: Some(Vec::new()),
@@ -61356,6 +61352,73 @@ model = "base"
             .messages
             .iter()
             .any(|message| { message.role == Role::Tool && message.content == "latest-grown" }));
+    }
+
+    fn compaction_named_tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+        let mut call = compaction_tool_call(id, arguments);
+        call.name = name.into();
+        call
+    }
+
+    #[test]
+    fn local_continuation_compaction_keeps_dropped_tool_call_breadcrumb() {
+        let mut messages = vec![compaction_message(Role::User, "start")];
+        let mut write = compaction_message(Role::Assistant, "");
+        write.tool_calls = Some(vec![compaction_named_tool_call(
+            "call-write",
+            "write_file",
+            r#"{"path":"src/changed.rs"}"#,
+        )]);
+        messages.push(write);
+        messages.push(compaction_message(Role::Tool, "wrote"));
+        let mut read = compaction_message(Role::Assistant, "");
+        read.tool_calls = Some(vec![compaction_named_tool_call(
+            "call-read",
+            "read_file",
+            r#"{"path":"src/read.rs"}"#,
+        )]);
+        messages.push(read);
+        messages.push(compaction_message(Role::Tool, "file body"));
+        let mut ran = compaction_message(Role::Assistant, "");
+        ran.tool_calls = Some(vec![compaction_named_tool_call(
+            "call-run",
+            "run_command",
+            r#"{"command":"cargo test --offline"}"#,
+        )]);
+        messages.push(ran);
+        messages.push(compaction_message(Role::Tool, "ok"));
+        messages.push(compaction_message(Role::User, "continue"));
+        let mut latest = compaction_message(Role::Assistant, "");
+        latest.tool_calls = Some(vec![compaction_named_tool_call(
+            "call-latest",
+            "read_file",
+            r#"{"path":"src/latest.rs"}"#,
+        )]);
+        messages.push(latest);
+        messages.push(compaction_message(Role::Tool, "latest-result"));
+
+        compact_tool_continuation(&mut messages, 100, 50);
+        assert!(tool_result_pairing_is_valid(&messages));
+        let summary = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.tool_calls.is_none())
+            .map(|message| message.content.as_str())
+            .expect("local summary");
+        assert!(summary.contains("Changed: src/changed.rs"));
+        assert!(summary.contains("Read: src/read.rs"));
+        assert!(summary.contains("Ran: cargo test --offline"));
+        let breadcrumb = summary
+            .split_once("[Calls in dropped steps")
+            .map(|(_, rest)| format!("[Calls in dropped steps{rest}"))
+            .expect("breadcrumb");
+        assert!(!breadcrumb.contains("file body"));
+        assert!(!breadcrumb.contains("wrote"));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == Role::User && message.content == "continue"));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == Role::Tool && message.content == "latest-result"));
     }
 
     #[test]
