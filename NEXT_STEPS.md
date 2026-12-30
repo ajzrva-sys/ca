@@ -1,5 +1,10 @@
 # Next steps
 
+## Local compaction tool-call breadcrumb
+
+Status: Done
+When local continuation compaction drops old steps, the fallback summary keeps a host-recorded breadcrumb of changed paths, read paths, and commands from assistant `tool_calls`. Empty assistant content no longer loses those hints. This is not the queue.
+
 ## Failed-session offline regression replay
 
 Status: Done

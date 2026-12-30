@@ -1279,6 +1279,165 @@ pub fn local_compaction_summary<'a>(lines: impl IntoIterator<Item = &'a str>) ->
     summary
 }
 
+const LOCAL_COMPACTION_CALL_LIST_CAP: usize = 20;
+const LOCAL_COMPACTION_COMMAND_CHARS: usize = 120;
+const LOCAL_COMPACTION_BREADCRUMB_BYTES: usize = 1_500;
+const LOCAL_COMPACTION_CHANGED_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "hashline_edit",
+    "apply_patch",
+    "delete_file",
+    "move_files",
+];
+const LOCAL_COMPACTION_READ_TOOLS: &[&str] = &["read_file", "list_dir", "search_files", "glob"];
+
+#[must_use]
+pub fn local_compaction_summary_with_calls(messages: &[crate::app::Message]) -> String {
+    let mut summary =
+        local_compaction_summary(messages.iter().map(|message| message.content.as_str()));
+    if let Some(breadcrumb) = dropped_call_breadcrumb(messages) {
+        summary.push('\n');
+        summary.push_str(&breadcrumb);
+    }
+    summary
+}
+
+fn dropped_call_breadcrumb(messages: &[crate::app::Message]) -> Option<String> {
+    let mut changed = Vec::new();
+    let mut read = Vec::new();
+    let mut ran = Vec::new();
+    let mut pending: Vec<&crate::app::ToolCall> = Vec::new();
+    for message in messages {
+        match message.role {
+            crate::app::Role::Assistant => {
+                if let Some(calls) = message.tool_calls.as_ref() {
+                    pending.extend(calls.iter());
+                }
+            }
+            crate::app::Role::Tool => {
+                if !pending.is_empty() {
+                    record_dropped_call(pending.remove(0), &mut changed, &mut read, &mut ran);
+                }
+            }
+            crate::app::Role::System | crate::app::Role::User => {}
+        }
+    }
+    for call in pending {
+        record_dropped_call(call, &mut changed, &mut read, &mut ran);
+    }
+    if changed.is_empty() && read.is_empty() && ran.is_empty() {
+        return None;
+    }
+    let mut sections = Vec::new();
+    if !changed.is_empty() {
+        sections.push(format!("Changed: {}", capped_call_list(&changed)));
+    }
+    if !read.is_empty() {
+        sections.push(format!("Read: {}", capped_call_list(&read)));
+    }
+    if !ran.is_empty() {
+        sections.push(format!("Ran: {}", capped_call_list(&ran)));
+    }
+    Some(cap_breadcrumb_bytes(&format!(
+        "[Calls in dropped steps — host-recorded call names, not proof of current file state — {}]",
+        sections.join(" | ")
+    )))
+}
+
+fn record_dropped_call(
+    call: &crate::app::ToolCall,
+    changed: &mut Vec<String>,
+    read: &mut Vec<String>,
+    ran: &mut Vec<String>,
+) {
+    if LOCAL_COMPACTION_CHANGED_TOOLS.contains(&call.name.as_str()) {
+        if changed_call_succeeded(call) {
+            if let Some(path) = file_argument_hint(&call.arguments) {
+                push_unique(changed, path);
+            }
+        }
+        return;
+    }
+    if LOCAL_COMPACTION_READ_TOOLS.contains(&call.name.as_str()) {
+        if let Some(path) = file_argument_hint(&call.arguments) {
+            push_unique(read, path);
+        }
+        return;
+    }
+    if call.name == "run_command" {
+        if let Some(command) = command_argument_hint(&call.arguments) {
+            push_unique(ran, command);
+        }
+    }
+}
+
+fn changed_call_succeeded(call: &crate::app::ToolCall) -> bool {
+    !matches!(call.status, crate::app::ToolStatus::Error)
+}
+
+fn file_argument_hint(arguments: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
+    let hint = value
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("file_path").and_then(serde_json::Value::as_str))?;
+    safe_argument_hint(hint, None)
+}
+
+fn command_argument_hint(arguments: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
+    let hint = value.get("command").and_then(serde_json::Value::as_str)?;
+    safe_argument_hint(hint, Some(LOCAL_COMPACTION_COMMAND_CHARS))
+}
+
+fn safe_argument_hint(raw: &str, max_chars: Option<usize>) -> Option<String> {
+    let mut hint = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if hint.is_empty() {
+        return None;
+    }
+    if let Some(max_chars) = max_chars {
+        hint = hint.chars().take(max_chars).collect();
+    }
+    if crate::tool_noise::withheld_or_secret_scan(&hint) {
+        return None;
+    }
+    Some(hint)
+}
+
+fn push_unique(items: &mut Vec<String>, value: String) {
+    if !items.iter().any(|existing| existing == &value) {
+        items.push(value);
+    }
+}
+
+fn capped_call_list(items: &[String]) -> String {
+    if items.len() <= LOCAL_COMPACTION_CALL_LIST_CAP {
+        items.join(", ")
+    } else {
+        format!(
+            "{}, +{} more",
+            items[..LOCAL_COMPACTION_CALL_LIST_CAP].join(", "),
+            items.len() - LOCAL_COMPACTION_CALL_LIST_CAP
+        )
+    }
+}
+
+fn cap_breadcrumb_bytes(text: &str) -> String {
+    if text.len() <= LOCAL_COMPACTION_BREADCRUMB_BYTES {
+        return text.to_string();
+    }
+    let mut end = LOCAL_COMPACTION_BREADCRUMB_BYTES.saturating_sub(1);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut capped = text[..end].to_string();
+    if !capped.ends_with(']') {
+        capped.push(']');
+    }
+    capped
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptStep {
     pub phase: String,
@@ -2274,6 +2433,203 @@ mod tests {
         let summary = local_compaction_summary(["first topic\nrest", "second"]);
         assert!(summary.contains("first topic"));
         assert!(summary.contains("second"));
+        assert!(!summary.contains("Calls in dropped steps"));
+    }
+
+    fn compaction_call_message(
+        name: &str,
+        arguments: &str,
+        status: crate::app::ToolStatus,
+        output: &str,
+    ) -> crate::app::Message {
+        crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![crate::app::ToolCall {
+                observation: None,
+                output_source: None,
+                id: format!("call-{name}"),
+                name: name.into(),
+                arguments: arguments.into(),
+                arguments_retrieved_spans: Vec::new(),
+                status,
+                output: Some(output.into()),
+                started_at: None,
+            }]),
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        }
+    }
+
+    fn compaction_tool_result(output: &str) -> crate::app::Message {
+        crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::Tool,
+            content: output.into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn local_compaction_summary_with_calls_keeps_empty_content_tool_hints() {
+        let messages = vec![
+            compaction_call_message(
+                "write_file",
+                r#"{"path":"src/changed.rs","contents":"SECRET_OUTPUT_BODY"}"#,
+                crate::app::ToolStatus::Done,
+                "wrote SECRET_TOOL_OUTPUT",
+            ),
+            compaction_tool_result("wrote SECRET_TOOL_OUTPUT"),
+            compaction_call_message(
+                "read_file",
+                r#"{"path":"src/read.rs"}"#,
+                crate::app::ToolStatus::Done,
+                "file body SECRET_TOOL_OUTPUT",
+            ),
+            compaction_tool_result("file body SECRET_TOOL_OUTPUT"),
+            compaction_call_message(
+                "run_command",
+                r#"{"command":"cargo test --offline"}"#,
+                crate::app::ToolStatus::Done,
+                "ok SECRET_TOOL_OUTPUT",
+            ),
+            compaction_tool_result("ok SECRET_TOOL_OUTPUT"),
+        ];
+        let summary = local_compaction_summary_with_calls(&messages);
+        assert!(summary.contains("Earlier turns were compacted locally. Topics:"));
+        assert!(summary.contains("Calls in dropped steps"));
+        assert!(summary.contains("host-recorded"));
+        assert!(summary.contains("Changed: src/changed.rs"));
+        assert!(summary.contains("Read: src/read.rs"));
+        assert!(summary.contains("Ran: cargo test --offline"));
+        let breadcrumb = summary
+            .split_once("[Calls in dropped steps")
+            .map(|(_, rest)| format!("[Calls in dropped steps{rest}"))
+            .expect("breadcrumb");
+        assert!(!breadcrumb.contains("SECRET_TOOL_OUTPUT"));
+        assert!(!breadcrumb.contains("SECRET_OUTPUT_BODY"));
+        assert!(!summary.contains("SECRET_OUTPUT_BODY"));
+        let topics_only =
+            local_compaction_summary(messages.iter().map(|message| message.content.as_str()));
+        assert!(!topics_only.contains("src/changed.rs"));
+        assert!(!topics_only.contains("Calls in dropped steps"));
+    }
+
+    #[test]
+    fn local_compaction_call_breadcrumb_dedupes_and_caps_lists() {
+        let mut messages = vec![
+            compaction_call_message(
+                "read_file",
+                r#"{"path":"src/dup.rs"}"#,
+                crate::app::ToolStatus::Done,
+                "one",
+            ),
+            compaction_tool_result("one"),
+            compaction_call_message(
+                "read_file",
+                r#"{"file_path":"src/dup.rs"}"#,
+                crate::app::ToolStatus::Done,
+                "two",
+            ),
+            compaction_tool_result("two"),
+        ];
+        for index in 0..21 {
+            messages.push(compaction_call_message(
+                "write_file",
+                &format!(r#"{{"path":"src/file-{index}.rs"}}"#),
+                crate::app::ToolStatus::Done,
+                "wrote",
+            ));
+            messages.push(compaction_tool_result("wrote"));
+        }
+        messages.push(compaction_call_message(
+            "write_file",
+            r#"{"path":"src/failed.rs"}"#,
+            crate::app::ToolStatus::Error,
+            "denied",
+        ));
+        messages.push(compaction_tool_result("denied"));
+        let summary = local_compaction_summary_with_calls(&messages);
+        assert_eq!(summary.matches("src/dup.rs").count(), 1);
+        assert!(summary.contains("src/file-0.rs"));
+        assert!(summary.contains("src/file-19.rs"));
+        assert!(!summary.contains("src/file-20.rs"));
+        assert!(summary.contains("+1 more"));
+        assert!(!summary.contains("src/failed.rs"));
+    }
+
+    #[test]
+    fn local_compaction_call_breadcrumb_skips_secret_scan_hints() {
+        let messages = vec![
+            compaction_call_message(
+                "read_file",
+                r#"{"path":"src/secret-shaped.rs"}"#,
+                crate::app::ToolStatus::Done,
+                "hidden",
+            ),
+            compaction_tool_result("hidden"),
+            compaction_call_message(
+                "run_command",
+                r#"{"command":"echo value withheld"}"#,
+                crate::app::ToolStatus::Done,
+                "hidden",
+            ),
+            compaction_tool_result("hidden"),
+            compaction_call_message(
+                "write_file",
+                r#"{"path":"src/ok.rs"}"#,
+                crate::app::ToolStatus::Done,
+                "wrote",
+            ),
+            compaction_tool_result("wrote"),
+        ];
+        let summary = local_compaction_summary_with_calls(&messages);
+        assert!(summary.contains("Changed: src/ok.rs"));
+        assert!(!summary.contains("secret-shaped"));
+        assert!(!summary.contains("value withheld"));
+        assert!(!summary.contains("Read:"));
+        assert!(!summary.contains("Ran:"));
+    }
+
+    #[test]
+    fn local_compaction_call_breadcrumb_stays_within_byte_caps() {
+        let mut messages = Vec::new();
+        for index in 0..20 {
+            let path = format!("src/{}/{index}.rs", "p".repeat(120));
+            messages.push(compaction_call_message(
+                "read_file",
+                &format!(r#"{{"path":"{path}"}}"#),
+                crate::app::ToolStatus::Done,
+                "body",
+            ));
+            messages.push(compaction_tool_result("body"));
+            let command = format!("echo {}", "c".repeat(200));
+            messages.push(compaction_call_message(
+                "run_command",
+                &serde_json::json!({ "command": command }).to_string(),
+                crate::app::ToolStatus::Done,
+                "ran",
+            ));
+            messages.push(compaction_tool_result("ran"));
+        }
+        let summary = local_compaction_summary_with_calls(&messages);
+        let breadcrumb = summary
+            .split_once("[Calls in dropped steps")
+            .map(|(_, rest)| format!("[Calls in dropped steps{rest}"))
+            .expect("breadcrumb");
+        assert!(
+            breadcrumb.len() <= 1_500,
+            "breadcrumb bytes {}",
+            breadcrumb.len()
+        );
+        assert!(breadcrumb.starts_with('['));
+        assert!(breadcrumb.ends_with(']'));
+        assert!(!breadcrumb.contains(&"c".repeat(121)));
     }
 
     #[test]
