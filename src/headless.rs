@@ -91,6 +91,8 @@ pub struct HeadlessRunConfig {
     pub native_mechanistic: bool,
     pub proactive_delegation: bool,
     pub review_changes: bool,
+    pub mutation_sensitivity: bool,
+    pub mutation_sensitivity_timeout_secs: u64,
     pub lsp: Option<std::sync::Arc<crate::lsp::LspManager>>,
     pub email: Option<std::sync::Arc<crate::email::EmailManager>>,
     pub tool_policy: crate::tool_selection::ToolSelectionPolicy,
@@ -121,6 +123,48 @@ fn headless_test_weakening_note(
     tracker: &mut crate::automatic_review::ReviewTracker,
 ) -> Option<String> {
     tracker.hold_for_test_weakening()
+}
+
+fn headless_mutation_note(tracker: &crate::automatic_review::ReviewTracker) -> Option<String> {
+    let report = tracker.mutation_report();
+    match report.status {
+        crate::mutation_sensitivity::Status::Skipped
+            if matches!(
+                report.reason.as_str(),
+                "no changed tests" | "no changed source" | "not run" | "disabled"
+            ) =>
+        {
+            None
+        }
+        _ => report.note(),
+    }
+}
+
+fn headless_mutation_options(config: &HeadlessRunConfig) -> crate::mutation_sensitivity::Options {
+    crate::mutation_sensitivity::Options::from_config(
+        config.mutation_sensitivity,
+        config.mutation_sensitivity_timeout_secs,
+    )
+}
+
+async fn refresh_headless_mutation_sensitivity(
+    tracker: &mut crate::automatic_review::ReviewTracker,
+    config: &HeadlessRunConfig,
+) {
+    tracker.set_mutation_options(headless_mutation_options(config));
+    let mut owned = tracker.clone();
+    match tokio::task::spawn_blocking(move || {
+        owned.refresh_mutation_sensitivity();
+        owned
+    })
+    .await
+    {
+        Ok(updated) => *tracker = updated,
+        Err(_) => {
+            tracker.mutation_ready = true;
+            tracker.mutation_pending = false;
+        }
+    }
 }
 
 fn automatic_review_authority(
@@ -2109,6 +2153,7 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
         .map_or(config.run_id, |manager| manager.current_parent_turn());
     let mut review_tracker = crate::automatic_review::ReviewTracker::default();
     review_tracker.begin(review_turn);
+    review_tracker.set_mutation_options(headless_mutation_options(&config));
     if let Some(root) = config.workspace.primary() {
         review_tracker.capture_git_baseline(&root.path);
     }
@@ -3943,6 +3988,17 @@ async fn review_checked_candidate(
                 code: 10,
             });
         }
+        refresh_headless_mutation_sensitivity(tracker, config).await;
+        if let Some(note) = headless_mutation_note(tracker) {
+            let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
+        }
+        if let Some(note) = tracker.hold_for_mutation_sensitivity() {
+            return Err(CheckFailure {
+                kind: HeadlessFailureKind::Verification,
+                message: note,
+                code: 10,
+            });
+        }
     } else {
         let batches = tokio::select! {
             result = crate::command_mutations::finish(config.job_owner) => Some(result),
@@ -3963,6 +4019,17 @@ async fn review_checked_candidate(
         }
         let _ = crate::command_mutations::take_shell_undo(config.job_owner);
         if let Some(note) = tracker.hold_for_test_weakening() {
+            return Err(CheckFailure {
+                kind: HeadlessFailureKind::Verification,
+                message: note,
+                code: 10,
+            });
+        }
+        refresh_headless_mutation_sensitivity(tracker, config).await;
+        if let Some(note) = headless_mutation_note(tracker) {
+            let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
+        }
+        if let Some(note) = tracker.hold_for_mutation_sensitivity() {
             return Err(CheckFailure {
                 kind: HeadlessFailureKind::Verification,
                 message: note,
@@ -5423,6 +5490,8 @@ mod tests {
             native_mechanistic: false,
             proactive_delegation: true,
             review_changes: false,
+            mutation_sensitivity: true,
+            mutation_sensitivity_timeout_secs: 60,
             lsp: None,
             email: None,
             tool_policy: crate::tool_selection::ToolSelectionPolicy::default(),

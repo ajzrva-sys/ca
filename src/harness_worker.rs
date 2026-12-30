@@ -202,6 +202,8 @@ pub async fn run_stdio() -> i32 {
         native_mechanistic: false,
         proactive_delegation: false,
         review_changes: false,
+        mutation_sensitivity: false,
+        mutation_sensitivity_timeout_secs: 60,
         workspace_activity_scope: None,
         automation_policy: None,
         outcome_sink: None,

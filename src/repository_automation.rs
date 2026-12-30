@@ -262,6 +262,8 @@ async fn run_inner(
             native_mechanistic: false,
             proactive_delegation: false,
             review_changes: false,
+            mutation_sensitivity: false,
+            mutation_sensitivity_timeout_secs: 60,
             workspace_activity_scope: Some(paths.profile_data_dir(profile)),
             automation_policy: Some(worker_policy),
             outcome_sink: None,

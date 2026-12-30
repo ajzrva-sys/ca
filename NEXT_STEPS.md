@@ -50,6 +50,11 @@ Status: Done
 Status: Done
 `xai-oauth` turns keep going when the Responses stream matches the documented xAI completed shape, keepalive frames, `[DONE]`, or unknown advisory events. Non-SSE success bodies and HTTP 401 refresh are classified without leaking tokens. The plan is [XAI-oauth-invalid-provider-stream](docs/exec-plans/active/XAI-oauth-invalid-provider-stream.md). This is not the queue.
 
+## Mutation-sensitivity check
+
+Status: Active
+Before a turn completes, if both source and tests changed, the host reverts the source in an isolated worktree and reruns the changed tests. Tests that still pass flag the claim as unproven and hold Done. The plan is [TEST-mutation-sensitivity](docs/exec-plans/active/TEST-mutation-sensitivity.md).
+
 ## Git-diff test-weakening check
 
 Status: Active
