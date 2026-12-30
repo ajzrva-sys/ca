@@ -5,6 +5,21 @@
 Status: Done
 `/memory recall [query]` shows which scoped records prompt recall includes or leaves out, why, and their estimated token cost. The command is read-only and does not change prompt text. The plan is [MEM-recall-manifest](docs/exec-plans/completed/MEM-recall-manifest.md). This is not the queue.
 
+## Unbacked change-claim receipt note
+
+Status: Done
+The idle turn receipt adds `Note: reply says a change was made, but no file edit or command completed in this turn.` when the final reply claims a completed change and no file tool, command, or other mutating tool completed after the turn anchor. The check is display-only. This is not the queue.
+
+## Code-mode subagents
+
+Status: Done
+Default thin and lazy Main prompts omit `spawn_agent` and `spawn_agent_batch`. Helpers start through `execute_code`. The plan is [CODE-MODE-subagents](docs/exec-plans/completed/CODE-MODE-subagents.md). This is not the queue.
+
+## Warm-cache rent-or-buy tool-body offload
+
+Status: Done
+A warm prompt cache offloads stale tool bodies only when eight future cached reads of the saved tokens cost more than rewriting the request suffix. Cold caches keep the previous offload. The plan is [CTX-rent-or-buy-cache-offload](docs/exec-plans/active/CTX-rent-or-buy-cache-offload.md). This is not the queue.
+
 ## MCP doctor schema cost and secret audit
 
 Status: Done
@@ -44,6 +59,11 @@ Status: Done
 
 Status: Done
 `xai-oauth` turns keep going when the Responses stream matches the documented xAI completed shape, keepalive frames, `[DONE]`, or unknown advisory events. Non-SSE success bodies and HTTP 401 refresh are classified without leaking tokens. The plan is [XAI-oauth-invalid-provider-stream](docs/exec-plans/active/XAI-oauth-invalid-provider-stream.md). This is not the queue.
+
+## Mutation-sensitivity check
+
+Status: Active
+Before a turn completes, if both source and tests changed, the host reverts the source in an isolated worktree and reruns the changed tests. Tests that still pass flag the claim as unproven and hold Done. The plan is [TEST-mutation-sensitivity](docs/exec-plans/active/TEST-mutation-sensitivity.md).
 
 ## Git-diff test-weakening check
 

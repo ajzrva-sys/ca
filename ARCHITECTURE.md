@@ -10,14 +10,16 @@ Module ownership for the current tree. The previous long map is archived at
 | CLI and turn loop | `src/main.rs` |
 | Parallel multi-model drafts | `src/multi_run.rs`. `/multi-run` is opt-in. Human pick applies one isolated worktree into the parent review loop. |
 | In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt fences late approvals and writes a `Cancelled` marker for every unfinished call. `src/turn_recovery.rs` stays process-local. |
-| Finished-turn receipt | `src/turn_receipt.rs`. Idle host card. Not a session field and not a model message. |
+| Finished-turn receipt | `src/turn_receipt.rs`. Idle host card. Not a session field and not a model message. An unbacked completed-change claim in the final reply adds one advisory note. |
 | Test integrity | `src/test_integrity.rs`. Turn-start git baseline plus receipts. Deleted tests, deleted or relaxed assertions, and new skips hold Done with file and line details. |
+| Mutation sensitivity | `src/mutation_sensitivity.rs`. When a turn changes both source and tests, an isolated worktree reverts the source and reruns the changed tests. Tests that still pass hold Done. Skips record a reason and are never reported as passed. |
 | Conversation and UI state | `src/app.rs`, `src/tui/` |
 | Loop-guard shadow log | `src/stuck_shadow.rs`. Append-only digest JSONL under the session state directory. `[agent] stuck_shadow` stays off. The dialog and approvals stay on the existing path. |
 | LSP lookup shadow log | `src/lsp_nudge_shadow.rs`. Append-only digest JSONL of repeated symbol lookups while a matching language server is running. `[agent] lsp_nudge_shadow` stays off. Messages, tools, and approvals stay on the existing path. |
 | Provider preparation | `src/agent/client.rs`, `src/agent/provider.rs`, `src/request.rs` |
 | Request-only tool noise reduction | `src/tool_noise.rs`, called from `src/context_pruning.rs` `project_request`. Canonical history is not edited. |
-| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Canonical history and Ctrl+O expansion stay exact. |
+| Prompt-cache temperature and warm offload cutoff | `src/prompt_cache_warm.rs` prices keep-alives and the rent-or-buy cutoff. `src/context_pruning.rs` offloads stale tool bodies on a cold cache, and on a warm cache only when that cutoff pays. |
+| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Default Bounded shortens passing recognized verification summaries when they are shorter than the bounded text. Failures and unrecognized output stay on the bounded text. |
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |

@@ -217,8 +217,11 @@ provider continuation messages remain individual.
 
 ## Headless restrictions
 
-Headless main runs advertise `task` and `spawn_agent` unless tool selection
-explicitly excludes them or an exact persistent rule hard-denies them.
+Headless main runs keep `task` and `spawn_agent` authorized unless tool
+selection explicitly excludes them or an exact persistent rule hard-denies
+them. Default thin and lazy advertisements omit the `spawn_agent` schema;
+start that helper through `execute_code`. Eager mode still advertises
+`spawn_agent`.
 Headless children are always read-only, even with `--yolo`, `--auto-review`, or
 `--allow-network`:
 
