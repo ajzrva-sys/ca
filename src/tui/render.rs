@@ -1877,6 +1877,135 @@ fn place_composer_image(frame: &mut ratatui::Frame, area: Rect, state: &AppState
     }
 }
 
+struct PaneChromeRows {
+    input_height: u16,
+    identity_rows: u16,
+    card_rows: u16,
+    browser_rows: u16,
+    search_rows: u16,
+    key_rows: u16,
+}
+
+fn pane_chrome_rows(state: &AppState, area: Rect, focused: bool) -> PaneChromeRows {
+    let composer_width = area.width.saturating_sub(2) as usize;
+    let composer_layout = crate::tui::composer::ComposerLayout::new(
+        &state.input,
+        state.input_cursor,
+        composer_width,
+        2,
+    );
+    let composer_rows = composer_layout
+        .visible_window(state.composer_ui.viewport_top)
+        .end
+        .saturating_sub(
+            composer_layout
+                .visible_window(state.composer_ui.viewport_top)
+                .top,
+        ) as u16;
+    let queue_rows = state.input_queue.len().min(3) as u16 + u16::from(state.input_queue.len() > 3);
+    let attachment_rows = state.image_composer_hint_rows(area.height);
+    let paste_preview_rows = u16::from(
+        state
+            .composer_ui
+            .active_large_paste_index(state.input_cursor)
+            .is_some(),
+    ) * (crate::tui::composer::PASTE_PREVIEW_ROWS as u16 + 1);
+    let mut input_height = state
+        .input_height
+        .max(2 + composer_rows + queue_rows + attachment_rows + paste_preview_rows);
+    let compact = state.ui_compact_mode;
+    let key_rows: u16 = 1;
+    let mut identity_rows: u16 = u16::from(!compact);
+    let browser_card = if focused {
+        crate::browser::BrowserManager::displayed_card()
+    } else {
+        crate::browser::BrowserCard::default()
+    };
+    let mut browser_rows = if browser_card.visible() { 6 } else { 0 };
+    let approval_card = pin_card_height(state, area.width) > 0;
+    let group_rows = if approval_card {
+        0
+    } else {
+        group_feed_card_height(state, area.width)
+    };
+    let receipt_rows = if approval_card || group_rows > 0 || state.turn_lifecycle.is_active() {
+        0
+    } else {
+        turn_receipt_card_height(state, area.width)
+    };
+    let mut card_rows = if approval_card {
+        pin_card_height(state, area.width)
+    } else if group_rows > 0 {
+        group_rows
+    } else {
+        receipt_rows
+    };
+    let search_rows = u16::from(state.transcript_search.is_some());
+    let chrome = |input, identity, card, browser| {
+        input + key_rows + identity + card + browser + search_rows + 1
+    };
+    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
+        identity_rows = 0;
+    }
+    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
+        let overflow = chrome(input_height, identity_rows, card_rows, browser_rows) - area.height;
+        card_rows = card_rows.saturating_sub(overflow);
+    }
+    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
+        let overflow = chrome(input_height, identity_rows, card_rows, browser_rows) - area.height;
+        browser_rows = browser_rows.saturating_sub(overflow);
+    }
+    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
+        input_height = area
+            .height
+            .saturating_sub(key_rows + identity_rows + card_rows + browser_rows + search_rows + 1);
+    }
+    PaneChromeRows {
+        input_height,
+        identity_rows,
+        card_rows,
+        browser_rows,
+        search_rows,
+        key_rows,
+    }
+}
+
+fn focused_approval_pane(state: &AppState) -> &AppState {
+    state
+        .pane_deck
+        .as_ref()
+        .filter(|deck| !deck.is_single())
+        .and_then(|deck| deck.pane(state, deck.focused()))
+        .unwrap_or(state)
+}
+
+fn focused_approval_pane_area(state: &AppState, frame: Rect) -> Rect {
+    let presentation = filter_presentation(state);
+    let (_, below) = split_filter_status(frame, state, &presentation);
+    let (area, _) = split_provider_pane(below, state);
+    let Some(deck) = state.pane_deck.as_ref().filter(|deck| !deck.is_single()) else {
+        return area;
+    };
+    deck.layout()
+        .regions(area)
+        .into_iter()
+        .find_map(|(id, region)| (id == deck.focused()).then_some(region))
+        .map(|region| {
+            region.inner(Margin {
+                horizontal: 1,
+                vertical: 1,
+            })
+        })
+        .unwrap_or(area)
+}
+
+pub(crate) fn approval_card_metrics_for_frame(state: &AppState, frame: Rect) -> (u16, usize) {
+    let pane = focused_approval_pane(state);
+    let area = focused_approval_pane_area(state, frame);
+    let chrome = pane_chrome_rows(pane, area, true);
+    (area.width, usize::from(chrome.card_rows.saturating_sub(2)))
+}
+
 fn render_pane(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -1955,42 +2084,15 @@ fn render_pane(
         }
         return;
     }
-    let composer_width = area.width.saturating_sub(2) as usize;
-    let composer_layout = crate::tui::composer::ComposerLayout::new(
-        &state.input,
-        state.input_cursor,
-        composer_width,
-        2,
-    );
-    let composer_rows = composer_layout
-        .visible_window(state.composer_ui.viewport_top)
-        .end
-        .saturating_sub(
-            composer_layout
-                .visible_window(state.composer_ui.viewport_top)
-                .top,
-        ) as u16;
-    let queue_rows = state.input_queue.len().min(3) as u16 + u16::from(state.input_queue.len() > 3);
     let attachment_rows = state.image_composer_hint_rows(area.height);
     state.show_image_hint_row.set(attachment_rows > 0);
-    let paste_preview_rows = u16::from(
-        state
-            .composer_ui
-            .active_large_paste_index(state.input_cursor)
-            .is_some(),
-    ) * (crate::tui::composer::PASTE_PREVIEW_ROWS as u16 + 1);
-    let mut input_height = state
-        .input_height
-        .max(2 + composer_rows + queue_rows + attachment_rows + paste_preview_rows);
-    let compact = state.ui_compact_mode;
-    let key_rows: u16 = 1;
-    let mut identity_rows: u16 = u16::from(!compact);
-    let browser_card = if focused {
-        crate::browser::BrowserManager::displayed_card()
-    } else {
-        crate::browser::BrowserCard::default()
-    };
-    let mut browser_rows = if browser_card.visible() { 6 } else { 0 };
+    let chrome = pane_chrome_rows(state, area, focused);
+    let input_height = chrome.input_height;
+    let key_rows = chrome.key_rows;
+    let identity_rows = chrome.identity_rows;
+    let card_rows = chrome.card_rows;
+    let browser_rows = chrome.browser_rows;
+    let search_rows = chrome.search_rows;
     let approval_card = pin_card_height(state, area.width) > 0;
     let group_rows = if approval_card {
         0
@@ -2002,33 +2104,11 @@ fn render_pane(
     } else {
         turn_receipt_card_height(state, area.width)
     };
-    let mut card_rows = if approval_card {
-        pin_card_height(state, area.width)
-    } else if group_rows > 0 {
-        group_rows
+    let browser_card = if focused {
+        crate::browser::BrowserManager::displayed_card()
     } else {
-        receipt_rows
+        crate::browser::BrowserCard::default()
     };
-    let search_rows = u16::from(state.transcript_search.is_some());
-    let chrome = |input, identity, card, browser| {
-        input + key_rows + identity + card + browser + search_rows + 1
-    };
-    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
-        identity_rows = 0;
-    }
-    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
-        let overflow = chrome(input_height, identity_rows, card_rows, browser_rows) - area.height;
-        card_rows = card_rows.saturating_sub(overflow);
-    }
-    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
-        let overflow = chrome(input_height, identity_rows, card_rows, browser_rows) - area.height;
-        browser_rows = browser_rows.saturating_sub(overflow);
-    }
-    if area.height < chrome(input_height, identity_rows, card_rows, browser_rows) {
-        input_height = area
-            .height
-            .saturating_sub(key_rows + identity_rows + card_rows + browser_rows + search_rows + 1);
-    }
     let notice_rows = status_notice_rows(state, area.width);
     let activity_rows = background_activity_rows(
         state,
@@ -8729,10 +8809,57 @@ fn child_approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec
 }
 
 fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<'static>> {
+    approval_card_paint(state, width, budget).0
+}
+
+pub(crate) fn approval_command_fully_visible(state: &AppState, width: u16, budget: usize) -> bool {
+    approval_card_paint(state, width, budget).1
+}
+
+fn approval_line_text(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn run_command_preview_row_count(
+    pa: &crate::app::PendingApproval,
+    argument_lines: &[Line<'static>],
+) -> usize {
+    if pa.tool_name != "run_command" {
+        return 0;
+    }
+    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&pa.tool_args) else {
+        return 0;
+    };
+    if arguments
+        .get("_ca_edit_preview")
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+    {
+        return 0;
+    }
+    if arguments
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+    {
+        return 0;
+    }
+    let has_cwd = arguments
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .is_some();
+    argument_lines.len().saturating_sub(usize::from(has_cwd))
+}
+
+fn approval_card_paint(state: &AppState, width: u16, budget: usize) -> (Vec<Line<'static>>, bool) {
     let Some(pa) = state.approval_queue.current() else {
-        return Vec::new();
+        return (Vec::new(), true);
     };
     let mut lines = Vec::new();
+    let mut command_fully_visible = true;
     let (resolved, total) = if state.manual_resolutions.is_active() {
         state.manual_resolutions.progress()
     } else {
@@ -8853,14 +8980,28 @@ fn approval_card_lines(state: &AppState, width: u16, budget: usize) -> Vec<Line<
         } else {
             3
         };
-        body.extend(approval_argument_lines(pa, &theme, width, preview_budget));
+        let argument_lines = approval_argument_lines(pa, &theme, width, preview_budget);
+        let command_preview_rows = run_command_preview_row_count(pa, &argument_lines);
+        let truncated = argument_lines
+            .iter()
+            .any(|line| approval_line_text(line).contains("more rows (v to expand)"));
+        body.extend(argument_lines);
         body.extend(approval_row_lines(state, width, current_run_scope));
+        let mut removed = 0usize;
         while lines.len() + body.len() > budget && !body.is_empty() {
             body.remove(0);
+            removed = removed.saturating_add(1);
+        }
+        let command_rows_removed = removed.saturating_sub(1).min(command_preview_rows);
+        if command_preview_rows > 0
+            && !crate::checkpoint::card_is_held(&pa.tool_id)
+            && (truncated || command_rows_removed > 0)
+        {
+            command_fully_visible = false;
         }
         lines.extend(body);
     }
-    lines
+    (lines, command_fully_visible)
 }
 
 /// The selectable answer rows, plus a hint that only names keys that work.

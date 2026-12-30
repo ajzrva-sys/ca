@@ -2316,7 +2316,17 @@ async fn run_turn(
             let execution = match if let Some(result) = native_results.remove(&call_index) {
                 ExecuteOutcome::Result(result)
             } else {
-                execute_service_call(&run, call, &arguments, turn_id, &events, &mut controls).await
+                execute_service_call(
+                    &run,
+                    call,
+                    &arguments,
+                    turn_id,
+                    &events,
+                    &mut controls,
+                    &messages,
+                    &completed_calls,
+                )
+                .await
             } {
                 ExecuteOutcome::Result(result) => result,
                 ExecuteOutcome::Abort => {
@@ -2674,6 +2684,7 @@ async fn prepare_service_native_read(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_service_call(
     run: &ServiceRunConfig,
     call: &AssembledToolCall,
@@ -2681,6 +2692,8 @@ async fn execute_service_call(
     turn_id: Uuid,
     events: &mpsc::Sender<WorkerEvent>,
     controls: &mut mpsc::Receiver<TurnControl>,
+    chat_messages: &[ChatMessage],
+    completed_calls: &[ToolCall],
 ) -> ExecuteOutcome {
     let builtins = ToolRegistry::builtins();
     if call.name == "request_user_input" {
@@ -2980,6 +2993,39 @@ async fn execute_service_call(
                 ))
             }
             ApprovalDecision::Abort => return ExecuteOutcome::Abort,
+        }
+    }
+
+    if call.name == "web_fetch" {
+        let url = prepared
+            .arguments
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if crate::fetch_provenance::chat_needs_provenance_prompt(
+            chat_messages,
+            completed_calls,
+            url,
+        ) && !manual
+        {
+            match wait_for_approval(
+                call,
+                turn_id,
+                events,
+                controls,
+                crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR,
+                prepared.network_requested,
+            )
+            .await
+            {
+                ApprovalDecision::AllowOnce => {}
+                ApprovalDecision::Deny => {
+                    return ExecuteOutcome::Result(ToolExecutionResult::Denied(
+                        "Denied by client".into(),
+                    ))
+                }
+                ApprovalDecision::Abort => return ExecuteOutcome::Abort,
+            }
         }
     }
 

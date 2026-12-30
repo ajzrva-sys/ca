@@ -5,6 +5,16 @@
 Status: Done
 `/diff` inspect mode can select a line range, queue comments, and send them as one user message. Commit review keys stay the same. This is not the queue.
 
+## Untrusted `web_fetch` URL approval
+
+Status: Done
+After a session has read outside content, `web_fetch` of a URL the user never typed asks again even under `/yolo` or an allow rule. Headless fails the call. The plan is [SEC-web-fetch-provenance-approval](docs/exec-plans/completed/SEC-web-fetch-provenance-approval.md). This is not the queue.
+
+## Local compaction tool-call breadcrumb
+
+Status: Done
+When local continuation compaction drops old steps, the fallback summary keeps a host-recorded breadcrumb of changed paths, read paths, and commands from assistant `tool_calls`. Empty assistant content no longer loses those hints. This is not the queue.
+
 ## Failed-session offline regression replay
 
 Status: Done
@@ -185,6 +195,11 @@ The plan is [BUG-mid-turn-auto-compaction](docs/exec-plans/active/BUG-mid-turn-a
 
 Status: Active
 The plan is [MCP-manifest-pinning](docs/exec-plans/active/MCP-manifest-pinning.md). This pins each trusted MCP server's advertised tool names, descriptions, and input schemas. Drift requires `/mcp trust-manifest`. It does not replace SES-292.
+
+## Hold allow while a command preview is hidden
+
+Status: Done
+A `run_command` card holds allow keys while the preview truncates or top-trim drops command rows. Deny, expand, and edit stay available. The plan is [TUI-hold-hidden-command-approval](docs/exec-plans/completed/TUI-hold-hidden-command-approval.md). This is not the queue.
 
 ## Queue rules
 
