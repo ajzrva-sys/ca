@@ -17,6 +17,7 @@ use std::time::Duration;
 pub const WARM_BUDGET: u32 = 3;
 pub const MIN_CACHEABLE_PREFIX_TOKENS: u32 = 1024;
 pub const KEEPALIVE_OUTPUT_CAP: u32 = 16;
+pub const RENT_OR_BUY_HORIZON_TURNS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pace {
@@ -49,6 +50,7 @@ struct Rates {
 struct Route {
     ttl: Duration,
     rates: Option<Rates>,
+    warm_rates: Option<WarmRates>,
     disabled: bool,
     anchor: Duration,
     cached_tokens: u32,
@@ -104,6 +106,7 @@ impl Controller {
             .or_insert_with(|| Route {
                 ttl: Duration::ZERO,
                 rates: None,
+                warm_rates: None,
                 disabled: false,
                 anchor: self.now,
                 cached_tokens: 0,
@@ -114,6 +117,7 @@ impl Controller {
                 logged: None,
             });
         entry.ttl = ttl.unwrap_or(Duration::ZERO);
+        entry.warm_rates = rates;
         entry.rates = rates.and_then(WarmRates::as_micros);
         if ttl.is_none() {
             entry.ttl = Duration::ZERO;
@@ -129,6 +133,7 @@ impl Controller {
             .or_insert_with(|| Route {
                 ttl: Duration::ZERO,
                 rates: None,
+                warm_rates: None,
                 disabled: false,
                 anchor: now,
                 cached_tokens: 0,
@@ -284,6 +289,10 @@ impl Controller {
         }
     }
 
+    pub fn warm_rates(&self, route: &str) -> Option<WarmRates> {
+        self.routes.get(route).and_then(|entry| entry.warm_rates)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -306,6 +315,39 @@ pub struct WarmRates {
     pub rewrite_per_million_usd: DecimalUsd,
     pub input_per_million_usd: DecimalUsd,
     pub output_per_million_usd: DecimalUsd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RentOrBuyCutoff {
+    pub saved_tokens: u64,
+    pub rewrite_tokens: u64,
+    pub remaining_turns: u32,
+    pub future_read_micros: u128,
+    pub rewrite_extra_micros: u128,
+    pub pays: bool,
+}
+
+/// Future cached-read savings versus the extra cost of rewriting a warm suffix.
+/// `pays` is true only when those savings strictly exceed the rewrite extra.
+pub fn rent_or_buy_cutoff(
+    saved_tokens: u64,
+    rewrite_tokens: u64,
+    remaining_turns: u32,
+    rates: WarmRates,
+) -> Option<RentOrBuyCutoff> {
+    let micros = rates.as_micros()?;
+    let saved_read = token_cost_u64(saved_tokens, micros.read_micros)?;
+    let future_read_micros = saved_read.checked_mul(u128::from(remaining_turns))?;
+    let rewrite_delta = micros.rewrite_micros.saturating_sub(micros.read_micros);
+    let rewrite_extra_micros = token_cost_u64(rewrite_tokens, rewrite_delta)?;
+    Some(RentOrBuyCutoff {
+        saved_tokens,
+        rewrite_tokens,
+        remaining_turns,
+        future_read_micros,
+        rewrite_extra_micros,
+        pays: saved_tokens > 0 && remaining_turns > 0 && future_read_micros > rewrite_extra_micros,
+    })
 }
 
 impl WarmRates {
@@ -346,6 +388,10 @@ fn micros(rate: DecimalUsd) -> Option<u128> {
 }
 
 fn token_cost(tokens: u32, per_million_micros: u128) -> Option<u128> {
+    token_cost_u64(u64::from(tokens), per_million_micros)
+}
+
+fn token_cost_u64(tokens: u64, per_million_micros: u128) -> Option<u128> {
     u128::from(tokens)
         .checked_mul(per_million_micros)?
         .checked_div(1_000_000)
@@ -437,6 +483,14 @@ pub fn temperature(provider: &str, model: &str) -> Temperature {
         Temperature::Unknown => controller.temperature(model),
         temperature => temperature,
     }
+}
+
+pub fn warm_rates(provider: &str, model: &str) -> Option<WarmRates> {
+    let controller = lock();
+    let exact = format!("{provider}/{model}");
+    controller
+        .warm_rates(&exact)
+        .or_else(|| controller.warm_rates(model))
 }
 
 /// Replay the last request after the priced delay. The replay is not a transcript
@@ -625,5 +679,57 @@ mod tests {
             Some(Duration::from_secs(3_000))
         );
         assert_eq!(warming_delay(Duration::from_secs(10)), None);
+    }
+
+    fn unit_rates() -> WarmRates {
+        rates("1", "2")
+    }
+
+    #[test]
+    fn rent_or_buy_pays_when_future_reads_beat_rewrite() {
+        let decision = rent_or_buy_cutoff(1_000_001, 2_000_000, 2, unit_rates()).unwrap();
+        assert!(decision.future_read_micros > decision.rewrite_extra_micros);
+        assert!(decision.pays);
+    }
+
+    #[test]
+    fn rent_or_buy_skips_when_rewrite_beats_future_reads() {
+        let decision = rent_or_buy_cutoff(100_000, 2_000_000, 2, unit_rates()).unwrap();
+        assert!(decision.rewrite_extra_micros > decision.future_read_micros);
+        assert!(!decision.pays);
+    }
+
+    #[test]
+    fn rent_or_buy_skips_an_exact_break_even() {
+        let decision = rent_or_buy_cutoff(1_000_000, 2_000_000, 2, unit_rates()).unwrap();
+        assert_eq!(decision.future_read_micros, decision.rewrite_extra_micros);
+        assert!(!decision.pays);
+    }
+
+    #[test]
+    fn rent_or_buy_skips_zero_savings_or_zero_horizon() {
+        assert!(!rent_or_buy_cutoff(0, 0, 8, unit_rates()).unwrap().pays);
+        assert!(
+            !rent_or_buy_cutoff(1_000_001, 0, 0, unit_rates())
+                .unwrap()
+                .pays
+        );
+        let free_rewrite = rent_or_buy_cutoff(1, 0, 1, unit_rates()).unwrap();
+        assert_eq!(free_rewrite.rewrite_extra_micros, 0);
+        assert!(free_rewrite.pays);
+    }
+
+    #[test]
+    fn rent_or_buy_horizon_constant_is_conservative() {
+        let short = rent_or_buy_cutoff(
+            1_000_000,
+            8_000_000,
+            RENT_OR_BUY_HORIZON_TURNS,
+            unit_rates(),
+        )
+        .unwrap();
+        assert!(!short.pays);
+        let long = rent_or_buy_cutoff(1_000_000, 8_000_000, 9, unit_rates()).unwrap();
+        assert!(long.pays);
     }
 }
