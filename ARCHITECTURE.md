@@ -19,7 +19,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Provider preparation | `src/agent/client.rs`, `src/agent/provider.rs`, `src/request.rs` |
 | Request-only tool noise reduction | `src/tool_noise.rs`, called from `src/context_pruning.rs` `project_request`. Canonical history is not edited. |
 | Prompt-cache temperature and warm offload cutoff | `src/prompt_cache_warm.rs` prices keep-alives and the rent-or-buy cutoff. `src/context_pruning.rs` offloads stale tool bodies on a cold cache, and on a warm cache only when that cutoff pays. |
-| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Canonical history and Ctrl+O expansion stay exact. |
+| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Default Bounded shortens passing recognized verification summaries when they are shorter than the bounded text. Failures and unrecognized output stay on the bounded text. |
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |

@@ -247,7 +247,7 @@ Older successful tool and MCP results can also drop generated-path runs, lockfil
 tool_noise_reduction = false
 ```
 
-`[agent] command_output` defaults to `bounded`. Set it to `semantic` to collapse recognized Git, Cargo, pytest, Jest, Vitest, tsc, `go test`, and `gh pr checks` / `gh run view` output to a short summary. Ctrl+O still expands the original captured text. Unrecognized output stays bounded.
+`[agent] command_output` defaults to `bounded`. Under that default, a passing recognized `cargo test`, `cargo clippy`, pytest, Jest, Vitest, tsc, or `go test` result with zero failures is shortened to the existing semantic summary when that summary is shorter than the bounded text. Failures, Git, `gh`, unrecognized commands, and passing output whose warnings the summary would drop stay on the bounded text. Set it to `semantic` to collapse recognized Git, Cargo, pytest, Jest, Vitest, tsc, `go test`, and `gh pr checks` / `gh run view` output to a short summary. Ctrl+O still expands the original captured text. Unrecognized output stays bounded.
 
 ```toml
 [agent]
