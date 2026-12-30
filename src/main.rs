@@ -367,6 +367,7 @@ async fn tokio_main() {
         LaunchArgs::ShellIntegration(cli) => shell_integration::run_cli(cli),
         LaunchArgs::Repo(cli) => worktree_setup::run_cli(cli).await,
         LaunchArgs::SupportBundle(cli) => support_bundle::run_support_bundle_cli(cli),
+        LaunchArgs::EvalMatrix(cli) => eval_matrix::run_eval_matrix_cli(cli),
         LaunchArgs::ConfigExplain(cli) => support_bundle::run_config_explain_cli(cli),
         LaunchArgs::FilterCheck(cli) => run_filter_check(cli),
         LaunchArgs::SetupImport(cli) => setup_import::run_cli(cli),
@@ -1521,6 +1522,7 @@ enum LaunchArgs {
     ShellIntegration(shell_integration::ShellIntegrationCli),
     Repo(worktree_setup::RepoCli),
     SupportBundle(support_bundle::SupportBundleCliArgs),
+    EvalMatrix(eval_matrix::EvalMatrixCliArgs),
     ConfigExplain(support_bundle::ConfigExplainCliArgs),
     FilterCheck(FilterCheckCliArgs),
     SetupImport(setup_import::SetupImportCliArgs),
@@ -1664,6 +1666,7 @@ where
                 | "uninstall-shell-integration"
                 | "repo"
                 | "support-bundle"
+                | "eval-matrix"
                 | "config"
                 | "filter"
                 | "import"
@@ -1749,6 +1752,11 @@ where
     if command.as_deref() == Some("support-bundle") {
         return support_bundle::parse_support_bundle_args(service_args)
             .map(LaunchArgs::SupportBundle);
+    }
+    if command.as_deref() == Some("eval-matrix") {
+        let mut eval_args = service_args;
+        eval_args[0] = std::ffi::OsString::from("ca eval-matrix");
+        return eval_matrix::parse_eval_matrix_cli(eval_args).map(LaunchArgs::EvalMatrix);
     }
     if command.as_deref() == Some("config") {
         return support_bundle::parse_config_args(service_args).map(LaunchArgs::ConfigExplain);
