@@ -91,6 +91,8 @@ pub struct HeadlessRunConfig {
     pub native_mechanistic: bool,
     pub proactive_delegation: bool,
     pub review_changes: bool,
+    pub mutation_sensitivity: bool,
+    pub mutation_sensitivity_timeout_secs: u64,
     pub lsp: Option<std::sync::Arc<crate::lsp::LspManager>>,
     pub email: Option<std::sync::Arc<crate::email::EmailManager>>,
     pub tool_policy: crate::tool_selection::ToolSelectionPolicy,
@@ -121,6 +123,48 @@ fn headless_test_weakening_note(
     tracker: &mut crate::automatic_review::ReviewTracker,
 ) -> Option<String> {
     tracker.hold_for_test_weakening()
+}
+
+fn headless_mutation_note(tracker: &crate::automatic_review::ReviewTracker) -> Option<String> {
+    let report = tracker.mutation_report();
+    match report.status {
+        crate::mutation_sensitivity::Status::Skipped
+            if matches!(
+                report.reason.as_str(),
+                "no changed tests" | "no changed source" | "not run" | "disabled"
+            ) =>
+        {
+            None
+        }
+        _ => report.note(),
+    }
+}
+
+fn headless_mutation_options(config: &HeadlessRunConfig) -> crate::mutation_sensitivity::Options {
+    crate::mutation_sensitivity::Options::from_config(
+        config.mutation_sensitivity,
+        config.mutation_sensitivity_timeout_secs,
+    )
+}
+
+async fn refresh_headless_mutation_sensitivity(
+    tracker: &mut crate::automatic_review::ReviewTracker,
+    config: &HeadlessRunConfig,
+) {
+    tracker.set_mutation_options(headless_mutation_options(config));
+    let mut owned = tracker.clone();
+    match tokio::task::spawn_blocking(move || {
+        owned.refresh_mutation_sensitivity();
+        owned
+    })
+    .await
+    {
+        Ok(updated) => *tracker = updated,
+        Err(_) => {
+            tracker.mutation_ready = true;
+            tracker.mutation_pending = false;
+        }
+    }
 }
 
 fn automatic_review_authority(
@@ -1811,6 +1855,22 @@ async fn execute_call_with_discovery(
         return Ok(manager.execute_read_or_draft(&call.name, &arguments).await);
     }
 
+    let _script_runtime = (call.name == "execute_code").then(|| {
+        crate::execute_code::bind_script_runtime(
+            config.job_owner.run_id,
+            match config.approval_mode {
+                HeadlessApprovalMode::RequireApproval => crate::app::ApprovalMode::Allowlist,
+                HeadlessApprovalMode::AutoReview => crate::app::ApprovalMode::AutoReview,
+                HeadlessApprovalMode::Yolo => crate::app::ApprovalMode::RunEverything,
+            },
+            config.agents.clone(),
+            Some(config.work_state.clone()),
+            config.approval_rules.clone(),
+            config.permission_rules.clone(),
+            config.session_grants.clone(),
+            None,
+        )
+    });
     if call.name == "run_command"
         || ToolRegistry::builtins().supports_native_read(&call.name, config.tool_profile)
     {
@@ -2093,6 +2153,7 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
         .map_or(config.run_id, |manager| manager.current_parent_turn());
     let mut review_tracker = crate::automatic_review::ReviewTracker::default();
     review_tracker.begin(review_turn);
+    review_tracker.set_mutation_options(headless_mutation_options(&config));
     if let Some(root) = config.workspace.primary() {
         review_tracker.capture_git_baseline(&root.path);
     }
@@ -2168,7 +2229,12 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             tool_constraints.images_supported = false;
         }
         let report_only = report_retry_tools.is_some();
+        let authorized_tool_names: std::collections::HashSet<String>;
         let turn_tools = if let Some(tools) = &report_retry_tools {
+            authorized_tool_names = tools
+                .iter()
+                .map(|tool| tool.function.name.clone())
+                .collect();
             tools.clone()
         } else {
             let catalog_registry = if let Some(manager) = &config.mcp {
@@ -2200,6 +2266,10 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                     && (!matches!(tool.function.name.as_str(), "task" | "spawn_agent")
                         || !subagent_tool_hard_denied(&config, &tool.function.name))
             });
+            authorized_tool_names = turn_tools
+                .iter()
+                .map(|tool| tool.function.name.clone())
+                .collect();
             turn_tools = discovery.advertise(turn_tools, &config.tool_policy);
             if turn_tools.iter().any(|tool| {
                 matches!(
@@ -2232,7 +2302,16 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                 && !is_role_run(&config)
                 && config.automation_policy.is_none()
                 && config.tool_profile == crate::agent::registry::ToolProfile::Main,
-            tools: advertised_tool_names.clone(),
+            tools: {
+                let mut tools = advertised_tool_names.clone();
+                tools.extend(
+                    authorized_tool_names
+                        .iter()
+                        .filter(|name| matches!(name.as_str(), "spawn_agent" | "spawn_agent_batch"))
+                        .cloned(),
+                );
+                tools
+            },
             workspace: config.workspace.clone(),
             authority: automatic_review_authority(&config, false, false),
             original_request: config.original_request.clone(),
@@ -3909,6 +3988,17 @@ async fn review_checked_candidate(
                 code: 10,
             });
         }
+        refresh_headless_mutation_sensitivity(tracker, config).await;
+        if let Some(note) = headless_mutation_note(tracker) {
+            let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
+        }
+        if let Some(note) = tracker.hold_for_mutation_sensitivity() {
+            return Err(CheckFailure {
+                kind: HeadlessFailureKind::Verification,
+                message: note,
+                code: 10,
+            });
+        }
     } else {
         let batches = tokio::select! {
             result = crate::command_mutations::finish(config.job_owner) => Some(result),
@@ -3929,6 +4019,17 @@ async fn review_checked_candidate(
         }
         let _ = crate::command_mutations::take_shell_undo(config.job_owner);
         if let Some(note) = tracker.hold_for_test_weakening() {
+            return Err(CheckFailure {
+                kind: HeadlessFailureKind::Verification,
+                message: note,
+                code: 10,
+            });
+        }
+        refresh_headless_mutation_sensitivity(tracker, config).await;
+        if let Some(note) = headless_mutation_note(tracker) {
+            let _ = emitter.emit(HeadlessEventV1::Warning { message: note });
+        }
+        if let Some(note) = tracker.hold_for_mutation_sensitivity() {
             return Err(CheckFailure {
                 kind: HeadlessFailureKind::Verification,
                 message: note,
@@ -5389,6 +5490,8 @@ mod tests {
             native_mechanistic: false,
             proactive_delegation: true,
             review_changes: false,
+            mutation_sensitivity: true,
+            mutation_sensitivity_timeout_secs: 60,
             lsp: None,
             email: None,
             tool_policy: crate::tool_selection::ToolSelectionPolicy::default(),
@@ -6791,6 +6894,9 @@ mod tests {
         let mut run = config(temp.path(), OutputFormat::Jsonl);
         run.agents = Some(manager.clone());
         run.approval_mode = HeadlessApprovalMode::Yolo;
+        run.tool_policy = run
+            .tool_policy
+            .with_discovery_mode(crate::config::ToolDiscoveryMode::Eager);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
 

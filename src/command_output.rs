@@ -201,7 +201,153 @@ pub fn model_text_for_policy(
             return summary.collapsed;
         }
     }
+    if policy == crate::config::CommandOutputPolicy::Bounded {
+        if let Some(condensed) = bounded_passing_verification_model_text(result) {
+            return condensed;
+        }
+    }
     result.model_text().to_string()
+}
+
+fn bounded_passing_verification_model_text(
+    result: &crate::agent::registry::ToolExecutionResult,
+) -> Option<String> {
+    let observation = result.command_observation()?;
+    if !status_success(observation.status) {
+        return None;
+    }
+    let kind = classify_command(&observation.command)?;
+    if !is_bounded_verification_kind(kind) {
+        return None;
+    }
+    let mut summary = summarize(observation)?;
+    if !summary_reports_zero_failures(kind, &summary.collapsed) {
+        return None;
+    }
+    if capture_warnings_dropped_by_summary(observation, &summary.collapsed) {
+        return None;
+    }
+    summary.collapsed = summary
+        .collapsed
+        .replace(HUMAN_SUMMARY_MARKER, MODEL_SUMMARY_MARKER);
+    if let Some(artifact) = &observation.log_artifact {
+        summary.collapsed.push_str(&format!(
+            "\nStored log: {}",
+            serde_json::to_string(artifact).unwrap_or_default()
+        ));
+    }
+    if let Some(diagnosis) = &observation.build_diagnosis {
+        summary
+            .collapsed
+            .push_str(&format!("\nBuild-log diagnosis (inferred): {diagnosis}"));
+    }
+    if summary.collapsed.len() >= result.model_text().len() {
+        return None;
+    }
+    crate::context_observation::record_transformed_execution(
+        result.model_text(),
+        &summary.collapsed,
+    );
+    Some(summary.collapsed)
+}
+
+fn is_bounded_verification_kind(kind: CommandKind) -> bool {
+    matches!(
+        kind,
+        CommandKind::CargoTest
+            | CommandKind::Pytest
+            | CommandKind::Jest
+            | CommandKind::Vitest
+            | CommandKind::GoTest
+            | CommandKind::CargoClippy
+            | CommandKind::Tsc
+    )
+}
+
+fn summary_reports_zero_failures(kind: CommandKind, collapsed: &str) -> bool {
+    match kind {
+        CommandKind::CargoTest | CommandKind::Jest | CommandKind::Vitest => {
+            labeled_count(collapsed, &["failed"]) == Some(0)
+        }
+        CommandKind::Pytest => {
+            labeled_count(collapsed, &["failed"]) == Some(0)
+                && labeled_count(collapsed, &["errors", "error"]) == Some(0)
+        }
+        CommandKind::GoTest => match labeled_count(collapsed, &["failed"]) {
+            Some(failed) => failed == 0,
+            None => {
+                !collapsed.contains("Failing tests:")
+                    && !collapsed.lines().any(|line| {
+                        let trimmed = line.trim();
+                        trimmed == "FAIL"
+                            || trimmed.starts_with("FAIL\t")
+                            || trimmed.starts_with("--- FAIL:")
+                    })
+            }
+        },
+        CommandKind::CargoClippy | CommandKind::Tsc => {
+            labeled_count(collapsed, &["errors", "error"]) == Some(0)
+        }
+        CommandKind::GitStatus | CommandKind::GitDiff | CommandKind::Gh => false,
+    }
+}
+
+fn labeled_count(text: &str, labels: &[&str]) -> Option<usize> {
+    for label in labels {
+        let needle = format!(" {label}");
+        let mut search = text;
+        while let Some(index) = search.find(&needle) {
+            let before = &search[..index];
+            let digits = before
+                .rsplit(|character: char| !character.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            if !digits.is_empty() {
+                if let Ok(count) = digits.parse::<usize>() {
+                    let after = &search[index + needle.len()..];
+                    if after.is_empty()
+                        || after.starts_with(|character: char| {
+                            !character.is_ascii_alphanumeric() && character != '_'
+                        })
+                    {
+                        return Some(count);
+                    }
+                }
+            }
+            search = &search[index + needle.len()..];
+        }
+    }
+    None
+}
+
+fn capture_warnings_dropped_by_summary(observation: &CommandObservation, collapsed: &str) -> bool {
+    capture_contains_warnings(observation) && !summary_preserves_warnings(collapsed)
+}
+
+fn summary_preserves_warnings(collapsed: &str) -> bool {
+    collapsed.to_ascii_lowercase().contains("warning")
+}
+
+fn capture_contains_warnings(observation: &CommandObservation) -> bool {
+    let combined = format!("{}\n{}", observation.stdout, observation.stderr);
+    combined.lines().any(line_contains_warning)
+}
+
+fn line_contains_warning(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.starts_with("warning:")
+        || trimmed.starts_with("warning[")
+        || lower.contains("warnings summary")
+        || lower.contains("warning ts")
+        || pytest_warning_count(trimmed)
+}
+
+fn pytest_warning_count(line: &str) -> bool {
+    labeled_count(line, &["warnings", "warning"]).is_some_and(|count| count > 0)
 }
 
 pub(crate) fn closed_shell_words(command: &str) -> Option<Vec<String>> {
@@ -1512,17 +1658,22 @@ mod tests {
             "",
             crate::jobs::JobStatus::Completed { exit_code: 0 },
         );
+        let long_bounded = format!(
+            "exit code: 0\nstdout:\n{}bounded raw sentinel\n",
+            "test alpha ... ok\n".repeat(40)
+        );
         let result = crate::agent::registry::ToolExecutionResult::Command {
-            model_text: "bounded raw sentinel".into(),
+            model_text: long_bounded.clone(),
             observation,
             success: true,
             mutation: None,
         };
 
-        assert_eq!(
-            model_text_for_policy(&result, crate::config::CommandOutputPolicy::Bounded),
-            "bounded raw sentinel"
-        );
+        let bounded = model_text_for_policy(&result, crate::config::CommandOutputPolicy::Bounded);
+        assert!(bounded.contains("Cargo test · completed (0)"));
+        assert!(bounded.contains("1 passed · 0 failed"));
+        assert!(bounded.len() < long_bounded.len());
+        assert!(!bounded.contains("bounded raw sentinel"));
         let semantic = model_text_for_policy(&result, crate::config::CommandOutputPolicy::Semantic);
         assert!(semantic.contains("Cargo test · completed (0)"));
         assert!(semantic.contains("1 passed · 0 failed"));
@@ -1897,22 +2048,270 @@ mod tests {
             complete: true,
             error: None,
         }));
+        let long_bounded = format!(
+            "exit code: 0\nstdout:\n{}bounded raw sentinel\n",
+            "PASS suite\n".repeat(40)
+        );
         let result = crate::agent::registry::ToolExecutionResult::Command {
-            model_text: "bounded raw sentinel".into(),
+            model_text: long_bounded.clone(),
             observation: observed,
             success: true,
             mutation: None,
         };
-        assert_eq!(
-            model_text_for_policy(&result, crate::config::CommandOutputPolicy::Bounded),
-            "bounded raw sentinel"
-        );
+        let bounded = model_text_for_policy(&result, crate::config::CommandOutputPolicy::Bounded);
+        assert!(bounded.contains("Jest · completed (0)"));
+        assert!(bounded.contains("1 skipped"));
+        assert!(bounded.contains("Stored log:"));
+        assert!(bounded.contains("stored-log-identity"));
+        assert!(bounded.len() < long_bounded.len());
+        assert!(!bounded.contains("bounded raw sentinel"));
         let semantic = model_text_for_policy(&result, crate::config::CommandOutputPolicy::Semantic);
         assert!(semantic.contains("Jest · completed (0)"));
         assert!(semantic.contains("1 skipped"));
         assert!(semantic.contains("Stored log:"));
         assert!(semantic.contains("stored-log-identity"));
         assert!(!semantic.contains("bounded raw sentinel"));
+    }
+
+    #[test]
+    fn bounded_policy_shortens_only_passing_recognized_verification() {
+        let cargo_stdout = format!(
+            "{}test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "test case ... ok\n".repeat(40)
+        );
+        let cargo = observation(
+            "cargo test",
+            &cargo_stdout,
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let cargo_bounded = format!("exit code: 0\nstdout:\n{cargo_stdout}");
+        let cargo_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: cargo_bounded.clone(),
+            observation: cargo,
+            success: true,
+            mutation: None,
+        };
+        let cargo_text =
+            model_text_for_policy(&cargo_result, crate::config::CommandOutputPolicy::Bounded);
+        assert!(cargo_text.contains("Cargo test · completed (0)"));
+        assert!(cargo_text.contains("40 passed · 0 failed"));
+        assert!(cargo_text.len() < cargo_bounded.len());
+
+        let pytest_stdout = format!(
+            "{}============================== 12 passed in 0.04s ==============================\n",
+            "tests/test_sample.py ............                                        [100%]\n"
+                .repeat(20)
+        );
+        let mut pytest = observation(
+            "python -m pytest",
+            &pytest_stdout,
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        pytest.log_artifact = Some(Box::new(crate::inference_artifacts::JobLogArtifact {
+            artifact_id: "pytest-stored-log".into(),
+            stdout_bytes: 90000,
+            stderr_bytes: 0,
+            total_bytes: 90000,
+            complete: true,
+            error: None,
+        }));
+        let pytest_bounded = format!("exit code: 0\nstdout:\n{pytest_stdout}");
+        let pytest_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: pytest_bounded.clone(),
+            observation: pytest,
+            success: true,
+            mutation: None,
+        };
+        let pytest_text =
+            model_text_for_policy(&pytest_result, crate::config::CommandOutputPolicy::Bounded);
+        assert!(pytest_text.contains("pytest · completed (0)"));
+        assert!(pytest_text.contains("12 passed · 0 failed"));
+        assert!(pytest_text.contains("Stored log:"));
+        assert!(pytest_text.contains("pytest-stored-log"));
+        assert!(pytest_text.len() < pytest_bounded.len());
+
+        let pytest_warned_stdout = format!(
+            "{}======================= 12 passed, 2 warnings in 0.04s =======================\n",
+            "tests/test_sample.py ............                                        [100%]\n"
+                .repeat(20)
+        );
+        let pytest_warned = observation(
+            "pytest",
+            &pytest_warned_stdout,
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let pytest_warned_bounded = format!("exit code: 0\nstdout:\n{pytest_warned_stdout}");
+        let pytest_warned_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: pytest_warned_bounded.clone(),
+            observation: pytest_warned,
+            success: true,
+            mutation: None,
+        };
+        assert_eq!(
+            model_text_for_policy(
+                &pytest_warned_result,
+                crate::config::CommandOutputPolicy::Bounded
+            ),
+            pytest_warned_bounded
+        );
+
+        let failed = observation(
+            "cargo test",
+            "test alpha ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "",
+            crate::jobs::JobStatus::Failed {
+                exit_code: Some(101),
+            },
+        );
+        let failed_bounded = "exit code: 101\nstdout:\ntest alpha ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let failed_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: failed_bounded.into(),
+            observation: failed,
+            success: false,
+            mutation: None,
+        };
+        assert_eq!(
+            model_text_for_policy(&failed_result, crate::config::CommandOutputPolicy::Bounded),
+            failed_bounded
+        );
+
+        let unrecognized = observation(
+            "echo hello",
+            "hello\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let unrecognized_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: "bounded raw echo sentinel".into(),
+            observation: unrecognized,
+            success: true,
+            mutation: None,
+        };
+        assert_eq!(
+            model_text_for_policy(
+                &unrecognized_result,
+                crate::config::CommandOutputPolicy::Bounded
+            ),
+            "bounded raw echo sentinel"
+        );
+
+        let short = observation(
+            "cargo test",
+            "test alpha ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let short_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: "short".into(),
+            observation: short,
+            success: true,
+            mutation: None,
+        };
+        assert_eq!(
+            model_text_for_policy(&short_result, crate::config::CommandOutputPolicy::Bounded),
+            "short"
+        );
+
+        let git = observation(
+            "git status --short",
+            " M src/main.rs\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let git_bounded = format!("exit code: 0\nstdout:\n{}", " M src/main.rs\n".repeat(40));
+        let git_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: git_bounded.clone(),
+            observation: git,
+            success: true,
+            mutation: None,
+        };
+        assert_eq!(
+            model_text_for_policy(&git_result, crate::config::CommandOutputPolicy::Bounded),
+            git_bounded
+        );
+
+        let gh = observation(
+            "gh pr checks 12",
+            "Calculate job matrix\tpass\t41s\thttps://example.test/job/1\t\nPR - test-tidy\tpass\t4m41s\thttps://example.test/job/2\t\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let gh_bounded = format!(
+            "exit code: 0\nstdout:\n{}",
+            "Calculate job matrix\tpass\t41s\thttps://example.test/job/1\t\n".repeat(20)
+        );
+        let gh_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: gh_bounded.clone(),
+            observation: gh,
+            success: true,
+            mutation: None,
+        };
+        assert_eq!(
+            model_text_for_policy(&gh_result, crate::config::CommandOutputPolicy::Bounded),
+            gh_bounded
+        );
+
+        let warned_stdout = format!(
+            "warning: unused variable: `x`\n{}test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "test case ... ok\n".repeat(40)
+        );
+        let warned = observation(
+            "cargo test",
+            &warned_stdout,
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let warned_bounded = format!("exit code: 0\nstdout:\n{warned_stdout}");
+        let warned_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: warned_bounded.clone(),
+            observation: warned,
+            success: true,
+            mutation: None,
+        };
+        assert_eq!(
+            model_text_for_policy(&warned_result, crate::config::CommandOutputPolicy::Bounded),
+            warned_bounded
+        );
+
+        let clippy = observation(
+            "cargo clippy",
+            "",
+            &format!(
+                "{}warning: unused variable: `x`\n  --> src/lib.rs:2:9\n",
+                "    Checking demo v0.1.0\n".repeat(30)
+            ),
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let clippy_bounded = format!(
+            "exit code: 0\nstderr:\n{}",
+            "    Checking demo v0.1.0\n".repeat(30)
+        );
+        let clippy_result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: clippy_bounded.clone(),
+            observation: clippy,
+            success: true,
+            mutation: None,
+        };
+        let clippy_text =
+            model_text_for_policy(&clippy_result, crate::config::CommandOutputPolicy::Bounded);
+        assert!(clippy_text.contains("Cargo Clippy · completed (0)"));
+        assert!(clippy_text.contains("0 errors · 1 warning"));
+        assert!(clippy_text.contains("unused variable"));
+        assert!(clippy_text.len() < clippy_bounded.len());
+
+        let semantic =
+            model_text_for_policy(&cargo_result, crate::config::CommandOutputPolicy::Semantic);
+        assert!(semantic.contains("Cargo test · completed (0)"));
+        assert!(!semantic.contains("exit code: 0"));
+
+        let parsed: crate::config::CaConfig = toml::from_str("[agent]\nmax_turns = 7\n").unwrap();
+        assert_eq!(
+            parsed.agent.command_output,
+            crate::config::CommandOutputPolicy::Bounded
+        );
     }
 
     fn observation(

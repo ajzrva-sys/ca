@@ -8,21 +8,50 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::agent::registry::ToolExecutionResult;
+use crate::agent::subagent::AgentManager;
 use crate::app::ApprovalMode;
+use crate::config::ApprovalRule;
+use crate::permission::{PermissionMatcher, PermissionRule};
 
 const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 const MAX_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_STUB_CALLS: usize = 64;
 const STUB_TIMEOUT: Duration = Duration::from_secs(30);
+const APPROVAL_REQUIRED: &str = "approval required; the script cannot raise an approval prompt";
 
-static APPROVALS: OnceLock<Mutex<HashMap<Uuid, ApprovalMode>>> = OnceLock::new();
+static RUNTIMES: OnceLock<Mutex<HashMap<Uuid, ScriptRuntime>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct ScriptRuntime {
+    approval: ApprovalMode,
+    agents: Option<Arc<AgentManager>>,
+    work_state: Option<Arc<Mutex<crate::work::WorkState>>>,
+    approval_rules: Vec<ApprovalRule>,
+    permission_rules: Vec<PermissionRule>,
+    session_grants: Vec<PermissionMatcher>,
+    session_id: Option<String>,
+}
+
+impl ScriptRuntime {
+    fn approval_only(approval: ApprovalMode) -> Self {
+        Self {
+            approval,
+            agents: None,
+            work_state: None,
+            approval_rules: Vec::new(),
+            permission_rules: Vec::new(),
+            session_grants: Vec::new(),
+            session_id: None,
+        }
+    }
+}
 
 pub struct ApprovalGuard {
     run_id: Uuid,
@@ -30,32 +59,62 @@ pub struct ApprovalGuard {
 
 impl Drop for ApprovalGuard {
     fn drop(&mut self) {
-        approvals()
+        runtimes()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(&self.run_id);
     }
 }
 
-fn approvals() -> &'static Mutex<HashMap<Uuid, ApprovalMode>> {
-    APPROVALS.get_or_init(|| Mutex::new(HashMap::new()))
+fn runtimes() -> &'static Mutex<HashMap<Uuid, ScriptRuntime>> {
+    RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
 pub fn bind_approval(run_id: Uuid, mode: ApprovalMode) -> ApprovalGuard {
-    approvals()
+    bind_runtime(run_id, ScriptRuntime::approval_only(mode))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bind_script_runtime(
+    run_id: Uuid,
+    approval: ApprovalMode,
+    agents: Option<Arc<AgentManager>>,
+    work_state: Option<Arc<Mutex<crate::work::WorkState>>>,
+    approval_rules: Vec<ApprovalRule>,
+    permission_rules: Vec<PermissionRule>,
+    session_grants: Vec<PermissionMatcher>,
+    session_id: Option<String>,
+) -> ApprovalGuard {
+    bind_runtime(
+        run_id,
+        ScriptRuntime {
+            approval,
+            agents,
+            work_state,
+            approval_rules,
+            permission_rules,
+            session_grants,
+            session_id,
+        },
+    )
+}
+
+fn bind_runtime(run_id: Uuid, runtime: ScriptRuntime) -> ApprovalGuard {
+    runtimes()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .insert(run_id, mode);
+        .insert(run_id, runtime);
     ApprovalGuard { run_id }
 }
 
-pub fn bound_approval(run_id: Uuid) -> ApprovalMode {
-    approvals()
+fn bound_runtime(run_id: Uuid) -> ScriptRuntime {
+    runtimes()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .get(&run_id)
         .cloned()
-        .unwrap_or(ApprovalMode::Allowlist)
+        .unwrap_or_else(|| ScriptRuntime::approval_only(ApprovalMode::Allowlist))
 }
 
 pub async fn run(
@@ -75,7 +134,7 @@ pub async fn run(
     if script.trim().is_empty() {
         return ToolExecutionResult::Failure("Error: script is empty".into());
     }
-    let approval = bound_approval(job_owner.run_id);
+    let runtime = bound_runtime(job_owner.run_id);
     let token = Uuid::new_v4().simple().to_string();
     let directory = PathBuf::from(format!("/tmp/ca-ec-{}", &token[..8]));
     if let Err(error) = std::fs::create_dir_all(&directory) {
@@ -133,7 +192,7 @@ pub async fn run(
         listener,
         open.clone(),
         token.clone(),
-        approval.clone(),
+        runtime.clone(),
         workspace.clone(),
         timeout_secs,
         job_owner,
@@ -352,7 +411,7 @@ async fn serve_tool_socket(
     listener: tokio::net::UnixListener,
     open: std::sync::Arc<std::sync::atomic::AtomicBool>,
     token: String,
-    approval: ApprovalMode,
+    runtime: ScriptRuntime,
     workspace: crate::workspace::WorkspaceContext,
     timeout_secs: u64,
     job_owner: crate::jobs::JobOwner,
@@ -382,7 +441,7 @@ async fn serve_tool_socket(
         handle_stub(
             stream,
             &token,
-            &approval,
+            &runtime,
             &workspace,
             timeout_secs,
             job_owner,
@@ -395,7 +454,7 @@ async fn serve_tool_socket(
 async fn handle_stub(
     stream: tokio::net::UnixStream,
     token: &str,
-    approval: &ApprovalMode,
+    runtime: &ScriptRuntime,
     workspace: &crate::workspace::WorkspaceContext,
     timeout_secs: u64,
     job_owner: crate::jobs::JobOwner,
@@ -430,7 +489,7 @@ async fn handle_stub(
     let response = match stub_result(
         name,
         &args,
-        approval,
+        runtime,
         workspace,
         timeout_secs,
         job_owner,
@@ -457,7 +516,7 @@ async fn write_json(
 async fn stub_result(
     name: &str,
     args: &Value,
-    approval: &ApprovalMode,
+    runtime: &ScriptRuntime,
     workspace: &crate::workspace::WorkspaceContext,
     timeout_secs: u64,
     job_owner: crate::jobs::JobOwner,
@@ -473,8 +532,11 @@ async fn stub_result(
     if let Err(error) = registry.validate(name, args) {
         return Err(error.to_string());
     }
-    if crate::tool_needs_approval(name, args, approval) {
-        return Err("approval required; the script cannot raise an approval prompt".into());
+    if matches!(name, "spawn_agent" | "spawn_agent_batch") {
+        return spawn_from_script(name, args, runtime, workspace).await;
+    }
+    if crate::tool_needs_approval(name, args, &runtime.approval) {
+        return Err(APPROVAL_REQUIRED.into());
     }
     let execution = tokio::time::timeout(
         STUB_TIMEOUT.min(Duration::from_secs(timeout_secs.max(1))),
@@ -491,6 +553,65 @@ async fn stub_result(
     )
     .await
     .map_err(|_| "tool call timed out".to_string())?;
+    if execution.is_success() {
+        Ok(execution.model_text().to_string())
+    } else {
+        Err(execution.model_text().to_string())
+    }
+}
+
+async fn spawn_from_script(
+    name: &str,
+    args: &Value,
+    runtime: &ScriptRuntime,
+    workspace: &crate::workspace::WorkspaceContext,
+) -> Result<String, String> {
+    let Some(manager) = runtime.agents.as_ref() else {
+        return Err("agent manager context is unavailable".into());
+    };
+    let Some(work_state) = runtime.work_state.as_ref() else {
+        return Err("agent manager context is unavailable".into());
+    };
+    let broker = crate::approval::ApprovalBroker::with_policy(
+        workspace,
+        &runtime.approval_rules,
+        &runtime.permission_rules,
+        &runtime.session_grants,
+        crate::approval::ApprovalOrigin::Main,
+    );
+    let (prepared, decision) = broker
+        .prepare(name, args, crate::agent::registry::ToolOrigin::BuiltIn)
+        .map_err(|error| error.to_string())?;
+    match decision {
+        crate::approval::BrokerDecision::DeniedByRule => {
+            return Err("Denied by persistent approval rule".into());
+        }
+        crate::approval::BrokerDecision::ExplicitPrompt
+        | crate::approval::BrokerDecision::NetworkPrompt => {
+            return Err(APPROVAL_REQUIRED.into());
+        }
+        crate::approval::BrokerDecision::AllowedByRule => {}
+        crate::approval::BrokerDecision::Prompt => {
+            if crate::tool_needs_approval(name, &prepared.arguments, &runtime.approval) {
+                return Err(APPROVAL_REQUIRED.into());
+            }
+        }
+    }
+    if crate::checkpoint::would_stop_mutating(runtime.session_id.as_deref(), name) {
+        return Err(APPROVAL_REQUIRED.into());
+    }
+    let original_arguments = prepared.arguments.to_string();
+    let execution = crate::agent::subagent::execute_manager_tool_with_provenance(
+        name,
+        &prepared.arguments,
+        &original_arguments,
+        &[],
+        manager,
+        work_state,
+        workspace,
+    )
+    .await
+    .unwrap_or_else(|| ToolExecutionResult::Failure(format!("unknown subagent tool: {name}")));
     if execution.is_success() {
         Ok(execution.model_text().to_string())
     } else {
@@ -545,6 +666,164 @@ fn main() {
         assert!(text.contains("approval required"), "{text}");
         assert!(text.contains("RECURSIVE"), "{text}");
         assert!(text.contains("cannot call execute_code"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct ScriptSpawnRunner;
+
+    #[async_trait::async_trait]
+    impl crate::agent::subagent::AgentRunner for ScriptSpawnRunner {
+        async fn run(
+            &self,
+            _context: crate::agent::subagent::AgentRunContext,
+        ) -> Result<String, String> {
+            Ok("script-spawn-child".into())
+        }
+    }
+
+    fn spawn_script(tool: &str, args: &str) -> String {
+        format!(
+            r#"
+fn main() {{
+    match ca_tool("{tool}", {args:?}) {{
+        Ok(text) => println!("SPAWNED {{text}}"),
+        Err(error) => println!("SPAWN_ERR {{error}}"),
+    }}
+}}
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn code_mode_spawn_agent_uses_manager_admission_and_keeps_approval_rules() {
+        let root = std::env::temp_dir().join(format!("ca-exec-spawn-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace =
+            crate::workspace::WorkspaceContext::from_primary(root.clone(), root.clone());
+        let skills =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty()));
+        let manager = crate::agent::subagent::AgentManager::new(
+            std::sync::Arc::new(ScriptSpawnRunner),
+            crate::agent::subagent::AgentLimits::default(),
+        );
+        let work = std::sync::Arc::new(std::sync::Mutex::new(crate::work::WorkState::default()));
+        let spawn_args = r#"{"task":"inspect","tools":["read_file"]}"#;
+
+        let owner = crate::jobs::JobOwner::new(None);
+        let _guard = bind_script_runtime(
+            owner.run_id,
+            ApprovalMode::AutoReview,
+            Some(manager.clone()),
+            Some(work.clone()),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let allowed = run(
+            &spawn_script("spawn_agent", spawn_args),
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Off,
+            false,
+            owner,
+            &skills,
+        )
+        .await;
+        let allowed_text = allowed.model_text().to_string();
+        assert!(allowed_text.contains("SPAWNED"), "{allowed_text}");
+        assert_eq!(manager.list().await.len(), 1);
+
+        let batch_owner = crate::jobs::JobOwner::new(None);
+        let _batch_guard = bind_script_runtime(
+            batch_owner.run_id,
+            ApprovalMode::AutoReview,
+            Some(manager.clone()),
+            Some(work.clone()),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let batch = run(
+            &spawn_script(
+                "spawn_agent_batch",
+                r#"{"tasks":[{"task":"one","tools":["read_file"]},{"task":"two","tools":["read_file"]}]}"#,
+            ),
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Off,
+            false,
+            batch_owner,
+            &skills,
+        )
+        .await;
+        let batch_text = batch.model_text().to_string();
+        assert!(batch_text.contains("SPAWNED"), "{batch_text}");
+        assert_eq!(manager.list().await.len(), 3);
+
+        let deny_owner = crate::jobs::JobOwner::new(None);
+        let before_deny = manager.list().await.len();
+        let _deny_guard = bind_script_runtime(
+            deny_owner.run_id,
+            ApprovalMode::RunEverything,
+            Some(manager.clone()),
+            Some(work.clone()),
+            Vec::new(),
+            vec![crate::permission::PermissionRule {
+                decision: crate::permission::PermissionDecision::Deny,
+                matcher: crate::permission::PermissionMatcher::Tool {
+                    tool: "spawn_agent".into(),
+                },
+            }],
+            Vec::new(),
+            None,
+        );
+        let denied = run(
+            &spawn_script("spawn_agent", spawn_args),
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Off,
+            false,
+            deny_owner,
+            &skills,
+        )
+        .await;
+        let denied_text = denied.model_text().to_string();
+        assert!(denied_text.contains("SPAWN_ERR"), "{denied_text}");
+        assert!(
+            denied_text.contains("Denied by persistent approval rule"),
+            "{denied_text}"
+        );
+        assert_eq!(manager.list().await.len(), before_deny);
+
+        let ask_owner = crate::jobs::JobOwner::new(None);
+        let _ask_guard = bind_script_runtime(
+            ask_owner.run_id,
+            ApprovalMode::Allowlist,
+            Some(manager.clone()),
+            Some(work.clone()),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let asked = run(
+            &spawn_script("spawn_agent", spawn_args),
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Off,
+            false,
+            ask_owner,
+            &skills,
+        )
+        .await;
+        let asked_text = asked.model_text().to_string();
+        assert!(asked_text.contains("SPAWN_ERR"), "{asked_text}");
+        assert!(asked_text.contains("approval required"), "{asked_text}");
+        assert_eq!(manager.list().await.len(), before_deny);
+
+        manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

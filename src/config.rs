@@ -1956,6 +1956,10 @@ pub struct AgentConfig {
     /// Optional llama-server KV cache type, for example q8_0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_cache_type: Option<String>,
+    #[serde(default = "default_keep_awake")]
+    pub mutation_sensitivity: bool,
+    #[serde(default = "default_mutation_sensitivity_timeout")]
+    pub mutation_sensitivity_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2047,6 +2051,9 @@ fn default_approval() -> String {
 fn default_command_timeout() -> u64 {
     30
 }
+fn default_mutation_sensitivity_timeout() -> u64 {
+    60
+}
 fn default_sandbox_mode() -> String {
     "required".into()
 }
@@ -2101,6 +2108,8 @@ impl Default for AgentConfig {
             decision_graph: false,
             local_check_command: None,
             local_cache_type: None,
+            mutation_sensitivity: true,
+            mutation_sensitivity_timeout_secs: default_mutation_sensitivity_timeout(),
         }
     }
 }
@@ -5731,6 +5740,8 @@ mod config_store_tests {
         assert!(!agent.automatic_task_breakdown);
         assert!(agent.proactive_delegation);
         assert!(agent.review_changes);
+        assert!(agent.mutation_sensitivity);
+        assert_eq!(agent.mutation_sensitivity_timeout_secs, 60);
         assert_eq!(agent.max_turns, 100);
         assert_eq!(agent.keep_awake, !cfg!(target_os = "freebsd"));
         assert_eq!(agent.approval_mode, "auto-review");
@@ -5772,6 +5783,15 @@ mod config_store_tests {
         assert!(!disabled.review_changes);
         let mechanistic: McpConfig = toml::from_str("").unwrap();
         assert!(mechanistic.mechanistic.automatic_verification);
+        let omitted_mutation: AgentConfig = toml::from_str("").unwrap();
+        assert!(omitted_mutation.mutation_sensitivity);
+        assert_eq!(omitted_mutation.mutation_sensitivity_timeout_secs, 60);
+        let disabled_mutation: AgentConfig = toml::from_str(
+            "mutation_sensitivity = false\nmutation_sensitivity_timeout_secs = 15\n",
+        )
+        .unwrap();
+        assert!(!disabled_mutation.mutation_sensitivity);
+        assert_eq!(disabled_mutation.mutation_sensitivity_timeout_secs, 15);
     }
 
     #[derive(Default)]
