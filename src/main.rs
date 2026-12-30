@@ -7459,6 +7459,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 other
                                             }
                                         };
+                                        if hold_allow_when_hidden_command(
+                                            &mut state,
+                                            resolved,
+                                            tui.terminal.size().ok(),
+                                        ) {
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
                                         if matches!(resolved, KeyCode::Char('y' | 'a' | 'g' | 's' | 'p'))
                                             && pending_command_denied(&state, &config)
                                         {
@@ -19470,6 +19478,30 @@ struct ApprovalAmendmentResult {
     editor_id: uuid::Uuid,
     original: PendingApproval,
     prepared: Result<workspace::PreparedToolInvocation, String>,
+}
+
+fn hold_allow_when_hidden_command(
+    state: &mut AppState,
+    resolved: KeyCode,
+    terminal_size: Option<ratatui::layout::Size>,
+) -> bool {
+    if !matches!(resolved, KeyCode::Char('y' | 'g' | 's' | 'p' | 'a')) {
+        return false;
+    }
+    let size = terminal_size.unwrap_or(ratatui::layout::Size {
+        width: 80,
+        height: 24,
+    });
+    let frame = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+    let (width, budget) = tui::render::approval_card_metrics_for_frame(state, frame);
+    if tui::render::approval_command_fully_visible(state, width, budget) {
+        return false;
+    }
+    state.status_message = Some(
+        "Command is not fully shown. Press v to expand, enlarge the terminal, edit, or deny."
+            .into(),
+    );
+    true
 }
 
 fn pending_command_denied(state: &AppState, config: &CaConfig) -> bool {
@@ -49141,6 +49173,7 @@ mod tests {
     use super::*;
     use app::{ResolvedToolStatus, ToolCall, ToolStatus};
     use base64::Engine as _;
+    use crossterm::event::KeyCode;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -74327,6 +74360,165 @@ tools = ["read_file", "search_files", "list_dir"]
         assert_eq!(record.decision, checkpoint::CheckpointDecision::Denied);
         assert!(!checkpoint::card_is_held("call-1"));
         assert!(checkpoint::armed(Some(session)).is_none());
+    }
+
+    fn hidden_command_hold_state(command: &str) -> AppState {
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.approval_queue.begin_batch(vec![PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: serde_json::json!({ "command": command }).to_string(),
+            tool_id: "call-hidden-command".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }]);
+        state
+    }
+
+    fn resolved_approval_key(state: &AppState, code: KeyCode) -> KeyCode {
+        match code {
+            KeyCode::Enter => {
+                let rows = crate::app::approval_rows(state);
+                let selected = state.approval_queue.selected_index(&rows);
+                let action = rows
+                    .get(selected)
+                    .copied()
+                    .unwrap_or(crate::app::ApprovalAction::RunOnce);
+                KeyCode::Char(action.key())
+            }
+            KeyCode::Char(digit @ '1'..='8') => {
+                let rows = crate::app::approval_rows(state);
+                let index = usize::from(digit as u8 - b'1');
+                let action = rows
+                    .get(index)
+                    .copied()
+                    .unwrap_or(crate::app::ApprovalAction::RunOnce);
+                KeyCode::Char(action.key())
+            }
+            other => other,
+        }
+    }
+
+    #[test]
+    fn hidden_command_allow_keys_do_not_approve_a_collapsed_preview() {
+        let command = format!("find /tmp {} UNIQUE_TAIL", "x".repeat(400));
+        let size = Some(ratatui::layout::Size {
+            width: 100,
+            height: 32,
+        });
+        for key in [
+            KeyCode::Char('y'),
+            KeyCode::Char('g'),
+            KeyCode::Char('s'),
+            KeyCode::Char('p'),
+            KeyCode::Char('a'),
+            KeyCode::Enter,
+            KeyCode::Char('1'),
+        ] {
+            let mut state = hidden_command_hold_state(&command);
+            let pending = state.approval_queue.current().cloned();
+            let resolved = resolved_approval_key(&state, key);
+            assert!(
+                hold_allow_when_hidden_command(&mut state, resolved, size),
+                "{key:?} should hold"
+            );
+            assert_eq!(state.approval_queue.current().cloned(), pending);
+            assert!(!state.approval_queue.is_in_flight());
+            assert_eq!(
+                state.status_message.as_deref(),
+                Some(
+                    "Command is not fully shown. Press v to expand, enlarge the terminal, edit, or deny."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_command_allow_works_after_expand_when_the_terminal_fits() {
+        let command = format!("find /tmp {} UNIQUE_TAIL", "x".repeat(320));
+        let mut state = hidden_command_hold_state(&command);
+        let size = Some(ratatui::layout::Size {
+            width: 100,
+            height: 32,
+        });
+        assert!(hold_allow_when_hidden_command(
+            &mut state,
+            KeyCode::Char('y'),
+            size
+        ));
+        state.approval_queue.toggle_preview_expanded();
+        assert!(!hold_allow_when_hidden_command(
+            &mut state,
+            KeyCode::Char('y'),
+            size
+        ));
+        assert!(state.approval_queue.current().is_some());
+    }
+
+    #[test]
+    fn hidden_command_short_command_allow_is_unchanged() {
+        let mut state = hidden_command_hold_state("cargo test");
+        let size = Some(ratatui::layout::Size {
+            width: 100,
+            height: 32,
+        });
+        assert!(!hold_allow_when_hidden_command(
+            &mut state,
+            KeyCode::Char('y'),
+            size
+        ));
+        let enter = resolved_approval_key(&state, KeyCode::Enter);
+        assert!(!hold_allow_when_hidden_command(&mut state, enter, size));
+    }
+
+    #[test]
+    fn hidden_command_top_trim_holds_allow_even_when_expanded() {
+        let command = format!("find /tmp {} UNIQUE_TAIL", "x".repeat(400));
+        let mut state = hidden_command_hold_state(&command);
+        state.approval_queue.toggle_preview_expanded();
+        let size = Some(ratatui::layout::Size {
+            width: 80,
+            height: 10,
+        });
+        assert!(hold_allow_when_hidden_command(
+            &mut state,
+            KeyCode::Char('y'),
+            size
+        ));
+        assert!(state.approval_queue.current().is_some());
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some(
+                "Command is not fully shown. Press v to expand, enlarge the terminal, edit, or deny."
+            )
+        );
+    }
+
+    #[test]
+    fn hidden_command_deny_and_edit_stay_available_while_held() {
+        let command = format!("find /tmp {} UNIQUE_TAIL", "x".repeat(400));
+        let size = Some(ratatui::layout::Size {
+            width: 100,
+            height: 32,
+        });
+        for key in [
+            KeyCode::Char('n'),
+            KeyCode::Char('x'),
+            KeyCode::Esc,
+            KeyCode::Char('e'),
+            KeyCode::Char('v'),
+        ] {
+            let mut state = hidden_command_hold_state(&command);
+            assert!(
+                !hold_allow_when_hidden_command(&mut state, key, size),
+                "{key:?} must stay available"
+            );
+            assert!(state.approval_queue.current().is_some());
+        }
+        let mut state = hidden_command_hold_state(&command);
+        assert!(state.approval_queue.begin_command_edit());
+        assert!(state.approval_queue.command_editor().is_some());
+        assert!(state.approval_queue.current().is_some());
     }
 }
 
