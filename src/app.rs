@@ -2936,6 +2936,8 @@ pub struct AppState {
     pub busy_submit_mode: BusySubmitMode,
     /// `None` follows the workspace. `Some(true)` is `/tools coding`. `Some(false)` is `/tools full`.
     pub schema_posture_override: Option<bool>,
+    /// Session-scoped tool-call ids omitted from future request copies. Not persisted.
+    pub omitted_tool_call_ids: std::collections::BTreeSet<String>,
     pub empty_reply_retried: bool,
     pub direct_check_asked: bool,
     pub turn_code_edits: Vec<String>,
@@ -3798,6 +3800,7 @@ impl AppState {
             input_queue: crate::queue::InputQueue::default(),
             busy_submit_mode: BusySubmitMode::Steer,
             schema_posture_override: None,
+            omitted_tool_call_ids: std::collections::BTreeSet::new(),
             empty_reply_retried: false,
             direct_check_asked: false,
             turn_code_edits: Vec::new(),

@@ -104,7 +104,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /timeline	Browse completed conversation turns		IdleOnly
 /queue	View and edit queued messages		Always
 /tools	Choose the coding or full tool schema	[coding|full|status]	Always
-/context	Show context usage and checkpoint coverage		Always
+/context	Show context usage and checkpoint coverage, or omit a tool result from future requests	[omit <tool-call-id>|restore <tool-call-id>|omitted]	Always
 /session	Show conversation history and current-sitting metrics		Always
 /jobs	View foreground and background shell jobs		Always
 /delegate	Show codex-team delegation readiness or recover one durable delegation job	[JOB_ID]	Always

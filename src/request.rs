@@ -475,6 +475,7 @@ pub struct PreparedModelRequest {
     pub options: ChatRequestOptions,
     pub context_breakdown: Option<ContextBreakdown>,
     pub prompt_cache: Option<PromptCacheIntent>,
+    pub(crate) omitted_tool_call_ids: std::collections::BTreeSet<String>,
 }
 
 impl std::fmt::Debug for PreparedModelRequest {
@@ -497,14 +498,43 @@ impl PreparedModelRequest {
         kind: RequestKind,
         provider: impl Into<String>,
         model: impl Into<String>,
-        mut messages: Vec<ChatMessage>,
+        messages: Vec<ChatMessage>,
         tools: Vec<ToolDef>,
         options: ChatRequestOptions,
     ) -> Self {
+        Self::new_with_omissions(
+            kind,
+            provider,
+            model,
+            messages,
+            tools,
+            options,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    pub fn new_with_omissions(
+        kind: RequestKind,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        mut messages: Vec<ChatMessage>,
+        tools: Vec<ToolDef>,
+        options: ChatRequestOptions,
+        omitted: &std::collections::BTreeSet<String>,
+    ) -> Self {
         let provider = provider.into();
         let model = model.into();
-        let pruning =
-            crate::context_pruning::project_request(&mut messages, kind, &provider, &model);
+        let pruning = if omitted.is_empty() {
+            crate::context_pruning::project_request(&mut messages, kind, &provider, &model)
+        } else {
+            crate::context_pruning::project_request_with_omissions(
+                &mut messages,
+                kind,
+                &provider,
+                &model,
+                omitted,
+            )
+        };
         Self {
             imported_history: None,
             evidence_guidance_prepared: false,
@@ -526,6 +556,7 @@ impl PreparedModelRequest {
             options,
             context_breakdown: None,
             prompt_cache: None,
+            omitted_tool_call_ids: omitted.clone(),
         }
     }
 
@@ -1150,6 +1181,12 @@ impl RequestStore {
                 .filter(|cache| cache.scope.domain == PromptCacheDomain::Conversation)
                 .ok_or("Imported native history requires a conversation-owned request scope")?;
             request.imported_history = inner.imported_history.get(&cache.scope.scope_id).cloned();
+            if let Some(history) = request.imported_history.as_ref() {
+                if !request.omitted_tool_call_ids.is_empty() {
+                    request.imported_history =
+                        Some(history.with_omitted_tool_outputs(&request.omitted_tool_call_ids));
+                }
+            }
         }
         Ok(())
     }
