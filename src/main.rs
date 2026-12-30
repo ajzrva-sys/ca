@@ -40895,7 +40895,16 @@ async fn execute_pending_tools_in_privacy_context(
     session_id: Option<&str>,
     exact_invocations: Option<&[crate::permission::PermissionMatcher]>,
 ) -> crate::interaction::ToolBatchOutcome {
-    let _script_approval = crate::execute_code::bind_approval(job_owner.run_id, approval.clone());
+    let _script_approval = crate::execute_code::bind_script_runtime(
+        job_owner.run_id,
+        approval.clone(),
+        agents.cloned(),
+        Some(work_state.clone()),
+        approval_rules.to_vec(),
+        permission_rules.to_vec(),
+        session_grants.to_vec(),
+        session_id.map(str::to_string),
+    );
     use crate::app::{ResolvedToolResult, ResolvedToolStatus};
     use crate::interaction::{
         InteractionRequest, PendingExecution, PendingInteraction, PendingManualResolution,
