@@ -599,7 +599,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "memory",
         [],
         "Inspect and manage opt-in user or workspace memory",
-        "[filter|export <path>]",
+        "[filter|recall [query]|export <path>]",
         General,
         IdleOnly,
         State,
@@ -2855,6 +2855,27 @@ mod tests {
                 id: CommandId::Memory,
                 args: "export notes.md".into(),
             })
+        );
+        assert_eq!(
+            parse_command_line("/memory recall x"),
+            Some(CommandAction {
+                id: CommandId::Memory,
+                args: "recall x".into(),
+            })
+        );
+        assert_eq!(
+            crate::memory::parse_memory_command("recall x"),
+            crate::memory::MemoryCommandRoute::Recall { query: "x".into() }
+        );
+        assert_eq!(
+            crate::memory::parse_memory_command("export p"),
+            crate::memory::MemoryCommandRoute::Export { path: "p".into() }
+        );
+        assert_eq!(
+            crate::memory::parse_memory_command("filter"),
+            crate::memory::MemoryCommandRoute::Manager {
+                filter: "filter".into()
+            }
         );
         let memory = find_command("memory").unwrap();
         assert!(memory.visible);

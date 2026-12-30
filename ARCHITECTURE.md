@@ -31,6 +31,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Destinations | `src/network_broker.rs` |
 | Worker launch | `src/isolated_worker.rs` |
 | Skills and learning | `src/skills.rs`, `src/skill_cli.rs`, `src/learning.rs`, `src/learning_journey.rs` |
+| Memory recall manifest | `src/memory.rs` `recall_manifest`. `/memory recall [query]` is a read-only pager view of prompt recall inclusion, exclusion reasons, and token estimates. |
 | Checkpoints | `src/context.rs`, checkpoint functions in `src/main.rs` |
 | Harness evaluation | `crates/ca-automation/src/self_improvement/harness.rs` |
 | Confirmation | `src/harness_confirmation.rs` |
