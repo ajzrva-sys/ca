@@ -23,6 +23,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
+| `web_fetch` URL provenance | `src/fetch_provenance.rs`. After outside content is read, a URL the user never typed needs a fresh approval even under `/yolo` or an allow rule. Headless fails the call. |
 | Literal tool-call repair | `src/prose_recovery.rs`, `src/agent/literal_repair.rs`. Conservative schema-checked recovery of a malformed or textual tool frame before the existing anomaly or retry path. Repaired calls keep the normal approval path. |
 | Host-mediated HTTP, Git, and SSH | `src/mediated_ops.rs`. `ssh_operation` batches related remote commands and reuses a private ControlMaster connection when available. |
 | Child admission | `src/agent/subagent.rs`, `src/execution_grant.rs` |
@@ -32,7 +33,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Worker launch | `src/isolated_worker.rs` |
 | Skills and learning | `src/skills.rs`, `src/skill_cli.rs`, `src/learning.rs`, `src/learning_journey.rs` |
 | Memory recall manifest | `src/memory.rs` `recall_manifest`. `/memory recall [query]` is a read-only pager view of prompt recall inclusion, exclusion reasons, and token estimates. |
-| Checkpoints | `src/context.rs`, checkpoint functions in `src/main.rs` |
+| Checkpoints | `src/context.rs`, checkpoint functions in `src/main.rs`. Local continuation fallback `compact_tool_continuation` seeds `parity_backend::local_compaction_summary_with_calls`, which keeps topic lines and a host-recorded dropped-call breadcrumb. |
 | Harness evaluation | `crates/ca-automation/src/self_improvement/harness.rs` |
 | Failed-session offline replay | `src/eval_matrix.rs`. Capture rebuilds outbound requests from a failed session and replays recorded replies without a live model. |
 | Confirmation | `src/harness_confirmation.rs` |
@@ -55,6 +56,7 @@ Function names below were read from this tree. Line numbers drift. Search the na
 | One model turn | `forward_turn_attempt` (`src/main.rs` line 35274) |
 | Filter stop during a turn | `enforce_provider_filter_stop` (`src/main.rs` line 35746) |
 | Tool batch and dispatch | `execute_pending_tools_async` (39660), `execute_tool_dispatch` (39917) |
+| Untrusted `web_fetch` URL | `fetch_needs_provenance_prompt` in `src/fetch_provenance.rs`, then the interactive tool gate in `execute_pending_tools_in_privacy_context` |
 | Headless entry | `run_headless` (`src/main.rs` line 2906), then `src/headless.rs` |
 | Key handling | `handle_event` (`src/tui/input.rs` line 169) |
 | Transcript block keys | `handle_scrollback_key`, `fold_transcript_selection`, `open_transcript_selection`, `quote_selection` in `src/tui/input.rs` |

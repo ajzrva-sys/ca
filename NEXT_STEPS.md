@@ -1,5 +1,15 @@
 # Next steps
 
+## Untrusted `web_fetch` URL approval
+
+Status: Done
+After a session has read outside content, `web_fetch` of a URL the user never typed asks again even under `/yolo` or an allow rule. Headless fails the call. The plan is [SEC-web-fetch-provenance-approval](docs/exec-plans/completed/SEC-web-fetch-provenance-approval.md). This is not the queue.
+
+## Local compaction tool-call breadcrumb
+
+Status: Done
+When local continuation compaction drops old steps, the fallback summary keeps a host-recorded breadcrumb of changed paths, read paths, and commands from assistant `tool_calls`. Empty assistant content no longer loses those hints. This is not the queue.
+
 ## Failed-session offline regression replay
 
 Status: Done
