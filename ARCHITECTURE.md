@@ -33,7 +33,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Worker launch | `src/isolated_worker.rs` |
 | Skills and learning | `src/skills.rs`, `src/skill_cli.rs`, `src/learning.rs`, `src/learning_journey.rs` |
 | Memory recall manifest | `src/memory.rs` `recall_manifest`. `/memory recall [query]` is a read-only pager view of prompt recall inclusion, exclusion reasons, and token estimates. |
-| Checkpoints | `src/context.rs`, checkpoint functions in `src/main.rs` |
+| Checkpoints | `src/context.rs`, checkpoint functions in `src/main.rs`. Local continuation fallback `compact_tool_continuation` seeds `parity_backend::local_compaction_summary_with_calls`, which keeps topic lines and a host-recorded dropped-call breadcrumb. |
 | Harness evaluation | `crates/ca-automation/src/self_improvement/harness.rs` |
 | Failed-session offline replay | `src/eval_matrix.rs`. Capture rebuilds outbound requests from a failed session and replays recorded replies without a live model. |
 | Confirmation | `src/harness_confirmation.rs` |
