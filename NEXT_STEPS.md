@@ -1,5 +1,10 @@
 # Next steps
 
+## Unbacked change-claim receipt note
+
+Status: Done
+The idle turn receipt adds `Note: reply says a change was made, but no file edit or command completed in this turn.` when the final reply claims a completed change and no file tool, command, or other mutating tool completed after the turn anchor. The check is display-only. This is not the queue.
+
 ## Code-mode subagents
 
 Status: Done
