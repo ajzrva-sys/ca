@@ -181,6 +181,11 @@ The plan is [BUG-mid-turn-auto-compaction](docs/exec-plans/active/BUG-mid-turn-a
 Status: Active
 The plan is [MCP-manifest-pinning](docs/exec-plans/active/MCP-manifest-pinning.md). This pins each trusted MCP server's advertised tool names, descriptions, and input schemas. Drift requires `/mcp trust-manifest`. It does not replace SES-292.
 
+## Hold allow while a command preview is hidden
+
+Status: Done
+A `run_command` card holds allow keys while the preview truncates or top-trim drops command rows. Deny, expand, and edit stay available. The plan is [TUI-hold-hidden-command-approval](docs/exec-plans/completed/TUI-hold-hidden-command-approval.md). This is not the queue.
+
 ## Queue rules
 
 Local Chrome attach, the screenshot card, and `/browser take|release` are in [brw-local-chrome-attach](docs/exec-plans/active/brw-local-chrome-attach.md).

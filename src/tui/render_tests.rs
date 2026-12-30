@@ -1496,6 +1496,97 @@ fn approval_card_keeps_yolo_visible_for_a_long_command() {
     assert!(!text.contains("UNIQUE_TAIL"), "{text}");
 }
 
+fn hidden_command_approval_state(command: &str) -> AppState {
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: serde_json::json!({ "command": command }).to_string(),
+        tool_id: "call-hidden-command".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    state
+}
+
+#[test]
+fn approval_command_fully_visible_holds_a_collapsed_long_command() {
+    let command = format!("find /tmp {} UNIQUE_TAIL", "x".repeat(400));
+    let state = hidden_command_approval_state(&command);
+    assert!(!crate::tui::render::approval_command_fully_visible(
+        &state, 100, 16
+    ));
+    let text = render_to_text(&state, 100, 32);
+    assert!(text.contains("rows (v to expand)"), "{text}");
+    assert!(!text.contains("UNIQUE_TAIL"), "{text}");
+}
+
+#[test]
+fn approval_command_fully_visible_after_expand_when_the_card_fits() {
+    let command = format!("find /tmp {} UNIQUE_TAIL", "x".repeat(320));
+    let mut state = hidden_command_approval_state(&command);
+    assert!(!crate::tui::render::approval_command_fully_visible(
+        &state, 100, 16
+    ));
+    state.approval_queue.toggle_preview_expanded();
+    assert!(crate::tui::render::approval_command_fully_visible(
+        &state, 100, 16
+    ));
+    let text = render_to_text(&state, 100, 32);
+    assert!(text.contains("UNIQUE_TAIL"), "{text}");
+    assert!(!text.contains("rows (v to expand)"), "{text}");
+}
+
+#[test]
+fn approval_command_fully_visible_for_a_short_command() {
+    let state = hidden_command_approval_state("cargo test");
+    assert!(crate::tui::render::approval_command_fully_visible(
+        &state, 100, 16
+    ));
+    let frame = ratatui::layout::Rect::new(0, 0, 100, 32);
+    let (width, budget) = crate::tui::render::approval_card_metrics_for_frame(&state, frame);
+    assert!(crate::tui::render::approval_command_fully_visible(
+        &state, width, budget
+    ));
+}
+
+#[test]
+fn approval_command_fully_visible_holds_when_top_trim_drops_command_rows() {
+    let command = format!("find /tmp {} UNIQUE_TAIL", "x".repeat(200));
+    let mut state = hidden_command_approval_state(&command);
+    state.approval_queue.toggle_preview_expanded();
+    assert!(!crate::tui::render::approval_command_fully_visible(
+        &state, 80, 4
+    ));
+    let frame = ratatui::layout::Rect::new(0, 0, 80, 12);
+    let (width, budget) = crate::tui::render::approval_card_metrics_for_frame(&state, frame);
+    assert!(!crate::tui::render::approval_command_fully_visible(
+        &state, width, budget
+    ));
+    let lines = render_to_text(&state, 80, 12);
+    assert!(!lines.contains("UNIQUE_TAIL"), "{lines}");
+}
+
+#[test]
+fn approval_command_fully_visible_leaves_non_command_cards_alone() {
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "write_file".into(),
+        tool_args: serde_json::json!({
+            "path": "sample.rs",
+            "content": "fn main() {}\n".repeat(40),
+        })
+        .to_string(),
+        tool_id: "call-write".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    assert!(crate::tui::render::approval_command_fully_visible(
+        &state, 80, 4
+    ));
+}
+
 #[test]
 fn approval_card_stays_above_the_composer_while_scrolled() {
     let mut state = test_state();
