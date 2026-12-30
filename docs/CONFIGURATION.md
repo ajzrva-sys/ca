@@ -281,15 +281,22 @@ task map. Explicit Plan mode keeps plan review. This setting does not disable
 
 `[agent] tool_discovery` defaults to `"thin"`. Thin keeps a smaller first
 request: `read_file`, `list_dir`, `search_files`, `glob`, `write_file`,
-`edit_file`, `run_command`, `request_user_input`, `spawn_agent`, `await_agent`,
+`edit_file`, `run_command`, `request_user_input`, `execute_code`, `await_agent`,
 and `search_tools`. When MCP is enabled, `search_mcp_tools` and `use_tool` stay
 on that first request. `"eager"` sends the eligible tool list and omits
-`search_tools` unless that name is pinned. `"lazy"` keeps the current 31-name
+`search_tools` unless that name is pinned. `"lazy"` keeps the current 30-name
 core and reaches the rest through `search_tools` on the next request.
 
-Other registered tools, including `execute_code`, stay available through
-`search_tools` after the current batch commits. A match cannot run in the same
-batch. An explicit replacement list is sent as given. Plan mode keeps its
+On a Main catalog, `spawn_agent` and `spawn_agent_batch` stay registered and
+authorized, but their schemas stay out of the thin and lazy prompts.
+`search_tools` does not activate them. Start those helpers through
+`execute_code` `ca_tool`. Eager mode and an explicit replacement list still
+send the authorized catalog as given. A granted child catalog that includes
+`spawn_agent` and does not include `task` still advertises that nested spawn
+tool.
+
+Other registered tools stay available through `search_tools` after the current
+batch commits. A match cannot run in the same batch. Plan mode keeps its
 proposal tools on the first request.
 
 `[agent] stuck_shadow` defaults to `false`. When `true`, ca appends loop-guard

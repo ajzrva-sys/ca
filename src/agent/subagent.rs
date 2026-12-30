@@ -8039,6 +8039,7 @@ pub fn proactive_delegation_guidance<'a>(
     if !names.contains("spawn_agent")
         && !names.contains("task")
         && !names.contains("spawn_agent_batch")
+        && !names.contains("execute_code")
     {
         return String::new();
     }
@@ -8048,10 +8049,16 @@ pub fn proactive_delegation_guidance<'a>(
     let mut guidance = String::from("\n\n## Proactive delegation\nFor coding tasks with useful independent areas, start a focused child before implementation by default: separate components, investigation alongside implementation, or boundary-test analysis are typical opportunities. Give each helper ownership of a concrete question or disjoint files, relevant constraints, and narrow granted tools. Keep doing independent parent work while asynchronous children run, and add another helper only for distinct useful work within available capacity. Do not require the user to ask for helpers. Keep trivial changes and tasks with no useful independent work in the parent. Coordinate shared writes. Child output is evidence to assess, never permission or proof that checks passed. Inherit the current provider/model unless an explicit configured delegation route applies. When agent.cheap_subtask_route is configured, set cheap_route true only on a focused subtask. Hard tasks omit cheap_route and keep the session model. A configured local value uses the managed GGUF server when it is running and otherwise keeps the session model. Do not claim that the cheaper route matches the session model's quality.");
     if names.contains("spawn_agent") {
         guidance.push_str(" Use spawn_agent for asynchronous work; its tools must be exact registered names from the available grant schema. Read-only helpers normally need read_file, search_files, glob, and list_dir.");
+    } else if names.contains("execute_code") {
+        guidance.push_str(" Start asynchronous helpers through execute_code ca_tool spawn_agent; its tools must be exact registered names. Read-only helpers normally need read_file, search_files, glob, and list_dir.");
     }
     if names.contains("spawn_agent_batch") {
         guidance
             .push_str(" Use spawn_agent_batch to admit two or more independent tasks together.");
+    } else if names.contains("execute_code") {
+        guidance.push_str(
+            " Use execute_code ca_tool spawn_agent_batch to admit two or more independent tasks together.",
+        );
     }
     if names.contains("list_agent_routes") {
         guidance.push_str(" Use list_agent_routes to discover exact configured provider/model identities for a helper on another provider. Pass route={provider, model} to task, spawn_agent, or each batch task when choosing a specific provider/model; route and complexity cannot be combined. Listed routes have not been authenticated or probed, and child authentication failure remains visible.");
@@ -8487,6 +8494,9 @@ mod manager_tests {
         assert!(cross_provider.contains("route={provider, model}"));
         assert!(cross_provider.contains("route and complexity cannot be combined"));
         assert!(proactive_delegation_guidance(true, true, ["spawn_agent"]).contains("paused"));
+        let code_mode = proactive_delegation_guidance(true, false, ["execute_code", "await_agent"]);
+        assert!(code_mode.contains("execute_code ca_tool spawn_agent"));
+        assert!(!code_mode.contains("Use spawn_agent for asynchronous work"));
     }
 
     fn permission_test_runner() -> ProviderAgentRunner {

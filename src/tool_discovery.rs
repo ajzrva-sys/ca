@@ -29,8 +29,6 @@ const CORE: &[&str] = &[
     "update_todos",
     "read_scratch",
     "session_search",
-    "spawn_agent",
-    "spawn_agent_batch",
     "list_agent_routes",
     "await_agent",
     "await_agent_batch",
@@ -45,6 +43,7 @@ const CORE: &[&str] = &[
     "browser",
     "browser_exec",
     "browser_vault",
+    "execute_code",
     SEARCH_TOOLS_NAME,
 ];
 
@@ -59,7 +58,7 @@ pub(crate) const THIN: &[&str] = &[
     "edit_file",
     "run_command",
     "request_user_input",
-    "spawn_agent",
+    "execute_code",
     "await_agent",
     SEARCH_TOOLS_NAME,
 ];
@@ -67,9 +66,24 @@ pub(crate) const THIN: &[&str] = &[
 /// MCP entry points stay on the thin first request. `search_tools` cannot
 /// activate `mcp__*` schemas, and `use_tool` is how those tools are called.
 const THIN_MCP: &[&str] = &["search_mcp_tools", "use_tool"];
+const CODE_MODE_SPAWN: &[&str] = &["spawn_agent", "spawn_agent_batch"];
 
 fn thin_always_advertised(name: &str) -> bool {
     THIN.contains(&name) || THIN_MCP.contains(&name)
+}
+
+fn spawn_schemas_hidden_from_prompt(authorized_names: &HashSet<String>) -> bool {
+    authorized_names.contains("task")
+}
+
+fn nested_spawn_advertised(name: &str, authorized_names: &HashSet<String>) -> bool {
+    CODE_MODE_SPAWN.contains(&name)
+        && authorized_names.contains(name)
+        && !spawn_schemas_hidden_from_prompt(authorized_names)
+}
+
+fn hidden_main_spawn(name: &str, authorized_names: &HashSet<String>) -> bool {
+    CODE_MODE_SPAWN.contains(&name) && spawn_schemas_hidden_from_prompt(authorized_names)
 }
 
 #[cfg(test)]
@@ -173,8 +187,10 @@ impl ToolDiscoverySession {
                 .filter(|tool| {
                     let name = tool.function.name.as_str();
                     thin_always_advertised(name)
+                        || nested_spawn_advertised(name, &authorized_names)
                         || pinned.contains(name)
-                        || inner.active.contains_key(name)
+                        || (inner.active.contains_key(name)
+                            && !hidden_main_spawn(name, &authorized_names))
                 })
                 .collect();
         }
@@ -187,10 +203,12 @@ impl ToolDiscoverySession {
             .filter(|tool| {
                 let name = tool.function.name.as_str();
                 CORE.contains(&name)
+                    || nested_spawn_advertised(name, &authorized_names)
                     || pinned.contains(name)
                     || name.starts_with("mcp__")
                     || name.starts_with("report_")
-                    || inner.active.contains_key(name)
+                    || (inner.active.contains_key(name)
+                        && !hidden_main_spawn(name, &authorized_names))
             })
             .collect()
     }
@@ -248,12 +266,20 @@ impl ToolDiscoverySession {
         }
         let query = query.to_ascii_lowercase();
         let terms = query.split_whitespace().collect::<Vec<_>>();
+        let authorized_names = inner
+            .authorized
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect::<HashSet<_>>();
         let mut ranked = inner
             .authorized
             .iter()
             .filter_map(|tool| {
                 let name = &tool.function.name;
-                if name == SEARCH_TOOLS_NAME || name.starts_with("mcp__") {
+                if name == SEARCH_TOOLS_NAME
+                    || name.starts_with("mcp__")
+                    || hidden_main_spawn(name, &authorized_names)
+                {
                     return None;
                 }
                 let folded_name = name.to_ascii_lowercase();
@@ -645,11 +671,10 @@ mod tests {
 
     #[test]
     fn thin_first_request_is_the_named_set() {
-        let mut catalog = lazy_core_names()
+        let catalog = lazy_core_names()
             .iter()
             .map(|name| tool(name))
             .collect::<Vec<_>>();
-        catalog.push(tool("execute_code"));
         let policy = ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Thin);
         let advertised = ToolDiscoverySession::default().advertise(catalog, &policy);
         let mut advertised_names = names(&advertised);
@@ -659,7 +684,8 @@ mod tests {
         assert_eq!(advertised_names, expected);
         assert!(advertised_names.contains(&"request_user_input"));
         assert!(advertised_names.contains(&SEARCH_TOOLS_NAME));
-        assert!(!advertised_names.contains(&"execute_code"));
+        assert!(advertised_names.contains(&"execute_code"));
+        assert!(!advertised_names.contains(&"spawn_agent"));
         assert!(!advertised_names.contains(&"git_status"));
         assert!(!advertised_names.contains(&"browser"));
         let exact = ToolSelectionPolicy::replacing(&["git_status", "execute_code"])
@@ -674,16 +700,20 @@ mod tests {
     }
 
     #[test]
-    fn lazy_core_stays_thirty_one_on_a_synthetic_catalog() {
-        assert_eq!(lazy_core_names().len(), 31);
+    fn lazy_core_stays_thirty_on_a_synthetic_catalog() {
+        assert_eq!(lazy_core_names().len(), 30);
         let mut catalog = lazy_core_names()
             .iter()
             .map(|name| tool(name))
             .collect::<Vec<_>>();
-        catalog.push(tool("execute_code"));
+        catalog.push(tool("task"));
+        catalog.push(tool("spawn_agent"));
+        catalog.push(tool("spawn_agent_batch"));
         let advertised = ToolDiscoverySession::default().advertise(catalog, &policy());
         assert_eq!(names(&advertised), lazy_core_names());
-        assert!(!names(&advertised).contains(&"execute_code"));
+        assert!(names(&advertised).contains(&"execute_code"));
+        assert!(!names(&advertised).contains(&"spawn_agent"));
+        assert!(!names(&advertised).contains(&"spawn_agent_batch"));
     }
 
     #[test]
@@ -726,7 +756,7 @@ mod tests {
         assert!(advertised_names.contains(&"search_mcp_tools"));
         assert!(advertised_names.contains(&"use_tool"));
         assert!(!advertised_names.contains(&"mcp__demo__echo"));
-        assert!(!advertised_names.contains(&"execute_code"));
+        assert!(advertised_names.contains(&"execute_code"));
 
         let grant = vec![tool("read_lints"), tool("execute_code")];
         assert_eq!(
@@ -771,7 +801,9 @@ mod tests {
         }
         assert!(advertised_names.contains(&"search_mcp_tools"));
         assert!(advertised_names.contains(&"use_tool"));
-        assert!(!advertised_names.contains(&"execute_code"));
+        assert!(advertised_names.contains(&"execute_code"));
+        assert!(!advertised_names.contains(&"spawn_agent"));
+        assert!(!advertised_names.contains(&"spawn_agent_batch"));
         assert!(!advertised_names.contains(&"git_status"));
         let eager = ToolDiscoverySession::default().advertise(
             crate::tool_selection::resolve_tools(
@@ -793,10 +825,82 @@ mod tests {
         let session = ToolDiscoverySession::default();
         session.advertise(authorized.clone(), &policy);
         let batch = session.begin_batch();
-        let result = session.search(&serde_json::json!({"query":"execute_code","limit":1}));
+        let result = session.search(&serde_json::json!({"query":"web_fetch","limit":1}));
         assert!(result.is_success());
         batch.commit();
-        assert!(names(&session.advertise(authorized, &policy)).contains(&"execute_code"));
+        assert!(names(&session.advertise(authorized, &policy)).contains(&"web_fetch"));
+    }
+
+    #[test]
+    fn spawn_tools_stay_out_of_the_default_core_prompt() {
+        use crate::agent::registry::{ToolProfile, ToolRegistry};
+        let registry = ToolRegistry::builtins();
+        let constraints = crate::tool_selection::ToolSelectionConstraints::default();
+        for mode in [ToolDiscoveryMode::Thin, ToolDiscoveryMode::Lazy] {
+            let policy = ToolSelectionPolicy::default().with_discovery_mode(mode);
+            let authorized = crate::tool_selection::resolve_tools(
+                registry,
+                ToolProfile::Main,
+                &policy,
+                &constraints,
+            )
+            .unwrap()
+            .into_definitions();
+            assert!(names(&authorized).contains(&"spawn_agent"));
+            assert!(names(&authorized).contains(&"spawn_agent_batch"));
+            assert!(names(&authorized).contains(&"task"));
+            let session = ToolDiscoverySession::default();
+            let advertised = session.advertise(authorized.clone(), &policy);
+            let advertised_names = names(&advertised);
+            assert!(advertised_names.contains(&"execute_code"));
+            assert!(!advertised_names.contains(&"spawn_agent"));
+            assert!(!advertised_names.contains(&"spawn_agent_batch"));
+            let batch = session.begin_batch();
+            let spawn = session.search(&serde_json::json!({"query":"spawn_agent","limit":2}));
+            assert!(spawn.is_success());
+            let spawn_json: serde_json::Value = serde_json::from_str(spawn.model_text()).unwrap();
+            assert!(!spawn_json["activated_on_next_request"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "spawn_agent" || name == "spawn_agent_batch"));
+            let batch_search =
+                session.search(&serde_json::json!({"query":"spawn_agent_batch","limit":2}));
+            assert!(batch_search.is_success());
+            let batch_json: serde_json::Value =
+                serde_json::from_str(batch_search.model_text()).unwrap();
+            assert!(!batch_json["activated_on_next_request"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "spawn_agent" || name == "spawn_agent_batch"));
+            batch.commit();
+            let after = session.advertise(authorized, &policy);
+            assert!(!names(&after).contains(&"spawn_agent"));
+            assert!(!names(&after).contains(&"spawn_agent_batch"));
+        }
+        let eager = ToolDiscoverySession::default().advertise(
+            crate::tool_selection::resolve_tools(
+                registry,
+                ToolProfile::Main,
+                &ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Eager),
+                &constraints,
+            )
+            .unwrap()
+            .into_definitions(),
+            &ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Eager),
+        );
+        assert!(names(&eager).contains(&"spawn_agent"));
+        assert!(names(&eager).contains(&"spawn_agent_batch"));
+        let nested = ToolDiscoverySession::default().advertise(
+            vec![
+                tool("read_file"),
+                tool("spawn_agent"),
+                tool(SEARCH_TOOLS_NAME),
+            ],
+            &ToolSelectionPolicy::default().with_discovery_mode(ToolDiscoveryMode::Thin),
+        );
+        assert!(names(&nested).contains(&"spawn_agent"));
     }
 
     #[test]

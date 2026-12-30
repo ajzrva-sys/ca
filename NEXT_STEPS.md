@@ -1,5 +1,15 @@
 # Next steps
 
+## Code-mode subagents
+
+Status: Done
+Default thin and lazy Main prompts omit `spawn_agent` and `spawn_agent_batch`. Helpers start through `execute_code`. The plan is [CODE-MODE-subagents](docs/exec-plans/completed/CODE-MODE-subagents.md). This is not the queue.
+
+## Warm-cache rent-or-buy tool-body offload
+
+Status: Done
+A warm prompt cache offloads stale tool bodies only when eight future cached reads of the saved tokens cost more than rewriting the request suffix. Cold caches keep the previous offload. The plan is [CTX-rent-or-buy-cache-offload](docs/exec-plans/active/CTX-rent-or-buy-cache-offload.md). This is not the queue.
+
 ## MCP doctor schema cost and secret audit
 
 Status: Done

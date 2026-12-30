@@ -146,13 +146,9 @@ pub fn project_request(
     let disabled = settings.disabled;
     let noise_reduction = settings.noise_reduction;
     drop(settings);
-    let cold = crate::prompt_cache_warm::temperature(provider, model)
-        == crate::prompt_cache_warm::Temperature::Cold;
-    let mut stats = if cold {
-        offload_cold_tool_bodies(messages, &cold_spill_dir(), true)
-    } else {
-        PruningStats::default()
-    };
+    let temperature = crate::prompt_cache_warm::temperature(provider, model);
+    let rates = crate::prompt_cache_warm::warm_rates(provider, model);
+    let mut stats = offload_tool_bodies_for_cache(messages, &cold_spill_dir(), temperature, rates);
     let pruned = project(messages, !disabled, window);
     stats.results += pruned.results;
     stats.saved_tokens += pruned.saved_tokens;
@@ -236,7 +232,8 @@ fn cold_spill_dir() -> std::path::PathBuf {
 }
 
 /// When the route cache is already expired, replace old tool bodies on this
-/// request copy with a marker and a path. A warm or unknown route is unchanged.
+/// request copy with a marker and a path. `cold = false` leaves the slice
+/// unchanged. Warm-cache rent-or-buy uses `offload_tool_bodies_for_cache`.
 /// The latest tool batch stays. The stored transcript is not this slice.
 pub fn offload_cold_tool_bodies(
     messages: &mut [ChatMessage],
@@ -246,6 +243,60 @@ pub fn offload_cold_tool_bodies(
     if !cold {
         return PruningStats::default();
     }
+    offload_stale_tool_bodies(messages, spill_dir, true)
+}
+
+pub(crate) fn offload_tool_bodies_for_cache(
+    messages: &mut [ChatMessage],
+    spill_dir: &std::path::Path,
+    temperature: crate::prompt_cache_warm::Temperature,
+    rates: Option<crate::prompt_cache_warm::WarmRates>,
+) -> PruningStats {
+    match temperature {
+        crate::prompt_cache_warm::Temperature::Cold => {
+            offload_cold_tool_bodies(messages, spill_dir, true)
+        }
+        crate::prompt_cache_warm::Temperature::Warm => {
+            let Some(rates) = rates else {
+                return PruningStats::default();
+            };
+            let Some((saved_tokens, rewrite_tokens)) =
+                stale_offload_costs(messages, spill_dir, false)
+            else {
+                return PruningStats::default();
+            };
+            let Some(decision) = crate::prompt_cache_warm::rent_or_buy_cutoff(
+                saved_tokens,
+                rewrite_tokens,
+                crate::prompt_cache_warm::RENT_OR_BUY_HORIZON_TURNS,
+                rates,
+            ) else {
+                return PruningStats::default();
+            };
+            if !decision.pays {
+                return PruningStats::default();
+            }
+            offload_stale_tool_bodies(messages, spill_dir, false)
+        }
+        crate::prompt_cache_warm::Temperature::Unknown => PruningStats::default(),
+    }
+}
+
+fn stale_tool_marker(path: &std::path::Path, cold: bool) -> String {
+    if cold {
+        format!(
+            "[Earlier tool result saved at {}. The cache for this route had expired, so this request keeps the path instead of the body.]",
+            path.display()
+        )
+    } else {
+        format!(
+            "[Earlier tool result saved at {}. Future cached reads of this body cost more than rewriting the warm prefix, so this request keeps the path instead of the body.]",
+            path.display()
+        )
+    }
+}
+
+fn stale_tool_indexes(messages: &[ChatMessage]) -> Vec<usize> {
     let calls = paired(messages);
     let incomplete = messages
         .iter()
@@ -260,7 +311,7 @@ pub fn offload_cold_tool_bodies(
         .map(|(index, _)| index)
         .collect::<HashSet<_>>();
     let latest_batch = calls.values().map(|(_, index)| *index).max();
-    let mut replacements = Vec::new();
+    let mut indexes = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         if message.role != "tool" {
             continue;
@@ -280,6 +331,72 @@ pub fn offload_cold_tool_bodies(
         if Some(*batch) == latest_batch || incomplete.contains(batch) {
             continue;
         }
+        indexes.push(index);
+    }
+    indexes
+}
+
+fn message_request_tokens(message: &ChatMessage) -> u64 {
+    8u64.saturating_add(
+        message
+            .content
+            .as_str()
+            .map_or(0, crate::context::estimate_text_tokens),
+    )
+    .saturating_add(
+        message
+            .tool_calls
+            .as_ref()
+            .map_or(0, crate::context::estimate_serialized_tokens),
+    )
+}
+
+fn stale_offload_costs(
+    messages: &[ChatMessage],
+    spill_dir: &std::path::Path,
+    cold: bool,
+) -> Option<(u64, u64)> {
+    let indexes = stale_tool_indexes(messages);
+    let first = *indexes.first()?;
+    let offload = indexes.iter().copied().collect::<HashSet<_>>();
+    let mut saved_tokens = 0u64;
+    let mut rewrite_tokens = 0u64;
+    for (index, message) in messages.iter().enumerate().skip(first) {
+        if offload.contains(&index) {
+            let text = message.content.as_str()?;
+            let digest = format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
+            let path = spill_dir.join(format!("{digest}.txt"));
+            let marker = stale_tool_marker(&path, cold);
+            let before = crate::context::estimate_text_tokens(text);
+            let after = crate::context::estimate_text_tokens(&marker);
+            saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
+            rewrite_tokens = rewrite_tokens
+                .saturating_add(8)
+                .saturating_add(after)
+                .saturating_add(
+                    message
+                        .tool_calls
+                        .as_ref()
+                        .map_or(0, crate::context::estimate_serialized_tokens),
+                );
+        } else {
+            rewrite_tokens = rewrite_tokens.saturating_add(message_request_tokens(message));
+        }
+    }
+    Some((saved_tokens, rewrite_tokens))
+}
+
+fn offload_stale_tool_bodies(
+    messages: &mut [ChatMessage],
+    spill_dir: &std::path::Path,
+    cold: bool,
+) -> PruningStats {
+    let indexes = stale_tool_indexes(messages);
+    let mut replacements = Vec::new();
+    for index in indexes {
+        let Some(text) = messages[index].content.as_str() else {
+            continue;
+        };
         let digest = format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
         let path = spill_dir.join(format!("{digest}.txt"));
         if !path.exists()
@@ -287,10 +404,7 @@ pub fn offload_cold_tool_bodies(
         {
             continue;
         }
-        let marker = format!(
-            "[Earlier tool result saved at {}. The cache for this route had expired, so this request keeps the path instead of the body.]",
-            path.display()
-        );
+        let marker = stale_tool_marker(&path, cold);
         let before = crate::context::estimate_text_tokens(text);
         let after = crate::context::estimate_text_tokens(&marker);
         replacements.push((index, marker, before, after));
@@ -1017,6 +1131,254 @@ mod tests {
             "unknown-model",
         );
         assert_eq!(unknown[2].content.as_str().unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn warm_rates(read: &str, rewrite: &str) -> crate::prompt_cache_warm::WarmRates {
+        crate::prompt_cache_warm::WarmRates {
+            read_per_million_usd: read.parse().unwrap(),
+            rewrite_per_million_usd: rewrite.parse().unwrap(),
+            input_per_million_usd: "3".parse().unwrap(),
+            output_per_million_usd: "15".parse().unwrap(),
+        }
+    }
+
+    fn stale_and_latest(old: &str, latest: &str) -> Vec<ChatMessage> {
+        let mut messages = Vec::new();
+        messages.extend(tool_turn("old", old));
+        messages.extend(tool_turn("latest", latest));
+        messages
+    }
+
+    #[test]
+    fn warm_cache_offload_when_future_reads_beat_rewrite() {
+        let old = "evidence ".repeat(20_000);
+        let mut messages = stale_and_latest(&old, "short");
+        let canonical = messages.clone();
+        let dir = std::env::temp_dir().join(format!(
+            "ca-warm-offload-pay-{}-{}",
+            std::process::id(),
+            "pay"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rates = warm_rates("0.30", "3.75");
+        let (saved, rewrite) = stale_offload_costs(&messages, &dir, false).unwrap();
+        let decision = crate::prompt_cache_warm::rent_or_buy_cutoff(
+            saved,
+            rewrite,
+            crate::prompt_cache_warm::RENT_OR_BUY_HORIZON_TURNS,
+            rates,
+        )
+        .unwrap();
+        assert!(decision.pays, "{decision:?}");
+        let stats = offload_tool_bodies_for_cache(
+            &mut messages,
+            &dir,
+            crate::prompt_cache_warm::Temperature::Warm,
+            Some(rates),
+        );
+        assert_eq!(stats.results, 1);
+        let replaced = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("old"))
+            .unwrap()
+            .content
+            .as_str()
+            .unwrap();
+        assert!(replaced.contains("saved at"));
+        assert!(replaced.contains("rewriting the warm prefix"));
+        assert_eq!(
+            messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("latest"))
+                .unwrap()
+                .content
+                .as_str()
+                .unwrap(),
+            "short"
+        );
+        assert_eq!(
+            canonical
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("old"))
+                .unwrap()
+                .content
+                .as_str()
+                .unwrap(),
+            old
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_cache_offload_skips_when_rewrite_beats_future_reads() {
+        let old = "x".repeat(1024);
+        let latest = "evidence ".repeat(20_000);
+        let mut messages = stale_and_latest(&old, &latest);
+        let original = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("old"))
+            .unwrap()
+            .content
+            .as_str()
+            .unwrap()
+            .to_string();
+        let dir = std::env::temp_dir().join(format!(
+            "ca-warm-offload-skip-{}-{}",
+            std::process::id(),
+            "skip"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rates = warm_rates("0.30", "3.75");
+        let (saved, rewrite) = stale_offload_costs(&messages, &dir, false).unwrap();
+        let decision = crate::prompt_cache_warm::rent_or_buy_cutoff(
+            saved,
+            rewrite,
+            crate::prompt_cache_warm::RENT_OR_BUY_HORIZON_TURNS,
+            rates,
+        )
+        .unwrap();
+        assert!(!decision.pays, "{decision:?}");
+        let stats = offload_tool_bodies_for_cache(
+            &mut messages,
+            &dir,
+            crate::prompt_cache_warm::Temperature::Warm,
+            Some(rates),
+        );
+        assert_eq!(stats.results, 0);
+        assert_eq!(
+            messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("old"))
+                .unwrap()
+                .content
+                .as_str()
+                .unwrap(),
+            original
+        );
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_cache_offload_skips_without_rates_and_unknown_stays() {
+        let old = "evidence ".repeat(20_000);
+        let mut warm = stale_and_latest(&old, "short");
+        let mut unknown = warm.clone();
+        let dir = std::env::temp_dir().join(format!(
+            "ca-warm-offload-unknown-{}-{}",
+            std::process::id(),
+            "unknown"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            offload_tool_bodies_for_cache(
+                &mut warm,
+                &dir,
+                crate::prompt_cache_warm::Temperature::Warm,
+                None,
+            )
+            .results,
+            0
+        );
+        assert_eq!(
+            offload_tool_bodies_for_cache(
+                &mut unknown,
+                &dir,
+                crate::prompt_cache_warm::Temperature::Unknown,
+                Some(warm_rates("0.30", "3.75")),
+            )
+            .results,
+            0
+        );
+        assert_eq!(
+            warm.iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("old"))
+                .unwrap()
+                .content
+                .as_str()
+                .unwrap(),
+            old
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_cache_offload_ignores_rent_or_buy() {
+        let old = "x".repeat(1024);
+        let latest = "evidence ".repeat(200);
+        let mut messages = stale_and_latest(&old, &latest);
+        let dir = std::env::temp_dir().join(format!(
+            "ca-cold-offload-rent-{}-{}",
+            std::process::id(),
+            "cold"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stats = offload_tool_bodies_for_cache(
+            &mut messages,
+            &dir,
+            crate::prompt_cache_warm::Temperature::Cold,
+            Some(warm_rates("0.30", "3.75")),
+        );
+        assert_eq!(stats.results, 1);
+        let replaced = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("old"))
+            .unwrap()
+            .content
+            .as_str()
+            .unwrap();
+        assert!(replaced.contains("cache for this route had expired"));
+        assert_eq!(
+            messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("latest"))
+                .unwrap()
+                .content
+                .as_str()
+                .unwrap(),
+            latest
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_cache_offload_keeps_incomplete_and_latest_batches() {
+        let old = "evidence ".repeat(20_000);
+        let mut messages = stale_and_latest(&old, "short");
+        messages[1].tool_calls.as_mut().unwrap().push(ToolCallMsg {
+            id: "missing".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                arguments_retrieved_spans: Vec::new(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "ca-warm-offload-protect-{}-{}",
+            std::process::id(),
+            "protect"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stats = offload_tool_bodies_for_cache(
+            &mut messages,
+            &dir,
+            crate::prompt_cache_warm::Temperature::Warm,
+            Some(warm_rates("0.30", "3.75")),
+        );
+        assert_eq!(stats.results, 0);
+        assert_eq!(messages[2].content.as_str().unwrap(), old);
+        assert_eq!(messages[5].content.as_str().unwrap(), "short");
+        let mut intact = stale_and_latest(&old, "short");
+        let paid = offload_tool_bodies_for_cache(
+            &mut intact,
+            &dir,
+            crate::prompt_cache_warm::Temperature::Warm,
+            Some(warm_rates("0.30", "3.75")),
+        );
+        assert_eq!(paid.results, 1);
+        assert_eq!(intact[5].content.as_str().unwrap(), "short");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
