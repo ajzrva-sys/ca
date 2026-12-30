@@ -10223,10 +10223,55 @@ fn working_tree_diff_snapshots() {
     let narrow = render_to_text(&state, 60, 24);
     assert!(unified.contains("▸ @@"), "{unified}");
     assert!(unified.contains("Esc close"), "{unified}");
+    assert!(
+        unified.contains("c comment · v select · S send 0 comments"),
+        "{unified}"
+    );
     assert!(!unified.contains("+ added"), "{unified}");
     assert!(narrow.contains("▸ @@"), "{narrow}");
     assert!(!narrow.contains("+ added"), "{narrow}");
     insta::assert_snapshot!("working_tree_diff", wide_narrow(unified, narrow));
+}
+
+#[test]
+fn inspect_diff_marks_commented_rows_and_draws_the_editor() {
+    let mut state = populated_review_diff_state();
+    state
+        .change_review
+        .comments
+        .push(crate::changes::ReviewComment {
+            path: "src/main.rs".into(),
+            hunk: Some(0),
+            side: crate::changes::ReviewCommentSide::New,
+            start_line: Some(1),
+            end_line: Some(1),
+            excerpt: "+new value".into(),
+            body: "Rename this.".into(),
+        });
+    let marked = render_to_text(&state, 100, 30);
+    assert!(
+        marked.contains("* +new value")
+            || marked.contains("*+new value")
+            || marked.contains("* +new"),
+        "{marked}"
+    );
+    assert!(marked.contains("S send 1 comments"), "{marked}");
+    state.change_review.comment_editor = Some(crate::changes::CommentEditor {
+        text: "Rename this.".into(),
+        cursor: "Rename this.".len(),
+        path: "src/main.rs".into(),
+        hunk: Some(0),
+        side: crate::changes::ReviewCommentSide::New,
+        start_line: Some(1),
+        end_line: Some(1),
+        excerpt: "+new value".into(),
+    });
+    let editor = render_to_text(&state, 100, 30);
+    assert!(
+        editor.contains("Comment · Enter save · Esc cancel"),
+        "{editor}"
+    );
+    assert!(editor.contains("Rename this."), "{editor}");
 }
 
 #[test]

@@ -1171,7 +1171,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         Diff,
         "diff",
         ["changes"],
-        "Review working-tree diffs unified or side by side",
+        "Review working-tree diffs unified or side by side, with line comments",
         "",
         Workspace,
         IdleOnly,

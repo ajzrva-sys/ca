@@ -186,6 +186,58 @@ pub enum GitReviewOperation {
     Committing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewCommentSide {
+    Old,
+    New,
+}
+
+impl ReviewCommentSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Old => "old",
+            Self::New => "new",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewComment {
+    pub path: String,
+    pub hunk: Option<usize>,
+    pub side: ReviewCommentSide,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub excerpt: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentEditor {
+    pub text: String,
+    pub cursor: usize,
+    pub path: String,
+    pub hunk: Option<usize>,
+    pub side: ReviewCommentSide,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowLocation {
+    pub hunk: Option<usize>,
+    pub hunk_header: bool,
+    pub side: ReviewCommentSide,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub excerpt: String,
+}
+
+const MAX_REVIEW_COMMENT_CHARS: usize = 4096;
+const MAX_REVIEW_MESSAGE_BYTES: usize = 16 * 1024;
+const MAX_REVIEW_EXCERPT_LINES: usize = 3;
+
 #[derive(Debug, Clone)]
 pub struct ChangeReviewState {
     pub open: bool,
@@ -213,6 +265,11 @@ pub struct ChangeReviewState {
     pub cancelled_commit_head: Option<Option<String>>,
     pub generation: u64,
     pub hide: ReviewHide,
+    pub cursor: usize,
+    pub select_anchor: Option<usize>,
+    pub comments: Vec<ReviewComment>,
+    pub comment_editor: Option<CommentEditor>,
+    pub review_body_height: Cell<u16>,
 }
 
 impl Default for ChangeReviewState {
@@ -243,6 +300,11 @@ impl Default for ChangeReviewState {
             cancelled_commit_head: None,
             generation: 0,
             hide: ReviewHide::default(),
+            cursor: 0,
+            select_anchor: None,
+            comments: Vec::new(),
+            comment_editor: None,
+            review_body_height: Cell::new(0),
         }
     }
 }
@@ -389,6 +451,205 @@ impl ChangeReviewState {
             ReviewFilter::Comments => self.hide.comments = !self.hide.comments,
         }
         self.realign_selection();
+    }
+
+    pub fn reset_diff_cursor(&mut self) {
+        self.cursor = 0;
+        self.select_anchor = None;
+        self.comment_editor = None;
+    }
+
+    pub fn inspect_row_count(&self, split: bool) -> usize {
+        review_diff_rows(&self.diff_content, split).len()
+    }
+
+    pub fn clamp_cursor(&mut self, split: bool) {
+        let count = self.inspect_row_count(split);
+        if count == 0 {
+            self.cursor = 0;
+            self.select_anchor = None;
+            return;
+        }
+        self.cursor = self.cursor.min(count - 1);
+        if let Some(anchor) = self.select_anchor {
+            self.select_anchor = Some(anchor.min(count - 1));
+        }
+    }
+
+    pub fn move_cursor(&mut self, delta: isize, split: bool) {
+        self.clamp_cursor(split);
+        let count = self.inspect_row_count(split);
+        if count == 0 || delta == 0 {
+            return;
+        }
+        let max = count - 1;
+        self.cursor = if delta < 0 {
+            self.cursor.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.cursor.saturating_add(delta as usize).min(max)
+        };
+        self.follow_cursor();
+    }
+
+    pub fn follow_cursor(&mut self) {
+        let height = usize::from(self.review_body_height.get().max(1));
+        let cursor = self.cursor;
+        let scroll = usize::from(self.scroll);
+        if cursor < scroll {
+            self.scroll = u16::try_from(cursor).unwrap_or(u16::MAX);
+        } else if cursor >= scroll.saturating_add(height) {
+            let next = cursor.saturating_add(1).saturating_sub(height);
+            self.scroll = u16::try_from(next).unwrap_or(u16::MAX);
+        }
+    }
+
+    pub fn toggle_line_selection(&mut self) {
+        if self.select_anchor.is_some() {
+            self.select_anchor = None;
+        } else {
+            self.select_anchor = Some(self.cursor);
+        }
+    }
+
+    pub fn selection_range(&self) -> (usize, usize) {
+        match self.select_anchor {
+            Some(anchor) => (anchor.min(self.cursor), anchor.max(self.cursor)),
+            None => (self.cursor, self.cursor),
+        }
+    }
+
+    pub fn row_is_selected(&self, row: usize) -> bool {
+        let (start, end) = self.selection_range();
+        self.select_anchor.is_some() && row >= start && row <= end
+    }
+
+    pub fn open_comment_editor(&mut self, split: bool) -> bool {
+        self.clamp_cursor(split);
+        let Some(path) = self.diff_path.clone() else {
+            return false;
+        };
+        let (start, end) = self.selection_range();
+        let rows = review_diff_rows(&self.diff_content, split);
+        if rows.is_empty() {
+            return false;
+        }
+        let on_hunk = self.select_anchor.is_none()
+            && rows.get(self.cursor).is_some_and(|row| row.hunk_header);
+        let (range_start, range_end) = if on_hunk {
+            (self.cursor, self.cursor)
+        } else {
+            (start, end)
+        };
+        let mut excerpt_lines = Vec::new();
+        let mut hunk = None;
+        let mut old_start = None;
+        let mut old_end = None;
+        let mut new_start = None;
+        let mut new_end = None;
+        for index in range_start..=range_end {
+            let Some(location) = review_row_location(&self.diff_content, split, index) else {
+                continue;
+            };
+            if hunk.is_none() {
+                hunk = location.hunk;
+            }
+            if let Some(line) = location.old_line {
+                old_start = Some(old_start.map_or(line, |current: u32| current.min(line)));
+                old_end = Some(old_end.map_or(line, |current: u32| current.max(line)));
+            }
+            if let Some(line) = location.new_line {
+                new_start = Some(new_start.map_or(line, |current: u32| current.min(line)));
+                new_end = Some(new_end.map_or(line, |current: u32| current.max(line)));
+            }
+            if excerpt_lines.len() < MAX_REVIEW_EXCERPT_LINES {
+                excerpt_lines.push(location.excerpt);
+            }
+        }
+        let (side, start_line, end_line) = if on_hunk {
+            (ReviewCommentSide::New, None, None)
+        } else if new_start.is_some() {
+            (ReviewCommentSide::New, new_start, new_end)
+        } else {
+            (ReviewCommentSide::Old, old_start, old_end)
+        };
+        self.comment_editor = Some(CommentEditor {
+            text: String::new(),
+            cursor: 0,
+            path,
+            hunk,
+            side,
+            start_line,
+            end_line,
+            excerpt: excerpt_lines.join("\n"),
+        });
+        true
+    }
+
+    pub fn save_comment_editor(&mut self) -> bool {
+        let Some(editor) = self.comment_editor.take() else {
+            return false;
+        };
+        let body = editor.text.trim().to_string();
+        if body.is_empty() {
+            self.comment_editor = Some(editor);
+            return false;
+        }
+        self.comments.push(ReviewComment {
+            path: editor.path,
+            hunk: editor.hunk,
+            side: editor.side,
+            start_line: editor.start_line,
+            end_line: editor.end_line,
+            excerpt: editor.excerpt,
+            body,
+        });
+        self.select_anchor = None;
+        true
+    }
+
+    pub fn delete_comment_at_cursor(&mut self, split: bool) -> bool {
+        let Some(path) = self.diff_path.clone() else {
+            return false;
+        };
+        let Some(location) = review_row_location(&self.diff_content, split, self.cursor) else {
+            return false;
+        };
+        let Some(index) = self.comments.iter().rposition(|comment| {
+            comment.path == path && comment_covers_location(comment, &location)
+        }) else {
+            return false;
+        };
+        self.comments.remove(index);
+        true
+    }
+
+    pub fn row_has_comment(&self, split: bool, row: usize) -> bool {
+        let Some(path) = self.diff_path.as_deref() else {
+            return false;
+        };
+        let Some(location) = review_row_location(&self.diff_content, split, row) else {
+            return false;
+        };
+        self.comments
+            .iter()
+            .any(|comment| comment.path == path && comment_covers_location(comment, &location))
+    }
+
+    pub fn insert_comment_char(&mut self, character: char) {
+        let Some(editor) = self.comment_editor.as_mut() else {
+            return;
+        };
+        if editor.text.chars().count() >= MAX_REVIEW_COMMENT_CHARS {
+            return;
+        }
+        editor.text.insert(editor.cursor, character);
+        editor.cursor += character.len_utf8();
+    }
+
+    pub fn insert_comment_text(&mut self, text: &str) {
+        for character in text.chars().filter(|character| !character.is_control()) {
+            self.insert_comment_char(character);
+        }
     }
 
     pub fn filter_hint(&self) -> String {
@@ -538,6 +799,221 @@ pub fn hunk_scroll_offsets(diff: &str, split: bool) -> Vec<u16> {
         .filter(|(_, row)| row.hunk_header)
         .map(|(index, _)| u16::try_from(index).unwrap_or(u16::MAX))
         .collect()
+}
+
+pub fn review_row_location(diff: &str, split: bool, row: usize) -> Option<RowLocation> {
+    let rows = review_diff_rows(diff, split);
+    let target = rows.get(row)?;
+    let mut old_line = 0u32;
+    let mut new_line = 0u32;
+    let mut in_hunk = false;
+    for (index, current) in rows.iter().enumerate() {
+        if current.hunk_header {
+            if let Some((old_start, new_start)) = parse_hunk_header(&current.left) {
+                old_line = old_start;
+                new_line = new_start;
+                in_hunk = true;
+            }
+            if index == row {
+                return Some(RowLocation {
+                    hunk: current.hunk,
+                    hunk_header: true,
+                    side: ReviewCommentSide::New,
+                    old_line: in_hunk.then_some(old_line),
+                    new_line: in_hunk.then_some(new_line),
+                    excerpt: current.left.clone(),
+                });
+            }
+            continue;
+        }
+        if !in_hunk {
+            if index == row {
+                return Some(RowLocation {
+                    hunk: current.hunk,
+                    hunk_header: false,
+                    side: ReviewCommentSide::New,
+                    old_line: None,
+                    new_line: None,
+                    excerpt: row_excerpt(current),
+                });
+            }
+            continue;
+        }
+        let location = locate_body_row(current, &mut old_line, &mut new_line);
+        if index == row {
+            return Some(location);
+        }
+    }
+    Some(RowLocation {
+        hunk: target.hunk,
+        hunk_header: target.hunk_header,
+        side: ReviewCommentSide::New,
+        old_line: None,
+        new_line: None,
+        excerpt: row_excerpt(target),
+    })
+}
+
+pub fn format_review_comments_message(comments: &[ReviewComment]) -> Option<String> {
+    if comments.is_empty() {
+        return None;
+    }
+    let mut ordered = comments.to_vec();
+    ordered.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then_with(|| {
+                left.start_line
+                    .unwrap_or(u32::MAX)
+                    .cmp(&right.start_line.unwrap_or(u32::MAX))
+            })
+            .then_with(|| left.hunk.cmp(&right.hunk))
+            .then_with(|| left.end_line.cmp(&right.end_line))
+    });
+    let mut message = String::from("Review comments on the working-tree diff:\n");
+    for (index, comment) in ordered.iter().enumerate() {
+        let path = crate::terminal_text::sanitize_terminal_text(&comment.path);
+        let location = comment_location_label(comment);
+        if location.is_empty() {
+            message.push_str(&format!("{}. {path}:\n", index + 1));
+        } else {
+            message.push_str(&format!("{}. {path} ({location}):\n", index + 1));
+        }
+        let excerpt = crate::terminal_text::sanitize_terminal_text(&comment.excerpt);
+        for line in excerpt.lines().take(MAX_REVIEW_EXCERPT_LINES) {
+            message.push_str("   > ");
+            message.push_str(line);
+            message.push('\n');
+        }
+        let body = crate::terminal_text::sanitize_terminal_text(&comment.body);
+        for line in body.lines() {
+            message.push_str("   ");
+            message.push_str(line);
+            message.push('\n');
+        }
+    }
+    if message.len() > MAX_REVIEW_MESSAGE_BYTES {
+        let mut end = MAX_REVIEW_MESSAGE_BYTES;
+        while end > 0 && !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    Some(message)
+}
+
+fn comment_location_label(comment: &ReviewComment) -> String {
+    match (comment.start_line, comment.end_line) {
+        (Some(start), Some(end)) if start == end => {
+            format!("{} line {start}", comment.side.as_str())
+        }
+        (Some(start), Some(end)) => {
+            format!("{} lines {start}-{end}", comment.side.as_str())
+        }
+        (Some(start), None) => format!("{} line {start}", comment.side.as_str()),
+        _ => comment
+            .hunk
+            .map(|hunk| format!("hunk {}", hunk + 1))
+            .unwrap_or_default(),
+    }
+}
+
+fn comment_covers_location(comment: &ReviewComment, location: &RowLocation) -> bool {
+    let hunk_comment = comment.excerpt.starts_with("@@");
+    if location.hunk_header || hunk_comment {
+        return hunk_comment && location.hunk_header && comment.hunk == location.hunk;
+    }
+    let line = match comment.side {
+        ReviewCommentSide::Old => location.old_line,
+        ReviewCommentSide::New => location.new_line.or(location.old_line),
+    };
+    match (comment.start_line, comment.end_line, line) {
+        (Some(start), Some(end), Some(line)) => line >= start && line <= end,
+        (Some(start), None, Some(line)) => line == start,
+        _ => comment.hunk == location.hunk && comment.start_line.is_none(),
+    }
+}
+
+fn locate_body_row(row: &ReviewDiffRow, old_line: &mut u32, new_line: &mut u32) -> RowLocation {
+    let mut row_old = None;
+    let mut row_new = None;
+    if row.right.is_some() {
+        match row.left_kind {
+            ReviewDiffKind::Delete | ReviewDiffKind::Context => {
+                row_old = Some(*old_line);
+                *old_line = old_line.saturating_add(1);
+            }
+            _ => {}
+        }
+        match row.right_kind {
+            ReviewDiffKind::Insert | ReviewDiffKind::Context => {
+                row_new = Some(*new_line);
+                *new_line = new_line.saturating_add(1);
+            }
+            _ => {}
+        }
+    } else {
+        match row.left_kind {
+            ReviewDiffKind::Delete => {
+                row_old = Some(*old_line);
+                *old_line = old_line.saturating_add(1);
+            }
+            ReviewDiffKind::Insert => {
+                row_new = Some(*new_line);
+                *new_line = new_line.saturating_add(1);
+            }
+            ReviewDiffKind::Context => {
+                row_old = Some(*old_line);
+                row_new = Some(*new_line);
+                *old_line = old_line.saturating_add(1);
+                *new_line = new_line.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    let side = if row_new.is_some() {
+        ReviewCommentSide::New
+    } else {
+        ReviewCommentSide::Old
+    };
+    RowLocation {
+        hunk: row.hunk,
+        hunk_header: false,
+        side,
+        old_line: row_old,
+        new_line: row_new,
+        excerpt: row_excerpt(row),
+    }
+}
+
+fn row_excerpt(row: &ReviewDiffRow) -> String {
+    if let Some(right) = &row.right {
+        if row.right_kind != ReviewDiffKind::Empty && !right.is_empty() {
+            return right.clone();
+        }
+        if row.left_kind != ReviewDiffKind::Empty && !row.left.is_empty() {
+            return row.left.clone();
+        }
+        return right.clone();
+    }
+    row.left.clone()
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
+    let rest = line.strip_prefix("@@")?;
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('-')?;
+    let (old_part, rest) = rest.split_once(' ')?;
+    let old_start = parse_hunk_start(old_part)?;
+    let rest = rest.trim_start().strip_prefix('+')?;
+    let new_part = rest.split_whitespace().next()?;
+    let new_start = parse_hunk_start(new_part)?;
+    Some((old_start, new_start))
+}
+
+fn parse_hunk_start(part: &str) -> Option<u32> {
+    let start = part.split(',').next()?;
+    start.parse().ok()
 }
 
 const LOCKFILE_NAMES: &[&str] = &[
@@ -2493,6 +2969,92 @@ mod tests {
             .expect("an addition without a removal leaves the removed column empty");
         assert_eq!(tail.left, "");
         assert_eq!(tail.left_kind, ReviewDiffKind::Empty);
+    }
+
+    #[test]
+    fn review_row_location_maps_unified_and_split_lines() {
+        let unified = review_diff_rows(PAIRED_DIFF, false);
+        assert_eq!(unified.len(), 8);
+        let header = review_row_location(PAIRED_DIFF, false, 0).unwrap();
+        assert!(header.hunk_header);
+        assert_eq!(header.hunk, Some(0));
+        assert_eq!(header.old_line, Some(1));
+        assert_eq!(header.new_line, Some(1));
+
+        let removed = review_row_location(PAIRED_DIFF, false, 1).unwrap();
+        assert_eq!(removed.old_line, Some(1));
+        assert_eq!(removed.new_line, None);
+        assert_eq!(removed.side, ReviewCommentSide::Old);
+        assert_eq!(removed.excerpt, "-a");
+
+        let added = review_row_location(PAIRED_DIFF, false, 3).unwrap();
+        assert_eq!(added.old_line, None);
+        assert_eq!(added.new_line, Some(1));
+        assert_eq!(added.side, ReviewCommentSide::New);
+        assert_eq!(added.excerpt, "+c");
+
+        let context = review_row_location(PAIRED_DIFF, false, 5).unwrap();
+        assert_eq!(context.old_line, Some(3));
+        assert_eq!(context.new_line, Some(3));
+        assert_eq!(context.excerpt, " context");
+
+        let later = review_row_location(PAIRED_DIFF, false, 7).unwrap();
+        assert_eq!(later.hunk, Some(1));
+        assert_eq!(later.new_line, Some(20));
+        assert_eq!(later.excerpt, "+z");
+        assert!(review_row_location(PAIRED_DIFF, false, 8).is_none());
+
+        let split_header = review_row_location(PAIRED_DIFF, true, 1).unwrap();
+        assert!(split_header.hunk_header);
+        assert_eq!(split_header.hunk, Some(0));
+        let paired = review_row_location(PAIRED_DIFF, true, 2).unwrap();
+        assert_eq!(paired.old_line, Some(1));
+        assert_eq!(paired.new_line, Some(1));
+        assert_eq!(paired.excerpt, "+c");
+        let split_context = review_row_location(PAIRED_DIFF, true, 4).unwrap();
+        assert_eq!(split_context.old_line, Some(3));
+        assert_eq!(split_context.new_line, Some(3));
+        let split_added = review_row_location(PAIRED_DIFF, true, 6).unwrap();
+        assert_eq!(split_added.old_line, None);
+        assert_eq!(split_added.new_line, Some(20));
+        assert_eq!(split_added.excerpt, "+z");
+        let legend = review_row_location(PAIRED_DIFF, true, 0).unwrap();
+        assert!(!legend.hunk_header);
+        assert_eq!(legend.old_line, None);
+        assert_eq!(legend.new_line, None);
+    }
+
+    #[test]
+    fn format_review_comments_message_lists_file_and_line_order() {
+        let comments = vec![
+            ReviewComment {
+                path: "src/b.rs".into(),
+                hunk: Some(0),
+                side: ReviewCommentSide::New,
+                start_line: Some(2),
+                end_line: Some(2),
+                excerpt: "+b".into(),
+                body: "Second file.".into(),
+            },
+            ReviewComment {
+                path: "src/a.rs".into(),
+                hunk: Some(0),
+                side: ReviewCommentSide::New,
+                start_line: Some(40),
+                end_line: Some(42),
+                excerpt: "+    let x = 1\n+    let y = 2\n+    let z = 3\n+    extra".into(),
+                body: "Rename x to count.".into(),
+            },
+        ];
+        let message = format_review_comments_message(&comments).unwrap();
+        assert!(message.starts_with("Review comments on the working-tree diff:\n"));
+        let first = message.find("1. src/a.rs (new lines 40-42):").unwrap();
+        let second = message.find("2. src/b.rs (new line 2):").unwrap();
+        assert!(first < second);
+        assert!(message.contains("   > +    let x = 1\n"));
+        assert!(message.contains("   Rename x to count.\n"));
+        assert!(!message.contains("extra"));
+        assert!(format_review_comments_message(&[]).is_none());
     }
 
     fn git(root: &Path, args: &[&str]) {

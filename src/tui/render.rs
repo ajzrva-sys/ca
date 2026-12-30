@@ -16758,11 +16758,15 @@ fn inspect_diff_title(state: &AppState) -> String {
 
 fn inspect_diff_hint(hunk_index: usize, hunk_count: usize) -> String {
     if hunk_count == 0 {
-        "n/p files · m reviewed · ↑↓ scroll · Esc close".to_string()
+        "n/p files · m reviewed · ↑↓ cursor · Esc close".to_string()
     } else {
         let current = hunk_index.min(hunk_count - 1) + 1;
         format!("hunk {current}/{hunk_count} · [ ] hunks · n/p files · m reviewed · Esc close")
     }
+}
+
+fn inspect_comment_hint(comment_count: usize) -> String {
+    format!("c comment · v select · S send {comment_count} comments")
 }
 
 fn current_hunk_index(offsets: &[u16], hunk_index: usize) -> usize {
@@ -16773,6 +16777,28 @@ fn current_hunk_index(offsets: &[u16], hunk_index: usize) -> usize {
     }
 }
 
+fn inspect_row_gutter(cursor: bool, commented: bool) -> &'static str {
+    match (cursor, commented) {
+        (true, true) => ">*",
+        (true, false) => "> ",
+        (false, true) => "* ",
+        (false, false) => "  ",
+    }
+}
+
+fn inspect_row_style(style: Style, cursor: bool, selected: bool, theme: &ThemePalette) -> Style {
+    if cursor {
+        style
+            .fg(theme.accent_foreground)
+            .bg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else if selected {
+        style.bg(theme.paste_bg).add_modifier(Modifier::BOLD)
+    } else {
+        style
+    }
+}
+
 fn render_inspect_diff(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
     let theme = palette(state);
     let split = state
@@ -16780,52 +16806,107 @@ fn render_inspect_diff(frame: &mut ratatui::Frame, area: Rect, state: &AppState)
         .split(state.change_review.review_columns.get());
     let offsets = crate::changes::hunk_scroll_offsets(&state.change_review.diff_content, split);
     let hunk_index = current_hunk_index(&offsets, state.change_review.hunk_index);
-    let current_offset = offsets.get(hunk_index).copied();
+    let rows = crate::changes::review_diff_rows(&state.change_review.diff_content, split);
+    let cursor = state.change_review.cursor.min(rows.len().saturating_sub(1));
+    let editor_height = if state.change_review.comment_editor.is_some() {
+        4.min(area.height.saturating_sub(1))
+    } else {
+        0
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(editor_height)])
+        .split(area);
+    let body = chunks[0];
+    state.change_review.review_body_height.set(body.height);
+    let gutter_width = 2usize;
     let lines = if split {
-        let width = usize::from(area.width);
+        let width = usize::from(body.width).saturating_sub(gutter_width);
         let left_width = width.saturating_sub(1) / 2;
         let right_width = width.saturating_sub(1 + left_width);
-        crate::changes::review_diff_rows(&state.change_review.diff_content, true)
-            .into_iter()
-            .map(|row| {
+        rows.iter()
+            .enumerate()
+            .map(|(index, row)| {
                 let current = row.hunk_header && row.hunk == Some(hunk_index);
-                if let Some(right) = row.right {
-                    let left_style = review_kind_style(&theme, row.left_kind, &row.left, current);
-                    let right_style = review_kind_style(&theme, row.right_kind, &right, current);
+                let on_cursor = index == cursor;
+                let selected = state.change_review.row_is_selected(index);
+                let commented = state.change_review.row_has_comment(true, index);
+                let gutter = inspect_row_gutter(on_cursor, commented);
+                let gutter_style = inspect_row_style(
+                    Style::default().fg(theme.muted),
+                    on_cursor,
+                    selected,
+                    &theme,
+                );
+                if let Some(right) = &row.right {
+                    let left_style = inspect_row_style(
+                        review_kind_style(&theme, row.left_kind, &row.left, current),
+                        on_cursor,
+                        selected,
+                        &theme,
+                    );
+                    let right_style = inspect_row_style(
+                        review_kind_style(&theme, row.right_kind, right, current),
+                        on_cursor,
+                        selected,
+                        &theme,
+                    );
                     Line::from(vec![
+                        Span::styled(gutter, gutter_style),
                         Span::styled(fit_display_width(&row.left, left_width), left_style),
                         Span::styled("│", Style::default().fg(theme.muted)),
-                        Span::styled(fit_display_width(&right, right_width), right_style),
+                        Span::styled(fit_display_width(right, right_width), right_style),
                     ])
                 } else {
-                    let style = review_kind_style(&theme, row.left_kind, &row.left, current);
+                    let style = inspect_row_style(
+                        review_kind_style(&theme, row.left_kind, &row.left, current),
+                        on_cursor,
+                        selected,
+                        &theme,
+                    );
                     let shown = if current {
                         format!("▸ {}", row.left)
                     } else {
-                        row.left
+                        row.left.clone()
                     };
-                    Line::from(Span::styled(shown, style))
+                    Line::from(vec![
+                        Span::styled(gutter, gutter_style),
+                        Span::styled(shown, style),
+                    ])
                 }
             })
             .collect::<Vec<_>>()
     } else {
-        state
-            .change_review
-            .diff_content
-            .lines()
+        rows.iter()
             .enumerate()
-            .map(|(index, line)| {
-                let current = current_offset == Some(u16::try_from(index).unwrap_or(u16::MAX));
+            .map(|(index, row)| {
+                let current = row.hunk_header && row.hunk == Some(hunk_index);
+                let on_cursor = index == cursor;
+                let selected = state.change_review.row_is_selected(index);
+                let commented = state.change_review.row_has_comment(false, index);
                 let shown = if current {
-                    format!("▸ {line}")
+                    format!("▸ {}", row.left)
                 } else {
-                    line.to_string()
+                    row.left.clone()
                 };
-                let mut style = diff_text_style(&theme, line);
-                if current {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                Line::from(Span::styled(shown, style))
+                let style = inspect_row_style(
+                    diff_text_style(&theme, &row.left),
+                    on_cursor,
+                    selected,
+                    &theme,
+                );
+                Line::from(vec![
+                    Span::styled(
+                        inspect_row_gutter(on_cursor, commented),
+                        inspect_row_style(
+                            Style::default().fg(theme.muted),
+                            on_cursor,
+                            selected,
+                            &theme,
+                        ),
+                    ),
+                    Span::styled(shown, style),
+                ])
             })
             .collect::<Vec<_>>()
     };
@@ -16833,8 +16914,45 @@ fn render_inspect_diff(frame: &mut ratatui::Frame, area: Rect, state: &AppState)
         Paragraph::new(Text::from(lines))
             .scroll((state.change_review.scroll, 0))
             .wrap(Wrap { trim: false }),
-        area,
+        body,
     );
+    if let Some(editor) = &state.change_review.comment_editor {
+        if editor_height > 0 {
+            let cursor = editor.cursor.min(editor.text.len());
+            let (before, after) = editor.text.split_at(cursor);
+            let mut spans = vec![Span::raw(crate::terminal_text::sanitize_terminal_text(
+                before,
+            ))];
+            if let Some(character) = after.chars().next() {
+                spans.push(Span::styled(
+                    character.to_string(),
+                    Style::default()
+                        .fg(theme.accent_foreground)
+                        .bg(theme.accent),
+                ));
+                spans.push(Span::raw(crate::terminal_text::sanitize_terminal_text(
+                    &after[character.len_utf8()..],
+                )));
+            } else {
+                spans.push(Span::styled(
+                    " ",
+                    Style::default()
+                        .fg(theme.accent_foreground)
+                        .bg(theme.accent),
+                ));
+            }
+            let block = crate::tui::overlay::standard_block(
+                " Comment · Enter save · Esc cancel ",
+                theme.accent,
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(spans))
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                chunks[1],
+            );
+        }
+    }
 }
 
 fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
@@ -16891,6 +17009,7 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
         header_height = header_height.saturating_add(wrapped_height(&safe));
     }
     let footer_height = match state.change_review.mode {
+        ChangeViewMode::Diff if !state.change_review.is_commit() => 3,
         ChangeViewMode::Confirm | ChangeViewMode::List | ChangeViewMode::Diff => 2,
         ChangeViewMode::Subject => 1,
     };
@@ -17219,6 +17338,12 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
             hint,
             Style::default().fg(theme.muted),
         ))];
+        if state.change_review.mode == ChangeViewMode::Diff && !state.change_review.is_commit() {
+            lines.push(Line::from(Span::styled(
+                inspect_comment_hint(state.change_review.comments.len()),
+                Style::default().fg(theme.muted),
+            )));
+        }
         if matches!(
             state.change_review.mode,
             ChangeViewMode::List | ChangeViewMode::Diff

@@ -1073,6 +1073,11 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
             if state.voice.is_some() {
                 return true;
             }
+            if state.change_review.open && state.change_review.comment_editor.is_some() {
+                let pasted = crate::terminal_text::sanitize_terminal_text(text);
+                state.change_review.insert_comment_text(&pasted);
+                return true;
+            }
             if state.file_picker_open {
                 let pasted = crate::terminal_text::sanitize_terminal_text(text);
                 for character in pasted.chars().filter(|character| !character.is_control()) {
@@ -8554,13 +8559,18 @@ fn open_adjacent_review_file(state: &mut crate::app::AppState, later: bool) {
     state.change_review.selected_index = index;
     state.change_review.hunk_index = 0;
     state.change_review.scroll = 0;
+    state.change_review.reset_diff_cursor();
     let file = state.change_review.files[index].clone();
     state.pending_input_action = Some(crate::tui::commands::InputAction::OpenChangeDiff(file));
 }
 
-fn jump_review_hunk(state: &mut crate::app::AppState, later: bool) {
+fn inspect_review_split(state: &crate::app::AppState) -> bool {
     let columns = state.change_review.columns_for_layout(state.viewport_width);
-    let split = state.diff_view.split(columns);
+    state.diff_view.split(columns)
+}
+
+fn jump_review_hunk(state: &mut crate::app::AppState, later: bool) {
+    let split = inspect_review_split(state);
     let offsets = crate::changes::hunk_scroll_offsets(&state.change_review.diff_content, split);
     if offsets.is_empty() {
         return;
@@ -8573,6 +8583,132 @@ fn jump_review_hunk(state: &mut crate::app::AppState, later: bool) {
     };
     state.change_review.hunk_index = next;
     state.change_review.scroll = offsets[next];
+    if !state.change_review.is_commit() {
+        state.change_review.cursor = usize::from(offsets[next]);
+        state.change_review.select_anchor = None;
+    }
+}
+
+fn handle_review_comment_editor(
+    state: &mut crate::app::AppState,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> bool {
+    match code {
+        KeyCode::Esc => {
+            state.change_review.comment_editor = None;
+        }
+        KeyCode::Enter => {
+            if !state.change_review.save_comment_editor() {
+                state.status_message = Some("Comment is empty".into());
+            }
+        }
+        KeyCode::Left => {
+            if let Some(editor) = state.change_review.comment_editor.as_mut() {
+                editor.cursor = previous_char_boundary(&editor.text, editor.cursor);
+            }
+        }
+        KeyCode::Right => {
+            if let Some(editor) = state.change_review.comment_editor.as_mut() {
+                editor.cursor = next_char_boundary(&editor.text, editor.cursor);
+            }
+        }
+        KeyCode::Home => {
+            if let Some(editor) = state.change_review.comment_editor.as_mut() {
+                editor.cursor = 0;
+            }
+        }
+        KeyCode::End => {
+            if let Some(editor) = state.change_review.comment_editor.as_mut() {
+                editor.cursor = editor.text.len();
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(editor) = state.change_review.comment_editor.as_mut() {
+                if editor.cursor > 0 {
+                    let previous = previous_char_boundary(&editor.text, editor.cursor);
+                    editor.text.replace_range(previous..editor.cursor, "");
+                    editor.cursor = previous;
+                }
+            }
+        }
+        KeyCode::Char(character)
+            if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && !character.is_control() =>
+        {
+            state.change_review.insert_comment_char(character);
+        }
+        _ => {}
+    }
+    true
+}
+
+fn send_review_comments(state: &mut crate::app::AppState) {
+    let Some(message) =
+        crate::changes::format_review_comments_message(&state.change_review.comments)
+    else {
+        state.status_message = Some("No review comments to send".into());
+        return;
+    };
+    if !state.input.is_empty() {
+        state.status_message = Some("Clear the composer before sending review comments".into());
+        return;
+    }
+    state.change_review.open = false;
+    state.change_review.comment_editor = None;
+    state.input = message;
+    state.input_cursor = state.input.len();
+    if state.turn_lifecycle.is_active() {
+        if crate::queue_composer_draft(state) {
+            state.pending_input_action =
+                Some(crate::tui::commands::InputAction::PersistSessionQueue);
+        }
+        return;
+    }
+    state.pending_composer_submit = true;
+}
+
+fn handle_inspect_diff_comment_keys(
+    state: &mut crate::app::AppState,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> bool {
+    if state.change_review.is_commit() || !review_motion_key(modifiers) {
+        return false;
+    }
+    let split = inspect_review_split(state);
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.change_review.move_cursor(-1, split);
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.change_review.move_cursor(1, split);
+            true
+        }
+        KeyCode::Char('v') => {
+            state.change_review.clamp_cursor(split);
+            state.change_review.toggle_line_selection();
+            true
+        }
+        KeyCode::Char('c') => {
+            if !state.change_review.open_comment_editor(split) {
+                state.status_message = Some("No diff row to comment on".into());
+            }
+            true
+        }
+        KeyCode::Char('x') => {
+            if !state.change_review.delete_comment_at_cursor(split) {
+                state.status_message = Some("No review comment on this row".into());
+            }
+            true
+        }
+        KeyCode::Char('S') => {
+            send_review_comments(state);
+            true
+        }
+        _ => false,
+    }
 }
 
 fn handle_change_review(
@@ -8588,6 +8724,10 @@ fn handle_change_review(
                 Some(crate::tui::commands::InputAction::CancelChangeOperation);
         }
         return true;
+    }
+
+    if state.change_review.comment_editor.is_some() {
+        return handle_review_comment_editor(state, code, modifiers);
     }
 
     if matches!(
@@ -8612,6 +8752,12 @@ fn handle_change_review(
             Some(file)
         }
     };
+
+    if state.change_review.mode == ChangeViewMode::Diff
+        && handle_inspect_diff_comment_keys(state, code, modifiers)
+    {
+        return true;
+    }
 
     match state.change_review.mode {
         ChangeViewMode::List => match code {
