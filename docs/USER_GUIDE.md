@@ -122,7 +122,9 @@ DeepSeek parent can delegate a task to a configured OpenAI or native Codex route
 while keeping its own model selected. Ask CA to use the provider and model you
 want for the helper. CA can discover exact configured identities with
 `list_agent_routes` and select a child `route` on `spawn_agent`, each
-`spawn_agent_batch` task, or `task`. It then uses the same `list_agents`,
+`spawn_agent_batch` task, or `task`. Default thin and lazy prompts keep those
+spawn schemas out of the first request; start the helper through `execute_code`
+`ca_tool`. Eager mode still advertises the spawn tools. It then uses the same `list_agents`,
 `await_agent`, `send_agent_message`, and `cancel_agent` controls across providers.
 The returned helper snapshots include their provider and model.
 

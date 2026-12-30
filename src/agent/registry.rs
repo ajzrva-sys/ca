@@ -2384,7 +2384,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             ExecuteCode,
             ExecuteCodeArgs,
             "execute_code",
-            "Compile and run one std-only Rust program under the same sandbox, paths, and network policy as run_command. Provide fn main. ca_tool(name, args_json) enters the existing tool handler and approval rules. A call that needs approval returns an error instead of prompting. The program cannot call execute_code, add tools, widen paths, or change the approval mode.",
+            "Compile and run one std-only Rust program under the same sandbox, paths, and network policy as run_command. Provide fn main. ca_tool(name, args_json) enters the existing tool handler and approval rules. Start helpers with ca_tool spawn_agent or spawn_agent_batch; those schemas stay out of the default prompt. A call that needs approval returns an error instead of prompting. The program cannot call execute_code, add tools, widen paths, or change the approval mode.",
             Mutating,
             [Process],
             [],

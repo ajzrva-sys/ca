@@ -11,6 +11,39 @@ const FILE_TOOLS: &[&str] = &[
     "apply_patch",
     "delete_file",
 ];
+const CHANGE_CLAIM_PHRASES: &[&str] = &[
+    "I've updated",
+    "I have updated",
+    "I updated",
+    "I've saved",
+    "I have saved",
+    "I saved",
+    "I've edited",
+    "I have edited",
+    "I edited",
+    "I've deleted",
+    "I have deleted",
+    "I deleted",
+    "I've created",
+    "I have created",
+    "I created",
+    "I've run",
+    "I have run",
+    "I ran",
+    "changes have been applied",
+    "fixed and saved",
+];
+const EARLIER_TURN_MARKERS: &[&str] = &[
+    "previous turn",
+    "earlier turn",
+    "last turn",
+    "prior turn",
+    "in an earlier",
+    "from earlier",
+    "as I did earlier",
+];
+const UNBACKED_CHANGE_NOTE: &str =
+    "Note: reply says a change was made, but no file edit or command completed in this turn.";
 const MAX_FILES: usize = 8;
 const MAX_COMMANDS: usize = 4;
 const MAX_COMMAND_CHARS: usize = 48;
@@ -50,6 +83,7 @@ pub struct TurnView {
     pub completion_tokens: u64,
     pub cached_tokens: Option<u32>,
     pub cost: Option<String>,
+    pub unbacked_change: bool,
 }
 
 impl TurnView {
@@ -121,6 +155,9 @@ impl TurnView {
             }
             lines.push(usage);
         }
+        if self.unbacked_change {
+            lines.push(UNBACKED_CHANGE_NOTE.to_string());
+        }
         lines
     }
 }
@@ -187,6 +224,9 @@ pub fn view(messages: &[Message], receipt: &TurnReceipt) -> TurnView {
             }
         }
     }
+    let reply = final_assistant_reply(messages, receipt.since_message);
+    let unbacked_change =
+        unbacked_change_claim(reply).is_some() && !turn_backs_change_claim(messages, receipt);
     TurnView {
         shell: !commands.is_empty(),
         files,
@@ -196,7 +236,292 @@ pub fn view(messages: &[Message], receipt: &TurnReceipt) -> TurnView {
         completion_tokens: receipt.completion_tokens,
         cached_tokens: receipt.cached_tokens,
         cost: receipt.cost.clone(),
+        unbacked_change,
     }
+}
+
+pub fn unbacked_change_claim(reply: &str) -> Option<&'static str> {
+    if refers_to_earlier_turn(reply) {
+        return None;
+    }
+    let prose = prose_without_quotes_or_code(reply);
+    for phrase in CHANGE_CLAIM_PHRASES {
+        let mut search_from = 0;
+        if !prose.is_char_boundary(search_from) {
+            break;
+        }
+        while let Some(relative) = find_claim_phrase(&prose[search_from..], phrase) {
+            let start = search_from + relative;
+            if claim_match_is_actionable(&prose, start, phrase.len()) {
+                return Some(*phrase);
+            }
+            search_from = start.saturating_add(phrase.len().max(1));
+            if search_from >= prose.len() {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn final_assistant_reply(messages: &[Message], since_message: Option<usize>) -> &str {
+    messages
+        .iter()
+        .skip(
+            since_message
+                .map(|index| index.saturating_add(1))
+                .unwrap_or(0),
+        )
+        .rev()
+        .find(|message| message.role == Role::Assistant && !message.content.trim().is_empty())
+        .map(|message| message.content.as_str())
+        .unwrap_or("")
+}
+
+fn turn_backs_change_claim(messages: &[Message], receipt: &TurnReceipt) -> bool {
+    messages
+        .iter()
+        .skip(
+            receipt
+                .since_message
+                .map(|index| index.saturating_add(1))
+                .unwrap_or(0),
+        )
+        .filter_map(|message| message.tool_calls.as_deref())
+        .flatten()
+        .any(tool_backs_change_claim)
+}
+
+fn tool_backs_change_claim(call: &ToolCall) -> bool {
+    if call.id == "diff-review-follow-up" {
+        return false;
+    }
+    if FILE_TOOLS.contains(&call.name.as_str()) {
+        return call.status == ToolStatus::Done;
+    }
+    if !matches!(call.status, ToolStatus::Done | ToolStatus::Error) {
+        return false;
+    }
+    if call.name == "run_command" {
+        return true;
+    }
+    match crate::agent::registry::ToolRegistry::builtins().get(&call.name) {
+        Some(spec) => spec.mutation == crate::agent::registry::ToolMutation::Mutating,
+        None => true,
+    }
+}
+
+fn refers_to_earlier_turn(reply: &str) -> bool {
+    EARLIER_TURN_MARKERS
+        .iter()
+        .any(|marker| find_claim_phrase(reply, marker).is_some())
+}
+
+fn prose_without_quotes_or_code(reply: &str) -> String {
+    let mut out = String::with_capacity(reply.len());
+    let mut rest = reply;
+    while !rest.is_empty() {
+        if rest.starts_with("```") {
+            if let Some(end) = rest[3..].find("```") {
+                rest = &rest[3 + end + 3..];
+                out.push(' ');
+                continue;
+            }
+            break;
+        }
+        let ch = rest.chars().next().unwrap_or('\0');
+        if ch == '`' {
+            if let Some(end) = rest[1..].find('`') {
+                rest = &rest[1 + end + 1..];
+                out.push(' ');
+                continue;
+            }
+        }
+        if ch == '"' || ch == '\u{201c}' {
+            let closer = if ch == '"' { '"' } else { '\u{201d}' };
+            if let Some(end) = rest[ch.len_utf8()..].find(closer) {
+                rest = &rest[ch.len_utf8() + end + closer.len_utf8()..];
+                out.push(' ');
+                continue;
+            }
+        }
+        if ch == '\'' && quote_opens_here(rest, &out) {
+            if let Some(end) = rest[1..].find('\'') {
+                rest = &rest[1 + end + 1..];
+                out.push(' ');
+                continue;
+            }
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn quote_opens_here(rest: &str, out: &str) -> bool {
+    let previous = out.chars().next_back();
+    previous.is_none_or(|ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | ':' | '-'))
+        && rest[1..]
+            .chars()
+            .next()
+            .is_some_and(|ch| !ch.is_whitespace())
+}
+
+fn find_claim_phrase(haystack: &str, phrase: &str) -> Option<usize> {
+    let hay = haystack.as_bytes();
+    let needle = phrase.as_bytes();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    for start in 0..=hay.len() - needle.len() {
+        if haystack.is_char_boundary(start)
+            && haystack.is_char_boundary(start + needle.len())
+            && hay[start..start + needle.len()].eq_ignore_ascii_case(needle)
+            && claim_boundaries_hold(haystack, start, needle.len())
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
+fn claim_boundaries_hold(text: &str, start: usize, len: usize) -> bool {
+    let before_ok = text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+    let after_ok = text[start + len..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+    before_ok && after_ok
+}
+
+fn claim_match_is_actionable(prose: &str, start: usize, len: usize) -> bool {
+    let sentence = sentence_around(prose, start);
+    if sentence.contains('?') {
+        return false;
+    }
+    let before = prose[..start].trim_end();
+    if ends_with_negation(before) || ends_with_future_or_conditional(before) {
+        return false;
+    }
+    let window = nearby_claim_window(prose, start, len);
+    !window_has_negation(window) && !window_has_future_or_conditional(window)
+}
+
+fn sentence_around(prose: &str, start: usize) -> &str {
+    let begin = prose[..start]
+        .char_indices()
+        .rev()
+        .find(|(index, _)| sentence_breaks_at(prose, *index))
+        .map(|(index, ch)| index + ch.len_utf8())
+        .unwrap_or(0);
+    let end = prose[start..]
+        .char_indices()
+        .find(|(index, _)| sentence_breaks_at(prose, start + index))
+        .map(|(index, ch)| start + index + ch.len_utf8())
+        .unwrap_or(prose.len());
+    prose[begin..end].trim()
+}
+
+fn sentence_breaks_at(prose: &str, index: usize) -> bool {
+    let Some(ch) = prose[index..].chars().next() else {
+        return false;
+    };
+    match ch {
+        '?' | '!' | '\n' => true,
+        '.' => prose[index + ch.len_utf8()..]
+            .chars()
+            .next()
+            .is_none_or(|next| next.is_whitespace()),
+        _ => false,
+    }
+}
+
+fn nearby_claim_window(prose: &str, start: usize, len: usize) -> &str {
+    let begin = prose[..start]
+        .char_indices()
+        .rev()
+        .nth(24)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let end = prose[start + len..]
+        .char_indices()
+        .nth(12)
+        .map(|(index, _)| start + len + index)
+        .unwrap_or(prose.len());
+    &prose[begin..end]
+}
+
+fn ends_with_negation(before: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "haven't",
+        "hasn't",
+        "hadn't",
+        "have not",
+        "has not",
+        "had not",
+        "did not",
+        "didn't",
+        "do not",
+        "don't",
+        "couldn't",
+        "could not",
+        "cannot",
+        "can't",
+        "never",
+        "not",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| ends_with_phrase(before, marker))
+}
+
+fn ends_with_future_or_conditional(before: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "I'll", "I will", "will", "would", "should", "going to", "gonna",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| ends_with_phrase(before, marker))
+}
+
+fn window_has_negation(window: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "haven't",
+        "hasn't",
+        "hadn't",
+        "have not",
+        "has not",
+        "did not",
+        "didn't",
+        "couldn't",
+        "could not",
+        "cannot",
+        "can't",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| find_claim_phrase(window, marker).is_some())
+}
+
+fn window_has_future_or_conditional(window: &str) -> bool {
+    const MARKERS: &[&str] = &["I'll", "I will", "going to", "gonna"];
+    MARKERS
+        .iter()
+        .any(|marker| find_claim_phrase(window, marker).is_some())
+}
+
+fn ends_with_phrase(text: &str, phrase: &str) -> bool {
+    let text = text.trim_end();
+    if text.len() < phrase.len() {
+        return false;
+    }
+    let start = text.len() - phrase.len();
+    text.is_char_boundary(start)
+        && text.as_bytes()[start..].eq_ignore_ascii_case(phrase.as_bytes())
+        && claim_boundaries_hold(text, start, phrase.len())
 }
 
 fn command_outcome(call: &ToolCall) -> String {
@@ -446,5 +771,215 @@ mod tests {
         assert!(!lines.contains("exit 1"), "{lines}");
         clear(&mut state);
         assert!(state.turn_receipt.is_none());
+    }
+
+    fn receipt_text(messages: Vec<Message>) -> String {
+        let mut state = AppState::new(crate::context::ShellHistory::new());
+        state.messages = messages;
+        note_completed_response(&mut state, Some(&usage(10, 4, None)));
+        view(
+            &state.messages,
+            state.turn_receipt.as_ref().expect("receipt"),
+        )
+        .lines()
+        .join("\n")
+    }
+
+    fn claimed_turn(reply: &str, calls: Vec<ToolCall>) -> Vec<Message> {
+        vec![
+            message(Role::User, "update the file", Vec::new()),
+            message(Role::Assistant, reply, calls),
+        ]
+    }
+
+    #[test]
+    fn unbacked_change_claim_matches_completed_first_person_phrases() {
+        assert_eq!(
+            unbacked_change_claim("I've updated src/lib.rs."),
+            Some("I've updated")
+        );
+        assert_eq!(
+            unbacked_change_claim("I have saved the patch."),
+            Some("I have saved")
+        );
+        assert_eq!(unbacked_change_claim("I edited main.rs."), Some("I edited"));
+        assert_eq!(
+            unbacked_change_claim("I deleted old.rs."),
+            Some("I deleted")
+        );
+        assert_eq!(
+            unbacked_change_claim("I created notes.txt."),
+            Some("I created")
+        );
+        assert_eq!(unbacked_change_claim("I ran cargo test."), Some("I ran"));
+        assert_eq!(
+            unbacked_change_claim("The changes have been applied."),
+            Some("changes have been applied")
+        );
+        assert_eq!(
+            unbacked_change_claim("The retry is fixed and saved."),
+            Some("fixed and saved")
+        );
+    }
+
+    #[test]
+    fn unbacked_change_claim_skips_questions_negations_future_quotes_and_code() {
+        assert_eq!(unbacked_change_claim("I've updated src/lib.rs?"), None);
+        assert_eq!(unbacked_change_claim("I haven't updated src/lib.rs."), None);
+        assert_eq!(unbacked_change_claim("I did not edit src/lib.rs."), None);
+        assert_eq!(unbacked_change_claim("I couldn't save the file."), None);
+        assert_eq!(unbacked_change_claim("I'll update src/lib.rs."), None);
+        assert_eq!(unbacked_change_claim("I will save the file."), None);
+        assert_eq!(unbacked_change_claim("I would edit src/lib.rs."), None);
+        assert_eq!(unbacked_change_claim("I should delete old.rs."), None);
+        assert_eq!(
+            unbacked_change_claim("I am going to create notes.txt."),
+            None
+        );
+        assert_eq!(
+            unbacked_change_claim("The model wrote \"I've updated src/lib.rs.\""),
+            None
+        );
+        assert_eq!(
+            unbacked_change_claim("```\nI've updated src/lib.rs.\n```"),
+            None
+        );
+        assert_eq!(
+            unbacked_change_claim("See `I've updated src/lib.rs.` in the log."),
+            None
+        );
+        assert_eq!(
+            unbacked_change_claim("I've updated src/lib.rs in the previous turn."),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_receipt_notes_an_unbacked_change_claim() {
+        let text = receipt_text(claimed_turn("I've updated src/lib.rs.", Vec::new()));
+        assert!(
+            text.contains(
+                "Note: reply says a change was made, but no file edit or command completed in this turn."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn turn_receipt_omits_the_note_after_a_successful_edit_file() {
+        let text = receipt_text(claimed_turn(
+            "I've updated src/lib.rs.",
+            vec![call(
+                "edit_file",
+                serde_json::json!({"path":"src/lib.rs","old_string":"a","new_string":"b"}),
+                ToolStatus::Done,
+                Some("edited"),
+            )],
+        ));
+        assert!(text.contains("src/lib.rs"), "{text}");
+        assert!(
+            !text.contains("Note: reply says a change was made"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn turn_receipt_omits_the_note_for_future_negated_question_and_fenced_claims() {
+        for reply in [
+            "I'll update src/lib.rs.",
+            "I haven't updated src/lib.rs.",
+            "I've updated src/lib.rs?",
+            "```\nI've updated src/lib.rs.\n```",
+        ] {
+            let text = receipt_text(claimed_turn(reply, Vec::new()));
+            assert!(
+                !text.contains("Note: reply says a change was made"),
+                "{reply}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_receipt_omits_the_note_after_completed_command_or_ssh() {
+        let command = receipt_text(claimed_turn(
+            "I've updated src/lib.rs.",
+            vec![call(
+                "run_command",
+                serde_json::json!({"command":"printf ok"}),
+                ToolStatus::Done,
+                Some("exit code: 0\nstdout:\nok"),
+            )],
+        ));
+        assert!(
+            !command.contains("Note: reply says a change was made"),
+            "{command}"
+        );
+
+        let ssh = receipt_text(claimed_turn(
+            "I've updated src/lib.rs.",
+            vec![call(
+                "ssh_operation",
+                serde_json::json!({"command":"true"}),
+                ToolStatus::Done,
+                Some("ok"),
+            )],
+        ));
+        assert!(!ssh.contains("Note: reply says a change was made"), "{ssh}");
+
+        let mcp = receipt_text(claimed_turn(
+            "I've updated src/lib.rs.",
+            vec![call(
+                "use_tool",
+                serde_json::json!({"name":"write","arguments":{}}),
+                ToolStatus::Done,
+                Some("ok"),
+            )],
+        ));
+        assert!(!mcp.contains("Note: reply says a change was made"), "{mcp}");
+
+        let child = receipt_text(claimed_turn(
+            "I've updated src/lib.rs.",
+            vec![call(
+                "spawn_agent",
+                serde_json::json!({"task":"edit src/lib.rs"}),
+                ToolStatus::Done,
+                Some("done"),
+            )],
+        ));
+        assert!(
+            !child.contains("Note: reply says a change was made"),
+            "{child}"
+        );
+    }
+
+    #[test]
+    fn turn_receipt_still_notes_a_claim_after_a_read_or_failed_edit() {
+        let read = receipt_text(claimed_turn(
+            "I've updated src/lib.rs.",
+            vec![call(
+                "read_file",
+                serde_json::json!({"path":"src/lib.rs"}),
+                ToolStatus::Done,
+                Some("fn main() {}"),
+            )],
+        ));
+        assert!(
+            read.contains("Note: reply says a change was made"),
+            "{read}"
+        );
+
+        let failed = receipt_text(claimed_turn(
+            "I've updated src/lib.rs.",
+            vec![call(
+                "edit_file",
+                serde_json::json!({"path":"src/lib.rs","old_string":"a","new_string":"b"}),
+                ToolStatus::Error,
+                Some("denied"),
+            )],
+        ));
+        assert!(
+            failed.contains("Note: reply says a change was made"),
+            "{failed}"
+        );
     }
 }
