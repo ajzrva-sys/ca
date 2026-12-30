@@ -1,5 +1,10 @@
 # Next steps
 
+## Failed-session offline regression replay
+
+Status: Done
+`ca eval-matrix export --session-file <path> --out <path>` writes a `ca.failed-session-regression.v1` fixture from a failed session. Capture rebuilds each outbound request from the conversation prefix and records the model reply. `ca eval-matrix replay --fixture <path>` feeds those replies back offline, compares each rebuilt request, and fails on the first diverged field with turn and step. Volatile keys are ignored and secrets are redacted. This is not the queue.
+
 ## Reversible omission of one tool result from future requests
 
 Status: Done
