@@ -799,6 +799,18 @@ impl AgentClient {
                 }
             }
         }
+        let session = effective
+            .prompt_cache
+            .map(|intent| intent.scope.scope_id())
+            .or(self.trace_session_id)
+            .unwrap_or_else(uuid::Uuid::nil);
+        let configured_inline_tools = effective.anthropic_inline_tools;
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut effective,
+            self.protocol,
+            configured_inline_tools,
+            session,
+        );
         let request = &effective;
         if request.model != self.model {
             return Err(ProviderError::Protocol(
@@ -1127,6 +1139,7 @@ impl AgentClient {
             max_attempts,
             trace.as_ref(),
             None,
+            crate::anthropic_inline_tools::header_active(request),
         )
         .await?
         .expect("initial request has no receiver to cancel it");
@@ -1211,6 +1224,7 @@ impl AgentClient {
                             max_attempts,
                             stream_trace.as_ref(),
                             Some(&tx),
+                            crate::anthropic_inline_tools::header_active(&frozen_request),
                         )
                         .await
                         {
@@ -1416,7 +1430,10 @@ fn effective_prompt_cache_plan(
         .map_err(|_| ProviderError::Protocol("could not hash prompt cache prefix".into()))?;
     let prefix_sha256 = format!("{:x}", Sha256::digest(prefix));
     let mut tool_hasher = Sha256::new();
-    update_tool_digest(&mut tool_hasher, &request.tools);
+    update_tool_digest(
+        &mut tool_hasher,
+        crate::anthropic_inline_tools::cache_tools(request),
+    );
     let canonical_tools_sha256 = format!("{:x}", tool_hasher.finalize());
     let private_key = (policy != crate::config::PromptCachePolicy::Off)
         .then(|| derive_prompt_cache_key(intent, route, &prefix_sha256, &canonical_tools_sha256));
@@ -1585,6 +1602,7 @@ async fn open_provider_response(
     max_attempts: usize,
     trace: Option<&crate::provider_trace::ProviderTraceRequest>,
     cancellation: Option<&mpsc::UnboundedSender<ChatStreamItem>>,
+    inline_tools_beta: bool,
 ) -> Result<Option<OpenedProviderResponse>, ProviderError> {
     let mut xai_oauth_refresh_used = false;
     loop {
@@ -1602,6 +1620,7 @@ async fn open_provider_response(
             *attempt,
             trace,
             cancellation,
+            inline_tools_beta,
         )
         .await;
         match response {
@@ -1787,6 +1806,7 @@ async fn execute_provider_request(
     attempt: usize,
     trace: Option<&crate::provider_trace::ProviderTraceRequest>,
     cancellation: Option<&mpsc::UnboundedSender<ChatStreamItem>>,
+    inline_tools_beta: bool,
 ) -> Result<Option<reqwest::Response>, ProviderError> {
     let request = client
         .client
@@ -1801,6 +1821,13 @@ async fn execute_provider_request(
             &bearer
         },
     );
+    let request = if inline_tools_beta
+        && adapter.protocol() == crate::agent::provider::ProviderProtocol::AnthropicMessages
+    {
+        request.header("anthropic-beta", crate::anthropic_inline_tools::BETA_HEADER)
+    } else {
+        request
+    };
     let request = if let Some(account_id) = &client.codex_account_id {
         request.header("ChatGPT-Account-ID", account_id)
     } else {
