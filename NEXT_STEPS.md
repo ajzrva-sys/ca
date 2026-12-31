@@ -1,5 +1,10 @@
 # Next steps
 
+## MCP idle stdio timeout
+
+Status: Done
+Idle stdio MCP servers stop after a configurable timeout and keep their last advertised tools in the prompt catalog. Default `mcp.idle_timeout_secs` stays `0`. Restart uses the same trust, network, and manifest-pin checks. The plan is [MCP-idle-stdio-timeout](docs/exec-plans/completed/MCP-idle-stdio-timeout.md). This is not the queue.
+
 ## Inline `/diff` review comments
 
 Status: Done

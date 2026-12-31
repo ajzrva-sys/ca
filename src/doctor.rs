@@ -1238,6 +1238,7 @@ for line in sys.stdin:
                 timeout_secs: 5,
                 network: false,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         let manager = crate::mcp::McpManager::load(

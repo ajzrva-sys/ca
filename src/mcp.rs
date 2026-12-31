@@ -21,9 +21,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
@@ -58,6 +58,7 @@ pub enum McpServerState {
     Failed,
     AuthorizationRequired,
     ManifestDrifted,
+    IdleStopped,
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +215,54 @@ struct RunningServer {
     temporary_directory: PathBuf,
     process_group: Option<i32>,
     transport: McpTransport,
+    last_used: Arc<std::sync::Mutex<Instant>>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+#[derive(Clone)]
+struct ParkedCatalog {
+    tools: Vec<RemoteTool>,
+    resources: Vec<Resource>,
+    manifest_sha256: String,
+    manifest: Vec<ManifestTool>,
+}
+
+struct InFlightGuard {
+    counter: Arc<AtomicUsize>,
+    last_used: Arc<std::sync::Mutex<Instant>>,
+}
+
+impl InFlightGuard {
+    fn enter(server: &RunningServer) -> Self {
+        server.in_flight.fetch_add(1, Ordering::AcqRel);
+        touch_last_used(server);
+        Self {
+            counter: server.in_flight.clone(),
+            last_used: server.last_used.clone(),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+        if let Ok(mut last_used) = self.last_used.lock() {
+            *last_used = Instant::now();
+        }
+    }
+}
+
+fn touch_last_used(server: &RunningServer) {
+    if let Ok(mut last_used) = server.last_used.lock() {
+        *last_used = Instant::now();
+    }
+}
+
+fn mcp_state_label(state: McpServerState) -> String {
+    match state {
+        McpServerState::IdleStopped => "idle (stopped)".into(),
+        other => format!("{other:?}"),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -625,6 +674,7 @@ enum RemoteToolKind {
 struct McpManagerInner {
     definitions: BTreeMap<String, ServerDefinition>,
     running: HashMap<String, RunningServer>,
+    parked: HashMap<String, ParkedCatalog>,
     failures: HashMap<String, String>,
     authorization_required: HashSet<String>,
     activated_tools: BTreeSet<String>,
@@ -649,6 +699,7 @@ pub struct McpManager {
     mechanistic_server: Option<String>,
     mechanistic_max_wait_seconds: u64,
     mechanistic_config: crate::config::MechanisticMcpConfig,
+    idle_timeout_secs: u64,
     profile_config_path: Option<PathBuf>,
     delegation_activity: crate::mechanistic_delegation::DelegationActivity,
     workflow_process_groups: Arc<std::sync::Mutex<HashMap<String, i32>>>,
@@ -834,17 +885,14 @@ impl McpManager {
         let Ok(inner) = self.inner.try_lock() else {
             return Vec::new();
         };
-        let mut resources = inner
-            .running
-            .iter()
-            .flat_map(|(server_name, server)| {
-                server.resources.iter().map(|resource| McpResourceInfo {
-                    server: server_name.clone(),
-                    uri: resource.uri.clone(),
-                    name: resource.name.clone(),
-                    description: resource.description.clone(),
-                    mime_type: resource.mime_type.clone(),
-                })
+        let mut resources = catalog_resources(&inner)
+            .into_iter()
+            .map(|(server_name, resource)| McpResourceInfo {
+                server: server_name,
+                uri: resource.uri.clone(),
+                name: resource.name.clone(),
+                description: resource.description.clone(),
+                mime_type: resource.mime_type.clone(),
             })
             .collect::<Vec<_>>();
         resources.sort_by(|left, right| {
@@ -994,6 +1042,7 @@ impl McpManager {
             inner: Arc::new(Mutex::new(McpManagerInner {
                 definitions,
                 running: HashMap::new(),
+                parked: HashMap::new(),
                 failures: HashMap::new(),
                 authorization_required: HashSet::new(),
                 activated_tools: BTreeSet::new(),
@@ -1018,6 +1067,7 @@ impl McpManager {
                 .then(|| config.mcp.mechanistic.server.clone()),
             mechanistic_max_wait_seconds: config.mcp.mechanistic.max_wait_seconds,
             mechanistic_config: config.mcp.mechanistic.clone(),
+            idle_timeout_secs: config.mcp.idle_timeout_secs,
             profile_config_path: None,
             delegation_activity: crate::mechanistic_delegation::DelegationActivity::default(),
             workflow_process_groups: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1137,17 +1187,7 @@ impl McpManager {
                 let mut inner = self.inner.lock().await;
                 inner.drifts.insert(server_name.into(), drift);
                 inner.live_manifests.insert(server_name.into(), live);
-                let names = inner
-                    .running
-                    .get(server_name)
-                    .map(|server| {
-                        server
-                            .tools
-                            .iter()
-                            .map(|tool| tool.exposed_name.clone())
-                            .collect::<HashSet<_>>()
-                    })
-                    .unwrap_or_default();
+                let names = catalog_tool_names(&inner, server_name);
                 inner.activated_tools.retain(|name| !names.contains(name));
                 Ok(())
             }
@@ -1267,18 +1307,9 @@ impl McpManager {
 
     async fn invalidate_server_activations(&self, server_name: &str) {
         let mut inner = self.inner.lock().await;
-        let names = inner
-            .running
-            .get(server_name)
-            .map(|server| {
-                server
-                    .tools
-                    .iter()
-                    .map(|tool| tool.exposed_name.clone())
-                    .collect::<HashSet<_>>()
-            })
-            .unwrap_or_default();
+        let names = catalog_tool_names(&inner, server_name);
         inner.activated_tools.retain(|name| !names.contains(name));
+        inner.parked.remove(server_name);
     }
 
     pub async fn statuses(&self) -> Vec<McpServerStatus> {
@@ -1288,6 +1319,13 @@ impl McpManager {
             .values()
             .map(|definition| {
                 let running = inner.running.get(&definition.name);
+                let parked = inner.parked.get(&definition.name);
+                let catalog_tools = running
+                    .map(|server| server.tools.as_slice())
+                    .or_else(|| parked.map(|server| server.tools.as_slice()));
+                let catalog_resources = running
+                    .map(|server| server.resources.as_slice())
+                    .or_else(|| parked.map(|server| server.resources.as_slice()));
                 let state = if !definition.trusted {
                     McpServerState::Untrusted
                 } else if definition.config.network
@@ -1298,6 +1336,8 @@ impl McpManager {
                     McpServerState::ManifestDrifted
                 } else if running.is_some() {
                     McpServerState::Running
+                } else if parked.is_some() {
+                    McpServerState::IdleStopped
                 } else if inner.authorization_required.contains(&definition.name) {
                     McpServerState::AuthorizationRequired
                 } else if inner.failures.contains_key(&definition.name) {
@@ -1309,15 +1349,14 @@ impl McpManager {
                     name: definition.name.clone(),
                     origin: definition.origin,
                     state,
-                    tool_count: running.map_or(0, |server| server.tools.len()),
-                    active_tool_count: running.map_or(0, |server| {
-                        server
-                            .tools
+                    tool_count: catalog_tools.map_or(0, |tools| tools.len()),
+                    active_tool_count: catalog_tools.map_or(0, |tools| {
+                        tools
                             .iter()
                             .filter(|tool| inner.activated_tools.contains(&tool.exposed_name))
                             .count()
                     }),
-                    resource_count: running.map_or(0, |server| server.resources.len()),
+                    resource_count: catalog_resources.map_or(0, |resources| resources.len()),
                     detail: inner
                         .drifts
                         .get(&definition.name)
@@ -1357,6 +1396,7 @@ impl McpManager {
     }
 
     pub async fn active_catalog(&self) -> McpCatalog {
+        self.reap_idle_servers().await;
         let stale = {
             let inner = self.inner.lock().await;
             inner
@@ -1560,27 +1600,12 @@ impl McpManager {
         arguments: serde_json::Value,
     ) -> Result<crate::agent::registry::ToolExecutionResult, McpError> {
         gate_tool_form(exposed_name, &arguments)?;
-        let (server_name, kind, timeout, peer, transport, secret_values) = {
+        let (server_name, kind) = {
             let inner = self.inner.lock().await;
-            let found = inner.running.iter().find_map(|(server_name, server)| {
-                server
-                    .tools
-                    .iter()
-                    .find(|tool| tool.exposed_name == exposed_name)
-                    .map(|tool| {
-                        (
-                            server_name.clone(),
-                            tool.kind.clone(),
-                            inner.definitions[server_name].config.timeout_secs,
-                            server.service.peer().clone(),
-                            server.transport,
-                            secret_values_for_config(&inner.definitions[server_name].config),
-                        )
-                    })
-            });
-            found.ok_or_else(|| McpError::UnknownServer(exposed_name.into()))?
+            find_catalog_tool(&inner, exposed_name)
+                .map(|(server_name, tool)| (server_name.to_string(), tool.kind.clone()))
+                .ok_or_else(|| McpError::UnknownServer(exposed_name.into()))?
         };
-        self.refuse_if_manifest_drifted(&server_name).await?;
         if matches!(kind, RemoteToolKind::ReadResource) {
             let uri = arguments
                 .get("uri")
@@ -1594,6 +1619,42 @@ impl McpManager {
                 .await
                 .map(crate::agent::registry::ToolExecutionResult::Success);
         }
+        if !self.inner.lock().await.running.contains_key(&server_name) {
+            self.ensure_started(&server_name).await?;
+        }
+        self.refuse_if_manifest_drifted(&server_name).await?;
+        let mut started = false;
+        let (timeout, peer, transport, secret_values, _in_flight) = loop {
+            let extracted = {
+                let inner = self.inner.lock().await;
+                inner.running.get(&server_name).map(|server| {
+                    let tool = server
+                        .tools
+                        .iter()
+                        .find(|tool| tool.exposed_name == exposed_name);
+                    (
+                        tool.map(|tool| tool.kind.clone()),
+                        inner.definitions[&server_name].config.timeout_secs,
+                        server.service.peer().clone(),
+                        server.transport,
+                        secret_values_for_config(&inner.definitions[&server_name].config),
+                        InFlightGuard::enter(server),
+                    )
+                })
+            };
+            if let Some((kind, timeout, peer, transport, secret_values, in_flight)) = extracted {
+                if !matches!(kind, Some(RemoteToolKind::Tool(_))) {
+                    return Err(McpError::UnknownServer(exposed_name.into()));
+                }
+                break (timeout, peer, transport, secret_values, in_flight);
+            }
+            if started {
+                return Err(McpError::UnknownServer(exposed_name.into()));
+            }
+            self.ensure_started(&server_name).await?;
+            self.refuse_if_manifest_drifted(&server_name).await?;
+            started = true;
+        };
         let RemoteToolKind::Tool(remote_name) = kind else {
             unreachable!("resource branch returned above")
         };
@@ -1645,7 +1706,7 @@ impl McpManager {
         }
         self.ensure_started(server_name).await?;
         self.refuse_if_manifest_drifted(server_name).await?;
-        let (timeout, peer, transport, secret_values) = {
+        let (timeout, peer, transport, secret_values, _in_flight) = {
             let inner = self.inner.lock().await;
             let definition = inner
                 .definitions
@@ -1672,6 +1733,7 @@ impl McpManager {
                 running.service.peer().clone(),
                 running.transport,
                 secret_values_for_config(&definition.config),
+                InFlightGuard::enter(running),
             )
         };
         let mut arguments = arguments
@@ -2389,38 +2451,19 @@ impl McpManager {
     }
 
     pub async fn has_tool(&self, exposed_name: &str) -> bool {
-        self.inner.lock().await.running.values().any(|server| {
-            server
-                .tools
-                .iter()
-                .any(|tool| tool.exposed_name == exposed_name)
-        })
+        find_catalog_tool(&*self.inner.lock().await, exposed_name).is_some()
     }
 
     pub async fn has_active_tool(&self, exposed_name: &str) -> bool {
         let inner = self.inner.lock().await;
         inner.activated_tools.contains(exposed_name)
-            && inner.running.values().any(|server| {
-                server
-                    .tools
-                    .iter()
-                    .any(|tool| tool.exposed_name == exposed_name)
-            })
+            && find_catalog_tool(&inner, exposed_name)
+                .is_some_and(|(server_name, _)| self.server_tools_callable(&inner, server_name))
     }
 
     pub async fn tool_server(&self, exposed_name: &str) -> Option<String> {
-        self.inner
-            .lock()
-            .await
-            .running
-            .iter()
-            .find_map(|(server, runtime)| {
-                runtime
-                    .tools
-                    .iter()
-                    .any(|tool| tool.exposed_name == exposed_name)
-                    .then(|| server.clone())
-            })
+        find_catalog_tool(&*self.inner.lock().await, exposed_name)
+            .map(|(server, _)| server.to_string())
     }
 
     pub async fn active_tool_server(&self, exposed_name: &str) -> Option<String> {
@@ -2428,12 +2471,9 @@ impl McpManager {
         if !inner.activated_tools.contains(exposed_name) {
             return None;
         }
-        inner.running.iter().find_map(|(server, runtime)| {
-            runtime
-                .tools
-                .iter()
-                .any(|tool| tool.exposed_name == exposed_name)
-                .then(|| server.clone())
+        find_catalog_tool(&inner, exposed_name).and_then(|(server, _)| {
+            self.server_tools_callable(&inner, server)
+                .then(|| server.to_string())
         })
     }
 
@@ -2443,16 +2483,7 @@ impl McpManager {
         arguments: &serde_json::Value,
     ) -> Result<(), String> {
         let inner = self.inner.lock().await;
-        let (server_name, tool) = inner
-            .running
-            .iter()
-            .find_map(|(server_name, server)| {
-                server
-                    .tools
-                    .iter()
-                    .find(|tool| tool.exposed_name == exposed_name)
-                    .map(|tool| (server_name, tool))
-            })
+        let (server_name, tool) = find_catalog_tool(&inner, exposed_name)
             .ok_or_else(|| format!("unknown MCP tool: {exposed_name}"))?;
         ToolSpec::mcp(
             &tool.exposed_name,
@@ -2478,7 +2509,7 @@ impl McpManager {
 
     pub async fn read_resource(&self, server_name: &str, uri: &str) -> Result<String, McpError> {
         self.ensure_started(server_name).await?;
-        let (timeout_secs, peer, transport, secret_values) = {
+        let (timeout_secs, peer, transport, secret_values, _in_flight) = {
             let inner = self.inner.lock().await;
             let definition = inner
                 .definitions
@@ -2499,6 +2530,7 @@ impl McpManager {
                 server.service.peer().clone(),
                 server.transport,
                 secret_values_for_config(&definition.config),
+                InFlightGuard::enter(server),
             )
         };
         let request = peer.read_resource(ReadResourceRequestParams::new(uri));
@@ -2672,6 +2704,7 @@ impl McpManager {
         for name in names {
             let _ = self.close_server(&name).await;
         }
+        self.inner.lock().await.parked.clear();
     }
 
     async fn ensure_started(&self, server_name: &str) -> Result<(), McpError> {
@@ -2681,6 +2714,7 @@ impl McpManager {
                 if !server.stale_tools.swap(false, Ordering::AcqRel)
                     && !server.stale_resources.swap(false, Ordering::AcqRel)
                 {
+                    touch_last_used(server);
                     return Ok(());
                 }
             }
@@ -2689,7 +2723,9 @@ impl McpManager {
             self.refresh(server_name).await?;
             return Ok(());
         }
-        self.start_server(server_name).await
+        self.start_server(server_name).await?;
+        self.reconcile_parked_after_start(server_name).await;
+        Ok(())
     }
 
     async fn start_server(&self, server_name: &str) -> Result<(), McpError> {
@@ -2832,6 +2868,8 @@ impl McpManager {
                 temporary_directory,
                 process_group,
                 transport: definition.config.transport,
+                last_used: Arc::new(std::sync::Mutex::new(Instant::now())),
+                in_flight: Arc::new(AtomicUsize::new(0)),
             },
         );
         Ok(())
@@ -3087,7 +3125,7 @@ impl McpManager {
     }
 
     async fn refresh(&self, server_name: &str) -> Result<(), McpError> {
-        let (definition, timeout_secs, transport, peer) = {
+        let (definition, timeout_secs, transport, peer, _in_flight) = {
             let inner = self.inner.lock().await;
             let definition = inner
                 .definitions
@@ -3104,6 +3142,7 @@ impl McpManager {
                 timeout_secs,
                 server.transport,
                 server.service.peer().clone(),
+                InFlightGuard::enter(server),
             )
         };
         let timeout = Duration::from_secs(timeout_secs);
@@ -3154,11 +3193,23 @@ impl McpManager {
             .ok_or_else(|| McpError::UnknownServer(server_name.into()))?;
         server.tools = tools;
         server.resources = resources;
+        touch_last_used(server);
         Ok(())
     }
 
     async fn close_server(&self, server_name: &str) -> Result<(), McpError> {
         let mut inner = self.inner.lock().await;
+        if let Some(parked) = inner.parked.remove(server_name) {
+            let names = parked
+                .tools
+                .iter()
+                .map(|tool| tool.exposed_name.clone())
+                .collect::<HashSet<_>>();
+            inner.activated_tools.retain(|name| !names.contains(name));
+            if !inner.running.contains_key(server_name) {
+                return Ok(());
+            }
+        }
         let mut server = inner
             .running
             .remove(server_name)
@@ -3177,6 +3228,139 @@ impl McpManager {
         kill_process_group(server.process_group);
         let _ = std::fs::remove_dir_all(&server.temporary_directory);
         Ok(())
+    }
+
+    fn effective_idle_timeout_secs(&self, definition: &ServerDefinition) -> u64 {
+        definition
+            .config
+            .idle_timeout_secs
+            .unwrap_or(self.idle_timeout_secs)
+    }
+
+    fn server_tools_callable(&self, inner: &McpManagerInner, server_name: &str) -> bool {
+        let Some(definition) = inner.definitions.get(server_name) else {
+            return false;
+        };
+        definition.trusted
+            && !(definition.config.network
+                && (!definition.network_trusted || !self.network_allowed_for(server_name)))
+            && !inner.drifts.contains_key(server_name)
+    }
+
+    fn can_park_idle(
+        &self,
+        server_name: &str,
+        definition: &ServerDefinition,
+        server: &RunningServer,
+    ) -> bool {
+        if self.mechanistic_server.as_deref() == Some(server_name) {
+            return false;
+        }
+        if definition.config.transport != McpTransport::Stdio || definition.config.oauth.enabled {
+            return false;
+        }
+        let timeout = self.effective_idle_timeout_secs(definition);
+        if timeout == 0 || server.in_flight.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let last_used = server
+            .last_used
+            .lock()
+            .map(|instant| *instant)
+            .unwrap_or_else(|poison| *poison.into_inner());
+        last_used.elapsed() >= Duration::from_secs(timeout)
+    }
+
+    async fn reap_idle_servers(&self) {
+        let names = {
+            let inner = self.inner.lock().await;
+            inner
+                .running
+                .iter()
+                .filter_map(|(name, server)| {
+                    let definition = inner.definitions.get(name)?;
+                    self.can_park_idle(name, definition, server)
+                        .then(|| name.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        for name in names {
+            let _ = self.park_idle_server(&name).await;
+        }
+    }
+
+    async fn park_idle_server(&self, server_name: &str) -> Result<(), McpError> {
+        let mut inner = self.inner.lock().await;
+        let Some(definition) = inner.definitions.get(server_name).cloned() else {
+            return Ok(());
+        };
+        let Some(server) = inner.running.get(server_name) else {
+            return Ok(());
+        };
+        if !self.can_park_idle(server_name, &definition, server) {
+            return Ok(());
+        }
+        let mut server = inner
+            .running
+            .remove(server_name)
+            .expect("running server disappeared while parking");
+        let manifest = Self::advertised_manifest_tools(&server.tools).unwrap_or_default();
+        let manifest_sha256 = mcp_manifest::manifest_sha256(&manifest).unwrap_or_default();
+        inner.parked.insert(
+            server_name.into(),
+            ParkedCatalog {
+                tools: server.tools.clone(),
+                resources: server.resources.clone(),
+                manifest_sha256,
+                manifest,
+            },
+        );
+        drop(inner);
+        let _ = server
+            .service
+            .close_with_timeout(Duration::from_secs(3))
+            .await;
+        kill_process_group(server.process_group);
+        let _ = std::fs::remove_dir_all(&server.temporary_directory);
+        Ok(())
+    }
+
+    async fn reconcile_parked_after_start(&self, server_name: &str) {
+        let mut inner = self.inner.lock().await;
+        let Some(parked) = inner.parked.get(server_name).cloned() else {
+            return;
+        };
+        let live_tools = inner
+            .running
+            .get(server_name)
+            .map(|server| server.tools.clone())
+            .unwrap_or_default();
+        let live = Self::advertised_manifest_tools(&live_tools).unwrap_or_default();
+        let live_sha256 = mcp_manifest::manifest_sha256(&live).unwrap_or_default();
+        if live_sha256 == parked.manifest_sha256 {
+            inner.parked.remove(server_name);
+            return;
+        }
+        let names = parked
+            .tools
+            .iter()
+            .chain(live_tools.iter())
+            .map(|tool| tool.exposed_name.clone())
+            .collect::<HashSet<_>>();
+        inner.activated_tools.retain(|name| !names.contains(name));
+        if !inner.drifts.contains_key(server_name) {
+            inner.drifts.insert(
+                server_name.into(),
+                mcp_manifest::diff_manifests(
+                    server_name,
+                    &parked.manifest,
+                    &live,
+                    &parked.manifest_sha256,
+                    &live_sha256,
+                ),
+            );
+        }
+        inner.parked.remove(server_name);
     }
 
     #[cfg(test)]
@@ -3207,26 +3391,48 @@ impl McpManager {
             };
             let schema = schema_cost_label(&breakdown, &status.name);
             lines.push(format!(
-                "{} [{} {:?}/{:?}] oauth={} tools={} active={} resources={} {}",
+                "{} [{} {:?}/{}] oauth={} tools={} active={} resources={} {}",
                 crate::terminal_text::sanitize_terminal_text(&status.name),
                 transport_label(transport),
                 status.origin,
-                status.state,
+                mcp_state_label(status.state),
                 oauth,
                 status.tool_count,
                 status.active_tool_count,
                 status.resource_count,
                 schema
             ));
-            if let Some(server) = inner.running.get(&status.name) {
-                if verbose {
-                    for tool in &server.tools {
+            let catalog_tools = inner
+                .running
+                .get(&status.name)
+                .map(|server| server.tools.as_slice())
+                .or_else(|| {
+                    inner
+                        .parked
+                        .get(&status.name)
+                        .map(|server| server.tools.as_slice())
+                });
+            let catalog_resources = inner
+                .running
+                .get(&status.name)
+                .map(|server| server.resources.as_slice())
+                .or_else(|| {
+                    inner
+                        .parked
+                        .get(&status.name)
+                        .map(|server| server.resources.as_slice())
+                });
+            if verbose {
+                if let Some(tools) = catalog_tools {
+                    for tool in tools {
                         lines.push(format!(
                             "  tool: {}",
                             crate::terminal_text::sanitize_terminal_text(&tool.exposed_name)
                         ));
                     }
-                    for resource in &server.resources {
+                }
+                if let Some(resources) = catalog_resources {
+                    for resource in resources {
                         lines.push(format!(
                             "  resource: {} ({})",
                             crate::terminal_text::sanitize_terminal_text(&resource.name),
@@ -3234,6 +3440,8 @@ impl McpManager {
                         ));
                     }
                 }
+            }
+            if let Some(server) = inner.running.get(&status.name) {
                 let stderr = server.stderr.lock().await;
                 if verbose && !stderr.is_empty() {
                     let values = secret_values_for_config(&inner.definitions[&status.name].config);
@@ -3299,13 +3507,8 @@ impl McpManager {
     }
 }
 
-fn build_registry(
-    inner: &McpManagerInner,
-    active: Option<&BTreeSet<String>>,
-) -> Result<ToolRegistry, Vec<String>> {
-    let mut specs = ToolRegistry::builtins().specs().to_vec();
-    let mut diagnostics = Vec::new();
-    let mut remote_tools = inner
+fn catalog_remote_tools(inner: &McpManagerInner) -> Vec<(&str, &RemoteTool)> {
+    let mut tools = inner
         .running
         .iter()
         .flat_map(|(server_name, server)| {
@@ -3314,6 +3517,78 @@ fn build_registry(
                 .iter()
                 .map(move |tool| (server_name.as_str(), tool))
         })
+        .collect::<Vec<_>>();
+    for (server_name, parked) in &inner.parked {
+        if inner.running.contains_key(server_name) {
+            continue;
+        }
+        tools.extend(parked.tools.iter().map(|tool| (server_name.as_str(), tool)));
+    }
+    tools
+}
+
+fn catalog_resources(inner: &McpManagerInner) -> Vec<(String, &Resource)> {
+    let mut resources = inner
+        .running
+        .iter()
+        .flat_map(|(server_name, server)| {
+            server
+                .resources
+                .iter()
+                .map(move |resource| (server_name.clone(), resource))
+        })
+        .collect::<Vec<_>>();
+    for (server_name, parked) in &inner.parked {
+        if inner.running.contains_key(server_name) {
+            continue;
+        }
+        resources.extend(
+            parked
+                .resources
+                .iter()
+                .map(|resource| (server_name.clone(), resource)),
+        );
+    }
+    resources
+}
+
+fn catalog_tool_names(inner: &McpManagerInner, server_name: &str) -> HashSet<String> {
+    inner
+        .running
+        .get(server_name)
+        .map(|server| server.tools.as_slice())
+        .or_else(|| {
+            inner
+                .parked
+                .get(server_name)
+                .map(|server| server.tools.as_slice())
+        })
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| tool.exposed_name.clone())
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default()
+}
+
+fn find_catalog_tool<'a>(
+    inner: &'a McpManagerInner,
+    exposed_name: &str,
+) -> Option<(&'a str, &'a RemoteTool)> {
+    catalog_remote_tools(inner)
+        .into_iter()
+        .find(|(_, tool)| tool.exposed_name == exposed_name)
+}
+
+fn build_registry(
+    inner: &McpManagerInner,
+    active: Option<&BTreeSet<String>>,
+) -> Result<ToolRegistry, Vec<String>> {
+    let mut specs = ToolRegistry::builtins().specs().to_vec();
+    let mut diagnostics = Vec::new();
+    let mut remote_tools = catalog_remote_tools(inner)
+        .into_iter()
         .filter(|(server_name, tool)| {
             !inner.drifts.contains_key(*server_name)
                 && active.is_none_or(|active| active.contains(&tool.exposed_name))
@@ -3401,15 +3676,27 @@ fn schema_cost_for_status(
         deferred_tokens: None,
         heavy: false,
     };
-    if !matches!(status.state, McpServerState::Running) {
+    if !matches!(
+        status.state,
+        McpServerState::Running | McpServerState::IdleStopped
+    ) {
         return unavailable;
     }
-    let Some(server) = inner.running.get(&status.name) else {
+    let Some(tools) = inner
+        .running
+        .get(&status.name)
+        .map(|server| server.tools.as_slice())
+        .or_else(|| {
+            inner
+                .parked
+                .get(&status.name)
+                .map(|server| server.tools.as_slice())
+        })
+    else {
         return unavailable;
     };
-    let all = server.tools.iter().collect::<Vec<_>>();
-    let active = server
-        .tools
+    let all = tools.iter().collect::<Vec<_>>();
+    let active = tools
         .iter()
         .filter(|tool| inner.activated_tools.contains(&tool.exposed_name))
         .collect::<Vec<_>>();
@@ -3494,34 +3781,25 @@ fn catalog_snapshot(inner: &McpManagerInner, active_only: bool) -> McpCatalog {
         Err(diagnostics) => (None, diagnostics),
     };
     let active_servers = active.map(|active| {
-        inner
-            .running
-            .iter()
-            .filter(|(_, server)| {
-                server
-                    .tools
-                    .iter()
-                    .any(|tool| active.contains(&tool.exposed_name))
-            })
-            .map(|(name, _)| name.as_str())
+        catalog_remote_tools(inner)
+            .into_iter()
+            .filter(|(_, tool)| active.contains(&tool.exposed_name))
+            .map(|(name, _)| name)
             .collect::<HashSet<_>>()
     });
-    let mut resources = inner
-        .running
-        .iter()
+    let mut resources = catalog_resources(inner)
+        .into_iter()
         .filter(|(name, _)| {
             active_servers
                 .as_ref()
                 .is_none_or(|servers| servers.contains(name.as_str()))
         })
-        .flat_map(|(server_name, server)| {
-            server.resources.iter().map(|resource| McpResourceInfo {
-                server: server_name.clone(),
-                uri: resource.uri.clone(),
-                name: resource.name.clone(),
-                description: resource.description.clone(),
-                mime_type: resource.mime_type.clone(),
-            })
+        .map(|(server_name, resource)| McpResourceInfo {
+            server: server_name.to_string(),
+            uri: resource.uri.clone(),
+            name: resource.name.clone(),
+            description: resource.description.clone(),
+            mime_type: resource.mime_type.clone(),
         })
         .collect::<Vec<_>>();
     resources.sort_by(|left, right| {
@@ -4627,6 +4905,7 @@ mod tests {
                 timeout_secs: 60,
                 network: false,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         if access == "delegate" {
@@ -5193,6 +5472,7 @@ mod tests {
                 timeout_secs: 60,
                 network: false,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         config.mcp.mechanistic = crate::config::MechanisticMcpConfig {
@@ -5292,6 +5572,7 @@ mod tests {
                 timeout_secs: 60,
                 network: false,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         config.mcp.mechanistic = crate::config::MechanisticMcpConfig {
@@ -5829,6 +6110,7 @@ mod tests {
                 timeout_secs,
                 network: true,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         let manager =
@@ -5844,6 +6126,7 @@ mod tests {
 
 marker = os.environ.get("EXIT_MARKER")
 mode = os.environ.get("MODE", "normal")
+drift_file = os.environ.get("DRIFT_FILE")
 changed = False
 sys.stderr.write("\x1b[31mfake stderr\x1b[0m\n")
 sys.stderr.flush()
@@ -5883,7 +6166,7 @@ try:
                     {"name":"huge","inputSchema":{"type":"object"}},
                     {"name":"network_probe","inputSchema":{"type":"object","properties":{"host":{"type":"string"},"port":{"type":"integer"}},"required":["host","port"]}}
                 ]
-                if changed:
+                if changed or (drift_file and os.path.exists(drift_file)):
                     second_page.append({"name":"refreshed","inputSchema":{"type":"object"}})
                 send({"jsonrpc":"2.0","id":request_id,"result":{"tools":second_page}})
         elif method == "resources/list":
@@ -5966,6 +6249,7 @@ finally:
                 timeout_secs: 1,
                 network: false,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         config
@@ -6131,6 +6415,7 @@ finally:
                 timeout_secs: 1,
                 network: true,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         let manager =
@@ -6173,6 +6458,7 @@ finally:
             timeout_secs: 5,
             network: true,
             oauth: Default::default(),
+            idle_timeout_secs: None,
         };
         validate_server_config(&safe).unwrap();
         let parsed: ProjectMcpFile =
@@ -6221,6 +6507,7 @@ finally:
             timeout_secs: 5,
             network: true,
             oauth: Default::default(),
+            idle_timeout_secs: None,
         };
         for (name, value) in [
             ("X-Api-Key", "literal-secret"),
@@ -6273,6 +6560,7 @@ finally:
                 client_metadata_url: None,
                 scopes: vec!["tools.read".into()],
             },
+            idle_timeout_secs: None,
         };
         validate_server_config(&config).unwrap();
         let debug = format!("{config:?}");
@@ -6336,6 +6624,7 @@ finally:
                 client_id: Some("client".into()),
                 ..Default::default()
             },
+            idle_timeout_secs: None,
         };
         for issuer in [
             "http://login.invalid",
@@ -6377,6 +6666,7 @@ finally:
                 timeout_secs: 2,
                 network: true,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         let manager =
@@ -6475,6 +6765,7 @@ finally:
                     scopes: vec!["tools".into()],
                     ..Default::default()
                 },
+                idle_timeout_secs: None,
             },
         );
         let manager = McpManager::load_with_oauth_dependencies(
@@ -6556,6 +6847,7 @@ finally:
                     client_id: Some("fixture-client".into()),
                     ..Default::default()
                 },
+                idle_timeout_secs: None,
             },
         );
         let manager = McpManager::load_with_oauth_dependencies(
@@ -6666,6 +6958,7 @@ finally:
                 timeout_secs: 1,
                 network: true,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         let manager =
@@ -6824,6 +7117,7 @@ finally:
                 timeout_secs: 1,
                 network: false,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         let _manager =
@@ -7750,6 +8044,7 @@ for line in sys.stdin:
                 timeout_secs: 2,
                 network: false,
                 oauth: Default::default(),
+                idle_timeout_secs: None,
             },
         );
         config
@@ -7918,5 +8213,262 @@ for line in sys.stdin:
         assert!(second.catalog().await.diagnostics.is_empty());
         assert_eq!(second.statuses().await[0].state, McpServerState::Running);
         second.shutdown().await;
+    }
+
+    fn tool_definition_bytes(catalog: &McpCatalog, name: &str) -> Vec<u8> {
+        let spec = catalog
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.get(name))
+            .unwrap_or_else(|| panic!("missing tool {name}"));
+        serde_json::to_vec(&spec.definition()).unwrap()
+    }
+
+    async fn wait_for_exit_marker(marker: &Path) {
+        for _ in 0..40 {
+            if marker.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn activate_echo(manager: &McpManager) {
+        let search = manager.search_tools("echo", Some("fake"), 1).await;
+        assert!(search.is_success(), "{}", search.model_text());
+    }
+
+    #[tokio::test]
+    async fn idle_stdio_server_parks_without_changing_the_advertised_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("idle-park-closed");
+        let mut config = fake_config(&script, &marker, "normal");
+        config.mcp.idle_timeout_secs = 1;
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        activate_echo(&manager).await;
+        let before = manager.active_catalog().await;
+        let before_bytes = tool_definition_bytes(&before, "mcp__fake__echo");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let after = manager.active_catalog().await;
+        wait_for_exit_marker(&marker).await;
+        assert!(marker.exists(), "idle stdio process must exit");
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::IdleStopped
+        );
+        assert!(manager.statuses().await[0].tool_count > 0);
+        assert!(manager.status_text(false).await.contains("idle (stopped)"));
+        assert_eq!(
+            tool_definition_bytes(&after, "mcp__fake__echo"),
+            before_bytes
+        );
+        manager.shutdown().await;
+        assert!(manager.inner.lock().await.parked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn parked_stdio_server_restarts_transparently_on_the_next_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("idle-restart-closed");
+        let mut config = fake_config(&script, &marker, "normal");
+        config.mcp.idle_timeout_secs = 1;
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        activate_echo(&manager).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let _ = manager.active_catalog().await;
+        wait_for_exit_marker(&marker).await;
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::IdleStopped
+        );
+        let result = manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
+            .await
+            .unwrap();
+        assert_eq!(result.model_text(), "hello");
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn in_flight_stdio_call_is_not_stopped_by_the_idle_reaper() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("idle-inflight-closed");
+        let mut config = fake_config(&script, &marker, "call_timeout");
+        config.mcp.idle_timeout_secs = 1;
+        config.mcp.servers.get_mut("fake").unwrap().timeout_secs = 8;
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        activate_echo(&manager).await;
+        let caller = manager.clone();
+        let pending = tokio::spawn(async move {
+            caller
+                .call_tool("mcp__fake__echo", serde_json::json!({"text":"slow"}))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let _ = manager.active_catalog().await;
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
+        assert!(!marker.exists());
+        let _ = pending.await.unwrap();
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_zero_never_stops_a_stdio_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("idle-zero-closed");
+        let mut config = fake_config(&script, &marker, "normal");
+        config.mcp.idle_timeout_secs = 0;
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        activate_echo(&manager).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let catalog = manager.active_catalog().await;
+        assert!(catalog
+            .registry
+            .as_ref()
+            .unwrap()
+            .get("mcp__fake__echo")
+            .is_some());
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
+        assert!(!marker.exists());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn parked_restart_with_a_changed_manifest_uses_existing_drift_handling() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("idle-drift-closed");
+        let drift = temp.path().join("drift-now");
+        let mut config = fake_config(&script, &marker, "normal");
+        config.mcp.idle_timeout_secs = 1;
+        config
+            .mcp
+            .servers
+            .get_mut("fake")
+            .unwrap()
+            .env
+            .insert("DRIFT_FILE".into(), drift.to_string_lossy().into_owned());
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        activate_echo(&manager).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let _ = manager.active_catalog().await;
+        wait_for_exit_marker(&marker).await;
+        std::fs::write(&drift, "1").unwrap();
+        let error = manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, McpError::ManifestDrifted(_)), "{error}");
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(!manager.has_active_tool("mcp__fake__echo").await);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn parked_restart_still_refuses_untrusted_and_network_unapproved_servers() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("idle-untrusted-closed");
+        std::fs::create_dir_all(temp.path().join(".ca")).unwrap();
+        let raw = format!(
+            "[servers.fake]\ncommand = 'python3'\nargs = ['{}']\nenv = {{ EXIT_MARKER = '{}', MODE = 'normal' }}\n",
+            script.display(),
+            marker.display()
+        );
+        std::fs::write(temp.path().join(".ca/mcp.toml"), raw.as_bytes()).unwrap();
+        let mut config = CaConfig::default();
+        config.mcp.idle_timeout_secs = 1;
+        config.mcp.trusted_projects.push(ProjectMcpTrust {
+            workspace: temp.path().canonicalize().unwrap(),
+            sha256: hex_digest(raw.as_bytes()),
+            network: false,
+        });
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        activate_echo(&manager).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let _ = manager.active_catalog().await;
+        wait_for_exit_marker(&marker).await;
+        {
+            let mut inner = manager.inner.lock().await;
+            inner.definitions.get_mut("fake").unwrap().trusted = false;
+        }
+        let error = manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error, McpError::Untrusted("fake".into()));
+        assert!(!manager.has_active_tool("mcp__fake__echo").await);
+        manager.shutdown().await;
+
+        let marker = temp.path().join("idle-network-closed");
+        let mut config = fake_config(&script, &marker, "normal");
+        config.mcp.idle_timeout_secs = 1;
+        config.mcp.servers.get_mut("fake").unwrap().network = true;
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        manager.grant_network_for_server("fake").await.unwrap();
+        activate_echo(&manager).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let _ = manager.active_catalog().await;
+        wait_for_exit_marker(&marker).await;
+        manager
+            .network_grants
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove("fake");
+        let error = manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error, McpError::NetworkApprovalRequired("fake".into()));
+        assert!(!manager.has_active_tool("mcp__fake__echo").await);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn search_started_stdio_server_parks_after_going_idle() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("idle-search-closed");
+        let mut config = fake_config(&script, &marker, "normal");
+        config
+            .mcp
+            .servers
+            .get_mut("fake")
+            .unwrap()
+            .idle_timeout_secs = Some(1);
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        activate_echo(&manager).await;
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let catalog = manager.active_catalog().await;
+        wait_for_exit_marker(&marker).await;
+        assert!(marker.exists());
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::IdleStopped
+        );
+        assert!(catalog
+            .registry
+            .as_ref()
+            .unwrap()
+            .get("mcp__fake__echo")
+            .is_some());
+        manager.shutdown().await;
     }
 }
