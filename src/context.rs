@@ -2217,6 +2217,10 @@ pub fn auto_compact_threshold(
     })
 }
 
+pub fn auto_compact_tokens_remaining(used: u64, threshold: Option<u64>) -> Option<u64> {
+    threshold.map(|limit| limit.saturating_sub(used))
+}
+
 /// A valid structured checkpoint may be short. Empty text, and an unstructured
 /// stub under [`MIN_COMPACTION_SUMMARY_CHARS`], is a failed try. Longer invalid
 /// text is a completed candidate for the one quality repair.
@@ -3908,6 +3912,18 @@ mod tests {
             Some(70_000)
         );
         assert_eq!(auto_compact_threshold(None, None), None);
+        assert_eq!(
+            auto_compact_tokens_remaining(53_000, auto_compact_threshold(Some(100_000), None)),
+            Some(32_000)
+        );
+        assert_eq!(
+            auto_compact_tokens_remaining(
+                80_000,
+                auto_compact_threshold(Some(100_000), Some(70_000))
+            ),
+            Some(0)
+        );
+        assert_eq!(auto_compact_tokens_remaining(10, None), None);
         let mut history = vec![
             message(Role::User, "one", 1),
             message(Role::Assistant, "done", 2),

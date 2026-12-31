@@ -4,7 +4,8 @@
 
 Start `ca` in a project directory or pass `--workspace PATH_OR_NAME`. The composer
 accepts prompts and `@path` attachments. Two rows sit under the composer. The
-first names the directory, model, context, and approval mode. The second names
+first names the directory, model, context, tokens remaining until automatic
+compaction, prompt-cache warmth, and approval mode. The second names
 the keys for the current focus. Tab leaves the composer for the transcript.
 Up and Down select a block, Left and Right fold a tool run or thought, Enter
 opens it, and Alt+Q quotes it into the composer. Questions and approvals sit

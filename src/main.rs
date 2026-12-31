@@ -5721,6 +5721,8 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         let theme_palette = crate::tui::render::theme_accent_rgb(&state);
         tui::event::set_cursor_color(theme_palette.0, theme_palette.1, theme_palette.2);
     }
+    let used = current_context_breakdown(&state, &config).total;
+    publish_context_occupancy(&mut state, &config, used);
     tui.draw(&state)?;
 
     let (pane_stream_tx, mut stream_rx) = mpsc::unbounded_channel::<PaneStreamMessage>();
@@ -22627,6 +22629,7 @@ fn continue_with_private_history(state: &mut AppState) {
     state.transcript_cache.invalidate();
     state.current_context_tokens = context::estimate_message_tokens(&state.messages);
     state.current_context_window_tokens = None;
+    state.current_auto_compact_threshold = None;
     state.status_message = Some("Privacy continuation ready. Transcript and tool receipts retained; the next request uses fresh filtered history.".into());
 }
 
@@ -31630,6 +31633,7 @@ fn apply_session_state(
         &context::messages_for_request(&loaded.messages, loaded.context_checkpoint.as_ref()),
     );
     state.current_context_window_tokens = None;
+    state.current_auto_compact_threshold = None;
     state.inflight_resume = None;
     if let Some(store) = state.session_store.clone() {
         match turn_journal::resume(store.access_coordinator().scope(), loaded.id) {
@@ -34429,7 +34433,9 @@ fn drain_queued_input(
 
 fn publish_context_occupancy(state: &mut AppState, config: &CaConfig, used: u64) {
     state.current_context_tokens = used;
-    state.current_context_window_tokens = context_limits(state, config).0;
+    let (window, threshold) = context_limits(state, config);
+    state.current_context_window_tokens = window;
+    state.current_auto_compact_threshold = threshold;
 }
 
 fn context_limits(state: &AppState, config: &CaConfig) -> (Option<u64>, Option<u64>) {
@@ -34581,6 +34587,7 @@ fn published_context_occupancy_uses_the_dashboard_percent() {
     publish_context_occupancy(&mut state, &config, 95);
     assert_eq!(state.current_context_tokens, 95);
     assert_eq!(state.current_context_window_tokens, Some(100));
+    assert_eq!(state.current_auto_compact_threshold, Some(85));
     assert_eq!(
         tui::dashboard::context_window_percent(
             state.current_context_tokens,
@@ -34596,6 +34603,7 @@ fn published_context_occupancy_uses_the_dashboard_percent() {
     publish_context_occupancy(&mut state, &config, 10);
     assert_eq!(state.current_context_tokens, 10);
     assert_eq!(state.current_context_window_tokens, None);
+    assert_eq!(state.current_auto_compact_threshold, None);
 }
 
 fn prepare_task_skills(state: &mut AppState, input: &str) -> Result<(), String> {
@@ -37047,6 +37055,7 @@ fn activate_pending_checkpoint_between_turns(state: &mut AppState) -> bool {
     state.context_breakdown = None;
     state.current_context_tokens = 0;
     state.current_context_window_tokens = None;
+    state.current_auto_compact_threshold = None;
     true
 }
 
@@ -48388,6 +48397,7 @@ fn apply_worktree_attachment(
     state.context_breakdown = None;
     state.current_context_tokens = 0;
     state.current_context_window_tokens = None;
+    state.current_auto_compact_threshold = None;
     state.active_tool_names.clear();
     state.change_review = changes::ChangeReviewState::default();
     state.change_walkthrough = None;
