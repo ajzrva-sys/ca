@@ -754,6 +754,8 @@ pub struct McpConfig {
     pub pinned_manifests: Vec<McpManifestPin>,
     #[serde(default)]
     pub mechanistic: MechanisticMcpConfig,
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1098,6 +1100,8 @@ pub struct McpServerConfig {
     pub network: bool,
     #[serde(default)]
     pub oauth: McpOAuthConfig,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
 }
 
 impl std::fmt::Debug for McpServerConfig {
@@ -1114,6 +1118,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("timeout_secs", &self.timeout_secs)
             .field("network", &self.network)
             .field("oauth", &self.oauth)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
             .finish()
     }
 }
@@ -1234,6 +1239,8 @@ pub struct ModelProfile {
     pub reasoning_stream_field: Option<String>,
     #[serde(default)]
     pub tool_call_format: Option<ToolCallFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_inline_tools: Option<bool>,
 }
 
 impl ModelProfile {
@@ -7883,6 +7890,40 @@ scopes = ["tools.read"]
         assert!(config.mcp.servers.is_empty());
         assert!(config.mcp.trusted_projects.is_empty());
         assert!(config.mcp.pinned_manifests.is_empty());
+        assert_eq!(config.mcp.idle_timeout_secs, 0);
+    }
+
+    #[test]
+    fn mcp_idle_timeout_defaults_off_and_parses_global_and_per_server_values() {
+        let omitted: CaConfig = toml::from_str("[mcp]\n").unwrap();
+        assert_eq!(omitted.mcp.idle_timeout_secs, 0);
+
+        let parsed: CaConfig = toml::from_str(
+            r#"
+[mcp]
+idle_timeout_secs = 30
+
+[mcp.servers.local]
+command = "/usr/bin/env"
+idle_timeout_secs = 5
+
+[mcp.servers.other]
+command = "/usr/bin/true"
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.mcp.idle_timeout_secs, 30);
+        assert_eq!(parsed.mcp.servers["local"].idle_timeout_secs, Some(5));
+        assert_eq!(parsed.mcp.servers["other"].idle_timeout_secs, None);
+
+        let unknown = toml::from_str::<CaConfig>(
+            r#"
+[mcp.servers.local]
+command = "/usr/bin/env"
+idle_timeout = 5
+"#,
+        );
+        assert!(unknown.is_err());
     }
 
     #[test]
@@ -9723,6 +9764,7 @@ open_editor = "ctrl+k"
                 timeout_secs: 30,
                 network: false,
                 oauth: McpOAuthConfig::default(),
+                idle_timeout_secs: None,
             },
         );
         let mechanistic = MechanisticMcpConfig {
@@ -9984,5 +10026,15 @@ words = ["HiddenWord"]
             .unwrap_err()
             .to_string();
         assert!(error.contains("does not permit"), "{error}");
+    }
+
+    #[test]
+    fn anthropic_inline_tools_profile_flag_parses_and_defaults_unset() {
+        let unset: ModelProfile = toml::from_str("supports_tools = true\n").unwrap();
+        assert_eq!(unset.anthropic_inline_tools, None);
+        let enabled: ModelProfile = toml::from_str("anthropic_inline_tools = true\n").unwrap();
+        assert_eq!(enabled.anthropic_inline_tools, Some(true));
+        let disabled: ModelProfile = toml::from_str("anthropic_inline_tools = false\n").unwrap();
+        assert_eq!(disabled.anthropic_inline_tools, Some(false));
     }
 }

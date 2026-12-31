@@ -16093,3 +16093,119 @@ fn transcript_search_paints_match_colors_from_the_palette() {
     }
     assert_eq!(painted, 6, "{screen}");
 }
+
+fn grapheme_display_width(input: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    input.graphemes(true).map(UnicodeWidthStr::width).sum()
+}
+
+fn painted_row_text(buffer: &Buffer, x: u16, y: u16, width: u16) -> String {
+    let mut text = String::new();
+    let mut column = 0;
+    while column < width {
+        let symbol = buffer[(x + column, y)].symbol();
+        if !symbol.is_empty() && symbol != " " {
+            text.push_str(symbol);
+            let cells = unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+            column = column.saturating_add(cells);
+        } else {
+            column += 1;
+        }
+    }
+    text
+}
+
+fn assert_wide_wrap_render(input: &str, cursor: usize, width: u16, height: u16) {
+    use crate::tui::composer::ComposerLayout;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut state = test_state();
+    state.input = input.to_string();
+    state.input_cursor = cursor;
+    let (_native_cursor, buffer) = rendered_frame(&state, width, height);
+    let hit = state.composer_ui.hit_map.borrow().clone();
+    let (area_x, _area_y, area_w, _) = hit.text_area.expect("composer text area");
+    let layout = ComposerLayout::new(input, cursor, area_w as usize, 2);
+    let capacity = (area_w as usize).saturating_sub(2).max(1);
+
+    let mut reconstructed = String::new();
+    for (visible_index, row_hit) in hit.rows.iter().enumerate() {
+        let row = &layout.rows[visible_index];
+        if !row.range.is_empty() {
+            reconstructed.push_str(&input[row.range.clone()]);
+            for grapheme in input[row.range.clone()].graphemes(true) {
+                assert!(
+                    input.contains(grapheme),
+                    "wrapped row lost grapheme {grapheme:?}"
+                );
+            }
+            if row.width > row.capacity {
+                assert_eq!(input[row.range.clone()].graphemes(true).count(), 1);
+            } else {
+                assert!(row.width <= capacity);
+            }
+        }
+        let content_x = area_x.saturating_add(row_hit.prefix_width);
+        let painted = painted_row_text(
+            &buffer,
+            content_x,
+            row_hit.y,
+            area_w.saturating_sub(row_hit.prefix_width),
+        );
+        if !row.range.is_empty() {
+            assert_eq!(painted, input[row.range.clone()], "painted wrap row");
+        }
+        for window in row.boundaries.windows(2) {
+            let start_col = window[0].1 as u16;
+            let end_col = window[1].1 as u16;
+            let grapheme = &input[window[0].0..window[1].0];
+            let cell = buffer[(content_x + start_col, row_hit.y)].symbol();
+            assert_eq!(cell, grapheme, "wide grapheme split across cells");
+            if end_col.saturating_sub(start_col) == 2 {
+                let continuation = buffer[(content_x + start_col + 1, row_hit.y)].symbol();
+                assert!(
+                    continuation.is_empty() || continuation == " ",
+                    "continuation cell held {continuation:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(reconstructed, input);
+
+    let cursor_row = &hit.rows[layout.cursor_row];
+    let cursor_x = area_x
+        .saturating_add(cursor_row.prefix_width)
+        .saturating_add(layout.cursor_column as u16);
+    assert_eq!(buffer[(cursor_x, cursor_row.y)].bg, Color::White);
+    assert_eq!(
+        layout.cursor_column,
+        if layout.rows[layout.cursor_row].range.is_empty() {
+            0
+        } else {
+            grapheme_display_width(
+                &input[layout.rows[layout.cursor_row].range.start
+                    ..cursor.min(layout.rows[layout.cursor_row].range.end)],
+            )
+        }
+    );
+}
+
+#[test]
+fn ko_edge_wrap_keeps_syllables_and_cursor_at_even_and_odd_widths() {
+    let input = "가나다라마바사";
+    for width in [12, 13] {
+        assert_wide_wrap_render(input, input.len(), width, 30);
+        assert_wide_wrap_render(input, "가나다".len(), width, 30);
+        assert_wide_wrap_render(input, 0, width, 30);
+    }
+}
+
+#[test]
+fn zh_edge_odd_wrap_keeps_leading_ascii_and_wide_characters() {
+    let input = "z人工智能的发展";
+    assert_wide_wrap_render(input, input.len(), 13, 30);
+    assert_wide_wrap_render(input, "z人工".len(), 13, 30);
+    assert_wide_wrap_render(input, 0, 13, 30);
+    assert_wide_wrap_render(input, input.len(), 12, 30);
+}

@@ -5,6 +5,16 @@
 Status: Done
 `/multi-run` records each candidate's provider usage, prices it from the route card, and shows actual cost beside the pre-run estimate. After every candidate is terminal the overlay reports spend on those candidates, and after a human-picked draft is applied it reports cost per accepted draft. Missing usage or pricing stays unknown. Judge and fusion spend stay on the shared ledger and are labeled candidates-only. This is not the queue.
 
+## MCP idle stdio timeout
+
+Status: Done
+Idle stdio MCP servers stop after a configurable timeout and keep their last advertised tools in the prompt catalog. Default `mcp.idle_timeout_secs` stays `0`. Restart uses the same trust, network, and manifest-pin checks. The plan is [MCP-idle-stdio-timeout](docs/exec-plans/completed/MCP-idle-stdio-timeout.md). This is not the queue.
+
+## Anthropic inline MCP tools
+
+Status: Done
+Supported Anthropic Messages models keep the cached top-level `tools` list when MCP tools are activated, changed, or removed. The change is a mid-conversation `role: "system"` `tool_addition` or `tool_removal`. The plan is [MCP-anthropic-inline-tools](docs/exec-plans/active/MCP-anthropic-inline-tools.md). This is not the queue.
+
 ## Inline `/diff` review comments
 
 Status: Done

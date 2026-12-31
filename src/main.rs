@@ -5,6 +5,7 @@ mod agent;
 mod agent_graph;
 #[cfg(test)]
 mod agy295_tests;
+mod anthropic_inline_tools;
 mod app;
 mod approval;
 mod approval_amend;
@@ -3757,6 +3758,11 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
     } else {
         headless::HeadlessApprovalMode::RequireApproval
     };
+    let anthropic_inline_tools = crate::anthropic_inline_tools::configured_flag(
+        config
+            .effective_model_profile(&selected_provider, &model_id)
+            .as_ref(),
+    );
     let tools_supported = config
         .effective_model_profile(&selected_provider, &model_id)
         .is_none_or(|profile| profile.supports_tools != Some(false));
@@ -4033,6 +4039,7 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
                 role_run_workspace_identity: None,
                 automation_policy,
                 output_redactions: headless::HeadlessOutputRedactions::default(),
+                anthropic_inline_tools,
             },
             &mut stdout,
             &mut stderr,
@@ -38447,6 +38454,7 @@ fn start_llm_turn(
     let tx = stream_tx.clone();
     let request_store = state.request_store.clone();
     let omitted_tool_call_ids = state.omitted_tool_call_ids.clone();
+    let model_profiles = config.model_profiles.clone();
     let active_profile = state.active_profile.clone();
     let inference_owner = state.job_owner;
     let inference_recorder = usage::UsageRecorder::new(
@@ -38660,7 +38668,12 @@ fn start_llm_turn(
                 .with_harness_component(crate::harness_registry::HarnessComponent::ApprovalPolicy, harness_policy.as_bytes())
                 .with_harness_component(crate::harness_registry::HarnessComponent::Hooks, harness_hooks.as_bytes())
                 .with_context_breakdown(breakdown.clone())
-                .with_prompt_cache(prompt_cache_scope, stable_prefix_messages);
+                .with_prompt_cache(prompt_cache_scope, stable_prefix_messages)
+                .with_anthropic_inline_tools(
+                    model_profiles
+                        .get(&format!("{attempt_provider}/{attempt_model}"))
+                        .and_then(|profile| profile.anthropic_inline_tools),
+                );
                 let client = agent::AgentClient::with_request_store(
                     attempt_provider,
                     attempt_config,
