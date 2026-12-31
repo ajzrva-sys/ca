@@ -15,6 +15,11 @@ Idle stdio MCP servers stop after a configurable timeout and keep their last adv
 Status: Done
 Supported Anthropic Messages models keep the cached top-level `tools` list when MCP tools are activated, changed, or removed. The change is a mid-conversation `role: "system"` `tool_addition` or `tool_removal`. The plan is [MCP-anthropic-inline-tools](docs/exec-plans/active/MCP-anthropic-inline-tools.md). This is not the queue.
 
+## OpenAI additional MCP tools
+
+Status: Done
+GPT-5.4 and later on OpenAI Responses keep the cached top-level `tools` list when an MCP tool is added mid-conversation. The change is an `additional_tools` input item. Removals, baseline schema changes, and other protocols keep the previous full `tools` rewrite. The plan is [MCP-openai-additional-tools](docs/exec-plans/active/MCP-openai-additional-tools.md). This is not the queue.
+
 ## Inline `/diff` review comments
 
 Status: Done

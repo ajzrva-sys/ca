@@ -1241,6 +1241,8 @@ pub struct ModelProfile {
     pub tool_call_format: Option<ToolCallFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_inline_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_additional_tools: Option<bool>,
 }
 
 impl ModelProfile {
@@ -10036,5 +10038,15 @@ words = ["HiddenWord"]
         assert_eq!(enabled.anthropic_inline_tools, Some(true));
         let disabled: ModelProfile = toml::from_str("anthropic_inline_tools = false\n").unwrap();
         assert_eq!(disabled.anthropic_inline_tools, Some(false));
+    }
+
+    #[test]
+    fn openai_additional_tools_profile_flag_parses_and_defaults_unset() {
+        let unset: ModelProfile = toml::from_str("").unwrap();
+        assert_eq!(unset.openai_additional_tools, None);
+        let enabled: ModelProfile = toml::from_str("openai_additional_tools = true\n").unwrap();
+        assert_eq!(enabled.openai_additional_tools, Some(true));
+        let disabled: ModelProfile = toml::from_str("openai_additional_tools = false\n").unwrap();
+        assert_eq!(disabled.openai_additional_tools, Some(false));
     }
 }
