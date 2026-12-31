@@ -1214,6 +1214,7 @@ mod tests {
                 scopes: vec!["tools".into()],
                 ..Default::default()
             },
+            idle_timeout_secs: None,
         };
         authorize_browser(
             &config,
@@ -1379,6 +1380,7 @@ mod tests {
                 scopes: vec!["tools".into()],
                 ..Default::default()
             },
+            idle_timeout_secs: None,
         };
         authorize_device(
             &config,
@@ -1466,6 +1468,7 @@ mod tests {
                 scopes: vec!["tools".into()],
                 ..Default::default()
             },
+            idle_timeout_secs: None,
         };
         let (manager, initialized) = initialized_authorization_manager(
             &config,
@@ -1520,6 +1523,7 @@ mod tests {
                 client_id: Some("fixture-client".into()),
                 ..Default::default()
             },
+            idle_timeout_secs: None,
         };
         let error = match initialized_authorization_manager(
             &config,
@@ -1559,6 +1563,7 @@ mod tests {
                 client_id: Some("fixture-client".into()),
                 ..Default::default()
             },
+            idle_timeout_secs: None,
         };
         let task_store = store.clone();
         let task = tokio::spawn(async move {
@@ -1646,6 +1651,7 @@ mod tests {
                 client_secret: Some(format!("${{{ENVIRONMENT}}}")),
                 ..Default::default()
             },
+            idle_timeout_secs: None,
         };
         assert!(initialized_authorization_manager(
             &config,

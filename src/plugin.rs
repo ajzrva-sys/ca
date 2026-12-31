@@ -1780,6 +1780,7 @@ mod tests {
                     timeout_secs: 1,
                     network: false,
                     oauth: Default::default(),
+                    idle_timeout_secs: None,
                 },
             )]),
             hooks: Vec::new(),
