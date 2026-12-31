@@ -9533,9 +9533,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         state.multi_run_generation.wrapping_add(1);
                                                     let generation = state.multi_run_generation;
                                                     let tx = stream_tx.clone();
+                                                    let pricing = config.pricing.clone();
                                                     multi_run_task_handle = Some(tokio::spawn(async move {
                                                         let result =
-                                                            perform_multi_run_refresh(run, manager, store).await;
+                                                            perform_multi_run_refresh(run, manager, store, pricing).await;
                                                         let _ = tx.send(StreamMsg::MultiRun(MultiRunTaskResult {
                                                             generation,
                                                             outcome: MultiRunTaskOutcome::Refreshed(result),
@@ -11944,8 +11945,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 state.multi_run_generation.wrapping_add(1);
                                             let generation = state.multi_run_generation;
                                             let tx = stream_tx.clone();
+                                            let pricing = config.pricing.clone();
                                             multi_run_task_handle = Some(tokio::spawn(async move {
-                                                let result = perform_multi_run_refresh(run, manager, store).await;
+                                                let result = perform_multi_run_refresh(run, manager, store, pricing).await;
                                                 let _ = tx.send(StreamMsg::MultiRun(MultiRunTaskResult {
                                                     generation,
                                                     outcome: MultiRunTaskOutcome::Refreshed(result),
@@ -46853,6 +46855,7 @@ async fn perform_multi_run_refresh(
     mut run: crate::multi_run::MultiRunState,
     manager: std::sync::Arc<agent::subagent::AgentManager>,
     store: worktree::WorktreeStore,
+    pricing: std::collections::HashMap<String, usage::UsagePricing>,
 ) -> Result<crate::multi_run::MultiRunState, String> {
     let snapshots = manager.list().await;
     for candidate in run.candidates.clone() {
@@ -46862,7 +46865,7 @@ async fn perform_multi_run_refresh(
         let Some(snapshot) = snapshots.iter().find(|snapshot| snapshot.id == agent_id) else {
             continue;
         };
-        run.observe_agent(candidate.definition.id, snapshot)
+        run.observe_agent(candidate.definition.id, snapshot, &pricing)
             .map_err(|error| error.to_string())?;
     }
     if run
@@ -71349,9 +71352,14 @@ tools = ["read_file", "search_files", "list_dir"]
                 .await
                 .unwrap();
         }
-        let refreshed = perform_multi_run_refresh(started, manager, store.clone())
-            .await
-            .unwrap();
+        let refreshed = perform_multi_run_refresh(
+            started,
+            manager,
+            store.clone(),
+            std::collections::HashMap::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             refreshed.status,
             crate::multi_run::MultiRunStatus::ReadyToJudge

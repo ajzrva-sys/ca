@@ -12514,6 +12514,55 @@ fn multi_run_setup_preview_and_start_confirmation_snapshots() {
 }
 
 #[test]
+fn multi_run_overlay_shows_actual_cost_and_cost_per_accepted_draft() {
+    let mut state = multi_run_render_state();
+    {
+        let run = state
+            .multi_run_manager
+            .as_mut()
+            .unwrap()
+            .run
+            .as_mut()
+            .unwrap();
+        run.status = crate::multi_run::MultiRunStatus::ReadyToJudge;
+        run.candidates[0].status = crate::multi_run::CandidateStatus::Completed;
+        run.candidates[0].estimated_cost = "~$0.004".into();
+        run.candidates[0].actual_cost = Some("0.002".parse().unwrap());
+        run.candidates[1].status = crate::multi_run::CandidateStatus::Completed;
+        run.candidates[1].estimated_cost = "unknown".into();
+        run.candidates[1].actual_cost = Some("0.003".parse().unwrap());
+    }
+    let ready = render_to_text(&state, 100, 30);
+    assert!(ready.contains("est ~$0.004 · actual $0.002"), "{ready}");
+    assert!(ready.contains("est unknown · actual $0.003"), "{ready}");
+    assert!(ready.contains("Spent $0.005 on 2 candidates"), "{ready}");
+    assert!(!ready.contains("Cost per accepted draft"), "{ready}");
+
+    {
+        let run = state
+            .multi_run_manager
+            .as_mut()
+            .unwrap()
+            .run
+            .as_mut()
+            .unwrap();
+        run.candidates[1].actual_cost = None;
+        run.status = crate::multi_run::MultiRunStatus::Applied;
+        run.human_winner = Some(crate::multi_run::CandidateId(1));
+    }
+    let applied = render_to_text(&state, 100, 30);
+    assert!(applied.contains("actual unknown"), "{applied}");
+    assert!(
+        applied.contains("Spent $0.002 on 2 candidates (partial)"),
+        "{applied}"
+    );
+    assert!(
+        applied.contains("Cost per accepted draft: $0.002 (partial)"),
+        "{applied}"
+    );
+}
+
+#[test]
 fn multi_run_running_failure_cancelled_and_ready_snapshots() {
     let mut running = multi_run_render_state();
     {

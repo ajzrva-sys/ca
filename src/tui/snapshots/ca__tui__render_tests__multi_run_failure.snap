@@ -7,9 +7,9 @@ expression: "wide_narrow(render_to_text(&failed, 100, 30), render_to_text(&faile
  │failed · 2 candidates · cost estimate shown per route when configured                           │
  │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · planned · unknown                                          │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · planned · est unknown · actual unknown                     │
  │  worktree planned · evidence pending                                                           │
- │  candidate-2 · deepseek/deepseek-chat · planned · unknown                                      │
+ │  candidate-2 · deepseek/deepseek-chat · planned · est unknown · actual unknown                 │
  │  worktree planned · evidence pending                                                           │
  │                                                                                                │
  │Shift+R refresh evidence · Esc close                                                            │
@@ -39,11 +39,11 @@ c└─────────────────────────�
  │when configured                                         │
  │Pick one completed candidate to apply it. Unpicked      │
  │drafts are discarded after confirm.                     │
- │                                                        │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · planned · unknown  │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · planned · est      │
+ │unknown · actual unknown                                │
  │  worktree planned · evidence pending                   │
- │  candidate-2 · deepseek/deepseek-chat · planned ·      │
- │unknown                                                 │
+ │  candidate-2 · deepseek/deepseek-chat · planned · est  │
+ │unknown · actual unknown                                │
  │  worktree planned · evidence pending                   │
  │                                                        │
  │Shift+R refresh evidence · Esc close                    │

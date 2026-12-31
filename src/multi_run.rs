@@ -242,6 +242,47 @@ pub struct CandidateState {
     pub evidence: Option<CandidateEvidence>,
     pub diff_preview: Option<String>,
     pub estimated_cost: String,
+    pub actual_usage: Option<crate::agent::subagent::AgentUsageTotal>,
+    pub actual_cost: Option<crate::usage::DecimalUsd>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CostPerAccepted {
+    pub total: Option<crate::usage::DecimalUsd>,
+    pub partial: bool,
+    pub accepted: u32,
+    pub per_accepted: Option<crate::usage::DecimalUsd>,
+    pub candidates_only: bool,
+    pub candidate_count: usize,
+}
+
+pub fn cost_per_accepted(run: &MultiRunState) -> CostPerAccepted {
+    let mut total = crate::usage::DecimalUsd::ZERO;
+    let mut known = false;
+    let mut partial = false;
+    for candidate in &run.candidates {
+        match candidate.actual_cost {
+            Some(cost) => match total.checked_add(cost) {
+                Some(sum) => {
+                    total = sum;
+                    known = true;
+                }
+                None => partial = true,
+            },
+            None => partial = true,
+        }
+    }
+    let accepted =
+        u32::from(matches!(run.status, MultiRunStatus::Applied) && run.human_winner.is_some());
+    let total = known.then_some(total);
+    CostPerAccepted {
+        per_accepted: (accepted == 1).then_some(total).flatten(),
+        total,
+        partial,
+        accepted,
+        candidates_only: true,
+        candidate_count: run.candidates.len(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,6 +355,8 @@ impl MultiRunState {
                     evidence: None,
                     diff_preview: None,
                     estimated_cost: "unknown".into(),
+                    actual_usage: None,
+                    actual_cost: None,
                 })
                 .collect(),
             selected_idx: 0,
@@ -379,6 +422,7 @@ impl MultiRunState {
         &mut self,
         id: CandidateId,
         snapshot: &crate::agent::subagent::AgentSnapshot,
+        pricing: &HashMap<String, crate::usage::UsagePricing>,
     ) -> Result<(), MultiRunError> {
         let candidate = self.candidate_mut(id)?;
         if candidate.agent_id != Some(snapshot.id) {
@@ -400,6 +444,13 @@ impl MultiRunState {
         candidate.successful_tools = snapshot.successful_tools.clone();
         candidate.successful_tools.sort();
         candidate.successful_tools.dedup();
+        candidate.actual_usage = snapshot.provider_usage.clone();
+        candidate.actual_cost = candidate.actual_usage.as_ref().and_then(|usage| {
+            let info = usage.complete_usage()?;
+            pricing
+                .get(&candidate.definition.route.label())
+                .and_then(|pricing| crate::usage::cost_for(pricing, &info))
+        });
         if self
             .candidates
             .iter()
@@ -1053,6 +1104,171 @@ mod tests {
         assert!(run.candidates[0].estimated_cost.starts_with("~$"));
         assert_ne!(run.candidates[0].estimated_cost, "~$0");
         assert_eq!(run.candidates[1].estimated_cost, "unknown");
+    }
+
+    fn route_pricing(input: &str, output: &str) -> crate::usage::UsagePricing {
+        crate::usage::UsagePricing {
+            input_per_million_usd: input.parse().unwrap(),
+            output_per_million_usd: output.parse().unwrap(),
+            cached_input_per_million_usd: None,
+            cache_write_input_per_million_usd: None,
+            reasoning_output_per_million_usd: None,
+        }
+    }
+
+    fn recorded_usage(
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    ) -> crate::agent::subagent::AgentUsageTotal {
+        crate::agent::subagent::AgentUsageTotal {
+            requests: 1,
+            prompt_tokens,
+            completion_tokens,
+            cached_prompt_tokens: 0,
+            cache_write_tokens: 0,
+            missing_usage: false,
+            cached_prompt_unreported: false,
+            cache_write_unreported: false,
+        }
+    }
+
+    fn observe_completed_usage(
+        run: &mut MultiRunState,
+        id: CandidateId,
+        usage: crate::agent::subagent::AgentUsageTotal,
+        pricing: &HashMap<String, crate::usage::UsagePricing>,
+    ) {
+        let agent_id = crate::agent::subagent::AgentId::new();
+        run.mark_spawned(id, agent_id).unwrap();
+        let mut snapshot = crate::agent::subagent::AgentSnapshot::test_stub(
+            agent_id,
+            crate::agent::subagent::AgentStatus::Completed,
+        );
+        snapshot.provider_usage = Some(usage);
+        run.observe_agent(id, &snapshot, pricing).unwrap();
+    }
+
+    #[test]
+    fn recorded_candidate_usage_prices_distinct_actual_costs_and_unknown_without_pricing() {
+        let definition = MultiRunDefinition::build(
+            "bounded task",
+            2,
+            None,
+            &[model("priced", "fast"), model("unpriced", "slow")],
+        )
+        .unwrap();
+        let mut run = MultiRunState::preview(definition, String::new());
+        let pricing = HashMap::from([
+            ("priced/fast".into(), route_pricing("1", "2")),
+            ("other/model".into(), route_pricing("9", "9")),
+        ]);
+        observe_completed_usage(
+            &mut run,
+            CandidateId(1),
+            recorded_usage(1_000_000, 500_000),
+            &pricing,
+        );
+        observe_completed_usage(
+            &mut run,
+            CandidateId(2),
+            recorded_usage(2_000_000, 0),
+            &pricing,
+        );
+        assert_eq!(
+            run.candidates[0]
+                .actual_usage
+                .as_ref()
+                .unwrap()
+                .prompt_tokens,
+            1_000_000
+        );
+        assert_eq!(run.candidates[0].actual_cost.unwrap().to_string(), "2");
+        assert!(run.candidates[1].actual_usage.is_some());
+        assert!(run.candidates[1].actual_cost.is_none());
+        assert_ne!(run.candidates[0].actual_cost, run.candidates[1].actual_cost);
+    }
+
+    #[test]
+    fn cost_per_accepted_reports_total_then_spend_per_applied_human_draft() {
+        let definition = MultiRunDefinition::build(
+            "bounded task",
+            2,
+            None,
+            &[model("priced", "fast"), model("priced", "slow")],
+        )
+        .unwrap();
+        let mut run = MultiRunState::preview(definition, String::new());
+        let pricing = HashMap::from([
+            ("priced/fast".into(), route_pricing("1", "2")),
+            ("priced/slow".into(), route_pricing("1", "2")),
+        ]);
+        for candidate in run.candidates.clone() {
+            run.set_worktree(candidate.definition.id, Uuid::new_v4())
+                .unwrap();
+        }
+        observe_completed_usage(
+            &mut run,
+            CandidateId(1),
+            recorded_usage(1_000_000, 0),
+            &pricing,
+        );
+        observe_completed_usage(
+            &mut run,
+            CandidateId(2),
+            recorded_usage(2_000_000, 0),
+            &pricing,
+        );
+        for candidate in run.candidates.clone() {
+            run.set_evidence(
+                candidate.definition.id,
+                CandidateEvidence::from_bounded_diff(&candidate.definition.id.label(), 1, 0),
+            )
+            .unwrap();
+        }
+        run.status = MultiRunStatus::ReadyToJudge;
+        let before = cost_per_accepted(&run);
+        assert_eq!(before.accepted, 0);
+        assert_eq!(before.total.unwrap().to_string(), "3");
+        assert!(before.per_accepted.is_none());
+        assert!(!before.partial);
+        assert!(before.candidates_only);
+        run.pick_candidate(CandidateId(2)).unwrap();
+        run.status = MultiRunStatus::Applied;
+        let after = cost_per_accepted(&run);
+        assert_eq!(after.accepted, 1);
+        assert_eq!(after.total.unwrap().to_string(), "3");
+        assert_eq!(after.per_accepted.unwrap().to_string(), "3");
+        assert!(!after.partial);
+    }
+
+    #[test]
+    fn unknown_candidate_cost_marks_the_total_partial() {
+        let definition = MultiRunDefinition::build(
+            "bounded task",
+            2,
+            None,
+            &[model("priced", "fast"), model("unpriced", "slow")],
+        )
+        .unwrap();
+        let mut run = MultiRunState::preview(definition, String::new());
+        let pricing = HashMap::from([("priced/fast".into(), route_pricing("1", "2"))]);
+        observe_completed_usage(
+            &mut run,
+            CandidateId(1),
+            recorded_usage(1_000_000, 0),
+            &pricing,
+        );
+        observe_completed_usage(
+            &mut run,
+            CandidateId(2),
+            recorded_usage(1_000_000, 0),
+            &pricing,
+        );
+        let report = cost_per_accepted(&run);
+        assert_eq!(report.total.unwrap().to_string(), "1");
+        assert!(report.partial);
+        assert_eq!(report.accepted, 0);
+        assert!(report.per_accepted.is_none());
     }
 
     fn git(cwd: &Path, args: &[&str]) {

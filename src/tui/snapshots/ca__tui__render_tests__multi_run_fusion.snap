@@ -7,17 +7,17 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
  │complete · 2 candidates · cost estimate shown per route when configured                         │
  │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown                                        │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · est unknown · actual unknown                   │
  │  worktree 11111111 · 1 changes · 0 omitted                                                     │
- │  candidate-2 · deepseek/deepseek-chat · completed · unknown                                    │
+ │  candidate-2 · deepseek/deepseek-chat · completed · est unknown · actual unknown               │
  │  worktree 22222222 · 2 changes · 0 omitted                                                     │
- │                                                                                                │
+ │Spent unknown on 2 candidates (partial)                                                         │
  │Judge selected candidate-2 · Candidate 2 has the stronger focused diff and test evidence        │
  │Fusion proposal: candidate-2 / worktree 22222222 · Use candidate 2 as the proposed source;      │
  │inspect its branch, then integrate explicitly.                                                  │
- │                                                                                                │
  │Shift+R refresh evidence · Esc close                                                            │
  │Fusion proposal ready                                                                           │
+ │                                                                                                │
  │                                                                                                │
  │                                                                                                │
  │                                                                                                │
@@ -39,21 +39,21 @@ c└─────────────────────────�
  │when configured                                         │
  │Pick one completed candidate to apply it. Unpicked      │
  │drafts are discarded after confirm.                     │
- │                                                        │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown│
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · est    │
+ │unknown · actual unknown                                │
  │  worktree 11111111 · 1 changes · 0 omitted             │
- │  candidate-2 · deepseek/deepseek-chat · completed ·    │
- │unknown                                                 │
+ │  candidate-2 · deepseek/deepseek-chat · completed · est│
+ │unknown · actual unknown                                │
  │  worktree 22222222 · 2 changes · 0 omitted             │
- │                                                        │
+ │Spent unknown on 2 candidates (partial)                 │
  │Judge selected candidate-2 · Candidate 2 has the        │
  │stronger focused diff and test evidence                 │
  │Fusion proposal: candidate-2 / worktree 22222222 · Use  │
- │candidate 2 as the proposed source; inspect its branch, │
- │then integrate explicitly.                              │
- │                                                        │
-╭│Shift+R refresh evidence · Esc close                    │╮
-││Fusion proposal ready                                   ││
+ │candidate 2 as the propo…                               │
+ │Shift+R refresh evidence · Esc close                    │
+ │Fusion proposal ready                                   │
+╭│                                                        │╮
+││                                                        ││
 ╰│                                                        │╯
 c└────────────────────────────────────────────────────────┘
 / commands · Ctrl+\ dashboard · ↑ history

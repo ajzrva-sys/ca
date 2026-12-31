@@ -710,6 +710,110 @@ pub struct AgentSnapshot {
     pub current_action: Option<String>,
     pub events: std::collections::VecDeque<AgentEvent>,
     pub graph_budget_usage: Option<crate::agent_graph::AgentGraphBudgetUsageV1>,
+    pub provider_usage: Option<AgentUsageTotal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentUsageTotal {
+    pub requests: u32,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub cached_prompt_tokens: u32,
+    pub cache_write_tokens: u32,
+    pub missing_usage: bool,
+    pub cached_prompt_unreported: bool,
+    pub cache_write_unreported: bool,
+}
+
+impl AgentUsageTotal {
+    pub fn observe_request(&mut self, usage: Option<&crate::agent::stream::UsageInfo>) {
+        self.requests = self.requests.saturating_add(1);
+        let Some(usage) = usage else {
+            self.missing_usage = true;
+            return;
+        };
+        self.prompt_tokens = self.prompt_tokens.saturating_add(usage.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(usage.completion_tokens);
+        match usage.cached_prompt_tokens {
+            Some(tokens) => {
+                self.cached_prompt_tokens = self.cached_prompt_tokens.saturating_add(tokens);
+            }
+            None => self.cached_prompt_unreported = true,
+        }
+        match usage.cache_write_tokens {
+            Some(tokens) => {
+                self.cache_write_tokens = self.cache_write_tokens.saturating_add(tokens);
+            }
+            None => self.cache_write_unreported = true,
+        }
+    }
+
+    pub fn complete_usage(&self) -> Option<crate::agent::stream::UsageInfo> {
+        if self.missing_usage || self.requests == 0 {
+            return None;
+        }
+        Some(crate::agent::stream::UsageInfo {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens: self.prompt_tokens.checked_add(self.completion_tokens)?,
+            cached_prompt_tokens: (!self.cached_prompt_unreported)
+                .then_some(self.cached_prompt_tokens),
+            cache_write_tokens: (!self.cache_write_unreported).then_some(self.cache_write_tokens),
+            reasoning_tokens: None,
+            response_metadata: None,
+            cache_usage_override: None,
+        })
+    }
+}
+
+#[cfg(test)]
+impl AgentSnapshot {
+    pub(crate) fn test_stub(id: AgentId, status: AgentStatus) -> Self {
+        let now = Utc::now();
+        Self {
+            id,
+            status,
+            origin: AgentRunOrigin::MultiRun,
+            purpose: AgentRunPurpose::MultiRunCandidate,
+            task_id: None,
+            task: "candidate".into(),
+            role: Some("Worker".into()),
+            model: None,
+            provider: None,
+            phase: AgentExecutionPhase::Finished,
+            parent: None,
+            group_id: None,
+            depth: 1,
+            context_mode: AgentContextMode::Summary,
+            grants: AgentGrant {
+                tools: Vec::new(),
+                workspace_root_ids: Vec::new(),
+                path_scopes: Vec::new(),
+                command_scopes: Vec::new(),
+                network: false,
+            },
+            created_at: now,
+            updated_at: now,
+            result_summary: None,
+            provider_summary: None,
+            result_sha256: None,
+            structured_result: None,
+            narrow_repair: None,
+            structured_repair_attempted: false,
+            spill: None,
+            worktree: None,
+            attributed_jobs: Vec::new(),
+            missed_steer: Vec::new(),
+            recent_output: String::new(),
+            successful_tools: Vec::new(),
+            current_action: None,
+            events: std::collections::VecDeque::new(),
+            graph_budget_usage: None,
+            provider_usage: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -843,6 +947,7 @@ pub enum RunnerEvent {
     SteerDelivered {
         id: Uuid,
     },
+    ProviderUsage(AgentUsageTotal),
 }
 
 pub struct AgentRunContext {
@@ -1055,6 +1160,7 @@ impl AgentRunner for ProviderAgentRunner {
             self.resume_rate_limited,
             context.request.depth,
         );
+        let mut provider_usage = AgentUsageTotal::default();
         for turn in 0..context.limits.max_turns {
             let mut tools = if repair.is_some() { Vec::new() } else { discovery.advertise(authorized_tools.clone(), &self.tool_policy) };
             if let Some(contract) = &output_contract {
@@ -1118,6 +1224,7 @@ impl AgentRunner for ProviderAgentRunner {
             let stream_result = tokio::select! {
                 _ = wait_cancelled(context.cancelled.clone()) => {
                     resume_gate.user_stop();
+                    record_provider_usage(&context.events, &mut provider_usage, None);
                     return Err("cancelled".into());
                 }
                 result = client.stream_prepared(&prepared) => result.map_err(|error| error.to_string()),
@@ -1126,6 +1233,7 @@ impl AgentRunner for ProviderAgentRunner {
                 Ok(stream) => stream,
                 Err(error) => {
                     usage_span.fail(None);
+                    record_provider_usage(&context.events, &mut provider_usage, None);
                     if let crate::child_resume::Resume::Wait(duration) = resume_gate.admit(&error) {
                         tokio::select! {
                             _ = wait_cancelled(context.cancelled.clone()) => {
@@ -1143,6 +1251,7 @@ impl AgentRunner for ProviderAgentRunner {
             let assembled_result = tokio::select! {
                 _ = wait_cancelled(context.cancelled.clone()) => {
                     resume_gate.user_stop();
+                    record_provider_usage(&context.events, &mut provider_usage, None);
                     return Err("cancelled".into());
                 }
                 result = crate::agent::stream::consume_stream(&mut stream, |event| {
@@ -1174,6 +1283,11 @@ impl AgentRunner for ProviderAgentRunner {
             let assembled = match assembled_result {
                 Ok(mut assembled) => {
                     usage_span.complete(assembled.usage.clone());
+                    record_provider_usage(
+                        &context.events,
+                        &mut provider_usage,
+                        assembled.usage.as_ref(),
+                    );
                     if crate::agent::literal_repair::repair_assembled_turn(&mut assembled, &tools) {
                         let _ = context.events.send(RunnerEvent::Progress {
                             text: crate::prose_recovery::REPAIR_NOTICE.into(),
@@ -1184,6 +1298,7 @@ impl AgentRunner for ProviderAgentRunner {
                 }
                 Err(error) => {
                     usage_span.fail(None);
+                    record_provider_usage(&context.events, &mut provider_usage, None);
                     if let crate::child_resume::Resume::Wait(duration) = resume_gate.admit(&error) {
                         tokio::select! {
                             _ = wait_cancelled(context.cancelled.clone()) => {
@@ -6782,6 +6897,9 @@ impl AgentManager {
                 }
                 push_event(record, format!("steering {id} delivered"));
             }
+            RunnerEvent::ProviderUsage(usage) => {
+                record.snapshot.provider_usage = Some(usage);
+            }
         }
         record.snapshot.structured_repair_attempted |= record
             .snapshot
@@ -7761,6 +7879,7 @@ fn insert_agent_record(
                 current_action: None,
                 events: std::collections::VecDeque::new(),
                 graph_budget_usage: graph_budget.as_ref().map(|budget| budget.snapshot()),
+                provider_usage: None,
             },
             parent_turn: request.parent_turn,
             command_tx,
@@ -7781,6 +7900,15 @@ fn insert_agent_record(
             enforced_write_scopes: request.enforced_write_scopes.clone(),
         },
     );
+}
+
+fn record_provider_usage(
+    events: &mpsc::UnboundedSender<RunnerEvent>,
+    total: &mut AgentUsageTotal,
+    usage: Option<&crate::agent::stream::UsageInfo>,
+) {
+    total.observe_request(usage);
+    let _ = events.send(RunnerEvent::ProviderUsage(total.clone()));
 }
 
 fn push_event(record: &mut AgentRecord, message: String) {
@@ -12316,6 +12444,121 @@ mod manager_tests {
         assert_eq!(snapshot.kind, crate::request::RequestKind::Subagent);
         assert_eq!(snapshot.provider, "routed");
         assert_eq!(snapshot.model, "routed-model");
+    }
+
+    #[test]
+    fn agent_usage_total_sums_requests_and_flags_missing_usage() {
+        let mut total = AgentUsageTotal::default();
+        total.observe_request(Some(&crate::agent::stream::UsageInfo {
+            prompt_tokens: 8,
+            completion_tokens: 1,
+            total_tokens: 9,
+            cached_prompt_tokens: Some(3),
+            cache_write_tokens: Some(1),
+            reasoning_tokens: None,
+            response_metadata: None,
+            cache_usage_override: None,
+        }));
+        total.observe_request(Some(&crate::agent::stream::UsageInfo {
+            prompt_tokens: 4,
+            completion_tokens: 2,
+            total_tokens: 6,
+            cached_prompt_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            response_metadata: None,
+            cache_usage_override: None,
+        }));
+        assert_eq!(total.requests, 2);
+        assert_eq!(total.prompt_tokens, 12);
+        assert_eq!(total.completion_tokens, 3);
+        assert_eq!(total.cached_prompt_tokens, 3);
+        assert_eq!(total.cache_write_tokens, 1);
+        assert!(total.cached_prompt_unreported);
+        assert!(total.cache_write_unreported);
+        assert!(!total.missing_usage);
+        let complete = total.complete_usage().unwrap();
+        assert_eq!(complete.total_tokens, 15);
+        assert!(complete.cached_prompt_tokens.is_none());
+        assert!(complete.cache_write_tokens.is_none());
+        total.observe_request(None);
+        assert!(total.missing_usage);
+        assert!(total.complete_usage().is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_runner_records_usage_on_the_agent_snapshot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":1,\"total_tokens\":9}}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0_u8; 16 * 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = crate::workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let runner = ProviderAgentRunner {
+            client: crate::agent::AgentClient::new(
+                &crate::config::ProviderConfig {
+                    google: None,
+                    tool_schema_policy: Default::default(),
+                    base_url: format!("http://{address}/v1"),
+                    api_key: String::new(),
+                    protocol: crate::agent::ProviderProtocol::default(),
+                    prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
+                    models: vec!["model".into()],
+                    timeout: crate::config::ProviderTimeoutConfig::default(),
+                },
+                "model",
+            ),
+            route_clients: AgentRouteClients::default(),
+            sandbox_mode: crate::sandbox::SandboxMode::PolicyOnly,
+            command_timeout_secs: 1,
+            approval_rules: Vec::new(),
+            permission_rules: Vec::new(),
+            session_grants: Arc::new(std::sync::Mutex::new(
+                crate::permission::SessionGrantStore::default(),
+            )),
+            skills: Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty())),
+            task_skill_snapshot: Arc::new(std::sync::Mutex::new(String::new())),
+            manager_link: Arc::new(std::sync::OnceLock::new()),
+            usage_recorder: crate::usage::UsageRecorder::new(
+                Arc::new(std::sync::Mutex::new(crate::usage::UsageLedger::default())),
+                crate::usage::UsageKind::Subagent,
+                "local",
+                "model",
+            ),
+            tool_policy: crate::tool_selection::ToolSelectionPolicy::default(),
+            skills_enabled: false,
+            images_supported: false,
+            pricing: Arc::new(std::collections::HashMap::new()),
+            resume_rate_limited: false,
+        };
+        let manager = AgentManager::new(Arc::new(runner), AgentLimits::default());
+        let mut agent_request = request("answer", Uuid::new_v4());
+        agent_request.workspace = workspace;
+        agent_request.purpose = AgentRunPurpose::MultiRunCandidate;
+        let id = manager.spawn(agent_request).await.unwrap();
+        let snapshot = manager.await_agent(id).await.unwrap();
+        server.await.unwrap();
+        let usage = snapshot.provider_usage.expect("provider usage");
+        assert_eq!(usage.requests, 1);
+        assert_eq!(usage.prompt_tokens, 8);
+        assert_eq!(usage.completion_tokens, 1);
+        assert!(!usage.missing_usage);
     }
 
     #[tokio::test]

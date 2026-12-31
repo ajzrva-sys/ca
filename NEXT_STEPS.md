@@ -1,5 +1,10 @@
 # Next steps
 
+## Multi-run actual cost per accepted draft
+
+Status: Done
+`/multi-run` records each candidate's provider usage, prices it from the route card, and shows actual cost beside the pre-run estimate. After every candidate is terminal the overlay reports spend on those candidates, and after a human-picked draft is applied it reports cost per accepted draft. Missing usage or pricing stays unknown. Judge and fusion spend stay on the shared ledger and are labeled candidates-only. This is not the queue.
+
 ## MCP idle stdio timeout
 
 Status: Done

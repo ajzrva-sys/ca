@@ -7,13 +7,13 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
  │judged · 2 candidates · cost estimate shown per route when configured                           │
  │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown                                        │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · est unknown · actual unknown                   │
  │  worktree 11111111 · 1 changes · 0 omitted                                                     │
- │  candidate-2 · deepseek/deepseek-chat · completed · unknown                                    │
+ │  candidate-2 · deepseek/deepseek-chat · completed · est unknown · actual unknown               │
  │  worktree 22222222 · 2 changes · 0 omitted                                                     │
+ │Spent unknown on 2 candidates (partial)                                                         │
  │                                                                                                │
  │Judge selected candidate-2 · Candidate 2 has the stronger focused diff and test evidence        │
- │                                                                                                │
  │Enter pick selected · Shift+R refresh · Shift+F fusion proposal · Esc close                     │
  │Multi-run judgment ready                                                                        │
  │                                                                                                │
@@ -39,16 +39,16 @@ c└─────────────────────────�
  │when configured                                         │
  │Pick one completed candidate to apply it. Unpicked      │
  │drafts are discarded after confirm.                     │
- │                                                        │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown│
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · est    │
+ │unknown · actual unknown                                │
  │  worktree 11111111 · 1 changes · 0 omitted             │
- │  candidate-2 · deepseek/deepseek-chat · completed ·    │
- │unknown                                                 │
+ │  candidate-2 · deepseek/deepseek-chat · completed · est│
+ │unknown · actual unknown                                │
  │  worktree 22222222 · 2 changes · 0 omitted             │
+ │Spent unknown on 2 candidates (partial)                 │
  │                                                        │
  │Judge selected candidate-2 · Candidate 2 has the        │
  │stronger focused diff and test evidence                 │
- │                                                        │
  │Enter pick selected · Shift+R refresh · Shift+F fusion  │
  │proposal · Esc close                                    │
  │Multi-run judgment ready                                │

@@ -7,14 +7,14 @@ expression: "wide_narrow(render_to_text(&ready, 100, 30), render_to_text(&ready,
  │ready to judge · 2 candidates · cost estimate shown per route when configured                   │
  │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown                                        │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · est unknown · actual unknown                   │
  │  worktree 11111111 · 1 changes · 0 omitted                                                     │
  │  summary: Candidate 1 completed                                                                │
  │  diff --git a/tracked.txt b/tracked.txt                                                        │
  │  +Candidate 1 completed                                                                        │
- │  candidate-2 · deepseek/deepseek-chat · completed · unknown                                    │
+ │  candidate-2 · deepseek/deepseek-chat · completed · est unknown · actual unknown               │
  │  worktree 22222222 · 2 changes · 0 omitted                                                     │
- │                                                                                                │
+ │Spent unknown on 2 candidates (partial)                                                         │
  │Enter pick selected · Shift+R refresh · Shift+J optional judge · Esc close                      │
  │Candidate evidence is ready; press Enter to pick a draft                                        │
  │                                                                                                │
@@ -39,16 +39,16 @@ c└─────────────────────────�
  │route when configured                                   │
  │Pick one completed candidate to apply it. Unpicked      │
  │drafts are discarded after confirm.                     │
- │                                                        │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · unknown│
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · completed · est    │
+ │unknown · actual unknown                                │
  │  worktree 11111111 · 1 changes · 0 omitted             │
  │  summary: Candidate 1 completed                        │
  │  diff --git a/tracked.txt b/tracked.txt                │
  │  +Candidate 1 completed                                │
- │  candidate-2 · deepseek/deepseek-chat · completed ·    │
- │unknown                                                 │
+ │  candidate-2 · deepseek/deepseek-chat · completed · est│
+ │unknown · actual unknown                                │
  │  worktree 22222222 · 2 changes · 0 omitted             │
- │                                                        │
+ │Spent unknown on 2 candidates (partial)                 │
  │Enter pick selected · Shift+R refresh · Shift+J optional│
  │judge · Esc close                                       │
  │Candidate evidence is ready; press Enter to pick a draft│
