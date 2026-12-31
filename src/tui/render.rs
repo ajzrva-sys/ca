@@ -2842,8 +2842,23 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
             "Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.",
             Style::default().fg(theme.muted),
         )));
-        lines.push(Line::from(""));
-        let available = inner.height.saturating_sub(12) as usize;
+        if inner.height >= 22 {
+            lines.push(Line::from(""));
+        }
+        let cost_summary_rows = if run
+            .candidates
+            .iter()
+            .all(|candidate| candidate.status.terminal())
+        {
+            if matches!(run.status, crate::multi_run::MultiRunStatus::Applied) {
+                3
+            } else {
+                2
+            }
+        } else {
+            0
+        };
+        let available = inner.height.saturating_sub(12 + cost_summary_rows) as usize;
         let start = run.selected_idx.saturating_sub(available.saturating_sub(1));
         for (index, candidate) in run
             .candidates
@@ -2866,13 +2881,18 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
                     )
                 },
             );
+            let actual_cost = candidate
+                .actual_cost
+                .map(|cost| format!("${cost}"))
+                .unwrap_or_else(|| "unknown".into());
             let line = Line::from(format!(
-                "{} {} · {} · {} · {}",
+                "{} {} · {} · {} · est {} · actual {}",
                 if selected { "▶" } else { " " },
                 candidate.definition.id.label(),
                 candidate.definition.route.label(),
                 candidate.status.label(),
-                candidate.estimated_cost
+                candidate.estimated_cost,
+                actual_cost
             ));
             lines.push(if selected {
                 line.style(
@@ -2901,8 +2921,35 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
                 }
             }
         }
+        if run
+            .candidates
+            .iter()
+            .all(|candidate| candidate.status.terminal())
+        {
+            let report = crate::multi_run::cost_per_accepted(run);
+            let spent = report
+                .total
+                .map(|cost| format!("${cost}"))
+                .unwrap_or_else(|| "unknown".into());
+            let partial = if report.partial { " (partial)" } else { "" };
+            lines.push(Line::from(format!(
+                "Spent {spent} on {} candidates{partial}",
+                report.candidate_count
+            )));
+            if report.accepted == 1 {
+                let per_accepted = report
+                    .per_accepted
+                    .map(|cost| format!("${cost}"))
+                    .unwrap_or_else(|| "unknown".into());
+                lines.push(Line::from(format!(
+                    "Cost per accepted draft: {per_accepted}{partial}"
+                )));
+            }
+        }
         if let Some(judgment) = &run.judgment {
-            lines.push(Line::from(""));
+            if run.fusion.is_none() {
+                lines.push(Line::from(""));
+            }
             lines.push(Line::from(format!(
                 "Judge selected {} · {}",
                 judgment.winner.label(),
@@ -2910,14 +2957,31 @@ fn render_multi_run_manager(frame: &mut ratatui::Frame, area: Rect, state: &AppS
             )));
         }
         if let Some(fusion) = &run.fusion {
+            let plan = crate::terminal_text::sanitize_terminal_text(&fusion.plan);
+            let plan = if inner.width < 80 {
+                let budget = inner.width.saturating_sub(28) as usize;
+                let mut clipped = plan.chars().take(budget).collect::<String>();
+                if plan.chars().count() > budget {
+                    clipped.push('…');
+                }
+                clipped
+            } else {
+                plan
+            };
             lines.push(Line::from(format!(
                 "Fusion proposal: {} / worktree {} · {}",
                 fusion.source.label(),
                 &fusion.worktree_id.to_string()[..8],
-                crate::terminal_text::sanitize_terminal_text(&fusion.plan)
+                plan
             )));
         }
-        lines.push(Line::from(""));
+        if !run
+            .candidates
+            .iter()
+            .all(|candidate| candidate.status.terminal())
+        {
+            lines.push(Line::from(""));
+        }
         let controls = match run.status {
             crate::multi_run::MultiRunStatus::Preview => {
                 "Enter route · Shift+S start · Esc close · ↑↓ navigate"

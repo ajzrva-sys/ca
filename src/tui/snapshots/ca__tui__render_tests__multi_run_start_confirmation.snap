@@ -7,9 +7,9 @@ expression: "wide_narrow(render_to_text(&preview, 100, 30),\nrender_to_text(&pre
  │preview · 2 candidates · cost estimate shown per route when configured                          │
  │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · planned · unknown                                          │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · planned · est unknown · actual unknown                     │
  │  worktree planned · evidence pending                                                           │
- │  candidate-2 · deepseek/deepseek-chat · planned · unknown                                      │
+ │  candidate-2 · deepseek/deepseek-chat · planned · est unknown · actual unknown                 │
  │  worktree planned · evidence pending                                                           │
  │                                                                                                │
  │Enter route ·┌ Confirm multi-run action ──────────────────────────────────────────┐             │
@@ -39,7 +39,7 @@ c└─────────────────────────�
  │when configured                                         │
  │Pick one completed candidate to apply it. Unpicked      │
  │drafts are discarded after confirm.                     │
- │                                                        │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · planned · est      │
  │┌ Confirm multi-run action ────────────────────────────┐│
  ││Start candidates                                      ││
  ││This may use provider tokens.                         ││

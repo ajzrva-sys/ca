@@ -7,9 +7,9 @@ expression: "wide_narrow(render_to_text(&running, 100, 30),\nrender_to_text(&run
  │running · 2 candidates · cost estimate shown per route when configured                          │
  │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · running · ~$0.004                                          │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · running · est ~$0.004 · actual unknown                     │
  │  worktree 11111111 · evidence pending                                                          │
- │  candidate-2 · deepseek/deepseek-chat · waiting approval · unknown                             │
+ │  candidate-2 · deepseek/deepseek-chat · waiting approval · est unknown · actual unknown        │
  │  worktree 22222222 · evidence pending                                                          │
  │                                                                                                │
  │Shift+A/D approve/deny waiting candidate · Shift+C cancel · Esc close                           │
@@ -39,11 +39,11 @@ c└─────────────────────────�
  │when configured                                         │
  │Pick one completed candidate to apply it. Unpicked      │
  │drafts are discarded after confirm.                     │
- │                                                        │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · running · ~$0.004  │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · running · est      │
+ │~$0.004 · actual unknown                                │
  │  worktree 11111111 · evidence pending                  │
  │  candidate-2 · deepseek/deepseek-chat · waiting        │
- │approval · unknown                                      │
+ │approval · est unknown · actual unknown                 │
  │  worktree 22222222 · evidence pending                  │
  │                                                        │
  │Shift+A/D approve/deny waiting candidate · Shift+C      │

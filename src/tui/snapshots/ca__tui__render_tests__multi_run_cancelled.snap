@@ -7,11 +7,11 @@ expression: "wide_narrow(render_to_text(&cancelled, 100, 30),\nrender_to_text(&c
  │cancelled · 2 candidates · cost estimate shown per route when configured                        │
  │Pick one completed candidate to apply it. Unpicked drafts are discarded after confirm.          │
  │                                                                                                │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · cancelled · unknown                                        │
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · cancelled · est unknown · actual unknown                   │
  │  worktree planned · evidence pending                                                           │
- │  candidate-2 · deepseek/deepseek-chat · cancelled · unknown                                    │
+ │  candidate-2 · deepseek/deepseek-chat · cancelled · est unknown · actual unknown               │
  │  worktree planned · evidence pending                                                           │
- │                                                                                                │
+ │Spent unknown on 2 candidates (partial)                                                         │
  │Shift+R refresh evidence · Esc close                                                            │
  │Multi-run cancelled; worktrees preserved                                                        │
  │                                                                                                │
@@ -39,13 +39,13 @@ c└─────────────────────────�
  │when configured                                         │
  │Pick one completed candidate to apply it. Unpicked      │
  │drafts are discarded after confirm.                     │
- │                                                        │
- │▶ candidate-1 · mimo/mimo-v2.5-pro · cancelled · unknown│
+ │▶ candidate-1 · mimo/mimo-v2.5-pro · cancelled · est    │
+ │unknown · actual unknown                                │
  │  worktree planned · evidence pending                   │
- │  candidate-2 · deepseek/deepseek-chat · cancelled ·    │
- │unknown                                                 │
+ │  candidate-2 · deepseek/deepseek-chat · cancelled · est│
+ │unknown · actual unknown                                │
  │  worktree planned · evidence pending                   │
- │                                                        │
+ │Spent unknown on 2 candidates (partial)                 │
  │Shift+R refresh evidence · Esc close                    │
  │Multi-run cancelled; worktrees preserved                │
  │                                                        │
