@@ -10315,7 +10315,7 @@ fn working_tree_diff_snapshots() {
     assert!(unified.contains("▸ @@"), "{unified}");
     assert!(unified.contains("Esc close"), "{unified}");
     assert!(
-        unified.contains("c comment · v select · S send 0 comments"),
+        unified.contains("c comment · v select · i list · S send 0 comments"),
         "{unified}"
     );
     assert!(!unified.contains("+ added"), "{unified}");
@@ -10363,6 +10363,18 @@ fn inspect_diff_marks_commented_rows_and_draws_the_editor() {
         "{editor}"
     );
     assert!(editor.contains("Rename this."), "{editor}");
+    state.change_review.comment_editor = None;
+    state.change_review.open_comment_list();
+    let listed = render_to_text(&state, 100, 30);
+    assert!(listed.contains("Pending review comments"), "{listed}");
+    assert!(
+        listed.contains("src/main.rs (new line 1) · Rename this."),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("↑↓ select · x remove · D discard · S send · Esc back"),
+        "{listed}"
+    );
 }
 
 #[test]

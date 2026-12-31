@@ -18,7 +18,7 @@ Supported Anthropic Messages models keep the cached top-level `tools` list when 
 ## Inline `/diff` review comments
 
 Status: Done
-`/diff` inspect mode can select a line range, queue comments, and send them as one user message. Commit review keys stay the same. This is not the queue.
+`/diff` inspect mode can select a line range, queue comments, list or discard pending comments, and send them as one user message. `i` opens the pending list, `x` removes the selected comment, and `D` discards the queue. Commit review keys stay the same. This is not the queue.
 
 ## Untrusted `web_fetch` URL approval
 

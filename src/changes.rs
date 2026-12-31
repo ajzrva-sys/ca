@@ -173,6 +173,7 @@ pub enum ChangeReviewPurpose {
 pub enum ChangeViewMode {
     List,
     Diff,
+    Comments,
     Subject,
     Confirm,
 }
@@ -269,6 +270,8 @@ pub struct ChangeReviewState {
     pub select_anchor: Option<usize>,
     pub comments: Vec<ReviewComment>,
     pub comment_editor: Option<CommentEditor>,
+    pub comment_list_index: usize,
+    pub comment_list_return: ChangeViewMode,
     pub review_body_height: Cell<u16>,
 }
 
@@ -304,6 +307,8 @@ impl Default for ChangeReviewState {
             select_anchor: None,
             comments: Vec::new(),
             comment_editor: None,
+            comment_list_index: 0,
+            comment_list_return: ChangeViewMode::List,
             review_body_height: Cell::new(0),
         }
     }
@@ -635,6 +640,72 @@ impl ChangeReviewState {
             .any(|comment| comment.path == path && comment_covers_location(comment, &location))
     }
 
+    pub fn open_comment_list(&mut self) -> bool {
+        if self.is_commit() {
+            return false;
+        }
+        if !matches!(
+            self.mode,
+            ChangeViewMode::List | ChangeViewMode::Diff | ChangeViewMode::Comments
+        ) {
+            return false;
+        }
+        if self.mode != ChangeViewMode::Comments {
+            self.comment_list_return = self.mode;
+        }
+        self.mode = ChangeViewMode::Comments;
+        self.clamp_comment_list_index();
+        true
+    }
+
+    pub fn close_comment_list(&mut self) {
+        if self.mode != ChangeViewMode::Comments {
+            return;
+        }
+        self.mode = match self.comment_list_return {
+            ChangeViewMode::Diff => ChangeViewMode::Diff,
+            _ => ChangeViewMode::List,
+        };
+    }
+
+    pub fn clamp_comment_list_index(&mut self) {
+        if self.comments.is_empty() {
+            self.comment_list_index = 0;
+        } else {
+            self.comment_list_index = self.comment_list_index.min(self.comments.len() - 1);
+        }
+    }
+
+    pub fn move_comment_list(&mut self, delta: isize) {
+        if self.comments.is_empty() {
+            self.comment_list_index = 0;
+            return;
+        }
+        let last = self.comments.len() as isize - 1;
+        let next = (self.comment_list_index as isize + delta).clamp(0, last);
+        self.comment_list_index = next as usize;
+    }
+
+    pub fn delete_comment_at_list_index(&mut self) -> bool {
+        if self.comment_list_index >= self.comments.len() {
+            return false;
+        }
+        self.comments.remove(self.comment_list_index);
+        self.clamp_comment_list_index();
+        true
+    }
+
+    pub fn discard_comments(&mut self) -> bool {
+        if self.comments.is_empty() && self.comment_editor.is_none() {
+            return false;
+        }
+        self.comments.clear();
+        self.comment_editor = None;
+        self.select_anchor = None;
+        self.comment_list_index = 0;
+        true
+    }
+
     pub fn insert_comment_char(&mut self, character: char) {
         let Some(editor) = self.comment_editor.as_mut() else {
             return;
@@ -900,6 +971,18 @@ pub fn format_review_comments_message(comments: &[ReviewComment]) -> Option<Stri
         message.truncate(end);
     }
     Some(message)
+}
+
+pub fn review_comment_list_line(comment: &ReviewComment) -> String {
+    let path = crate::terminal_text::sanitize_terminal_text(&comment.path);
+    let location = comment_location_label(comment);
+    let body = crate::terminal_text::sanitize_terminal_text(&comment.body);
+    let body = body.lines().next().unwrap_or("").trim();
+    if location.is_empty() {
+        format!("{path} · {body}")
+    } else {
+        format!("{path} ({location}) · {body}")
+    }
 }
 
 fn comment_location_label(comment: &ReviewComment) -> String {
@@ -3055,6 +3138,69 @@ mod tests {
         assert!(message.contains("   Rename x to count.\n"));
         assert!(!message.contains("extra"));
         assert!(format_review_comments_message(&[]).is_none());
+        assert_eq!(
+            review_comment_list_line(&comments[1]),
+            "src/a.rs (new lines 40-42) · Rename x to count."
+        );
+    }
+
+    #[test]
+    fn review_comment_range_orders_reversed_selection() {
+        let mut review = ChangeReviewState::open_for(ChangeReviewPurpose::Inspect);
+        review.loading = false;
+        review.operation = None;
+        review.mode = ChangeViewMode::Diff;
+        review.diff_path = Some("src/foo.rs".into());
+        review.diff_content = PAIRED_DIFF.into();
+        review.cursor = 4;
+        review.toggle_line_selection();
+        review.cursor = 3;
+        assert_eq!(review.selection_range(), (3, 4));
+        assert!(review.open_comment_editor(false));
+        review.comment_editor.as_mut().unwrap().text = "Rename both additions.".into();
+        assert!(review.save_comment_editor());
+        assert_eq!(review.comments.len(), 1);
+        assert_eq!(review.comments[0].start_line, Some(1));
+        assert_eq!(review.comments[0].end_line, Some(2));
+        assert!(review.comments[0].excerpt.contains("+c"));
+        assert!(review.comments[0].excerpt.contains("+d"));
+    }
+
+    #[test]
+    fn review_comment_list_collects_across_files_and_discards() {
+        let mut review = ChangeReviewState::open_for(ChangeReviewPurpose::Inspect);
+        review.loading = false;
+        review.operation = None;
+        review.mode = ChangeViewMode::Diff;
+        review.diff_path = Some("src/a.rs".into());
+        review.diff_content = PAIRED_DIFF.into();
+        review.cursor = 3;
+        assert!(review.open_comment_editor(false));
+        review.comment_editor.as_mut().unwrap().text = "First file.".into();
+        assert!(review.save_comment_editor());
+        review.diff_path = Some("src/b.rs".into());
+        review.cursor = 7;
+        assert!(review.open_comment_editor(false));
+        review.comment_editor.as_mut().unwrap().text = "Second file.".into();
+        assert!(review.save_comment_editor());
+        assert_eq!(review.comments.len(), 2);
+        assert_eq!(review.comments[0].path, "src/a.rs");
+        assert_eq!(review.comments[1].path, "src/b.rs");
+        let message = format_review_comments_message(&review.comments).unwrap();
+        let first = message.find("src/a.rs").unwrap();
+        let second = message.find("src/b.rs").unwrap();
+        assert!(first < second);
+        assert!(review.open_comment_list());
+        assert_eq!(review.mode, ChangeViewMode::Comments);
+        review.comment_list_index = 1;
+        assert!(review.delete_comment_at_list_index());
+        assert_eq!(review.comments.len(), 1);
+        assert_eq!(review.comments[0].path, "src/a.rs");
+        assert!(review.discard_comments());
+        assert!(review.comments.is_empty());
+        assert!(!review.discard_comments());
+        review.close_comment_list();
+        assert_eq!(review.mode, ChangeViewMode::Diff);
     }
 
     fn git(root: &Path, args: &[&str]) {
