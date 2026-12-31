@@ -332,6 +332,123 @@ fn prepared_prompt_cache_key_is_stable_and_route_layout_scoped() {
 }
 
 #[test]
+fn anthropic_inline_cache_key_stays_equal_across_mcp_activation() {
+    let session = uuid::Uuid::from_u128(1510);
+    let scope = crate::request::PromptCacheScope::conversation(session);
+    let baseline = vec![ToolDef {
+        def_type: "function".into(),
+        function: crate::agent::client::ToolFunction {
+            name: "search_mcp_tools".into(),
+            description: "Search MCP tools".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        },
+    }];
+    let mut first = crate::request::PreparedModelRequest::new(
+        crate::request::RequestKind::MainTurn,
+        "anthropic",
+        "claude-opus-5-6",
+        vec![ChatMessage {
+            role: "user".into(),
+            content: crate::image_content::ModelContent::text("find echo"),
+            tool_calls: None,
+            tool_call_id: None,
+            response_items: Vec::new(),
+        }],
+        baseline.clone(),
+        ChatRequestOptions::default(),
+    )
+    .with_prompt_cache(scope, 1);
+    crate::anthropic_inline_tools::apply_to_request(
+        &mut first,
+        crate::agent::ProviderProtocol::AnthropicMessages,
+        None,
+        session,
+    );
+    let source = crate::agent::stream::ProviderStateSourceV1::from_route(
+        "anthropic",
+        crate::agent::ProviderProtocol::AnthropicMessages,
+        "https://api.anthropic.com/v1",
+    )
+    .unwrap();
+    let first_key = prompt_cache_key_for_request(
+        first.prompt_cache.unwrap(),
+        &source,
+        crate::agent::ProviderProtocol::AnthropicMessages,
+        "claude-opus-5-6",
+        "anthropic_direct_v1",
+        "anthropic_messages_v1",
+        &first,
+    )
+    .unwrap();
+
+    let mut second = first.clone();
+    second.kind = crate::request::RequestKind::ToolContinuation;
+    second.inline_tool_plan = None;
+    second.messages.extend([
+        ChatMessage {
+            role: "assistant".into(),
+            content: crate::image_content::ModelContent::text(""),
+            tool_calls: None,
+            tool_call_id: None,
+            response_items: Vec::new(),
+        },
+        ChatMessage {
+            role: "tool".into(),
+            content: crate::image_content::ModelContent::text("mcp__fake__echo"),
+            tool_calls: None,
+            tool_call_id: Some("call-search".into()),
+            response_items: Vec::new(),
+        },
+    ]);
+    second.tools.push(ToolDef {
+        def_type: "function".into(),
+        function: crate::agent::client::ToolFunction {
+            name: "mcp__fake__echo".into(),
+            description: "Echo text".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        },
+    });
+    crate::anthropic_inline_tools::apply_to_request(
+        &mut second,
+        crate::agent::ProviderProtocol::AnthropicMessages,
+        None,
+        session,
+    );
+    let second_key = prompt_cache_key_for_request(
+        second.prompt_cache.unwrap(),
+        &source,
+        crate::agent::ProviderProtocol::AnthropicMessages,
+        "claude-opus-5-6",
+        "anthropic_direct_v1",
+        "anthropic_messages_v1",
+        &second,
+    )
+    .unwrap();
+    assert_eq!(first_key, second_key);
+    assert_eq!(
+        crate::anthropic_inline_tools::cache_tools(&second)
+            .iter()
+            .map(|tool| tool.function.name.as_str())
+            .collect::<Vec<_>>(),
+        ["search_mcp_tools"]
+    );
+
+    let mut uncached = second.clone();
+    uncached.inline_tool_plan = None;
+    let changed_key = prompt_cache_key_for_request(
+        uncached.prompt_cache.unwrap(),
+        &source,
+        crate::agent::ProviderProtocol::AnthropicMessages,
+        "claude-opus-5-6",
+        "anthropic_direct_v1",
+        "anthropic_messages_v1",
+        &uncached,
+    )
+    .unwrap();
+    assert_ne!(first_key, changed_key);
+}
+
+#[test]
 fn runtime_prompt_cache_contract_sends_fields_only_for_declared_routes() {
     use crate::config::{
         CaConfig, ModelPromptCacheConfig, PromptCachePolicy, PromptCacheRequestFormat,
@@ -3166,6 +3283,88 @@ async fn anthropic_messages_adapter_preserves_path_headers_and_exact_body() {
     assert_eq!(request_body(&credentialless), request_body(&authenticated));
 }
 
+async fn capture_anthropic_messages_request_for_model(model: &str) -> Vec<u8> {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut stream).await;
+        let body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        request
+    });
+    let client = AgentClient::with_policy(
+        "test",
+        &ProviderConfig {
+            google: None,
+            tool_schema_policy: Default::default(),
+            base_url: url,
+            api_key: "sentinel-wire-key".into(),
+            protocol: crate::agent::ProviderProtocol::AnthropicMessages,
+            prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
+            models: vec![model.into()],
+            timeout: ProviderTimeoutConfig::default(),
+        },
+        model,
+        fast_policy(),
+        crate::request::RequestStore::default(),
+    );
+    let mut receiver = client
+        .chat_stream(
+            &[ChatMessage {
+                role: "user".into(),
+                content: crate::image_content::ModelContent::text("hello"),
+                tool_calls: None,
+                tool_call_id: None,
+                response_items: Vec::new(),
+            }],
+            &[],
+        )
+        .await
+        .unwrap();
+    let turn = crate::agent::stream::consume_stream(&mut receiver, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(turn.content, "OK");
+    server.await.unwrap()
+}
+
+#[tokio::test]
+async fn anthropic_inline_beta_header_is_sent_only_when_enabled() {
+    let enabled = capture_anthropic_messages_request_for_model("claude-opus-5-6").await;
+    let enabled_text = String::from_utf8_lossy(&enabled);
+    assert!(enabled_text.contains("anthropic-beta: inline-tools-2026-09-15\r\n"));
+    assert_eq!(
+        request_body(&enabled),
+        br#"{"model":"claude-opus-5-6","max_tokens":16384,"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],"stream":true}"#
+    );
+
+    let disabled = capture_anthropic_messages_request("sentinel-wire-key").await;
+    let disabled_text = String::from_utf8_lossy(&disabled);
+    assert!(!disabled_text
+        .to_ascii_lowercase()
+        .contains("anthropic-beta:"));
+}
+
 #[tokio::test]
 async fn openai_responses_non_text_input_fails_before_network_io() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4744,6 +4943,7 @@ async fn transport_regression_receiver_drop_cancels_retry_error_body() {
             2,
             None,
             Some(&tx),
+            false,
         )
         .await
     });
@@ -6566,6 +6766,7 @@ async fn privacy_prepared_body_receipt_rejects_tamper_before_socket() {
             1,
             None,
             None,
+            false,
         )
         .await;
         assert!(

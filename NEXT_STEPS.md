@@ -5,6 +5,11 @@
 Status: Done
 Idle stdio MCP servers stop after a configurable timeout and keep their last advertised tools in the prompt catalog. Default `mcp.idle_timeout_secs` stays `0`. Restart uses the same trust, network, and manifest-pin checks. The plan is [MCP-idle-stdio-timeout](docs/exec-plans/completed/MCP-idle-stdio-timeout.md). This is not the queue.
 
+## Anthropic inline MCP tools
+
+Status: Done
+Supported Anthropic Messages models keep the cached top-level `tools` list when MCP tools are activated, changed, or removed. The change is a mid-conversation `role: "system"` `tool_addition` or `tool_removal`. The plan is [MCP-anthropic-inline-tools](docs/exec-plans/active/MCP-anthropic-inline-tools.md). This is not the queue.
+
 ## Inline `/diff` review comments
 
 Status: Done

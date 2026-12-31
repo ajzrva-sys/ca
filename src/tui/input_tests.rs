@@ -6342,3 +6342,256 @@ fn transcript_search_ctrl_c_still_quits() {
     assert!(state.should_quit);
     assert_eq!(state.input, "draft");
 }
+
+fn grapheme_bounds(input: &str) -> Vec<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    input
+        .grapheme_indices(true)
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(input.len()))
+        .collect()
+}
+
+fn grapheme_display_width(input: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    input.graphemes(true).map(UnicodeWidthStr::width).sum()
+}
+
+fn assert_composer_grapheme_cursor(state: &AppState) {
+    use crate::tui::composer::{normalize_boundary, ComposerLayout};
+    assert_eq!(
+        normalize_boundary(&state.input, state.input_cursor),
+        state.input_cursor
+    );
+    assert!(grapheme_bounds(&state.input).contains(&state.input_cursor));
+    let layout = ComposerLayout::new(&state.input, state.input_cursor, 80, 2);
+    assert_eq!(
+        layout.cursor_column,
+        grapheme_display_width(&state.input[..state.input_cursor])
+    );
+}
+
+fn type_chars(state: &mut AppState, text: &str) {
+    for character in text.chars() {
+        press(state, KeyCode::Char(character));
+        assert_composer_grapheme_cursor(state);
+    }
+}
+
+fn rewrite_hangul_syllable(state: &mut AppState, stages: &[char]) {
+    press(state, KeyCode::Char(stages[0]));
+    assert_composer_grapheme_cursor(state);
+    for next in &stages[1..] {
+        press(state, KeyCode::Backspace);
+        assert_composer_grapheme_cursor(state);
+        press(state, KeyCode::Char(*next));
+        assert_composer_grapheme_cursor(state);
+        assert!(state.input.ends_with(*next));
+    }
+}
+
+fn assert_left_right_by_grapheme(text: &str) {
+    let mut state = state_with_input("", 0);
+    type_chars(&mut state, text);
+    assert_eq!(state.input, text);
+    let bounds = grapheme_bounds(text);
+    for expected in bounds.iter().rev().skip(1) {
+        press(&mut state, KeyCode::Left);
+        assert_eq!(state.input_cursor, *expected);
+        assert_composer_grapheme_cursor(&state);
+    }
+    press(&mut state, KeyCode::Left);
+    assert_eq!(state.input_cursor, 0);
+    for expected in bounds.iter().skip(1) {
+        press(&mut state, KeyCode::Right);
+        assert_eq!(state.input_cursor, *expected);
+        assert_composer_grapheme_cursor(&state);
+    }
+}
+
+fn assert_backspace_by_grapheme(text: &str) {
+    let mut state = state_with_input("", 0);
+    type_chars(&mut state, text);
+    let bounds = grapheme_bounds(text);
+    for expected in bounds.iter().rev().skip(1) {
+        press(&mut state, KeyCode::Backspace);
+        assert_eq!(state.input, &text[..*expected]);
+        assert_eq!(state.input_cursor, *expected);
+        assert_composer_grapheme_cursor(&state);
+    }
+    assert_eq!(state.input, "");
+    assert_eq!(state.input_cursor, 0);
+}
+
+#[test]
+fn ko_type_advances_two_columns_per_syllable() {
+    for text in ["한글", "확인했습니다"] {
+        let mut state = state_with_input("", 0);
+        let mut expected_column = 0;
+        for syllable in text.chars() {
+            press(&mut state, KeyCode::Char(syllable));
+            expected_column += 2;
+            assert_composer_grapheme_cursor(&state);
+            let layout =
+                crate::tui::composer::ComposerLayout::new(&state.input, state.input_cursor, 80, 2);
+            assert_eq!(layout.cursor_column, expected_column);
+            assert_eq!(state.input_cursor, state.input.len());
+        }
+        assert_eq!(state.input, text);
+    }
+}
+
+#[test]
+fn ko_left_moves_one_syllable_and_two_columns() {
+    assert_left_right_by_grapheme("한글");
+    assert_left_right_by_grapheme("확인했습니다");
+    let mut state = state_with_input("확인했습니다", "확인했습니다".len());
+    press(&mut state, KeyCode::Left);
+    assert_eq!(state.input_cursor, "확인했습니".len());
+    let layout = crate::tui::composer::ComposerLayout::new(&state.input, state.input_cursor, 80, 2);
+    assert_eq!(layout.cursor_column, 10);
+}
+
+#[test]
+fn ko_backspace_removes_one_whole_syllable() {
+    assert_backspace_by_grapheme("한글");
+    assert_backspace_by_grapheme("확인했습니다");
+}
+
+#[test]
+fn ko_delete_removes_one_whole_syllable() {
+    let mut state = state_with_input("", 0);
+    type_chars(&mut state, "확인했습니다");
+    press(&mut state, KeyCode::Home);
+    assert_eq!(state.input_cursor, 0);
+    press(&mut state, KeyCode::Delete);
+    assert_eq!(state.input, "인했습니다");
+    assert_eq!(state.input_cursor, 0);
+    assert_composer_grapheme_cursor(&state);
+    press(&mut state, KeyCode::Delete);
+    assert_eq!(state.input, "했습니다");
+    press(&mut state, KeyCode::End);
+    press(&mut state, KeyCode::Left);
+    press(&mut state, KeyCode::Delete);
+    assert_eq!(state.input, "했습니");
+    assert_eq!(state.input_cursor, "했습니".len());
+    assert_composer_grapheme_cursor(&state);
+}
+
+#[test]
+fn ko_insert_places_a_syllable_between_neighbors() {
+    let mut state = state_with_input("", 0);
+    type_chars(&mut state, "한글");
+    press(&mut state, KeyCode::Left);
+    assert_eq!(state.input_cursor, "한".len());
+    press(&mut state, KeyCode::Char('국'));
+    assert_eq!(state.input, "한국글");
+    assert_eq!(state.input_cursor, "한국".len());
+    assert_composer_grapheme_cursor(&state);
+    press(&mut state, KeyCode::Backspace);
+    assert_eq!(state.input, "한글");
+    assert_eq!(state.input_cursor, "한".len());
+    type_chars(&mut state, "확인했습니다");
+    assert_eq!(state.input, "한확인했습니다글");
+    assert_eq!(state.input_cursor, "한확인했습니다".len());
+    press(&mut state, KeyCode::Left);
+    press(&mut state, KeyCode::Char('다'));
+    assert_eq!(state.input, "한확인했습니다다글");
+    assert_eq!(state.input_cursor, "한확인했습니다".len());
+    assert_composer_grapheme_cursor(&state);
+}
+
+#[test]
+fn ko_paste_keeps_cursor_on_syllable_boundaries() {
+    let mut state = state_with_input("", 0);
+    assert!(handle_event(
+        &mut state,
+        &Event::Paste("한글".into()),
+        "/tmp/ca-uni004-test",
+    ));
+    assert_eq!(state.input, "한글");
+    assert_eq!(state.input_cursor, "한글".len());
+    assert_composer_grapheme_cursor(&state);
+    press(&mut state, KeyCode::Left);
+    assert!(handle_event(
+        &mut state,
+        &Event::Paste("확인했습니다".into()),
+        "/tmp/ca-uni004-test",
+    ));
+    assert_eq!(state.input, "한확인했습니다글");
+    assert_eq!(state.input_cursor, "한확인했습니다".len());
+    assert_composer_grapheme_cursor(&state);
+}
+
+#[test]
+fn ko_rewrite_replaces_in_progress_syllables() {
+    let mut state = state_with_input("", 0);
+    rewrite_hangul_syllable(&mut state, &['ㅎ', '하', '한']);
+    assert_eq!(state.input, "한");
+    assert_eq!(state.input_cursor, "한".len());
+    rewrite_hangul_syllable(&mut state, &['ㄱ', '그', '글']);
+    assert_eq!(state.input, "한글");
+    assert_eq!(state.input_cursor, "한글".len());
+    assert_composer_grapheme_cursor(&state);
+    let layout = crate::tui::composer::ComposerLayout::new(&state.input, state.input_cursor, 80, 2);
+    assert_eq!(layout.cursor_column, 4);
+}
+
+#[test]
+fn ko_word_ctrl_w_deletes_one_korean_word() {
+    let mut state = state_with_input("", 0);
+    type_chars(&mut state, "테스트 실행");
+    press_ctrl(&mut state, 'w');
+    assert_eq!(state.input, "테스트 ");
+    assert_eq!(state.input_cursor, "테스트 ".len());
+    assert_composer_grapheme_cursor(&state);
+    press_ctrl(&mut state, 'w');
+    assert_eq!(state.input, "");
+    assert_eq!(state.input_cursor, 0);
+}
+
+#[test]
+fn ja_dakuten_left_and_backspace_move_by_grapheme_cluster() {
+    let text = "か\u{3099}き\u{3099}";
+    assert_left_right_by_grapheme(text);
+    assert_backspace_by_grapheme(text);
+}
+
+#[test]
+fn ko_decomposed_left_and_backspace_move_by_grapheme_cluster() {
+    let text = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}";
+    assert_left_right_by_grapheme(text);
+    assert_backspace_by_grapheme(text);
+}
+
+#[test]
+fn ja_halfwidth_left_and_backspace_move_by_grapheme_cluster() {
+    let text = "ｶﾞｷﾞ";
+    assert_left_right_by_grapheme(text);
+    assert_backspace_by_grapheme(text);
+}
+
+#[test]
+fn zh_fullwidth_left_moves_one_fullwidth_cell() {
+    assert_left_right_by_grapheme("ＡＢＣ１２３");
+    let mut state = state_with_input("ＡＢＣ１２３", "ＡＢＣ１２３".len());
+    press(&mut state, KeyCode::Left);
+    assert_eq!(state.input_cursor, "ＡＢＣ１２".len());
+    let layout = crate::tui::composer::ComposerLayout::new(&state.input, state.input_cursor, 80, 2);
+    assert_eq!(layout.cursor_column, 10);
+}
+
+#[test]
+fn zh_circled_left_follows_ca_grapheme_model() {
+    assert_left_right_by_grapheme("①②③");
+    let mut state = state_with_input("①②③", "①②③".len());
+    press(&mut state, KeyCode::Left);
+    assert_eq!(state.input_cursor, "①②".len());
+    assert_composer_grapheme_cursor(&state);
+    let layout = crate::tui::composer::ComposerLayout::new(&state.input, state.input_cursor, 80, 2);
+    assert_eq!(
+        layout.cursor_column,
+        grapheme_display_width(&state.input[..state.input_cursor])
+    );
+}

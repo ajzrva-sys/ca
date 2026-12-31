@@ -250,6 +250,7 @@ pub async fn run_stdio() -> i32 {
         work_state: std::sync::Arc::new(std::sync::Mutex::new(crate::work::WorkState::default())),
         role_run_workspace_identity: None,
         output_redactions: Default::default(),
+        anthropic_inline_tools: None,
     };
     let backend = ParentBackend {
         hints: setup.hints,
