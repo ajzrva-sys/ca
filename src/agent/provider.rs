@@ -3305,6 +3305,7 @@ fn anthropic_messages_request(
     let mut messages = Vec::new();
     let mut replay_valid = true;
     let mut replay_bindings = Vec::new();
+    let leading_messages = cursor;
     while let Some(message) = request.messages.get(cursor) {
         match message.role.as_str() {
             "system" | "developer" => {
@@ -3423,12 +3424,33 @@ fn anthropic_messages_request(
         }
     }
 
-    let tools = if request.tools.is_empty() {
+    let inline_plan = request.inline_tool_plan.as_ref().filter(|plan| plan.active);
+    if let Some(plan) = inline_plan {
+        let missing_baseline_tool = plan.wire_tools.is_empty() && !plan.changes.is_empty();
+        if missing_baseline_tool
+            || (!plan.changes.is_empty()
+                && !insert_anthropic_inline_tool_changes(
+                    &mut messages,
+                    &request.messages,
+                    leading_messages,
+                    &plan.changes,
+                ))
+        {
+            let mut fallback = request.clone();
+            if let Some(plan) = fallback.inline_tool_plan.as_mut() {
+                plan.active = false;
+            }
+            return anthropic_messages_request(&fallback, source);
+        }
+    }
+    let wire_tools = inline_plan
+        .map(|plan| plan.wire_tools.as_slice())
+        .unwrap_or(request.tools.as_slice());
+    let tools = if wire_tools.is_empty() {
         None
     } else {
         Some(
-            request
-                .tools
+            wire_tools
                 .iter()
                 .map(|tool| {
                     if tool.def_type != "function" {
@@ -3498,6 +3520,157 @@ fn anthropic_text_content(message: &ChatMessage) -> Result<&str, ProviderError> 
     message.content.as_str().ok_or_else(|| {
         ProviderError::Protocol("anthropic_messages does not support non-text content".into())
     })
+}
+
+fn insert_anthropic_inline_tool_changes(
+    messages: &mut Vec<AnthropicMessage>,
+    chat_messages: &[ChatMessage],
+    leading_messages: usize,
+    changes: &[crate::anthropic_inline_tools::InlineToolChange],
+) -> bool {
+    let mut inserted = 0usize;
+    for change in changes {
+        let mapped = chat_anchor_to_anthropic_index(
+            chat_messages,
+            leading_messages,
+            change.anchor_message_index,
+        )
+        .saturating_add(inserted);
+        let Some(index) = next_valid_inline_system_index(messages, mapped) else {
+            return false;
+        };
+        let content = inline_tool_change_content(change);
+        if content.is_empty() {
+            continue;
+        }
+        messages.insert(
+            index,
+            AnthropicMessage {
+                role: "system".into(),
+                content,
+            },
+        );
+        inserted = inserted.saturating_add(1);
+    }
+    true
+}
+
+fn inline_tool_change_content(
+    change: &crate::anthropic_inline_tools::InlineToolChange,
+) -> Vec<serde_json::Value> {
+    let mut content = Vec::new();
+    for tool in &change.added_or_changed {
+        content.push(serde_json::json!({
+            "type": "tool_addition",
+            "tool": {
+                "type": "tool_definition",
+                "definition": {
+                    "name": tool.function.name,
+                    "description": tool.function.description,
+                    "input_schema": tool.function.parameters,
+                }
+            }
+        }));
+    }
+    for name in &change.removed {
+        content.push(serde_json::json!({
+            "type": "tool_removal",
+            "tool": {
+                "type": "tool_reference",
+                "name": name,
+            }
+        }));
+    }
+    content
+}
+
+fn chat_anchor_to_anthropic_index(
+    chat_messages: &[ChatMessage],
+    leading_messages: usize,
+    anchor: usize,
+) -> usize {
+    let mut cursor = leading_messages;
+    let mut anthropic = 0usize;
+    let mut last_role: Option<&str> = None;
+    let limit = anchor.min(chat_messages.len());
+    while cursor < limit {
+        match chat_messages[cursor].role.as_str() {
+            "user" => {
+                if last_role != Some("user") {
+                    anthropic = anthropic.saturating_add(1);
+                }
+                last_role = Some("user");
+                cursor += 1;
+            }
+            "assistant" => {
+                if last_role != Some("assistant") {
+                    anthropic = anthropic.saturating_add(1);
+                }
+                last_role = Some("assistant");
+                cursor += 1;
+            }
+            "tool" => {
+                while cursor < chat_messages.len() && chat_messages[cursor].role == "tool" {
+                    cursor += 1;
+                }
+                if last_role != Some("user") {
+                    anthropic = anthropic.saturating_add(1);
+                }
+                last_role = Some("user");
+            }
+            _ => {
+                cursor += 1;
+            }
+        }
+    }
+    anthropic
+}
+
+fn next_valid_inline_system_index(messages: &[AnthropicMessage], start: usize) -> Option<usize> {
+    let mut index = start.max(1);
+    while index <= messages.len() {
+        if inline_system_placement_ok(messages, index) {
+            return Some(index);
+        }
+        index = index.saturating_add(1);
+    }
+    None
+}
+
+fn inline_system_placement_ok(messages: &[AnthropicMessage], index: usize) -> bool {
+    if index == 0 || index > messages.len() {
+        return false;
+    }
+    let previous = &messages[index - 1];
+    if previous.role != "user" {
+        return false;
+    }
+    if index < messages.len() && messages[index].role != "assistant" {
+        return false;
+    }
+    if previous.role == "assistant" && assistant_paused_turn(previous) {
+        return false;
+    }
+    if assistant_has_tool_use(previous) {
+        return false;
+    }
+    true
+}
+
+fn assistant_paused_turn(message: &AnthropicMessage) -> bool {
+    message.role == "assistant"
+        && message.content.last().is_some_and(|block| {
+            block.get("type").and_then(|value| value.as_str()) == Some("server_tool_result")
+                || block.get("type").and_then(|value| value.as_str()) == Some("mcp_tool_result")
+        })
+}
+
+fn assistant_has_tool_use(message: &AnthropicMessage) -> bool {
+    message.role == "assistant"
+        && message
+            .content
+            .iter()
+            .any(|block| block.get("type").and_then(|value| value.as_str()) == Some("tool_use"))
 }
 
 fn push_anthropic_message(
@@ -3881,6 +4054,430 @@ mod tests {
             anthropic_messages_bytes_for_test(&request).unwrap(),
             br#"{"model":"claude-test","max_tokens":16384,"messages":[{"role":"user","content":[{"type":"text","text":"read"}]},{"role":"assistant","content":[{"type":"text","text":"checking"},{"type":"tool_use","id":"call-1","name":"read_file","input":{"path":"a"}},{"type":"tool_use","id":"call-2","name":"read_file","input":{"path":"b"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"A"},{"type":"tool_result","tool_use_id":"call-2","content":"B"}]}],"system":[{"type":"text","text":"rules"}],"tools":[{"name":"read_file","description":"Read a file","input_schema":{"type":"object"}}],"stream":true,"output_config":{"effort":"low"}}"#
         );
+    }
+
+    fn inline_chat(role: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.into(),
+            content: crate::image_content::ModelContent::text(text),
+            tool_calls: None,
+            tool_call_id: None,
+            response_items: Vec::new(),
+        }
+    }
+
+    fn inline_tool_result(id: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            role: "tool".into(),
+            content: crate::image_content::ModelContent::text(text),
+            tool_calls: None,
+            tool_call_id: Some(id.into()),
+            response_items: Vec::new(),
+        }
+    }
+
+    fn inline_tool(name: &str, description: &str) -> ToolDef {
+        ToolDef {
+            def_type: "function".into(),
+            function: crate::agent::client::ToolFunction {
+                name: name.into(),
+                description: description.into(),
+                parameters: serde_json::json!({"type":"object"}),
+            },
+        }
+    }
+
+    fn inline_request(
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDef>,
+    ) -> crate::request::PreparedModelRequest {
+        crate::request::PreparedModelRequest::new(
+            crate::request::RequestKind::MainTurn,
+            "anthropic",
+            "claude-opus-5-6",
+            messages,
+            tools,
+            crate::agent::client::ChatRequestOptions::default(),
+        )
+    }
+
+    #[test]
+    fn anthropic_inline_mcp_activation_keeps_tools_and_inserts_tool_addition() {
+        let session = uuid::Uuid::from_u128(101);
+        let baseline = vec![inline_tool("search_mcp_tools", "Search MCP tools")];
+        let mut first = inline_request(
+            vec![
+                inline_chat("system", "rules"),
+                inline_chat("user", "find echo"),
+            ],
+            baseline.clone(),
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut first,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let first_bytes = anthropic_messages_bytes_for_test(&first).unwrap();
+        let first_value: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
+
+        let search_call = crate::agent::client::ToolCallMsg {
+            id: "call-search".into(),
+            call_type: "function".into(),
+            function: crate::agent::client::FunctionCall {
+                arguments_retrieved_spans: Vec::new(),
+                name: "search_mcp_tools".into(),
+                arguments: "{\"query\":\"echo\"}".into(),
+            },
+        };
+        let mut second = inline_request(
+            vec![
+                inline_chat("system", "rules"),
+                inline_chat("user", "find echo"),
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: crate::image_content::ModelContent::text(""),
+                    tool_calls: Some(vec![search_call]),
+                    tool_call_id: None,
+                    response_items: Vec::new(),
+                },
+                inline_tool_result("call-search", "mcp__fake__echo"),
+            ],
+            vec![
+                inline_tool("search_mcp_tools", "Search MCP tools"),
+                inline_tool("mcp__fake__echo", "Echo text"),
+            ],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut second,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let second_bytes = anthropic_messages_bytes_for_test(&second).unwrap();
+        let second_value: serde_json::Value = serde_json::from_slice(&second_bytes).unwrap();
+        assert_eq!(second_value["tools"], first_value["tools"]);
+        let messages = second_value["messages"].as_array().unwrap();
+        let system_index = messages
+            .iter()
+            .position(|message| message["role"] == "system")
+            .expect("inline tool change is a mid-conversation system message");
+        assert!(system_index > 0);
+        assert_eq!(messages[system_index - 1]["role"], "user");
+        assert_eq!(
+            messages[system_index - 1]["content"][0]["type"],
+            "tool_result"
+        );
+        assert_eq!(
+            messages[system_index]["content"][0]["type"],
+            "tool_addition"
+        );
+        assert_eq!(
+            messages[system_index]["content"][0]["tool"]["type"],
+            "tool_definition"
+        );
+        assert_eq!(
+            messages[system_index]["content"][0]["tool"]["definition"]["name"],
+            "mcp__fake__echo"
+        );
+        assert_eq!(
+            messages[system_index]["content"][0]["tool"]["definition"]["description"],
+            "Echo text"
+        );
+        assert_eq!(
+            messages[system_index]["content"][0]["tool"]["definition"]["input_schema"]["type"],
+            "object"
+        );
+        assert_ne!(messages[0]["role"], "system");
+    }
+
+    #[test]
+    fn anthropic_inline_mode_off_keeps_request_bytes_identical() {
+        let request = crate::request::PreparedModelRequest::new(
+            crate::request::RequestKind::MainTurn,
+            "anthropic",
+            "claude-test",
+            vec![inline_chat("user", "hello")],
+            vec![inline_tool("read_file", "Read a file")],
+            crate::agent::client::ChatRequestOptions::default(),
+        );
+        let before = anthropic_messages_bytes_for_test(&request).unwrap();
+        let mut prepared = request.clone();
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut prepared,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            uuid::Uuid::from_u128(102),
+        );
+        assert!(!crate::anthropic_inline_tools::header_active(&prepared));
+        assert_eq!(
+            anthropic_messages_bytes_for_test(&prepared).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn anthropic_inline_schema_change_emits_new_tool_addition() {
+        let session = uuid::Uuid::from_u128(103);
+        let mut first = inline_request(
+            vec![inline_chat("user", "hi")],
+            vec![
+                inline_tool("read_file", "Read a file"),
+                inline_tool("mcp__fake__echo", "Echo text"),
+            ],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut first,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let mut changed = inline_tool("mcp__fake__echo", "Echo text twice");
+        changed.function.parameters =
+            serde_json::json!({"type":"object","properties":{"text":{"type":"string"}}});
+        let mut second = inline_request(
+            vec![
+                inline_chat("user", "hi"),
+                inline_chat("assistant", "ok"),
+                inline_chat("user", "again"),
+            ],
+            vec![inline_tool("read_file", "Read a file"), changed],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut second,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&anthropic_messages_bytes_for_test(&second).unwrap()).unwrap();
+        assert_eq!(value["tools"][1]["description"], "Echo text");
+        let messages = value["messages"].as_array().unwrap();
+        let system = messages
+            .iter()
+            .find(|message| message["role"] == "system")
+            .unwrap();
+        assert_eq!(
+            system["content"][0]["tool"]["definition"]["description"],
+            "Echo text twice"
+        );
+        assert_eq!(
+            system["content"][0]["tool"]["definition"]["input_schema"]["properties"]["text"]
+                ["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn anthropic_inline_removed_mcp_tool_emits_tool_removal() {
+        let session = uuid::Uuid::from_u128(104);
+        let mut first = inline_request(
+            vec![inline_chat("user", "hi")],
+            vec![
+                inline_tool("read_file", "Read a file"),
+                inline_tool("mcp__fake__echo", "Echo text"),
+            ],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut first,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let mut second = inline_request(
+            vec![
+                inline_chat("user", "hi"),
+                inline_chat("assistant", "ok"),
+                inline_chat("user", "again"),
+            ],
+            vec![inline_tool("read_file", "Read a file")],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut second,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&anthropic_messages_bytes_for_test(&second).unwrap()).unwrap();
+        assert_eq!(value["tools"].as_array().unwrap().len(), 2);
+        let messages = value["messages"].as_array().unwrap();
+        let system = messages
+            .iter()
+            .find(|message| message["role"] == "system")
+            .unwrap();
+        assert_eq!(system["content"][0]["type"], "tool_removal");
+        assert_eq!(system["content"][0]["tool"]["type"], "tool_reference");
+        assert_eq!(system["content"][0]["tool"]["name"], "mcp__fake__echo");
+    }
+
+    #[test]
+    fn anthropic_inline_system_message_never_lands_between_tool_use_and_result() {
+        let mut request = inline_request(
+            vec![
+                inline_chat("user", "read"),
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: crate::image_content::ModelContent::text(""),
+                    tool_calls: Some(vec![crate::agent::client::ToolCallMsg {
+                        id: "call-1".into(),
+                        call_type: "function".into(),
+                        function: crate::agent::client::FunctionCall {
+                            arguments_retrieved_spans: Vec::new(),
+                            name: "read_file".into(),
+                            arguments: "{\"path\":\"a\"}".into(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                    response_items: Vec::new(),
+                },
+                inline_tool_result("call-1", "A"),
+            ],
+            vec![
+                inline_tool("read_file", "Read a file"),
+                inline_tool("mcp__fake__echo", "Echo text"),
+            ],
+        );
+        request.inline_tool_plan = Some(crate::anthropic_inline_tools::InlineToolPlan {
+            active: true,
+            wire_tools: vec![inline_tool("read_file", "Read a file")],
+            changes: vec![crate::anthropic_inline_tools::InlineToolChange {
+                anchor_message_index: 2,
+                prefix_sha256: String::new(),
+                added_or_changed: vec![inline_tool("mcp__fake__echo", "Echo text")],
+                removed: Vec::new(),
+            }],
+        });
+        let value: serde_json::Value =
+            serde_json::from_slice(&anthropic_messages_bytes_for_test(&request).unwrap()).unwrap();
+        let messages = value["messages"].as_array().unwrap();
+        assert_ne!(messages[0]["role"], "system");
+        for window in messages.windows(2) {
+            if window[0]["role"] == "assistant"
+                && window[0]["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|block| block["type"] == "tool_use")
+            {
+                assert_ne!(window[1]["role"], "system");
+            }
+        }
+        let system_index = messages
+            .iter()
+            .position(|message| message["role"] == "system")
+            .unwrap();
+        assert!(system_index > 0);
+        assert_eq!(messages[system_index - 1]["role"], "user");
+    }
+
+    #[test]
+    fn anthropic_inline_builtin_change_sends_full_tools() {
+        let session = uuid::Uuid::from_u128(105);
+        let mut first = inline_request(
+            vec![inline_chat("user", "hi")],
+            vec![inline_tool("read_file", "Read a file")],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut first,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let mut second = inline_request(
+            vec![inline_chat("user", "hi"), inline_chat("assistant", "ok")],
+            vec![inline_tool("read_file", "Read a workspace file")],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut second,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&anthropic_messages_bytes_for_test(&second).unwrap()).unwrap();
+        assert_eq!(value["tools"][0]["description"], "Read a workspace file");
+        assert!(value["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| message["role"] != "system"));
+    }
+
+    #[test]
+    fn anthropic_inline_compaction_before_anchor_resets_wire_tools() {
+        let session = uuid::Uuid::from_u128(106);
+        let mut first = inline_request(
+            vec![inline_chat("user", "find echo")],
+            vec![inline_tool("search_mcp_tools", "Search MCP tools")],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut first,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let mut second = inline_request(
+            vec![
+                inline_chat("user", "find echo"),
+                inline_chat("assistant", ""),
+                inline_tool_result("call-search", "mcp__fake__echo"),
+            ],
+            vec![
+                inline_tool("search_mcp_tools", "Search MCP tools"),
+                inline_tool("mcp__fake__echo", "Echo text"),
+            ],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut second,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let mut compacted = inline_request(
+            vec![inline_chat("user", "compacted summary")],
+            vec![
+                inline_tool("search_mcp_tools", "Search MCP tools"),
+                inline_tool("mcp__fake__echo", "Echo text"),
+            ],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut compacted,
+            ProviderProtocol::AnthropicMessages,
+            None,
+            session,
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&anthropic_messages_bytes_for_test(&compacted).unwrap())
+                .unwrap();
+        assert_eq!(value["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(value["tools"][1]["name"], "mcp__fake__echo");
+        assert!(value["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| message["role"] != "system"));
+    }
+
+    #[test]
+    fn chat_completions_bytes_ignore_anthropic_inline_plan() {
+        let request = crate::request::PreparedModelRequest::new(
+            crate::request::RequestKind::MainTurn,
+            "openai",
+            "claude-opus-5-6",
+            vec![inline_chat("user", "hello")],
+            vec![inline_tool("read_file", "Read a file")],
+            crate::agent::client::ChatRequestOptions::default(),
+        );
+        let before = chat_completions_json_for_test(&request);
+        let mut prepared = request.clone();
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut prepared,
+            ProviderProtocol::ChatCompletions,
+            Some(true),
+            uuid::Uuid::from_u128(107),
+        );
+        assert_eq!(chat_completions_json_for_test(&prepared), before);
     }
 
     #[test]

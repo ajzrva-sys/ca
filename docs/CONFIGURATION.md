@@ -142,6 +142,11 @@ choice; it does not configure a permanent universal grant.
 
 The config also supports MCP, LSP, skills, plugins, hooks, permission rules,
 model profiles, route presets, sessions, memory, learning, review, and automation.
+`[model_profiles."provider/model"] anthropic_inline_tools` is optional. On the
+Anthropic Messages protocol, supported Claude models keep the prompt-cache
+`tools` prefix when MCP tools are activated, changed, or removed, and send
+`anthropic-beta: inline-tools-2026-09-15`. Set the flag to `false` to keep the
+previous full `tools` list. Other protocols ignore the flag.
 `[agent] review_changes` defaults on for interactive completion. Headless
 `ca -p` starts that review only when `--check` or `--check-converge` is set.
 `[agent] mutation_sensitivity` defaults on. When a turn changes both source and

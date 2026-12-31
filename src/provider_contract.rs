@@ -354,6 +354,7 @@ impl FirstPartyContract {
             reasoning_stream_field: matches!(self.protocol, ProviderProtocol::ChatCompletions)
                 .then(|| "reasoning_content".into()),
             tool_call_format: self.tool_call_format(),
+            anthropic_inline_tools: None,
         }
     }
 

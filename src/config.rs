@@ -1234,6 +1234,8 @@ pub struct ModelProfile {
     pub reasoning_stream_field: Option<String>,
     #[serde(default)]
     pub tool_call_format: Option<ToolCallFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_inline_tools: Option<bool>,
 }
 
 impl ModelProfile {
@@ -9984,5 +9986,15 @@ words = ["HiddenWord"]
             .unwrap_err()
             .to_string();
         assert!(error.contains("does not permit"), "{error}");
+    }
+
+    #[test]
+    fn anthropic_inline_tools_profile_flag_parses_and_defaults_unset() {
+        let unset: ModelProfile = toml::from_str("supports_tools = true\n").unwrap();
+        assert_eq!(unset.anthropic_inline_tools, None);
+        let enabled: ModelProfile = toml::from_str("anthropic_inline_tools = true\n").unwrap();
+        assert_eq!(enabled.anthropic_inline_tools, Some(true));
+        let disabled: ModelProfile = toml::from_str("anthropic_inline_tools = false\n").unwrap();
+        assert_eq!(disabled.anthropic_inline_tools, Some(false));
     }
 }

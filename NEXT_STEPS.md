@@ -1,5 +1,10 @@
 # Next steps
 
+## Anthropic inline MCP tools
+
+Status: Done
+Supported Anthropic Messages models keep the cached top-level `tools` list when MCP tools are activated, changed, or removed. The change is a mid-conversation `role: "system"` `tool_addition` or `tool_removal`. The plan is [MCP-anthropic-inline-tools](docs/exec-plans/active/MCP-anthropic-inline-tools.md). This is not the queue.
+
 ## Inline `/diff` review comments
 
 Status: Done

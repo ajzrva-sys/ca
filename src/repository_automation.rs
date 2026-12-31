@@ -318,6 +318,7 @@ async fn run_inner(
             work_state: Arc::new(Mutex::new(crate::work::WorkState::default())),
             role_run_workspace_identity: None,
             output_redactions: crate::headless::HeadlessOutputRedactions::default(),
+            anthropic_inline_tools: None,
         },
         &mut output,
         &mut errors,
