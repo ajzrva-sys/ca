@@ -674,6 +674,7 @@ struct ServiceRunConfig {
     context_window_tokens: Option<u64>,
     job_owner: crate::jobs::JobOwner,
     redaction_secrets: Vec<String>,
+    anthropic_inline_tools: Option<bool>,
 }
 
 impl std::fmt::Debug for ServiceRunConfig {
@@ -2064,7 +2065,8 @@ async fn run_turn(
             request_messages,
             tools,
             run.chat_options.clone(),
-        );
+        )
+        .with_anthropic_inline_tools(run.anthropic_inline_tools);
         if let Ok(scope_id) = Uuid::parse_str(&run.session_identity) {
             prepared = prepared.with_prompt_cache(
                 crate::request::PromptCacheScope::conversation(scope_id),
@@ -3412,6 +3414,11 @@ impl ProductionFactory {
         } else {
             model
         };
+        let anthropic_inline_tools = crate::anthropic_inline_tools::configured_flag(
+            config
+                .effective_model_profile(&provider_id, &model)
+                .as_ref(),
+        );
         if model.is_empty() || !provider.models.contains(&model) {
             return Err(format!(
                 "model '{model}' is not configured for provider '{provider_id}'"
@@ -3610,6 +3617,7 @@ impl ProductionFactory {
                 context_window_tokens,
                 job_owner: crate::jobs::JobOwner::new(None),
                 redaction_secrets,
+                anthropic_inline_tools,
             },
         })
     }
@@ -3856,6 +3864,7 @@ impl LocalAgentSession {
                     context_window_tokens: Some(8_192),
                     job_owner: crate::jobs::JobOwner::new(None),
                     redaction_secrets: Vec::new(),
+                    anthropic_inline_tools: None,
                 },
             }),
             mode: LocalAgentMode::Agent,
@@ -4799,6 +4808,7 @@ mod tests {
                     context_window_tokens: Some(8_192),
                     job_owner: crate::jobs::JobOwner::new(None),
                     redaction_secrets: self.redaction_secrets.clone(),
+                    anthropic_inline_tools: None,
                 },
             })
         }
@@ -5752,6 +5762,7 @@ mod tests {
             context_window_tokens: Some(8_192),
             job_owner: crate::jobs::JobOwner::new(None),
             redaction_secrets: vec!["never-debug-this".into()],
+            anthropic_inline_tools: None,
         };
         assert!(!format!("{run:?}").contains("never-debug-this"));
         let value = safe_tool_arguments(

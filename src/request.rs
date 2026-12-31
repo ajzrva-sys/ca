@@ -476,6 +476,8 @@ pub struct PreparedModelRequest {
     pub context_breakdown: Option<ContextBreakdown>,
     pub prompt_cache: Option<PromptCacheIntent>,
     pub(crate) omitted_tool_call_ids: std::collections::BTreeSet<String>,
+    pub(crate) anthropic_inline_tools: Option<bool>,
+    pub(crate) inline_tool_plan: Option<crate::anthropic_inline_tools::InlineToolPlan>,
 }
 
 impl std::fmt::Debug for PreparedModelRequest {
@@ -557,7 +559,14 @@ impl PreparedModelRequest {
             context_breakdown: None,
             prompt_cache: None,
             omitted_tool_call_ids: omitted.clone(),
+            anthropic_inline_tools: None,
+            inline_tool_plan: None,
         }
+    }
+
+    pub fn with_anthropic_inline_tools(mut self, configured: Option<bool>) -> Self {
+        self.anthropic_inline_tools = configured;
+        self
     }
 
     /// Shrink images on this request copy. Returns whether any image got smaller.

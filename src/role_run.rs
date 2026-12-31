@@ -440,6 +440,7 @@ async fn run_role(cli: RoleRunCli) -> i32 {
             )),
             role_run_workspace_identity: Some(request.workspace_identity()),
             output_redactions,
+            anthropic_inline_tools: route.model_profile.anthropic_inline_tools,
         },
         &mut stdout,
         &mut stderr,
