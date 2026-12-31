@@ -1246,4 +1246,241 @@ mod tests {
         assert_eq!(state.snap_click_cursor(8), 9);
         assert_eq!(state.snap_click_cursor(1), 1);
     }
+
+    fn grapheme_bounds(input: &str) -> Vec<usize> {
+        input
+            .grapheme_indices(true)
+            .map(|(offset, _)| offset)
+            .chain(std::iter::once(input.len()))
+            .collect()
+    }
+
+    fn grapheme_display_width(input: &str) -> usize {
+        input.graphemes(true).map(UnicodeWidthStr::width).sum()
+    }
+
+    fn assert_grapheme_cursor(input: &str, cursor: usize) {
+        assert!(
+            grapheme_bounds(input).contains(&cursor),
+            "cursor {cursor} is not a grapheme boundary in {input:?}"
+        );
+        assert_eq!(normalize_boundary(input, cursor), cursor);
+    }
+
+    fn assert_layout_keeps_graphemes(input: &str, interior_width: usize, prompt_width: usize) {
+        let bounds = grapheme_bounds(input);
+        let layout = ComposerLayout::new(input, input.len(), interior_width, prompt_width);
+        let mut reconstructed = String::new();
+        for row in &layout.rows {
+            if row.range.is_empty() {
+                continue;
+            }
+            assert!(
+                bounds.contains(&row.range.start) && bounds.contains(&row.range.end),
+                "row {:?} splits a grapheme in {input:?}",
+                row.range
+            );
+            reconstructed.push_str(&input[row.range.clone()]);
+            let width = grapheme_display_width(&input[row.range.clone()]);
+            assert_eq!(row.width, width);
+            if width > row.capacity {
+                assert_eq!(input[row.range.clone()].graphemes(true).count(), 1);
+            } else {
+                assert!(row.width <= row.capacity);
+            }
+            for (byte, column) in &row.boundaries {
+                assert_grapheme_cursor(input, *byte);
+                assert_eq!(
+                    *column,
+                    grapheme_display_width(&input[row.range.start..*byte])
+                );
+            }
+        }
+        assert_eq!(reconstructed, input);
+
+        for cursor in bounds {
+            let layout = ComposerLayout::new(input, cursor, interior_width, prompt_width);
+            assert_grapheme_cursor(input, cursor);
+            let row = &layout.rows[layout.cursor_row];
+            if row.range.is_empty() {
+                assert_eq!(layout.cursor_column, 0);
+                continue;
+            }
+            assert!(cursor >= row.range.start && cursor <= row.range.end);
+            assert_eq!(
+                layout.cursor_column,
+                grapheme_display_width(&input[row.range.start..cursor])
+            );
+            assert_eq!(row.column_for_byte(cursor), layout.cursor_column);
+        }
+    }
+
+    fn assert_left_right_follow_graphemes(input: &str) {
+        let bounds = grapheme_bounds(input);
+        let mut cursor = input.len();
+        for expected in bounds.iter().rev().skip(1) {
+            cursor = previous_grapheme_boundary(input, cursor);
+            assert_eq!(cursor, *expected);
+            assert_grapheme_cursor(input, cursor);
+            let layout = ComposerLayout::new(input, cursor, 40, 2);
+            assert_eq!(layout.cursor_row, 0);
+            assert_eq!(
+                layout.cursor_column,
+                grapheme_display_width(&input[..cursor])
+            );
+        }
+        assert_eq!(cursor, 0);
+        for expected in bounds.iter().skip(1) {
+            cursor = next_grapheme_boundary(input, cursor);
+            assert_eq!(cursor, *expected);
+            assert_grapheme_cursor(input, cursor);
+            let layout = ComposerLayout::new(input, cursor, 40, 2);
+            assert_eq!(
+                layout.cursor_column,
+                grapheme_display_width(&input[..cursor])
+            );
+        }
+        assert_eq!(cursor, input.len());
+    }
+
+    #[test]
+    fn korean_layout_advances_two_columns_per_syllable() {
+        for input in ["한글", "확인했습니다"] {
+            let mut cursor = 0;
+            let mut expected_column = 0;
+            for grapheme in input.graphemes(true) {
+                assert_eq!(grapheme.len(), 3);
+                assert_eq!(UnicodeWidthStr::width(grapheme), 2);
+                cursor += grapheme.len();
+                expected_column += 2;
+                assert_grapheme_cursor(input, cursor);
+                let layout = ComposerLayout::new(input, cursor, 40, 2);
+                assert_eq!(layout.cursor_row, 0);
+                assert_eq!(layout.cursor_column, expected_column);
+            }
+            assert_eq!(expected_column, input.graphemes(true).count() * 2);
+        }
+    }
+
+    #[test]
+    fn korean_byte_for_column_and_click_land_on_syllable_starts() {
+        let input = "확인했습니다";
+        let layout = ComposerLayout::new(input, input.len(), 40, 2);
+        let row = &layout.rows[0];
+        assert_eq!(row.byte_for_column(0), 0);
+        assert_eq!(row.byte_for_column(1), 0);
+        assert_eq!(row.byte_for_column(2), "확".len());
+        assert_eq!(row.byte_for_column(3), "확".len());
+        assert_eq!(row.byte_for_column(4), "확인".len());
+
+        let map = ComposerHitMap {
+            text_area: Some((2, 10, 24, 2)),
+            rows: vec![ComposerRowHit {
+                y: 10,
+                prefix_width: 2,
+                boundaries: row.boundaries.clone(),
+            }],
+            empty_placeholder: false,
+        };
+        assert_eq!(map.cursor_for_click(input, 4, 10), Some(0));
+        assert_eq!(map.cursor_for_click(input, 5, 10), Some(0));
+        assert_eq!(map.cursor_for_click(input, 6, 10), Some("확".len()));
+        assert_eq!(map.cursor_for_click(input, 7, 10), Some("확".len()));
+        assert_eq!(
+            map.cursor_for_click(input, 4 + row.width as u16, 10),
+            Some(input.len())
+        );
+    }
+
+    #[test]
+    fn korean_wrap_keeps_syllables_intact_at_even_and_odd_capacities() {
+        let input = "가나다라마바사";
+        for interior_width in [10, 11] {
+            assert_layout_keeps_graphemes(input, interior_width, 2);
+            let layout = ComposerLayout::new(input, input.len(), interior_width, 2);
+            assert!(layout.rows.len() >= 2);
+            let capacity = interior_width - 2;
+            if capacity % 2 == 1 {
+                assert_eq!(layout.rows[0].width, capacity - 1);
+            } else {
+                assert_eq!(layout.rows[0].width, capacity);
+            }
+        }
+    }
+
+    #[test]
+    fn chinese_no_space_wrap_with_leading_ascii_at_odd_capacity() {
+        let input = "z人工智能的发展";
+        assert_layout_keeps_graphemes(input, 11, 2);
+        let layout = ComposerLayout::new(input, input.len(), 11, 2);
+        assert!(layout.rows.len() >= 2);
+        assert_eq!(layout.rows[0].width, 9);
+        assert!(layout.rows[0].range.start == 0);
+        assert_eq!(&input[layout.rows[0].range.clone()], "z人工智能");
+        assert_layout_keeps_graphemes(input, 10, 2);
+        let even = ComposerLayout::new(input, input.len(), 10, 2);
+        assert_eq!(even.rows[0].width, 7);
+        assert_eq!(&input[even.rows[0].range.clone()], "z人工智");
+    }
+
+    #[test]
+    fn japanese_dakuten_left_moves_by_grapheme_cluster() {
+        let input = "か\u{3099}き\u{3099}";
+        assert_eq!(input.graphemes(true).count(), 2);
+        assert_left_right_follow_graphemes(input);
+        assert_eq!(
+            previous_grapheme_boundary(input, input.len()),
+            "か\u{3099}".len()
+        );
+        assert_eq!(next_grapheme_boundary(input, 0), "か\u{3099}".len());
+    }
+
+    #[test]
+    fn korean_decomposed_left_moves_by_grapheme_cluster() {
+        let input = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}";
+        assert_eq!(input.graphemes(true).count(), 2);
+        assert_left_right_follow_graphemes(input);
+        let first = input.graphemes(true).next().unwrap();
+        assert_eq!(previous_grapheme_boundary(input, input.len()), first.len());
+        assert_eq!(next_grapheme_boundary(input, 0), first.len());
+    }
+
+    #[test]
+    fn japanese_halfwidth_left_moves_by_grapheme_cluster() {
+        let input = "ｶﾞｷﾞ";
+        assert_eq!(input.graphemes(true).count(), 2);
+        assert_left_right_follow_graphemes(input);
+        let first = input.graphemes(true).next().unwrap();
+        assert_eq!(previous_grapheme_boundary(input, input.len()), first.len());
+        assert_eq!(next_grapheme_boundary(input, 0), first.len());
+    }
+
+    #[test]
+    fn chinese_fullwidth_left_uses_two_column_cells() {
+        let input = "ＡＢＣ１２３";
+        for grapheme in input.graphemes(true) {
+            assert_eq!(UnicodeWidthStr::width(grapheme), 2);
+        }
+        assert_left_right_follow_graphemes(input);
+        let layout = ComposerLayout::new(input, input.len(), 40, 2);
+        assert_eq!(layout.cursor_column, 12);
+    }
+
+    #[test]
+    fn chinese_circled_left_follows_ca_width_model() {
+        let input = "①②③";
+        assert_left_right_follow_graphemes(input);
+        let layout = ComposerLayout::new(input, input.len(), 40, 2);
+        assert_eq!(layout.cursor_column, grapheme_display_width(input));
+        let mut cursor = input.len();
+        for _ in 0..3 {
+            let previous = previous_grapheme_boundary(input, cursor);
+            let cluster = &input[previous..cursor];
+            let before = ComposerLayout::new(input, cursor, 40, 2).cursor_column;
+            let after = ComposerLayout::new(input, previous, 40, 2).cursor_column;
+            assert_eq!(before - after, UnicodeWidthStr::width(cluster));
+            cursor = previous;
+        }
+        assert_eq!(cursor, 0);
+    }
 }
