@@ -7374,10 +7374,12 @@ fn render_exploration_group(
     group: &ExplorationGroup<'_>,
     width: u16,
     expanded: bool,
-    theme: &ThemePalette,
-    clock: MotionClock,
-    screen_reader: bool,
+    state: &AppState,
 ) {
+    let theme = &palette(state);
+    let clock = motion_clock(state);
+    let screen_reader = state.screen_reader;
+    let cwd = state.cwd.as_str();
     let (label, icon, style) = if group.calls.iter().any(|call| call.is_active()) {
         (
             "Exploring…",
@@ -7421,6 +7423,7 @@ fn render_exploration_group(
                         theme,
                         clock,
                         screen_reader,
+                        cwd,
                         activity_note: None,
                     },
                 ),
@@ -7439,6 +7442,9 @@ fn render_exploration_group(
                 format!("    {}", exploration_action_summary(*call)),
                 Style::default().fg(theme.muted),
             )));
+            if let ExplorationCallRef::Complete(complete) = call {
+                push_tool_lock_wait(lines, complete, state);
+            }
         }
         if group.calls.len() > 12 {
             lines.push(Line::from(Span::styled(
@@ -7795,6 +7801,9 @@ fn render_activity_group(
         Span::styled(header, style),
     ]));
     if !expanded {
+        for call in &group.calls {
+            push_activity_lock_wait(lines, state, *call);
+        }
         return;
     }
     for call in &group.calls {
@@ -7808,6 +7817,7 @@ fn render_activity_group(
             }
             None => continue,
         }
+        push_activity_lock_wait(lines, state, *call);
         if let ActivityCallRef::Complete(call) = call {
             if let Some(output) = call.output.as_deref() {
                 render_tool_output(
@@ -7967,7 +7977,29 @@ struct ToolCallPaint<'a> {
     theme: &'a ThemePalette,
     clock: MotionClock,
     screen_reader: bool,
+    cwd: &'a str,
     activity_note: Option<String>,
+}
+
+fn push_activity_lock_wait(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    call: ActivityCallRef<'_>,
+) {
+    let ActivityCallRef::Complete(complete) = call else {
+        return;
+    };
+    push_tool_lock_wait(lines, complete, state);
+}
+
+fn push_tool_lock_wait(lines: &mut Vec<Line<'static>>, call: &ToolCall, state: &AppState) {
+    push_lock_wait_status(
+        lines,
+        call,
+        &state.cwd,
+        motion_clock(state).now,
+        &palette(state),
+    );
 }
 
 fn running_job_activity_note(state: &AppState, call: &ToolCall) -> Option<String> {
@@ -8022,6 +8054,7 @@ fn render_tool_call(lines: &mut Vec<Line<'static>>, call: &ToolCall, paint: Tool
         theme,
         clock,
         screen_reader,
+        cwd,
         activity_note,
     } = paint;
     if matches!(
@@ -8093,12 +8126,37 @@ fn render_tool_call(lines: &mut Vec<Line<'static>>, call: &ToolCall, paint: Tool
         ));
     }
     lines.push(Line::from(spans));
+    push_lock_wait_status(lines, call, cwd, clock.now, theme);
     let Some(output) = &call.output else {
         return;
     };
     render_tool_output(
         lines, &call.name, output, area_width, expanded, semantic, theme,
     );
+}
+
+fn push_lock_wait_status(
+    lines: &mut Vec<Line<'static>>,
+    call: &ToolCall,
+    cwd: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    theme: &ThemePalette,
+) {
+    if call.status != ToolStatus::Running {
+        return;
+    }
+    let now_ms = now.timestamp_millis();
+    for wait in crate::path_lock::live_waits() {
+        if crate::path_lock::wait_matches_call(&wait, &call.id, &call.name, &call.arguments) {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "    {}",
+                    crate::path_lock::live_wait_label(&wait, now_ms, cwd)
+                ),
+                Style::default().fg(theme.state_working),
+            )));
+        }
+    }
 }
 
 fn render_identical_spawn_failure_group(
@@ -8711,15 +8769,7 @@ fn conversation_content(
                         } else if is_exploration_tool(&tc.name) {
                             if let Some(group) = exploration_starts.get(tc.id.as_str()) {
                                 let expanded = state.expanded_blocks.contains(&group.key);
-                                render_exploration_group(
-                                    &mut lines,
-                                    group,
-                                    width,
-                                    expanded,
-                                    &palette(state),
-                                    motion_clock(state),
-                                    state.screen_reader,
-                                );
+                                render_exploration_group(&mut lines, group, width, expanded, state);
                                 remember_block(
                                     &mut blocks,
                                     &lines,
@@ -8738,6 +8788,7 @@ fn conversation_content(
                                         theme: &palette(state),
                                         clock: motion_clock(state),
                                         screen_reader: state.screen_reader,
+                                        cwd: &state.cwd,
                                         activity_note: running_job_activity_note(state, tc),
                                     },
                                 );
@@ -8762,6 +8813,7 @@ fn conversation_content(
                                     theme: &palette(state),
                                     clock: motion_clock(state),
                                     screen_reader: state.screen_reader,
+                                    cwd: &state.cwd,
                                     activity_note: running_job_activity_note(state, tc),
                                 },
                             );
@@ -8908,15 +8960,7 @@ fn conversation_content(
             } else if ptc.name.as_deref().is_some_and(is_exploration_tool) {
                 if let Some(group) = exploration_starts.get(id) {
                     let expanded = state.expanded_blocks.contains(&group.key);
-                    render_exploration_group(
-                        &mut lines,
-                        group,
-                        width,
-                        expanded,
-                        &palette(state),
-                        motion_clock(state),
-                        state.screen_reader,
-                    );
+                    render_exploration_group(&mut lines, group, width, expanded, state);
                 } else if !exploration_members.contains(id) {
                     render_partial_tool_call(
                         &mut lines,

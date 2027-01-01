@@ -1579,10 +1579,11 @@ impl AgentRunner for ProviderAgentRunner {
                         Err(result) => *result,
                         Ok(prepared) => {
                             let mut run = vec![crate::agent::tools::PreparedNativeRead {
+                                id: call_id.clone(),
                                 name: name.clone(),
                                 args: prepared.arguments,
                             }];
-                            for (_, next_name, raw, _) in calls
+                            for (next_id, next_name, raw, _) in calls
                                 .iter()
                                 .skip(call_index + 1)
                                 .take(crate::agent::tools::MAX_NATIVE_READ_CONCURRENCY - 1)
@@ -1613,6 +1614,7 @@ impl AgentRunner for ProviderAgentRunner {
                                     name: next_name.clone(),
                                 });
                                 run.push(crate::agent::tools::PreparedNativeRead {
+                                    id: next_id.clone(),
                                     name: next_name.clone(),
                                     args: prepared.arguments,
                                 });

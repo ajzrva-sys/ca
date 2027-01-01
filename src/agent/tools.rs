@@ -24,8 +24,29 @@ pub const MAX_NATIVE_READ_CONCURRENCY: usize = 4;
 /// Arguments must already have passed the caller's authority and workspace preparation.
 #[derive(Clone)]
 pub struct PreparedNativeRead {
+    pub id: String,
     pub name: String,
     pub args: Value,
+}
+
+tokio::task_local! {
+    static LOCK_CALL: crate::path_lock::WaiterId;
+}
+
+pub async fn with_lock_call<F>(waiter: crate::path_lock::WaiterId, operation: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    LOCK_CALL.scope(waiter, operation).await
+}
+
+fn current_lock_call(name: &str) -> crate::path_lock::WaiterId {
+    LOCK_CALL
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| crate::path_lock::WaiterId {
+            call_id: None,
+            label: Some(name.to_string()),
+        })
 }
 
 /// Execute one admitted contiguous native run, preserving provider result order.
@@ -51,25 +72,35 @@ pub async fn execute_native_read_run(
             })
             .collect();
     }
-    let paths = calls
+    let keyed = calls
         .iter()
-        .filter_map(|call| {
-            call.args["path"]
-                .as_str()
-                .map(|path| lock_key(std::path::Path::new(path)))
+        .map(|call| {
+            call.args["path"].as_str().map(|path| {
+                (
+                    lock_key(std::path::Path::new(path)),
+                    crate::path_lock::WaiterId {
+                        call_id: (!call.id.is_empty()).then(|| call.id.clone()),
+                        label: Some(call.name.clone()),
+                    },
+                )
+            })
         })
         .collect::<Vec<_>>();
-    let paths = match tokio::task::spawn_blocking(move || {
-        let refs = paths
-            .iter()
-            .map(|path| (path.as_str(), crate::path_lock::Access::Read))
-            .collect::<Vec<_>>();
-        let _admitted = crate::path_lock::admit_batch(&refs);
-        paths
+    let admitted = tokio::task::spawn_blocking(move || {
+        let mut paths = Vec::new();
+        let mut waits = Vec::new();
+        for (path, waiter) in keyed.into_iter().flatten() {
+            waits.extend(crate::path_lock::admit_batch_as(
+                &[(path.as_str(), crate::path_lock::Access::Read)],
+                waiter,
+            ));
+            paths.push(path);
+        }
+        (paths, waits)
     })
-    .await
-    {
-        Ok(paths) => paths,
+    .await;
+    let (paths, waits) = match admitted {
+        Ok(admitted) => admitted,
         Err(_) => {
             return calls
                 .iter()
@@ -80,7 +111,7 @@ pub async fn execute_native_read_run(
         }
     };
     let _holds = NativeReadHolds(&paths);
-    futures::future::join_all(calls.iter().map(|call| async {
+    let results = futures::future::join_all(calls.iter().map(|call| async {
         match tokio::time::timeout(
             Duration::from_secs(context.timeout_secs.clamp(1, 30)),
             execute_tool_with_context(&call.name, &call.args, context),
@@ -91,7 +122,55 @@ pub async fn execute_native_read_run(
             Err(_) => ToolExecutionResult::Failure("Error: native read timed out".into()),
         }
     }))
-    .await
+    .await;
+    let mut waits = waits.into_iter();
+    results
+        .into_iter()
+        .zip(calls.iter())
+        .map(|(result, call)| {
+            if call.args["path"].as_str().is_some() {
+                let wait = waits.next().into_iter().collect::<Vec<_>>();
+                append_lock_wait_notes(result, &wait, &context.cwd)
+            } else {
+                result
+            }
+        })
+        .collect()
+}
+
+fn append_lock_wait_notes(
+    result: ToolExecutionResult,
+    waits: &[crate::path_lock::PathWait],
+    cwd: &std::path::Path,
+) -> ToolExecutionResult {
+    let cwd = cwd.to_string_lossy();
+    let notes = waits
+        .iter()
+        .filter_map(|wait| crate::path_lock::wait_result_note(wait, &cwd))
+        .collect::<Vec<_>>();
+    if notes.is_empty() {
+        return result;
+    }
+    let extra = format!("\n{}", notes.join("\n"));
+    match result {
+        ToolExecutionResult::Success(text) => {
+            ToolExecutionResult::Success(format!("{text}{extra}"))
+        }
+        ToolExecutionResult::SourceSuccess { text, source } => ToolExecutionResult::SourceSuccess {
+            text: format!("{text}{extra}"),
+            source,
+        },
+        ToolExecutionResult::SuccessMutation { marker, mutation } => {
+            ToolExecutionResult::SuccessMutation {
+                marker: format!("{marker}{extra}"),
+                mutation,
+            }
+        }
+        ToolExecutionResult::Failure(text) => {
+            ToolExecutionResult::Failure(format!("{text}{extra}"))
+        }
+        other => other,
+    }
 }
 
 fn lock_key(path: &std::path::Path) -> String {
@@ -399,7 +478,12 @@ pub async fn execute_prepared_tool_in_workspace_policy_owned_with_job_policy(
         job_owner,
         job_execution_policy,
     };
-    pin_execute_tool_with_context(name, prepared_args, &context).await
+    let waiter = current_lock_call(name);
+    with_lock_call(
+        waiter,
+        pin_execute_tool_with_context(name, prepared_args, &context),
+    )
+    .await
 }
 
 #[inline(never)]
@@ -1703,17 +1787,26 @@ async fn execute_file_mutation(
         .iter()
         .map(|receipt| lock_key(&receipt.path))
         .collect::<Vec<_>>();
-    let write_paths = match tokio::task::spawn_blocking(move || {
+    let waiter = current_lock_call(match handler {
+        ToolHandler::WriteFile => "write_file",
+        ToolHandler::EditFile | ToolHandler::SearchReplace => "edit_file",
+        ToolHandler::ApplyPatch => "apply_patch",
+        ToolHandler::HashlineEdit => "hashline_edit",
+        ToolHandler::DeleteFile => "delete_file",
+        ToolHandler::CreateDirectory => "create_directory",
+        _ => "file_mutation",
+    });
+    let admitted = tokio::task::spawn_blocking(move || {
         let refs = write_paths
             .iter()
             .map(|path| (path.as_str(), crate::path_lock::Access::Write))
             .collect::<Vec<_>>();
-        let _admitted = crate::path_lock::admit_batch(&refs);
-        write_paths
+        let waits = crate::path_lock::admit_batch_as(&refs, waiter);
+        (write_paths, waits)
     })
-    .await
-    {
-        Ok(paths) => paths,
+    .await;
+    let (write_paths, waits) = match admitted {
+        Ok(admitted) => admitted,
         Err(_) => {
             return ToolExecutionResult::Failure("Error: file write lock wait stopped".into())
         }
@@ -1743,17 +1836,27 @@ async fn execute_file_mutation(
                     marker.push('\n');
                     marker.push_str(&tail);
                 }
-                ToolExecutionResult::SuccessMutation {
-                    marker: outcome.warning.map_or(marker.clone(), |warning| {
-                        format!("{marker}\n[Recovery warning: {warning}]")
-                    }),
-                    mutation,
-                }
+                append_lock_wait_notes(
+                    ToolExecutionResult::SuccessMutation {
+                        marker: outcome.warning.map_or(marker.clone(), |warning| {
+                            format!("{marker}\n[Recovery warning: {warning}]")
+                        }),
+                        mutation,
+                    },
+                    &waits,
+                    &context.cwd,
+                )
             }
-            Err(error) => ToolExecutionResult::Failure(error),
+            Err(error) => {
+                append_lock_wait_notes(ToolExecutionResult::Failure(error), &waits, &context.cwd)
+            }
         },
-        Err(_) => ToolExecutionResult::Failure(
-            "File mutation worker failed; inspect the recovery journal before retrying.".into(),
+        Err(_) => append_lock_wait_notes(
+            ToolExecutionResult::Failure(
+                "File mutation worker failed; inspect the recovery journal before retrying.".into(),
+            ),
+            &waits,
+            &context.cwd,
         ),
     }
 }
@@ -5285,6 +5388,7 @@ mod job_tool_tests {
             let path = temp.path().join(format!("bounded-{index}.txt"));
             std::fs::write(&path, "文字".repeat(5000)).unwrap();
             calls.push(PreparedNativeRead {
+                id: format!("bounded-{index}"),
                 name: "read_file".into(),
                 args: json!({"path":path}),
             });
@@ -5322,6 +5426,7 @@ mod job_tool_tests {
             crate::jobs::JobOwner::new(None),
         );
         let calls = vec![PreparedNativeRead {
+            id: "read-wait".into(),
             name: "read_file".into(),
             args: json!({"path": path}),
         }];
@@ -5344,6 +5449,69 @@ mod job_tool_tests {
             .expect("read task");
         assert!(results[0].is_success(), "{}", results[0].model_text());
         assert!(results[0].model_text().contains("body"));
+    }
+
+    #[tokio::test]
+    async fn native_read_result_records_injected_lock_wait() {
+        let _clock = crate::path_lock::install_test_clock(2_000);
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("held.rs");
+        std::fs::write(&file, "body\n").unwrap();
+        let path = lock_key(&file);
+        crate::path_lock::acquire_as(
+            &path,
+            crate::path_lock::Access::Write,
+            crate::path_lock::WaiterId {
+                call_id: Some("holder".into()),
+                label: Some("write_file".into()),
+            },
+        );
+        struct Release(String);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                crate::path_lock::release_held(&self.0, crate::path_lock::Access::Write);
+            }
+        }
+        let release = Release(path.clone());
+        let workspace = crate::workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let context = ToolContext::native_read(
+            &workspace,
+            5,
+            ToolProfile::Main,
+            crate::sandbox::SandboxMode::PolicyOnly,
+            crate::jobs::JobOwner::new(None),
+        );
+        let calls = vec![PreparedNativeRead {
+            id: "read-wait".into(),
+            name: "read_file".into(),
+            args: json!({"path": path}),
+        }];
+        let read = tokio::spawn(async move { execute_native_read_run(&calls, &context).await });
+        let queued = std::time::Instant::now();
+        while crate::path_lock::queued_waiters(&path) < 1 {
+            if read.is_finished() {
+                let results = read.await.expect("read task");
+                panic!("read finished before queueing: {}", results[0].model_text());
+            }
+            assert!(
+                queued.elapsed() < Duration::from_secs(3),
+                "read did not queue"
+            );
+            tokio::task::yield_now().await;
+        }
+        crate::path_lock::advance_test_clock(12_000);
+        drop(release);
+        let results = tokio::time::timeout(Duration::from_secs(3), read)
+            .await
+            .expect("read finished")
+            .expect("read task");
+        assert!(results[0].is_success(), "{}", results[0].model_text());
+        assert!(
+            results[0].model_text().contains("Waited 12s for")
+                && results[0].model_text().contains("lock held by write_file."),
+            "{}",
+            results[0].model_text()
+        );
     }
 
     #[tokio::test]
@@ -5390,6 +5558,7 @@ mod job_tool_tests {
             crate::jobs::JobOwner::new(None),
         );
         let calls = vec![PreparedNativeRead {
+            id: "read-queued".into(),
             name: "read_file".into(),
             args: json!({"path": path}),
         }];
@@ -5431,6 +5600,89 @@ mod job_tool_tests {
     }
 
     #[tokio::test]
+    async fn write_file_result_records_injected_lock_wait() {
+        let _clock = crate::path_lock::install_test_clock(1_000);
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("held.rs");
+        std::fs::write(&file, "old\n").unwrap();
+        let path = lock_key(&file);
+        crate::path_lock::acquire_as(
+            &path,
+            crate::path_lock::Access::Write,
+            crate::path_lock::WaiterId {
+                call_id: Some("holder".into()),
+                label: Some("write_file".into()),
+            },
+        );
+        struct Release(String);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                crate::path_lock::release_held(&self.0, crate::path_lock::Access::Write);
+            }
+        }
+        let release = Release(path.clone());
+        let cwd = temp.path().to_str().unwrap().to_string();
+        let read = execute_tool("read_file", &json!({"path": "held.rs"}), &cwd, 5).await;
+        assert!(read.is_success(), "{}", read.model_text());
+        let write_path = path.clone();
+        let write = tokio::spawn(async move {
+            crate::agent::tools::with_lock_call(
+                crate::path_lock::WaiterId {
+                    call_id: Some("waiter".into()),
+                    label: Some("write_file".into()),
+                },
+                execute_tool(
+                    "write_file",
+                    &json!({"path": write_path, "content": "queued-write\n"}),
+                    &cwd,
+                    5,
+                ),
+            )
+            .await
+        });
+        let queued = std::time::Instant::now();
+        while crate::path_lock::queued_waiters(&path) < 1 {
+            if write.is_finished() {
+                let written = write.await.expect("write task");
+                panic!(
+                    "write_file finished before queueing: {}",
+                    written.model_text()
+                );
+            }
+            assert!(
+                queued.elapsed() < Duration::from_secs(3),
+                "write_file did not queue"
+            );
+            tokio::task::yield_now().await;
+        }
+        crate::path_lock::advance_test_clock(12_000);
+        let live = crate::path_lock::live_waits();
+        assert!(
+            live.iter().any(|wait| {
+                crate::path_lock::live_wait_label(
+                    wait,
+                    crate::path_lock::now_ms(),
+                    temp.path().to_str().unwrap(),
+                )
+                .contains("12s")
+            }),
+            "{live:?}"
+        );
+        drop(release);
+        let written = tokio::time::timeout(Duration::from_secs(3), write)
+            .await
+            .expect("write finished")
+            .expect("write task");
+        assert!(written.is_success(), "{}", written.model_text());
+        assert!(
+            written.model_text().contains("Waited 12s for")
+                && written.model_text().contains("lock held by write_file."),
+            "{}",
+            written.model_text()
+        );
+    }
+
+    #[tokio::test]
     async fn native_read_run_preserves_order_and_rejects_mutation_or_oversized_runs() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = crate::workspace::WorkspaceContext::discover(temp.path()).unwrap();
@@ -5446,6 +5698,7 @@ mod job_tool_tests {
             let path = temp.path().join(format!("{index}.txt"));
             std::fs::write(&path, format!("marker-{index}\n")).unwrap();
             reads.push(PreparedNativeRead {
+                id: format!("order-{index}"),
                 name: "read_file".into(),
                 args: json!({"path": path}),
             });
@@ -5459,6 +5712,7 @@ mod job_tool_tests {
         let forbidden = temp.path().join("must-not-exist");
         let mut mixed = reads[..1].to_vec();
         mixed.push(PreparedNativeRead {
+            id: "mixed-write".into(),
             name: "write_file".into(),
             args: json!({"path": forbidden, "content": "bad"}),
         });
@@ -5494,6 +5748,7 @@ mod job_tool_tests {
             let path = temp.path().join(format!("fixture-{index}.txt"));
             std::fs::write(&path, &fixture).unwrap();
             reads.push(PreparedNativeRead {
+                id: format!("fixture-{index}"),
                 name: "read_file".into(),
                 args: json!({"path": path}),
             });

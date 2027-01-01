@@ -42004,6 +42004,7 @@ async fn execute_pending_tools_in_privacy_context(
                     break;
                 }
                 reads.push(agent::tools::PreparedNativeRead {
+                    id: call.id.clone(),
                     name: call.name.clone(),
                     args: prepared.arguments,
                 });
@@ -43185,22 +43186,28 @@ async fn execute_tool_dispatch_with_email(
     let mut execution = if let Some(body) = loop_refine::reuse_indexed(name, arguments, &cwd) {
         crate::agent::registry::ToolExecutionResult::Success(body)
     } else {
-        let execution = pin_execute_tool_dispatch_unhooked(
-            name,
-            arguments,
-            source_call,
-            workspace,
-            timeout_secs,
-            sandbox_mode,
-            network_allowed,
-            job_owner,
-            skills,
-            work_state,
-            agents,
-            mcp_manager,
-            lsp_manager,
-            email_manager,
-            incoming_goal,
+        let execution = agent::tools::with_lock_call(
+            crate::path_lock::WaiterId {
+                call_id: source_call.map(|call| call.id.clone()),
+                label: Some(name.to_string()),
+            },
+            pin_execute_tool_dispatch_unhooked(
+                name,
+                arguments,
+                source_call,
+                workspace,
+                timeout_secs,
+                sandbox_mode,
+                network_allowed,
+                job_owner,
+                skills,
+                work_state,
+                agents,
+                mcp_manager,
+                lsp_manager,
+                email_manager,
+                incoming_goal,
+            ),
         )
         .await;
         loop_refine::store_indexed(
