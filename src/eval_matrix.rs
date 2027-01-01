@@ -2,11 +2,14 @@
 //! catalog, the committed frozen suite, or a benchmark manifest that names a family.
 //! Failed-session regression fixtures capture recorded replies and rebuilt
 //! outbound requests, then replay them offline.
+//! Paired comparison samples one shared task set with a fixed seed, stratifies
+//! by difficulty, and reports pass rates, deltas, and confidence intervals.
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use codex_team::self_improvement::HarnessCase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const FAILED_SESSION_REGRESSION_SCHEMA: &str = "ca.failed-session-regression.v1";
@@ -22,6 +25,13 @@ const VOLATILE_KEYS: &[&str] = &[
     "x_request_id",
     "prompt_cache_key",
 ];
+
+pub const PAIRED_COMPARISON_SCHEMA: &str = "ca.eval-matrix-paired.v1";
+pub const PAIRED_COMPARISON_REPORT_SCHEMA: &str = "ca.eval-matrix-paired-report.v1";
+const DEFAULT_BOOTSTRAP_SAMPLES: usize = 2_000;
+const DEFAULT_ALPHA: f64 = 0.05;
+const EASY_PASS_RATE: f64 = 0.80;
+const MEDIUM_PASS_RATE: f64 = 0.40;
 
 const MANIFEST_SCHEMA: &str = "ca.benchmark-manifest.v1";
 const DEFAULT_FAMILY: &str = "unicode_parser_boundary";
@@ -261,7 +271,7 @@ impl RegressionReplayReport {
 #[derive(Debug, Parser)]
 #[command(
     name = "ca eval-matrix",
-    about = "Export or replay offline failed-session regression fixtures"
+    about = "Export, replay, or compare offline eval-matrix fixtures"
 )]
 pub struct EvalMatrixCliArgs {
     #[command(subcommand)]
@@ -279,6 +289,14 @@ enum EvalMatrixCommand {
     Replay {
         #[arg(long, value_name = "PATH")]
         fixture: PathBuf,
+    },
+    Compare {
+        #[arg(long, value_name = "PATH")]
+        input: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        json_out: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        markdown_out: Option<PathBuf>,
     },
 }
 
@@ -322,6 +340,29 @@ fn run_eval_matrix_cli_inner(cli: EvalMatrixCliArgs) -> Result<()> {
                         .unwrap_or_else(|| "offline regression failed".into())
                 )
             }
+        }
+        EvalMatrixCommand::Compare {
+            input,
+            json_out,
+            markdown_out,
+        } => {
+            let parsed =
+                parse_paired_comparison(&std::fs::read(&input).context("read paired input")?)?;
+            let report = compare_harness_variants(&parsed)?;
+            let markdown = render_paired_comparison_markdown(&report);
+            let print_markdown = json_out.is_none() && markdown_out.is_none();
+            if let Some(path) = json_out {
+                let mut json = serde_json::to_vec_pretty(&report)?;
+                json.push(b'\n');
+                std::fs::write(&path, json).with_context(|| format!("write {}", path.display()))?;
+            }
+            if let Some(path) = markdown_out {
+                std::fs::write(&path, markdown.as_bytes())
+                    .with_context(|| format!("write {}", path.display()))?;
+            } else if print_markdown {
+                print!("{markdown}");
+            }
+            Ok(())
         }
     }
 }
@@ -1027,6 +1068,675 @@ fn concise_value(value: &Value) -> String {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PairedTask {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PairedOutcome {
+    pub variant: String,
+    pub task_id: String,
+    #[serde(default)]
+    pub repetition: u8,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PairedComparisonInput {
+    pub schema: String,
+    pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_size: Option<usize>,
+    pub baseline: String,
+    pub tasks: Vec<PairedTask>,
+    #[serde(default)]
+    pub historical_pass_rates: BTreeMap<String, f64>,
+    pub outcomes: Vec<PairedOutcome>,
+    #[serde(default = "default_bootstrap_samples")]
+    pub bootstrap_samples: usize,
+    #[serde(default = "default_alpha")]
+    pub alpha: f64,
+}
+
+fn default_bootstrap_samples() -> usize {
+    DEFAULT_BOOTSTRAP_SAMPLES
+}
+
+fn default_alpha() -> f64 {
+    DEFAULT_ALPHA
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PairedVariantSummary {
+    pub name: String,
+    pub task_ids: Vec<String>,
+    pub pass_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PairedDeltaReport {
+    pub variant: String,
+    pub baseline: String,
+    pub delta: f64,
+    pub ci_low: f64,
+    pub ci_high: f64,
+    pub mcnemar_b: u32,
+    pub mcnemar_c: u32,
+    pub mcnemar_p: f64,
+    pub significant: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PairedStratumReport {
+    pub difficulty: String,
+    pub difficulty_source: String,
+    pub task_ids: Vec<String>,
+    pub pass_rates: BTreeMap<String, f64>,
+    pub comparisons: Vec<PairedDeltaReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PairedComparisonReport {
+    pub schema: String,
+    pub disposition: String,
+    pub promotion: String,
+    pub activation: String,
+    pub config_written: bool,
+    pub seed: u64,
+    pub baseline: String,
+    pub sampled_task_ids: Vec<String>,
+    pub variants: Vec<PairedVariantSummary>,
+    pub comparisons: Vec<PairedDeltaReport>,
+    pub strata: Vec<PairedStratumReport>,
+}
+
+pub fn parse_paired_comparison(bytes: &[u8]) -> Result<PairedComparisonInput> {
+    let input: PairedComparisonInput =
+        serde_json::from_slice(bytes).context("paired comparison JSON")?;
+    validate_paired_input(&input)?;
+    Ok(input)
+}
+
+pub fn sample_shared_task_ids(
+    task_ids: &[String],
+    sample_size: Option<usize>,
+    seed: u64,
+) -> Result<Vec<String>> {
+    let mut ids: Vec<String> = task_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        bail!("paired comparison requires task IDs");
+    }
+    let take = match sample_size {
+        Some(0) => bail!("sample_size must be positive"),
+        Some(size) => size.min(ids.len()),
+        None => ids.len(),
+    };
+    if take == ids.len() {
+        return Ok(ids);
+    }
+    let mut rng = SplitMix64::new(seed);
+    for index in (1..ids.len()).rev() {
+        let swap = (rng.next_u64() as usize) % (index + 1);
+        ids.swap(index, swap);
+    }
+    ids.truncate(take);
+    ids.sort();
+    Ok(ids)
+}
+
+pub fn compare_harness_variants(input: &PairedComparisonInput) -> Result<PairedComparisonReport> {
+    validate_paired_input(input)?;
+    let catalog_ids: Vec<String> = input.tasks.iter().map(|task| task.id.clone()).collect();
+    let sampled = sample_shared_task_ids(&catalog_ids, input.sample_size, input.seed)?;
+    let sampled_set: BTreeSet<String> = sampled.iter().cloned().collect();
+    let variants = variant_names(&input.outcomes)?;
+    if !variants.iter().any(|name| name == &input.baseline) {
+        bail!("baseline variant {} has no outcomes", input.baseline);
+    }
+    if variants.len() < 2 {
+        bail!("paired comparison requires at least two variants");
+    }
+    let indexed = index_outcomes(&input.outcomes, &sampled_set)?;
+    require_identical_task_ids(&variants, &sampled, &indexed)?;
+    let difficulty = assign_difficulty(&input.tasks, &input.historical_pass_rates, &sampled)?;
+    let variants_report = variants
+        .iter()
+        .map(|name| PairedVariantSummary {
+            name: name.clone(),
+            task_ids: sampled.clone(),
+            pass_rate: pass_rate_for(name, &sampled, &indexed),
+        })
+        .collect();
+    let comparisons = paired_deltas(
+        &input.baseline,
+        &variants,
+        &sampled,
+        &indexed,
+        input.seed,
+        input.bootstrap_samples,
+        input.alpha,
+    )?;
+    let strata = stratum_reports(
+        &difficulty,
+        &input.baseline,
+        &variants,
+        &indexed,
+        input.seed,
+        input.bootstrap_samples,
+        input.alpha,
+    )?;
+    Ok(PairedComparisonReport {
+        schema: PAIRED_COMPARISON_REPORT_SCHEMA.into(),
+        disposition: "measurement-only".into(),
+        promotion: "not-performed".into(),
+        activation: "not-performed".into(),
+        config_written: false,
+        seed: input.seed,
+        baseline: input.baseline.clone(),
+        sampled_task_ids: sampled,
+        variants: variants_report,
+        comparisons,
+        strata,
+    })
+}
+
+pub fn render_paired_comparison_markdown(report: &PairedComparisonReport) -> String {
+    let mut out = String::new();
+    out.push_str("# Paired harness comparison\n\n");
+    out.push_str(
+        "This report is measurement only. It does not promote a candidate, activate a setting, write configuration, or change the harness acceptance gate.\n\n",
+    );
+    out.push_str(&format!("Seed: {}\n", report.seed));
+    out.push_str(&format!("Baseline: {}\n", report.baseline));
+    out.push_str(&format!(
+        "Sampled tasks: {}\n\n",
+        report.sampled_task_ids.join(", ")
+    ));
+    out.push_str("## Overall\n\n");
+    out.push_str("| Variant | Pass rate |\n| --- | --- |\n");
+    for variant in &report.variants {
+        out.push_str(&format!(
+            "| {} | {:.3} |\n",
+            variant.name, variant.pass_rate
+        ));
+    }
+    out.push('\n');
+    for comparison in &report.comparisons {
+        out.push_str(&comparison.summary);
+        out.push('\n');
+    }
+    out.push('\n');
+    for stratum in &report.strata {
+        out.push_str(&format!("## Stratum {}\n\n", stratum.difficulty));
+        out.push_str(&format!(
+            "Difficulty source: {}\n\n",
+            stratum.difficulty_source
+        ));
+        out.push_str("| Variant | Pass rate |\n| --- | --- |\n");
+        for (variant, rate) in &stratum.pass_rates {
+            out.push_str(&format!("| {variant} | {rate:.3} |\n"));
+        }
+        out.push('\n');
+        for comparison in &stratum.comparisons {
+            out.push_str(&comparison.summary);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn validate_paired_input(input: &PairedComparisonInput) -> Result<()> {
+    if input.schema != PAIRED_COMPARISON_SCHEMA {
+        bail!("unsupported paired comparison schema");
+    }
+    if input.baseline.trim().is_empty() {
+        bail!("paired comparison baseline is empty");
+    }
+    if input.tasks.is_empty() {
+        bail!("paired comparison has no tasks");
+    }
+    if input.outcomes.is_empty() {
+        bail!("paired comparison has no outcomes");
+    }
+    if input.bootstrap_samples == 0 {
+        bail!("bootstrap_samples must be positive");
+    }
+    if !(input.alpha > 0.0 && input.alpha < 1.0) {
+        bail!("alpha must be between 0 and 1");
+    }
+    let mut seen = BTreeSet::new();
+    for task in &input.tasks {
+        if task.id.trim().is_empty() {
+            bail!("paired comparison task id is empty");
+        }
+        if !seen.insert(task.id.clone()) {
+            bail!("duplicate paired comparison task {}", task.id);
+        }
+    }
+    for (task_id, rate) in &input.historical_pass_rates {
+        if !(0.0..=1.0).contains(rate) {
+            bail!("historical pass rate for {task_id} must be between 0 and 1");
+        }
+    }
+    Ok(())
+}
+
+fn variant_names(outcomes: &[PairedOutcome]) -> Result<Vec<String>> {
+    let mut names = BTreeSet::new();
+    for outcome in outcomes {
+        if outcome.variant.trim().is_empty() {
+            bail!("paired comparison variant is empty");
+        }
+        names.insert(outcome.variant.clone());
+    }
+    Ok(names.into_iter().collect())
+}
+
+fn index_outcomes(
+    outcomes: &[PairedOutcome],
+    sampled: &BTreeSet<String>,
+) -> Result<BTreeMap<(String, String, u8), bool>> {
+    let mut indexed = BTreeMap::new();
+    for outcome in outcomes {
+        if !sampled.contains(&outcome.task_id) {
+            continue;
+        }
+        let key = (
+            outcome.variant.clone(),
+            outcome.task_id.clone(),
+            outcome.repetition,
+        );
+        if indexed.insert(key, outcome.passed).is_some() {
+            bail!(
+                "duplicate outcome for {} {} repetition {}",
+                outcome.variant,
+                outcome.task_id,
+                outcome.repetition
+            );
+        }
+    }
+    Ok(indexed)
+}
+
+fn require_identical_task_ids(
+    variants: &[String],
+    sampled: &[String],
+    indexed: &BTreeMap<(String, String, u8), bool>,
+) -> Result<()> {
+    for task_id in sampled {
+        let mut expected: Option<BTreeSet<u8>> = None;
+        for variant in variants {
+            let repetitions: BTreeSet<u8> = indexed
+                .keys()
+                .filter(|(name, id, _)| name == variant && id == task_id)
+                .map(|(_, _, repetition)| *repetition)
+                .collect();
+            if repetitions.is_empty() {
+                bail!(
+                    "variant {variant} is missing sampled task {task_id}; paired comparison requires identical task IDs"
+                );
+            }
+            match &expected {
+                None => expected = Some(repetitions),
+                Some(previous) if previous != &repetitions => {
+                    bail!(
+                        "variant {variant} repetitions for {task_id} do not match the shared sample"
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assign_difficulty(
+    tasks: &[PairedTask],
+    historical: &BTreeMap<String, f64>,
+    sampled: &[String],
+) -> Result<BTreeMap<String, (String, String)>> {
+    let by_id: BTreeMap<&str, &PairedTask> =
+        tasks.iter().map(|task| (task.id.as_str(), task)).collect();
+    let mut assigned = BTreeMap::new();
+    for task_id in sampled {
+        let task = by_id
+            .get(task_id.as_str())
+            .with_context(|| format!("sampled task {task_id} is not in the catalog"))?;
+        if let Some(label) = task
+            .difficulty
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+        {
+            assigned.insert(
+                task_id.clone(),
+                (label.to_ascii_lowercase(), "metadata".into()),
+            );
+            continue;
+        }
+        if let Some(rate) = historical.get(task_id) {
+            assigned.insert(
+                task_id.clone(),
+                (
+                    historical_bucket(*rate).into(),
+                    "historical_pass_rate".into(),
+                ),
+            );
+            continue;
+        }
+        assigned.insert(task_id.clone(), ("unknown".into(), "unknown".into()));
+    }
+    Ok(assigned)
+}
+
+fn historical_bucket(rate: f64) -> &'static str {
+    if rate >= EASY_PASS_RATE {
+        "easy"
+    } else if rate >= MEDIUM_PASS_RATE {
+        "medium"
+    } else {
+        "hard"
+    }
+}
+
+fn pass_rate_for(
+    variant: &str,
+    task_ids: &[String],
+    indexed: &BTreeMap<(String, String, u8), bool>,
+) -> f64 {
+    let mut passed = 0usize;
+    let mut total = 0usize;
+    for ((name, task_id, _), outcome) in indexed {
+        if name == variant && task_ids.iter().any(|id| id == task_id) {
+            total += 1;
+            if *outcome {
+                passed += 1;
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        passed as f64 / total as f64
+    }
+}
+
+fn task_pass_rate(
+    variant: &str,
+    task_id: &str,
+    indexed: &BTreeMap<(String, String, u8), bool>,
+) -> f64 {
+    let mut passed = 0usize;
+    let mut total = 0usize;
+    for ((name, id, _), outcome) in indexed {
+        if name == variant && id == task_id {
+            total += 1;
+            if *outcome {
+                passed += 1;
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        passed as f64 / total as f64
+    }
+}
+
+fn paired_deltas(
+    baseline: &str,
+    variants: &[String],
+    task_ids: &[String],
+    indexed: &BTreeMap<(String, String, u8), bool>,
+    seed: u64,
+    bootstrap_samples: usize,
+    alpha: f64,
+) -> Result<Vec<PairedDeltaReport>> {
+    let mut reports = Vec::new();
+    for variant in variants {
+        if variant == baseline {
+            continue;
+        }
+        reports.push(paired_delta(
+            baseline,
+            variant,
+            task_ids,
+            indexed,
+            seed,
+            bootstrap_samples,
+            alpha,
+        )?);
+    }
+    Ok(reports)
+}
+
+fn paired_delta(
+    baseline: &str,
+    variant: &str,
+    task_ids: &[String],
+    indexed: &BTreeMap<(String, String, u8), bool>,
+    seed: u64,
+    bootstrap_samples: usize,
+    alpha: f64,
+) -> Result<PairedDeltaReport> {
+    if task_ids.is_empty() {
+        bail!("paired comparison stratum has no tasks");
+    }
+    let mut diffs = Vec::with_capacity(task_ids.len());
+    for task_id in task_ids {
+        diffs.push(
+            task_pass_rate(variant, task_id, indexed) - task_pass_rate(baseline, task_id, indexed),
+        );
+    }
+    let delta = diffs.iter().sum::<f64>() / diffs.len() as f64;
+    let (ci_low, ci_high) = paired_bootstrap_ci(&diffs, seed, bootstrap_samples, alpha);
+    let (mcnemar_b, mcnemar_c) = mcnemar_counts(baseline, variant, task_ids, indexed);
+    let mcnemar_p = mcnemar_exact_p(mcnemar_b, mcnemar_c);
+    let significant = ci_excludes_zero(ci_low, ci_high) && mcnemar_p < alpha;
+    let summary = format_delta_summary(variant, baseline, delta, ci_low, ci_high, significant);
+    Ok(PairedDeltaReport {
+        variant: variant.into(),
+        baseline: baseline.into(),
+        delta,
+        ci_low,
+        ci_high,
+        mcnemar_b,
+        mcnemar_c,
+        mcnemar_p,
+        significant,
+        summary,
+    })
+}
+
+fn paired_bootstrap_ci(
+    diffs: &[f64],
+    seed: u64,
+    bootstrap_samples: usize,
+    alpha: f64,
+) -> (f64, f64) {
+    let mut rng = SplitMix64::new(seed ^ 0xA5A5_5A5A_0123_4567);
+    let mut samples = Vec::with_capacity(bootstrap_samples);
+    for _ in 0..bootstrap_samples {
+        let mut sum = 0.0;
+        for _ in 0..diffs.len() {
+            let index = (rng.next_u64() as usize) % diffs.len();
+            sum += diffs[index];
+        }
+        samples.push(sum / diffs.len() as f64);
+    }
+    samples.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let low = percentile(&samples, alpha / 2.0);
+    let high = percentile(&samples, 1.0 - alpha / 2.0);
+    (low, high)
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[rank.min(sorted.len() - 1)]
+}
+
+fn ci_excludes_zero(low: f64, high: f64) -> bool {
+    high < 0.0 || low > 0.0
+}
+
+fn mcnemar_counts(
+    baseline: &str,
+    variant: &str,
+    task_ids: &[String],
+    indexed: &BTreeMap<(String, String, u8), bool>,
+) -> (u32, u32) {
+    let mut b = 0u32;
+    let mut c = 0u32;
+    for task_id in task_ids {
+        for ((name, id, repetition), baseline_passed) in indexed {
+            if name != baseline || id != task_id {
+                continue;
+            }
+            let Some(variant_passed) =
+                indexed.get(&(variant.to_string(), task_id.clone(), *repetition))
+            else {
+                continue;
+            };
+            match (*baseline_passed, *variant_passed) {
+                (false, true) => b = b.saturating_add(1),
+                (true, false) => c = c.saturating_add(1),
+                _ => {}
+            }
+        }
+    }
+    (b, c)
+}
+
+fn mcnemar_exact_p(b: u32, c: u32) -> f64 {
+    let n = b.saturating_add(c);
+    if n == 0 {
+        return 1.0;
+    }
+    let k = b.min(c);
+    let mut term = 0.5f64.powi(n as i32);
+    let mut tail = term;
+    for i in 1..=k {
+        term *= (n - i + 1) as f64 / i as f64;
+        tail += term;
+    }
+    (2.0 * tail).min(1.0)
+}
+
+fn format_delta_summary(
+    variant: &str,
+    baseline: &str,
+    delta: f64,
+    ci_low: f64,
+    ci_high: f64,
+    significant: bool,
+) -> String {
+    let verdict = if significant {
+        "difference is significant"
+    } else {
+        "difference is not significant"
+    };
+    format!(
+        "{variant} vs {baseline}: delta {delta:.3}, 95% CI [{ci_low:.3}, {ci_high:.3}]; {verdict}"
+    )
+}
+
+fn stratum_reports(
+    difficulty: &BTreeMap<String, (String, String)>,
+    baseline: &str,
+    variants: &[String],
+    indexed: &BTreeMap<(String, String, u8), bool>,
+    seed: u64,
+    bootstrap_samples: usize,
+    alpha: f64,
+) -> Result<Vec<PairedStratumReport>> {
+    let mut grouped: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+    for (task_id, (label, source)) in difficulty {
+        let entry = grouped
+            .entry(label.clone())
+            .or_insert_with(|| (BTreeSet::new(), Vec::new()));
+        entry.0.insert(source.clone());
+        entry.1.push(task_id.clone());
+    }
+    let mut reports = Vec::new();
+    for (difficulty_label, (sources, mut task_ids)) in grouped {
+        task_ids.sort();
+        let difficulty_source = if sources.len() == 1 {
+            sources
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "unknown".into())
+        } else {
+            "mixed".into()
+        };
+        let mut pass_rates = BTreeMap::new();
+        for variant in variants {
+            pass_rates.insert(variant.clone(), pass_rate_for(variant, &task_ids, indexed));
+        }
+        let stratum_seed = seed ^ difficulty_seed(&difficulty_label);
+        reports.push(PairedStratumReport {
+            difficulty: difficulty_label,
+            difficulty_source,
+            comparisons: paired_deltas(
+                baseline,
+                variants,
+                &task_ids,
+                indexed,
+                stratum_seed,
+                bootstrap_samples,
+                alpha,
+            )?,
+            task_ids,
+            pass_rates,
+        });
+    }
+    Ok(reports)
+}
+
+fn difficulty_seed(label: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in label.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,6 +1744,7 @@ mod tests {
         parse_eval_matrix, run_eval_matrix, run_eval_matrix_files, EvalTrialProvider, HarnessCase,
         HarnessLane, HarnessVerdict, MatrixVerdict, TrialMeasurement, TrialQuery,
     };
+    use std::collections::BTreeMap;
     use std::fs;
 
     struct Equal;
@@ -1471,5 +2182,319 @@ mod tests {
         assert_eq!(canonical["api_key"], "[REDACTED]");
         assert_eq!(canonical["headers"]["Authorization"], "[REDACTED]");
         assert!(canonical["headers"].get("X-Request-Id").is_none());
+    }
+
+    fn paired_task(id: &str, difficulty: Option<&str>) -> PairedTask {
+        PairedTask {
+            id: id.into(),
+            difficulty: difficulty.map(str::to_string),
+        }
+    }
+
+    fn paired_outcome(variant: &str, task_id: &str, passed: bool) -> PairedOutcome {
+        PairedOutcome {
+            variant: variant.into(),
+            task_id: task_id.into(),
+            repetition: 0,
+            passed,
+        }
+    }
+
+    fn paired_input(
+        seed: u64,
+        sample_size: Option<usize>,
+        tasks: Vec<PairedTask>,
+        historical_pass_rates: BTreeMap<String, f64>,
+        outcomes: Vec<PairedOutcome>,
+    ) -> PairedComparisonInput {
+        PairedComparisonInput {
+            schema: PAIRED_COMPARISON_SCHEMA.into(),
+            seed,
+            sample_size,
+            baseline: "eager".into(),
+            tasks,
+            historical_pass_rates,
+            outcomes,
+            bootstrap_samples: 400,
+            alpha: 0.05,
+        }
+    }
+
+    #[test]
+    fn eval_matrix_paired_sample_is_identical_across_variants_for_a_fixed_seed() {
+        let ids: Vec<String> = (0..12).map(|index| format!("task-{index:02}")).collect();
+        let first = sample_shared_task_ids(&ids, Some(5), 11).unwrap();
+        let second = sample_shared_task_ids(&ids, Some(5), 11).unwrap();
+        let other = sample_shared_task_ids(&ids, Some(5), 12).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 5);
+        assert_ne!(first, other);
+        let mut outcomes = Vec::new();
+        for id in &ids {
+            outcomes.push(paired_outcome("eager", id, true));
+            outcomes.push(paired_outcome("thin", id, id.ends_with('0')));
+        }
+        let report = compare_harness_variants(&paired_input(
+            11,
+            Some(5),
+            ids.iter().map(|id| paired_task(id, None)).collect(),
+            BTreeMap::new(),
+            outcomes,
+        ))
+        .unwrap();
+        assert_eq!(report.sampled_task_ids, first);
+        assert_eq!(report.variants.len(), 2);
+        for variant in &report.variants {
+            assert_eq!(variant.task_ids, first);
+        }
+        let again = compare_harness_variants(&paired_input(
+            11,
+            Some(5),
+            ids.iter().map(|id| paired_task(id, None)).collect(),
+            BTreeMap::new(),
+            report_outcomes_from_ids(&ids),
+        ))
+        .unwrap();
+        assert_eq!(again.sampled_task_ids, report.sampled_task_ids);
+        assert_eq!(again.comparisons[0].delta, report.comparisons[0].delta);
+        assert_eq!(again.comparisons[0].ci_low, report.comparisons[0].ci_low);
+        assert_eq!(again.comparisons[0].ci_high, report.comparisons[0].ci_high);
+    }
+
+    fn report_outcomes_from_ids(ids: &[String]) -> Vec<PairedOutcome> {
+        let mut outcomes = Vec::new();
+        for id in ids {
+            outcomes.push(paired_outcome("eager", id, true));
+            outcomes.push(paired_outcome("thin", id, id.ends_with('0')));
+        }
+        outcomes
+    }
+
+    #[test]
+    fn eval_matrix_paired_difficulty_uses_metadata_then_historical_buckets() {
+        let tasks = vec![
+            paired_task("meta-easy", Some("easy")),
+            paired_task("hist-hard", None),
+            paired_task("hist-medium", None),
+            paired_task("unknown-task", None),
+        ];
+        let mut history = BTreeMap::new();
+        history.insert("meta-easy".into(), 0.10);
+        history.insert("hist-hard".into(), 0.20);
+        history.insert("hist-medium".into(), 0.55);
+        let outcomes = vec![
+            paired_outcome("eager", "meta-easy", true),
+            paired_outcome("thin", "meta-easy", true),
+            paired_outcome("eager", "hist-hard", false),
+            paired_outcome("thin", "hist-hard", false),
+            paired_outcome("eager", "hist-medium", true),
+            paired_outcome("thin", "hist-medium", false),
+            paired_outcome("eager", "unknown-task", true),
+            paired_outcome("thin", "unknown-task", true),
+        ];
+        let report =
+            compare_harness_variants(&paired_input(3, None, tasks, history, outcomes)).unwrap();
+        let stratum = |name: &str| {
+            report
+                .strata
+                .iter()
+                .find(|row| row.difficulty == name)
+                .unwrap_or_else(|| panic!("missing stratum {name}"))
+        };
+        assert_eq!(stratum("easy").task_ids, vec!["meta-easy".to_string()]);
+        assert_eq!(stratum("hard").task_ids, vec!["hist-hard".to_string()]);
+        assert_eq!(stratum("medium").task_ids, vec!["hist-medium".to_string()]);
+        assert_eq!(
+            stratum("unknown").task_ids,
+            vec!["unknown-task".to_string()]
+        );
+        assert_eq!(stratum("easy").difficulty_source, "metadata");
+        assert_eq!(stratum("hard").difficulty_source, "historical_pass_rate");
+        assert_eq!(stratum("unknown").difficulty_source, "unknown");
+    }
+
+    #[test]
+    fn eval_matrix_paired_report_includes_stratum_rates_deltas_and_ci() {
+        let tasks = vec![
+            paired_task("easy-a", Some("easy")),
+            paired_task("easy-b", Some("easy")),
+            paired_task("hard-a", Some("hard")),
+            paired_task("hard-b", Some("hard")),
+        ];
+        let outcomes = vec![
+            paired_outcome("eager", "easy-a", true),
+            paired_outcome("thin", "easy-a", true),
+            paired_outcome("eager", "easy-b", true),
+            paired_outcome("thin", "easy-b", false),
+            paired_outcome("eager", "hard-a", false),
+            paired_outcome("thin", "hard-a", true),
+            paired_outcome("eager", "hard-b", false),
+            paired_outcome("thin", "hard-b", true),
+        ];
+        let report =
+            compare_harness_variants(&paired_input(5, None, tasks, BTreeMap::new(), outcomes))
+                .unwrap();
+        let easy = report
+            .strata
+            .iter()
+            .find(|row| row.difficulty == "easy")
+            .unwrap();
+        let hard = report
+            .strata
+            .iter()
+            .find(|row| row.difficulty == "hard")
+            .unwrap();
+        assert!((easy.pass_rates["eager"] - 1.0).abs() < 1e-12);
+        assert!((easy.pass_rates["thin"] - 0.5).abs() < 1e-12);
+        assert!((hard.pass_rates["eager"] - 0.0).abs() < 1e-12);
+        assert!((hard.pass_rates["thin"] - 1.0).abs() < 1e-12);
+        let easy_cmp = easy
+            .comparisons
+            .iter()
+            .find(|row| row.variant == "thin")
+            .unwrap();
+        let hard_cmp = hard
+            .comparisons
+            .iter()
+            .find(|row| row.variant == "thin")
+            .unwrap();
+        assert!((easy_cmp.delta + 0.5).abs() < 1e-12);
+        assert!((hard_cmp.delta - 1.0).abs() < 1e-12);
+        assert!(easy_cmp.ci_low <= easy_cmp.delta && easy_cmp.delta <= easy_cmp.ci_high);
+        assert!(hard_cmp.ci_low <= hard_cmp.delta && hard_cmp.delta <= hard_cmp.ci_high);
+        let overall = report
+            .comparisons
+            .iter()
+            .find(|row| row.variant == "thin")
+            .unwrap();
+        assert!((overall.delta - 0.25).abs() < 1e-12);
+        assert!(overall.ci_low <= overall.delta && overall.delta <= overall.ci_high);
+        let markdown = render_paired_comparison_markdown(&report);
+        assert!(markdown.contains("easy"));
+        assert!(markdown.contains("hard"));
+        assert!(markdown.contains("delta"));
+        assert!(markdown.contains("95% CI"));
+    }
+
+    #[test]
+    fn eval_matrix_paired_nonsignificant_difference_is_reported() {
+        let mut tasks = Vec::new();
+        let mut outcomes = Vec::new();
+        for index in 0..8 {
+            let id = format!("same-{index}");
+            tasks.push(paired_task(&id, Some("medium")));
+            outcomes.push(paired_outcome("eager", &id, index < 4));
+            outcomes.push(paired_outcome("thin", &id, index < 4));
+        }
+        tasks.push(paired_task("flip-a", Some("medium")));
+        tasks.push(paired_task("flip-b", Some("medium")));
+        outcomes.push(paired_outcome("eager", "flip-a", false));
+        outcomes.push(paired_outcome("thin", "flip-a", true));
+        outcomes.push(paired_outcome("eager", "flip-b", true));
+        outcomes.push(paired_outcome("thin", "flip-b", false));
+        let report =
+            compare_harness_variants(&paired_input(9, None, tasks, BTreeMap::new(), outcomes))
+                .unwrap();
+        let comparison = &report.comparisons[0];
+        assert!((comparison.delta - 0.0).abs() < 1e-12);
+        assert!(!comparison.significant);
+        assert!(comparison.summary.contains("difference is not significant"));
+        let markdown = render_paired_comparison_markdown(&report);
+        assert!(markdown.contains("difference is not significant"));
+    }
+
+    #[test]
+    fn eval_matrix_paired_clear_gain_is_significant() {
+        let mut tasks = Vec::new();
+        let mut outcomes = Vec::new();
+        for index in 0..16 {
+            let id = format!("gain-{index:02}");
+            tasks.push(paired_task(&id, Some("hard")));
+            outcomes.push(paired_outcome("eager", &id, false));
+            outcomes.push(paired_outcome("thin", &id, true));
+        }
+        let report =
+            compare_harness_variants(&paired_input(1, None, tasks, BTreeMap::new(), outcomes))
+                .unwrap();
+        let comparison = &report.comparisons[0];
+        assert!((comparison.delta - 1.0).abs() < 1e-12);
+        assert!(comparison.significant);
+        assert!(!comparison.summary.contains("difference is not significant"));
+        assert!(comparison.mcnemar_b == 16 && comparison.mcnemar_c == 0);
+        assert!(comparison.mcnemar_p < 0.05);
+    }
+
+    #[test]
+    fn eval_matrix_paired_rejects_unmatched_task_ids() {
+        let tasks = vec![
+            paired_task("shared-a", Some("easy")),
+            paired_task("shared-b", Some("easy")),
+        ];
+        let outcomes = vec![
+            paired_outcome("eager", "shared-a", true),
+            paired_outcome("eager", "shared-b", true),
+            paired_outcome("thin", "shared-a", true),
+        ];
+        let error =
+            compare_harness_variants(&paired_input(4, None, tasks, BTreeMap::new(), outcomes))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("shared-b") || error.contains("identical"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn eval_matrix_paired_cli_compare_writes_report_without_touching_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("untouched.toml");
+        fs::write(&config, "sandbox_mode = \"required\"\n").unwrap();
+        let before = fs::read(&config).unwrap();
+        let input_path = temp.path().join("paired.json");
+        let json_out = temp.path().join("paired-report.json");
+        let markdown_out = temp.path().join("paired-report.md");
+        let input = serde_json::json!({
+            "schema": "ca.eval-matrix-paired.v1",
+            "seed": 2,
+            "baseline": "eager",
+            "tasks": [
+                {"id": "cli-a", "difficulty": "easy"},
+                {"id": "cli-b"}
+            ],
+            "historical_pass_rates": {"cli-b": 0.2},
+            "outcomes": [
+                {"variant": "eager", "task_id": "cli-a", "passed": true},
+                {"variant": "thin", "task_id": "cli-a", "passed": true},
+                {"variant": "eager", "task_id": "cli-b", "passed": false},
+                {"variant": "thin", "task_id": "cli-b", "passed": false}
+            ]
+        });
+        fs::write(&input_path, serde_json::to_vec(&input).unwrap()).unwrap();
+        let cli = parse_eval_matrix_cli([
+            "ca eval-matrix",
+            "compare",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--json-out",
+            json_out.to_str().unwrap(),
+            "--markdown-out",
+            markdown_out.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(run_eval_matrix_cli(cli), 0);
+        let report: PairedComparisonReport =
+            serde_json::from_slice(&fs::read(&json_out).unwrap()).unwrap();
+        assert_eq!(report.schema, PAIRED_COMPARISON_REPORT_SCHEMA);
+        assert_eq!(
+            report.sampled_task_ids,
+            vec!["cli-a".to_string(), "cli-b".to_string()]
+        );
+        let markdown = fs::read_to_string(&markdown_out).unwrap();
+        assert!(markdown.contains("difference is not significant"));
+        assert!(markdown.contains("hard"));
+        assert_eq!(fs::read(&config).unwrap(), before);
+        assert!(!report.config_written);
+        assert_eq!(report.disposition, "measurement-only");
     }
 }

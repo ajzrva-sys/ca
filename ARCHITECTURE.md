@@ -39,6 +39,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Checkpoints | `src/context.rs`, checkpoint functions in `src/main.rs`. Local continuation fallback `compact_tool_continuation` seeds `parity_backend::local_compaction_summary_with_calls`, which keeps topic lines and a host-recorded dropped-call breadcrumb. |
 | Harness evaluation | `crates/ca-automation/src/self_improvement/harness.rs` |
 | Failed-session offline replay | `src/eval_matrix.rs`. Capture rebuilds outbound requests from a failed session and replays recorded replies without a live model. |
+| Paired eval-matrix comparison | `src/eval_matrix.rs`. `ca eval-matrix compare` samples one shared task set with a fixed seed, stratifies by difficulty, and reports pass rates, paired deltas, and confidence intervals. Measurement only; `evaluate_harness` is unchanged. |
 | Confirmation | `src/harness_confirmation.rs` |
 | Hint edits | `src/harness_hints.rs` |
 | Security records | `src/security_journal.rs` |
