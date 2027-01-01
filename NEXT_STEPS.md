@@ -377,10 +377,10 @@ Acceptance criteria:
 
 ## MAIN-SPLIT: Move seams out of main.rs
 
-Status: Stopped
+Status: Active
 Priority: Low
 
-The tool-dispatch and turn functions call the private functions that fill `src/main.rs`. Moving one of them does not compile unless those functions move with it or gain a new interface. That is not a straight move. AGT-271 M5 is finished. This stays stopped. The host command step is in ca 0.1.223. verify-drive is complete at M3.
+The crate-root `mod tests` body now lives in `src/main_tests.rs` and is loaded from `src/main.rs` with `#[cfg(test)] #[path = "main_tests.rs"] mod tests;`. Test names stay `tests::<name>`. Later crate-root test modules remain in `src/main.rs`. Production function moves still need a shared interface: the tool-dispatch and turn functions call private functions that fill `src/main.rs`. The plan is [MAIN-SPLIT-tests-module](docs/exec-plans/active/MAIN-SPLIT-tests-module.md). Proposed next cuts, not started: extract `TurnCx`/`ApprovalCx`, move `execute_pending_tools*` into `src/turn/`, move `run_tui` into `src/tui/session.rs`.
 
 ## GRD-010: Check new ExecPlans for required sections
 

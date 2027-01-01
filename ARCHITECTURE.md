@@ -8,6 +8,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Area | Owner |
 |---|---|
 | CLI and turn loop | `src/main.rs` |
+| Crate-root unit tests | `src/main_tests.rs`. Child module `tests` of the crate root, loaded with `#[path]` so `use super::*` still reaches private `src/main.rs` items. |
 | Parallel multi-model drafts | `src/multi_run.rs`. `/multi-run` is opt-in. Human pick applies one isolated worktree into the parent review loop. Candidate rows keep the pre-run estimate and show recorded actual cost; after apply the overlay shows cost per accepted draft. |
 | In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt fences late approvals and writes a `Cancelled` marker for every unfinished call. `src/turn_recovery.rs` stays process-local. |
 | Finished-turn receipt | `src/turn_receipt.rs`. Idle host card. Not a session field and not a model message. An unbacked completed-change claim in the final reply adds one advisory note. |
