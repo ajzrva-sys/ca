@@ -49694,6 +49694,8 @@ mod tests {
             stdout_omitted_bytes: 90_000,
             stderr_omitted_bytes: 0,
             background: true,
+            quiet_for: None,
+            resumed_after: None,
             log_artifact: Some(inference_artifacts::JobLogArtifact {
                 artifact_id: "host-issued-background-log".into(),
                 stdout_bytes: 90_000,
@@ -49727,6 +49729,8 @@ mod tests {
                 stdout_omitted_bytes: 0,
                 stderr_omitted_bytes: 0,
                 background: true,
+                quiet_for: None,
+                resumed_after: None,
             });
         }
         let message = drain_pending_job_completion_message(&mut state).unwrap();
@@ -50693,6 +50697,8 @@ mod tests {
             stdout_omitted_bytes: 0,
             stderr_omitted_bytes: 0,
             background: true,
+            quiet_for: None,
+            resumed_after: None,
         });
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut provider = None;

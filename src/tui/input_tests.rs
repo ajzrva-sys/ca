@@ -4310,6 +4310,8 @@ fn running_job() -> crate::jobs::JobInfo {
         stdout_omitted_bytes: 0,
         stderr_omitted_bytes: 0,
         background: true,
+        quiet_for: None,
+        resumed_after: None,
     }
 }
 

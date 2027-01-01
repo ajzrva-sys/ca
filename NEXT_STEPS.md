@@ -1,5 +1,10 @@
 # Next steps
 
+## Job output stall reporting
+
+Status: Done
+Running shell jobs track time since the last stdout or stderr chunk. After 10 seconds without output, the job card, `/jobs` list, and model-visible `await_job` / `run_command` status show `no output for Ns`. The notice clears when output resumes and can show `resumed after Ns`. The notice never cancels or kills the job. Tests inject a clock and do not sleep for the threshold. This is not the queue.
+
 ## Parallel `ca` binary test flakes
 
 Status: Done

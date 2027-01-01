@@ -6844,6 +6844,8 @@ mod job_tool_tests {
             stdout_omitted_bytes: 0,
             stderr_omitted_bytes: 0,
             background: true,
+            quiet_for: None,
+            resumed_after: None,
         };
         let owner = crate::jobs::JobOwner::new(None);
         crate::background_reminder::record_finished_for(
@@ -7711,6 +7713,8 @@ mod job_tool_tests {
             stdout_omitted_bytes: 0,
             stderr_omitted_bytes: 0,
             background: false,
+            quiet_for: None,
+            resumed_after: None,
         };
         assert!(matches!(
             classify_job_result(
