@@ -89,17 +89,19 @@ Focused:
 - `cargo fmt --all -- --check`: passed.
 
 Completion:
-- Three full parallel `--bin ca` runs of `target/debug/deps/ca-ec6a30e6515f9e4b` with `RUST_MIN_STACK=16777216` and default threads:
-  - Run 1: 4908 passed, 27 failed, 44 ignored, 153.20s
-  - Run 2: 4908 passed, 27 failed, 44 ignored, 152.75s
-  - Run 3: 4908 passed, 27 failed, 44 ignored, 152.30s
+- After rebase onto `main` at `e59ca5d`, three full parallel `--bin ca` runs of `target/debug/deps/ca-ec6a30e6515f9e4b` with `RUST_MIN_STACK=16777216` and default threads:
+  - Run 1: 4908 passed, 27 failed, 44 ignored, 152.71s
+  - Run 2: 4908 passed, 27 failed, 44 ignored, 152.65s
+  - Run 3: 4908 passed, 27 failed, 44 ignored, 152.46s
 - The 27 remaining failures are identical across the three runs and are the out-of-scope host-env, snapshot, and `NO_COLOR` cases. None of the known parallel flakes failed.
-- Baseline remaining after this change: 34 failed → 27 failed. The seven tests that left the failure list are `read_file_names_a_nearby_skill_directory_once`, `cancelled_download_drops_staging_and_never_registers_the_runtime`, `capture_handles_close_when_a_job_finishes`, `finished_jobs_release_their_capture_descriptors`, `native_command_retains_workspace_activity_until_terminal_status`, `workspace_restore_blocks_native_command_before_process_spawn`, and `identity_probe_cache_rejects_same_length_rewrite_even_with_restored_mtime`.
+- Baseline on `5e6749d` remaining after this change: 34 failed → 27 failed. The seven tests that left the failure list are `read_file_names_a_nearby_skill_directory_once`, `cancelled_download_drops_staging_and_never_registers_the_runtime`, `capture_handles_close_when_a_job_finishes`, `finished_jobs_release_their_capture_descriptors`, `native_command_retains_workspace_activity_until_terminal_status`, `workspace_restore_blocks_native_command_before_process_spawn`, and `identity_probe_cache_rejects_same_length_rewrite_even_with_restored_mtime`.
 - Recovery (52), sidecar-named tests (5), `finished_background_command_is_named_on_the_next_tool_result`, and `bare_typed_file_mutation_obeys_global_workspace_restore_exclusion` passed in all three full runs. Recovery and the background reminder failed in the parallel group on baseline and passed after the jobs cwd and owner-keyed reminder fixes.
+- `cargo fmt --all -- --check`, `python3 scripts/check-pyramid.py`, and `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed after the rebase.
+- `python3 scripts/check-change.py` receipt `scratch/check-change/runs/20270101T045418Z-210540/report.json` passed pyramid, the focused selectors, and format. Lint failed because that script runs Clippy without `--no-deps` and reports pre-existing `crates/ca-automation` findings.
 
 Blocked checks:
 - Post-task install: this host has no `codesign` and no installed `ca`.
-- Pyramid/Clippy: pre-existing, out of scope. `python3 scripts/check-pyramid.py` still fails on `src/agent/subagent.rs` (64, ceiling 61) and `src/main.rs` (230, ceiling 228). `python3 scripts/check-change.py` receipt `scratch/check-change/runs/20270101T043823Z-131064/report.json` failed at that pyramid stage.
+- `check-change.py` lint without `--no-deps`: pre-existing `crates/ca-automation` findings, out of scope.
 
 ## Progress
 
@@ -130,7 +132,7 @@ Revert the branch commits. No runtime state is written.
 ## Completion Record
 
 Changed files: `src/jobs.rs`, `src/session.rs`, `src/skill_proximity.rs`, `src/instruction_proximity.rs`, `src/background_reminder.rs`, `src/agent/tools.rs`, `src/external_runtime.rs`, `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`, this plan.
-Commands and results: three full parallel `--bin ca` runs, each 4908 passed / 27 failed / 44 ignored; `cargo fmt --all -- --check` passed.
-Artifacts: `/tmp/ca-full-parallel-baseline.log`, `/tmp/ca-full-parallel-after-{1,2,3}.log`.
+Commands and results: after rebase onto `e59ca5d`, three full parallel `--bin ca` runs, each 4908 passed / 27 failed / 44 ignored; `cargo fmt --all -- --check`, pyramid, and `--no-deps` Clippy passed.
+Artifacts: `/tmp/ca-full-parallel-baseline.log`, `/tmp/ca-full-parallel-rebased-{1,2,3}.log`.
 Remaining risks: out-of-scope host-env and snapshot failures remain. Default identity saves now re-read cached files to verify SHA-256.
 Harness updates: `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`.
