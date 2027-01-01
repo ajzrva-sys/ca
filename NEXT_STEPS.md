@@ -1,5 +1,10 @@
 # Next steps
 
+## web_fetch SSRF hardening
+
+Status: Done
+Production `web_fetch` refuses loopback on every hop, including the first. Each hop resolves once, checks every address, pins the HTTP client to those checked addresses, and verifies the connected peer when it is available. Mixed public and private answers are refused. CGNAT, IPv4-mapped IPv6, unspecified, and metadata ranges stay blocked. Local fetch tests still reach a temporary loopback server through the `cfg(test)` policy. This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
