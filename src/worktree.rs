@@ -1120,7 +1120,8 @@ async fn run_git_bytes(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8
             .current_dir(cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_PAGER", "cat")
-            .env("PAGER", "cat");
+            .env("PAGER", "cat")
+            .env("GIT_NO_LAZY_FETCH", "1");
         crate::run_environment::apply_tokio(&mut command);
         command
     };
@@ -1157,7 +1158,9 @@ async fn run_git_bytes(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8
     if !status.success() {
         let safe =
             crate::terminal_text::sanitize_terminal_text(&String::from_utf8_lossy(&stderr.bytes));
-        return Err(WorktreeError::Git(if safe.trim().is_empty() {
+        return Err(WorktreeError::Git(if missing_local_git_object(&safe) {
+            "Diff unavailable: object not present locally (lazy fetch disabled)".into()
+        } else if safe.trim().is_empty() {
             format!("exit status {status}")
         } else {
             safe.trim().to_string()
@@ -1169,6 +1172,37 @@ async fn run_git_bytes(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8
         ));
     }
     Ok(stdout.bytes)
+}
+
+fn missing_local_git_object(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("lazy fetching disabled") || lower.contains("promisor remote") {
+        return true;
+    }
+    for marker in [
+        "unable to read ",
+        "could not fetch ",
+        "missing blob ",
+        "missing object ",
+    ] {
+        let mut rest = lower.as_str();
+        while let Some(index) = rest.find(marker) {
+            let after = &rest[index + marker.len()..];
+            let token = after
+                .split(|character: char| !character.is_ascii_hexdigit())
+                .next()
+                .unwrap_or("");
+            if (7..=64).contains(&token.len()) {
+                return true;
+            }
+            rest = if after.is_empty() {
+                after
+            } else {
+                &after[after.chars().next().map(char::len_utf8).unwrap_or(1)..]
+            };
+        }
+    }
+    false
 }
 
 struct BoundedRead {
@@ -1533,5 +1567,144 @@ mod tests {
         write.await.unwrap();
         assert_eq!(bounded.bytes.len(), 64);
         assert_eq!(bounded.omitted_bytes, 4032);
+    }
+
+    #[test]
+    fn missing_local_git_object_maps_promisor_failures() {
+        assert!(missing_local_git_object(
+            "warning: lazy fetching disabled; some objects may not be available\nfatal: could not fetch c6ca45bafa3b279d65ebf626668633f204deb2b8 from promisor remote\n"
+        ));
+        assert!(missing_local_git_object(
+            "fatal: unable to read 246b93b0dac1b0e54e675237c07af322c492c537\n"
+        ));
+        assert!(!missing_local_git_object("fatal: not a git repository"));
+    }
+
+    #[tokio::test]
+    async fn worktree_diff_sets_git_no_lazy_fetch() {
+        if std::env::var_os("CA_TEST_GIT_NO_LAZY_FETCH_CHILD").is_some() {
+            let repository = repository();
+            let data = tempfile::tempdir().unwrap();
+            let store = WorktreeStore::new(data.path().join("worktrees"), true);
+            let record = store
+                .create(repository.path(), "review", None)
+                .await
+                .unwrap();
+            std::fs::write(record.path.join("tracked.txt"), "changed\n").unwrap();
+            let diff = store.diff(&record.label).await.unwrap();
+            assert!(diff.text.contains("changed"));
+            return;
+        }
+        let log = run_git_env_shim_child("worktree::tests::worktree_diff_sets_git_no_lazy_fetch");
+        assert_diff_commands_disable_lazy_fetch(&log);
+    }
+
+    #[tokio::test]
+    async fn worktree_diff_reports_missing_local_object() {
+        let repository = repository();
+        let data = tempfile::tempdir().unwrap();
+        let store = WorktreeStore::new(data.path().join("worktrees"), true);
+        let record = store
+            .create(repository.path(), "review", None)
+            .await
+            .unwrap();
+        let blob = StdCommand::new("git")
+            .args(["rev-parse", "HEAD:tracked.txt"])
+            .current_dir(&record.path)
+            .output()
+            .unwrap();
+        assert!(blob.status.success());
+        let blob = String::from_utf8(blob.stdout).unwrap();
+        let blob = blob.trim();
+        let object = record
+            .git_common_dir
+            .join("objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        assert!(
+            object.is_file(),
+            "expected a loose blob at {}",
+            object.display()
+        );
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(record.path.join("tracked.txt"), "changed\n").unwrap();
+        let error = store.diff(&record.label).await.unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("Diff unavailable: object not present locally (lazy fetch disabled)"),
+            "{text}"
+        );
+        assert!(!text.contains("unable to read"));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    fn run_git_env_shim_child(test_name: &str) -> String {
+        let shim_dir = tempfile::tempdir().unwrap();
+        let log_path = shim_dir.path().join("git-env.log");
+        let real_git = real_git_path();
+        let shim = shim_dir.path().join("git");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\n{\nprintf 'GIT_NO_LAZY_FETCH=%s\\n' \"${GIT_NO_LAZY_FETCH-}\"\nfor arg in \"$@\"; do\nprintf 'ARG=%s\\n' \"$arg\"\ndone\nprintf 'END\\n'\n} >> \"$CA_TEST_GIT_ENV_LOG\"\nexec \"$CA_TEST_REAL_GIT\" \"$@\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&shim).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&shim, permissions).unwrap();
+        }
+        let mut path = std::ffi::OsString::from(shim_dir.path());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let output = StdCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env("PATH", path)
+            .env("CA_TEST_GIT_NO_LAZY_FETCH_CHILD", "1")
+            .env("CA_TEST_GIT_ENV_LOG", &log_path)
+            .env("CA_TEST_REAL_GIT", real_git)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "shim child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(&log_path).unwrap()
+    }
+
+    fn real_git_path() -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("git");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from("/usr/bin/git")
+    }
+
+    fn assert_diff_commands_disable_lazy_fetch(log: &str) {
+        let mut saw_diff = false;
+        for record in log.split("END\n") {
+            if record.trim().is_empty() {
+                continue;
+            }
+            let is_diff = record.lines().any(|line| line == "ARG=diff");
+            if !is_diff {
+                continue;
+            }
+            saw_diff = true;
+            assert!(
+                record.lines().any(|line| line == "GIT_NO_LAZY_FETCH=1"),
+                "interactive git diff ran without GIT_NO_LAZY_FETCH=1:\n{record}"
+            );
+        }
+        assert!(
+            saw_diff,
+            "shim log contained no git diff invocation:\n{log}"
+        );
     }
 }
