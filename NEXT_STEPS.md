@@ -1,5 +1,10 @@
 # Next steps
 
+## Hermetic TUI color tests
+
+Status: Done
+Palette, theme, and inline agent activity tests keep color when the host sets `NO_COLOR`. Tests inject a thread-local color mode. Production still forces mono when `NO_COLOR` is present. This is not the queue.
+
 ## Transcript keyboard link hints
 
 Status: Done

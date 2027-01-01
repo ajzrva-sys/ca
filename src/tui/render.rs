@@ -357,7 +357,7 @@ fn active_theme(state: &AppState) -> crate::ui_settings::UiTheme {
 }
 
 fn active_user_theme_file(state: &AppState) -> Option<&crate::ui_settings::UserThemeFile> {
-    if std::env::var_os("NO_COLOR").is_some() {
+    if no_color_enabled() {
         return None;
     }
     let id = if let Some(manager) = state.theme_manager.as_ref() {
@@ -624,34 +624,63 @@ fn ansi16_named(index: u8) -> Color {
 }
 
 #[cfg(test)]
-thread_local! {
-    static FORCE_COLOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestColorMode {
+    Color,
+    NoColor,
+    Env,
 }
 
 #[cfg(test)]
-pub(super) struct ForceColorGuard;
+thread_local! {
+    static TEST_COLOR: std::cell::Cell<TestColorMode> =
+        const { std::cell::Cell::new(TestColorMode::Color) };
+}
+
+#[cfg(test)]
+pub(super) struct ForceColorGuard {
+    previous: TestColorMode,
+}
 
 #[cfg(test)]
 impl ForceColorGuard {
     pub(super) fn new() -> Self {
-        FORCE_COLOR.with(|cell| cell.set(true));
-        Self
+        Self::set(TestColorMode::Color)
+    }
+
+    pub(super) fn no_color() -> Self {
+        Self::set(TestColorMode::NoColor)
+    }
+
+    pub(super) fn production_env() -> Self {
+        Self::set(TestColorMode::Env)
+    }
+
+    fn set(mode: TestColorMode) -> Self {
+        let previous = TEST_COLOR.with(|cell| cell.replace(mode));
+        Self { previous }
     }
 }
 
 #[cfg(test)]
 impl Drop for ForceColorGuard {
     fn drop(&mut self) {
-        FORCE_COLOR.with(|cell| cell.set(false));
+        TEST_COLOR.with(|cell| cell.set(self.previous));
     }
+}
+
+fn no_color_from_env() -> bool {
+    std::env::var_os("NO_COLOR").is_some()
 }
 
 fn no_color_enabled() -> bool {
     #[cfg(test)]
-    if FORCE_COLOR.with(|cell| cell.get()) {
-        return false;
+    match TEST_COLOR.with(|cell| cell.get()) {
+        TestColorMode::Color => return false,
+        TestColorMode::NoColor => return true,
+        TestColorMode::Env => {}
     }
-    std::env::var_os("NO_COLOR").is_some()
+    no_color_from_env()
 }
 
 fn base_palette(state: &AppState) -> ThemePalette {
@@ -19373,31 +19402,9 @@ mod syntax_theme_tests {
             .collect()
     }
 
-    struct RestoreEnv {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl RestoreEnv {
-        fn remove(key: &'static str) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::remove_var(key);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for RestoreEnv {
-        fn drop(&mut self) {
-            match self.previous.take() {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
     #[test]
     fn syntax_highlight_follows_the_palette_override_and_no_color() {
-        let _restore_color = RestoreEnv::remove("NO_COLOR");
+        let _color = ForceColorGuard::new();
         let rust = "```rust\nfn ready() {}\n```\n";
         let diff = "```diff\n-old\n+new\n```\n";
         let mut state = crate::tui::test_support::test_state();
@@ -19434,7 +19441,8 @@ mod syntax_theme_tests {
         state.code_theme = Some("Solarized (light)".into());
         assert_eq!(palette(&state).syntax_theme, Some("Solarized (light)"));
 
-        std::env::set_var("NO_COLOR", "1");
+        drop(_color);
+        let _no_color = ForceColorGuard::no_color();
         assert_eq!(palette(&state).syntax_theme, None);
         let mono = palette(&state);
         assert_eq!(fence_color(&state, rust, "fn"), vec![mono.text]);
@@ -19447,20 +19455,14 @@ mod diff_highlight_tests {
     use super::*;
 
     fn theme_for(theme: crate::ui_settings::UiTheme, no_color: bool) -> ThemePalette {
-        let previous = std::env::var_os("NO_COLOR");
-        if no_color {
-            std::env::set_var("NO_COLOR", "1");
+        let _color = if no_color {
+            ForceColorGuard::no_color()
         } else {
-            std::env::remove_var("NO_COLOR");
-        }
+            ForceColorGuard::new()
+        };
         let mut state = crate::tui::test_support::test_state();
         state.ui_theme = theme;
-        let palette = palette(&state);
-        match previous {
-            Some(value) => std::env::set_var("NO_COLOR", value),
-            None => std::env::remove_var("NO_COLOR"),
-        }
-        palette
+        palette(&state)
     }
 
     fn line_text(line: &Line<'_>) -> String {
@@ -19891,5 +19893,53 @@ mod catppuccin_palette_tests {
 
         insta::assert_debug_snapshot!("catppuccin_mocha_palette", mocha);
         insta::assert_debug_snapshot!("catppuccin_latte_palette", latte);
+    }
+}
+
+#[cfg(test)]
+mod production_no_color_tests {
+    use super::*;
+
+    static PRODUCTION_COLOR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct RestoreNoColor(Option<std::ffi::OsString>);
+
+    impl RestoreNoColor {
+        fn capture() -> Self {
+            Self(std::env::var_os("NO_COLOR"))
+        }
+    }
+
+    impl Drop for RestoreNoColor {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("NO_COLOR", value),
+                None => std::env::remove_var("NO_COLOR"),
+            }
+        }
+    }
+
+    #[test]
+    fn production_no_color_env_disables_palette_color() {
+        let _lock = PRODUCTION_COLOR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _restore = RestoreNoColor::capture();
+        let _env = ForceColorGuard::production_env();
+        let mut state = crate::tui::test_support::test_state();
+        state.ui_theme = crate::ui_settings::UiTheme::CatppuccinMocha;
+        state.terminal_appearance = None;
+
+        std::env::remove_var("NO_COLOR");
+        assert!(!no_color_from_env());
+        let colorful = palette(&state);
+        assert_eq!(colorful.surface, Color::Rgb(30, 30, 46));
+        assert_eq!(colorful.accent, Color::Rgb(203, 166, 247));
+
+        std::env::set_var("NO_COLOR", "1");
+        assert!(no_color_from_env());
+        let mono = palette(&state);
+        assert_eq!(mono, mono_palette());
+        assert_ne!(mono, colorful);
     }
 }
