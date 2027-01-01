@@ -362,6 +362,12 @@ registered worktree; `--worktree-base REF` chooses its base. Repository setup is
 reviewed with its digest, and `--skip-worktree-setup` skips it. Git metadata is
 required for Git/worktree operations.
 
+`search_files`, `glob`, and `list_dir` skip cloud-only placeholder files so a
+broad walk does not download iCloud, OneDrive, or similar online-only content.
+The tool result reports how many were skipped, for example `skipped 37 cloud-only files`.
+An explicit `read_file` of one named path still reads that file and notes when
+it is cloud-only. On Linux the detector usually finds nothing to skip.
+
 Skills, MCP, LSP, hooks, plugins, and managed local runtimes are optional.
 After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin of that canonical tool manifest in the profile config. A later change to tool names, descriptions, or input schemas is reported by `/mcp` and blocks calls until `/mcp trust-manifest <server> <sha256>` confirms the live hash. Key order in a schema does not count as drift.
 `--skill ID` selects an exact filesystem skill; `--plugin-dir DIR` loads a
