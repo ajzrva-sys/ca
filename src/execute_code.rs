@@ -535,7 +535,9 @@ async fn stub_result(
     if matches!(name, "spawn_agent" | "spawn_agent_batch") {
         return spawn_from_script(name, args, runtime, workspace).await;
     }
-    if crate::tool_needs_approval(name, args, &runtime.approval) {
+    if crate::tool_needs_approval(name, args, &runtime.approval)
+        || crate::precise_edit::approval_reason_in(workspace, name, args).is_some()
+    {
         return Err(APPROVAL_REQUIRED.into());
     }
     let execution = tokio::time::timeout(

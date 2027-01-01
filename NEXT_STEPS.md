@@ -5,6 +5,16 @@
 Status: Done
 Before enable, plugin show/enable lists declared programs, write paths, network access, and hooks. A manifest with no `[capabilities]` table says `declares nothing; treat as full access`. Plugins stay off by default and enable still needs exact confirmation after the preview. A catalog update that changes declarations shows the diff and requires re-confirmation. The plan is [PLG-capability-preview](docs/exec-plans/completed/PLG-capability-preview.md). This is not the queue.
 
+## Destructive edit approval
+
+Status: Done
+An edit or write that would delete more than half of a non-trivial existing file asks again even under `/yolo`, auto-review, or an allow rule. The card names the loss. Headless yolo fails the call. The plan is [SEC-destructive-edit-approval](docs/exec-plans/completed/SEC-destructive-edit-approval.md). This is not the queue.
+
+## Linux confinement helper for `--bin ca` tests
+
+Status: Done
+`cargo test --bin ca` now builds `target/debug/ca` once before the Linux confinement and isolated-worker unit tests that spawn it. The four tests that failed because the wrapper was missing can run under a plain `--bin ca` invocation. This is not the queue.
+
 ## Parallel `ca` binary test flakes
 
 Status: Done
