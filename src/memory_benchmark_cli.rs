@@ -1,11 +1,11 @@
-//! Offline recall fixture evaluation; never opens the user's memory stores.
+//! Offline memory commands: recall fixture evaluation and paired memory trials.
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ca memory",
-    about = "Evaluate memory recall against an explicit offline fixture"
+    about = "Evaluate memory recall or run a paired memory trial"
 )]
 pub struct MemoryCli {
     #[arg(long, global = true, default_value = "default")]
@@ -33,58 +33,94 @@ pub enum MemoryCommand {
         #[arg(long, default_value_t = 70, value_parser = clap::value_parser!(u8).range(0..=100))]
         minimum_similarity_percent: u8,
     },
+    Trial {
+        memory_id: String,
+        #[arg(long, value_name = "PATH")]
+        task: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        workspace: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        memory_file: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        json_out: Option<PathBuf>,
+    },
 }
 
 pub async fn run(cli: MemoryCli) -> i32 {
-    let MemoryCommand::Benchmark {
-        fixture,
-        k,
-        semantic_scores,
-        minimum_similarity,
-        embedding_runtime,
-        embedding_model,
-        minimum_similarity_percent,
-    } = cli.command;
-    let result = if let (Some(runtime_id), Some(model_id)) = (embedding_runtime, embedding_model) {
-        match (
-            read_fixture(&fixture),
-            crate::runtime::RuntimePaths::discover(),
-            crate::runtime::ActiveProfile::parse(Some(&cli.profile)),
+    match cli.command {
+        MemoryCommand::Trial {
+            memory_id,
+            task,
+            workspace,
+            memory_file,
+            json_out,
+        } => match crate::memory_trial::run_memory_trial_cli(
+            &memory_id,
+            &task,
+            &cli.profile,
+            workspace.as_deref(),
+            memory_file.as_deref(),
+            json_out.as_deref(),
         ) {
-            (Ok(dataset), Ok(paths), Ok(profile)) => {
-                crate::memory::evaluate_local_recall_benchmark(
-                    &dataset,
-                    k,
-                    &paths,
-                    &profile,
-                    &crate::config::LocalHybridMemoryConfig {
-                        runtime_id,
-                        model_id,
-                        context_size: 2048,
-                        startup_timeout_secs: 30,
-                        minimum_similarity_percent,
-                    },
-                )
-                .await
-                .and_then(|report| {
-                    serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
-                })
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("ca memory trial: {error}");
+                2
             }
-            (Err(error), _, _) => Err(error),
-            (_, Err(error), _) => Err(error.to_string()),
-            (_, _, Err(error)) => Err(error.to_string()),
-        }
-    } else {
-        evaluate(&fixture, k, semantic_scores.as_deref(), minimum_similarity)
-    };
-    match result {
-        Ok(report) => {
-            println!("{report}");
-            0
-        }
-        Err(error) => {
-            eprintln!("ca memory benchmark: {error}");
-            2
+        },
+        MemoryCommand::Benchmark {
+            fixture,
+            k,
+            semantic_scores,
+            minimum_similarity,
+            embedding_runtime,
+            embedding_model,
+            minimum_similarity_percent,
+        } => {
+            let result = if let (Some(runtime_id), Some(model_id)) =
+                (embedding_runtime, embedding_model)
+            {
+                match (
+                    read_fixture(&fixture),
+                    crate::runtime::RuntimePaths::discover(),
+                    crate::runtime::ActiveProfile::parse(Some(&cli.profile)),
+                ) {
+                    (Ok(dataset), Ok(paths), Ok(profile)) => {
+                        crate::memory::evaluate_local_recall_benchmark(
+                            &dataset,
+                            k,
+                            &paths,
+                            &profile,
+                            &crate::config::LocalHybridMemoryConfig {
+                                runtime_id,
+                                model_id,
+                                context_size: 2048,
+                                startup_timeout_secs: 30,
+                                minimum_similarity_percent,
+                            },
+                        )
+                        .await
+                        .and_then(|report| {
+                            serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
+                        })
+                    }
+                    (Err(error), _, _) => Err(error),
+                    (_, Err(error), _) => Err(error.to_string()),
+                    (_, _, Err(error)) => Err(error.to_string()),
+                }
+            } else {
+                evaluate(&fixture, k, semantic_scores.as_deref(), minimum_similarity)
+            };
+            match result {
+                Ok(report) => {
+                    println!("{report}");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("ca memory benchmark: {error}");
+                    2
+                }
+            }
         }
     }
 }

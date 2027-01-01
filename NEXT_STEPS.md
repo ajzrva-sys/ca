@@ -1,5 +1,10 @@
 # Next steps
 
+## Memory ablation trial
+
+Status: Done
+`ca memory trial <memory-id> --task <fixture>` reruns one task with and without one saved memory. The with lane injects that record; the without lane does not. The report uses the existing paired bootstrap interval and McNemar check, then classifies the note as helps, no effect, ignored, or hurts. It also reports whether the with-memory replies referenced the record. The command never edits or deletes memories. This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
