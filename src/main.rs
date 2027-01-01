@@ -14696,6 +14696,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         match result {
                                             Ok(diff) => {
                                                 state.change_review.diff_content = diff;
+                                                state.change_review.remember_diff_hunks();
                                                 state.change_review.error = None;
                                                 state.change_review.reset_diff_cursor();
                                             }
@@ -14727,6 +14728,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     .map(|file| file.path.clone());
                                                 state.change_review.repository = loaded.repository;
                                                 state.change_review.files = loaded.changes.files;
+                                                state.change_review.apply_loaded_hunks(loaded.hunk_keys);
                                                 state.change_review.selected_index = selected_path
                                                     .and_then(|path| {
                                                         state
@@ -21301,6 +21303,7 @@ fn apply_changes_loaded_result(
         Ok(loaded) => {
             state.change_review.repository = loaded.repository;
             state.change_review.files = loaded.changes.files;
+            state.change_review.apply_loaded_hunks(loaded.hunk_keys);
             state.change_review.selected_index = 0;
             state.change_review.realign_selection();
             if let Some(expected_head) = cancelled_commit_head {
@@ -51902,6 +51905,7 @@ mod tests {
                 head: Some("1".repeat(40)),
             }),
             changes: changes::ChangeSet::default(),
+            hunk_keys: std::collections::BTreeMap::new(),
         };
         assert!(apply_changes_loaded_result(
             &mut state,
@@ -51969,6 +51973,7 @@ mod tests {
                 head: Some("3".repeat(40)),
             }),
             changes: changes::ChangeSet::default(),
+            hunk_keys: std::collections::BTreeMap::new(),
         };
         assert!(apply_changes_loaded_result(
             &mut cancelled,
