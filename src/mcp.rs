@@ -1236,6 +1236,27 @@ impl McpManager {
         Ok(())
     }
 
+    pub async fn manifest_reapproval_text(&self, server_name: &str) -> Result<String, McpError> {
+        self.ensure_started(server_name).await?;
+        let inner = self.inner.lock().await;
+        if let Some(drift) = inner.drifts.get(server_name) {
+            return Ok(drift.summary());
+        }
+        let live = inner
+            .live_manifests
+            .get(server_name)
+            .cloned()
+            .ok_or_else(|| McpError::UnknownServer(server_name.into()))?;
+        let live_sha256 =
+            mcp_manifest::manifest_sha256(&live).map_err(|detail| McpError::Protocol {
+                server: server_name.into(),
+                detail,
+            })?;
+        Ok(format!(
+            "MCP server {server_name} live manifest hash is {live_sha256}; pin unchanged. Confirm with /mcp trust-manifest {server_name} {live_sha256}"
+        ))
+    }
+
     pub fn update_workspace(&self, workspace: WorkspaceContext) {
         *self
             .workspace
@@ -1619,9 +1640,7 @@ impl McpManager {
                 .await
                 .map(crate::agent::registry::ToolExecutionResult::Success);
         }
-        if !self.inner.lock().await.running.contains_key(&server_name) {
-            self.ensure_started(&server_name).await?;
-        }
+        self.ensure_started(&server_name).await?;
         self.refuse_if_manifest_drifted(&server_name).await?;
         let mut started = false;
         let (timeout, peer, transport, secret_values, _in_flight) = loop {
@@ -1795,6 +1814,7 @@ impl McpManager {
             ));
         }
         self.ensure_started(server_name).await?;
+        self.refuse_if_manifest_drifted(server_name).await?;
         let inner = self.inner.lock().await;
         let definition = inner
             .definitions
@@ -2509,6 +2529,7 @@ impl McpManager {
 
     pub async fn read_resource(&self, server_name: &str, uri: &str) -> Result<String, McpError> {
         self.ensure_started(server_name).await?;
+        self.refuse_if_manifest_drifted(server_name).await?;
         let (timeout_secs, peer, transport, secret_values, _in_flight) = {
             let inner = self.inner.lock().await;
             let definition = inner
@@ -3504,6 +3525,29 @@ impl McpManager {
             .values()
             .map(|server| server.temporary_directory.clone())
             .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustManifestCommand {
+    Reprint { server: String },
+    Confirm { server: String, sha256: String },
+}
+
+pub fn parse_trust_manifest_command(rest: &str) -> Result<TrustManifestCommand, &'static str> {
+    let mut parts = rest.split_whitespace();
+    let Some(server) = parts.next() else {
+        return Err("Usage: /mcp trust-manifest <server> [<sha256>]");
+    };
+    match (parts.next(), parts.next()) {
+        (None, _) => Ok(TrustManifestCommand::Reprint {
+            server: server.to_string(),
+        }),
+        (Some(sha256), None) => Ok(TrustManifestCommand::Confirm {
+            server: server.to_string(),
+            sha256: sha256.to_string(),
+        }),
+        (Some(_), Some(_)) => Err("Usage: /mcp trust-manifest <server> [<sha256>]"),
     }
 }
 
@@ -7560,11 +7604,6 @@ finally:
             .validate("mcp__fake__echo", &serde_json::json!({"text":"hello"}))
             .unwrap();
 
-        let echo = manager
-            .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
-            .await
-            .unwrap();
-        assert_eq!(echo.model_text(), "hello");
         let redacted = manager
             .call_tool(
                 "mcp__fake__echo",
@@ -7573,7 +7612,13 @@ finally:
             .await
             .unwrap();
         assert_eq!(redacted.model_text(), "[REDACTED]");
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        wait_for_stale_tools(&manager, "fake").await;
+        assert!(matches!(
+            manager
+                .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
         let drifted = manager.catalog().await;
         assert!(drifted
             .diagnostics
@@ -7672,13 +7717,6 @@ finally:
         let huge_text = huge.to_string();
         assert!(!huge_text.contains(&"x".repeat(64)));
 
-        let echo = manager
-            .call_tool("mcp__fake__echo", serde_json::json!({"text":"after-huge"}))
-            .await
-            .unwrap();
-        assert_eq!(echo.model_text(), "after-huge");
-        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
-
         let nine_mib = manager
             .call_tool(
                 "mcp__fake__huge",
@@ -7690,14 +7728,11 @@ finally:
         let nine_mib_text = nine_mib.to_string();
         assert!(!nine_mib_text.contains(&"x".repeat(64)));
 
-        let echo_again = manager
-            .call_tool(
-                "mcp__fake__echo",
-                serde_json::json!({"text":"after-nine-mib"}),
-            )
+        let echo = manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"after-huge"}))
             .await
             .unwrap();
-        assert_eq!(echo_again.model_text(), "after-nine-mib");
+        assert_eq!(echo.model_text(), "after-huge");
         assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
 
         manager.shutdown().await;
@@ -8392,6 +8427,318 @@ for line in sys.stdin:
         assert!(second.catalog().await.diagnostics.is_empty());
         assert_eq!(second.statuses().await[0].state, McpServerState::Running);
         second.shutdown().await;
+    }
+
+    async fn wait_for_stale_tools(manager: &McpManager, server: &str) {
+        for _ in 0..40 {
+            let stale = manager
+                .inner
+                .lock()
+                .await
+                .running
+                .get(server)
+                .is_some_and(|running| running.stale_tools.load(Ordering::Acquire));
+            if stale {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("MCP server {server} did not observe tools/list_changed");
+    }
+
+    #[tokio::test]
+    async fn pinned_manifest_survives_restart_and_allows_unchanged_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+            ]),
+        );
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(&config_path, "[defaults]\nprovider = 'p'\nmodel = 'm'\n").unwrap();
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap()
+        .with_profile_config_path(config_path.clone());
+        assert!(first.catalog().await.diagnostics.is_empty());
+        first.shutdown().await;
+
+        let stored: CaConfig =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let mut second_config = pin_config(&script, &tools_file);
+        second_config.mcp.pinned_manifests = stored.mcp.pinned_manifests;
+        let second = McpManager::load(
+            &second_config,
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap()
+        .with_profile_config_path(config_path);
+        assert!(second.catalog().await.diagnostics.is_empty());
+        assert_eq!(second.statuses().await[0].state, McpServerState::Running);
+        let echoed = second
+            .call_tool("mcp__pin__echo", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(echoed.model_text(), "ok");
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn description_only_manifest_drift_blocks_calls_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(first.catalog().await.diagnostics.is_empty());
+        let pin = first.inner.lock().await.pins[0].clone();
+        first.shutdown().await;
+
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo changed","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let mut config = pin_config(&script, &tools_file);
+        config.mcp.pinned_manifests = vec![pin];
+        let second =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        let catalog = second.catalog().await;
+        let status = second.status_text(false).await;
+        assert_eq!(
+            second.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(status.contains("modified echo"), "{status}");
+        assert!(catalog
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__pin__echo").is_none()));
+        assert!(matches!(
+            second
+                .call_tool("mcp__pin__echo", serde_json::json!({}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn schema_only_manifest_drift_blocks_calls_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+            ]),
+        );
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(first.catalog().await.diagnostics.is_empty());
+        let pin = first.inner.lock().await.pins[0].clone();
+        first.shutdown().await;
+
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"text":{"type":"number"}}}}
+            ]),
+        );
+        let mut config = pin_config(&script, &tools_file);
+        config.mcp.pinned_manifests = vec![pin];
+        let second =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        let catalog = second.catalog().await;
+        let status = second.status_text(false).await;
+        assert_eq!(
+            second.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(status.contains("modified echo"), "{status}");
+        assert!(catalog
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__pin__echo").is_none()));
+        assert!(matches!(
+            second
+                .call_tool("mcp__pin__echo", serde_json::json!({}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_changed_drift_blocks_the_next_tool_call_without_a_catalog_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("stale-call-closed");
+        let manager = McpManager::load(
+            &fake_config(&script, &marker, "normal"),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(manager
+            .search_tools("echo", Some("fake"), 1)
+            .await
+            .is_success());
+        manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"change"}))
+            .await
+            .unwrap();
+        wait_for_stale_tools(&manager, "fake").await;
+        assert!(matches!(
+            manager
+                .call_tool("mcp__fake__inspect_env", serde_json::json!({}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(manager
+            .active_catalog()
+            .await
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__fake__echo").is_none()));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn drifted_manifest_blocks_resource_reads_until_reapproval() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("drift-resource-closed");
+        let manager = McpManager::load(
+            &fake_config(&script, &marker, "normal"),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(manager.catalog().await.diagnostics.is_empty());
+        manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
+            .await
+            .unwrap();
+        wait_for_stale_tools(&manager, "fake").await;
+        let drifted = manager.catalog().await;
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(drifted
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__fake__read_resource").is_none()));
+        assert!(matches!(
+            manager.read_resource("fake", "test://one").await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        assert!(matches!(
+            manager
+                .call_tool(
+                    "mcp__fake__read_resource",
+                    serde_json::json!({"uri":"test://one"}),
+                )
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn trust_manifest_without_hash_reprints_live_drift() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(first.catalog().await.diagnostics.is_empty());
+        let pin = first.inner.lock().await.pins[0].clone();
+        first.shutdown().await;
+
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo changed","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let mut config = pin_config(&script, &tools_file);
+        config.mcp.pinned_manifests = vec![pin.clone()];
+        let second =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        let reprint = second.manifest_reapproval_text("pin").await.unwrap();
+        assert!(reprint.contains("modified echo"), "{reprint}");
+        assert!(reprint.contains("/mcp trust-manifest pin "), "{reprint}");
+        assert_eq!(
+            second.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert_eq!(second.inner.lock().await.pins[0].sha256, pin.sha256);
+        second.shutdown().await;
+    }
+
+    #[test]
+    fn trust_manifest_command_accepts_optional_hash() {
+        assert_eq!(
+            parse_trust_manifest_command("pin"),
+            Ok(TrustManifestCommand::Reprint {
+                server: "pin".into()
+            })
+        );
+        assert_eq!(
+            parse_trust_manifest_command("pin abc"),
+            Ok(TrustManifestCommand::Confirm {
+                server: "pin".into(),
+                sha256: "abc".into()
+            })
+        );
+        assert!(parse_trust_manifest_command("").is_err());
+        assert!(parse_trust_manifest_command("pin abc extra").is_err());
     }
 
     fn tool_definition_bytes(catalog: &McpCatalog, name: &str) -> Vec<u8> {

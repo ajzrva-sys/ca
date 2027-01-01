@@ -385,7 +385,7 @@ An explicit `read_file` of one named path still reads that file and notes when
 it is cloud-only. On Linux the detector usually finds nothing to skip.
 
 Skills, MCP, LSP, hooks, plugins, and managed local runtimes are optional.
-After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin of that canonical tool manifest in the profile config. A later change to tool names, descriptions, or input schemas is reported by `/mcp` and blocks calls until `/mcp trust-manifest <server> <sha256>` confirms the live hash. Key order in a schema does not count as drift.
+After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin of that canonical tool manifest in the profile config. A later change to tool names, descriptions, or input schemas is reported by `/mcp` and blocks calls until `/mcp trust-manifest <server> <sha256>` confirms the live hash. `/mcp trust-manifest <server>` without the hash reprints the live drift and leaves the pin unchanged. Key order in a schema does not count as drift. Headless runs have no re-approval command, so a drifted server stays blocked.
 `--skill ID` selects an exact filesystem skill; `--plugin-dir DIR` loads a
 validated plugin for this process. Shell integration is available through
 `ca shell-integration zsh` and explicit install/uninstall commands.
