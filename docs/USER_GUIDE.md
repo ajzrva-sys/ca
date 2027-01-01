@@ -368,6 +368,8 @@ After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin o
 validated plugin for this process. Shell integration is available through
 `ca shell-integration zsh` and explicit install/uninstall commands.
 
+Plugins stay disabled after add, catalog install, or update. Before enable, `ca plugin show`, `ca plugin enable`, and `/plugin enable` list the programs, write paths, network access, and hooks the manifest declares. A `pre_tool_use` hook is shown as able to intercept or deny tool and shell commands. If the manifest has no `[capabilities]` table, the preview says `declares nothing; treat as full access`. Enable still needs the exact plugin ID confirmation after that preview. A catalog update that changes the declaration prints the diff, leaves the plugin disabled, and enable shows that diff until you confirm again. `--plugin-dir` prints the same preview to stderr before the process-only load.
+
 Use `/skills` to inspect the catalog explicitly. When available, the agent uses
 `skill_search` for bounded matching metadata and `activate_skill` or `skill_view`
 for exact instructions or files. Active skills and explicit skill requests stay

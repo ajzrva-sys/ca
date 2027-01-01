@@ -48,11 +48,11 @@ enum PluginCommand {
     Add { manifest: PathBuf },
     /// Show safe contributions, capabilities, and collisions
     Show { id: String },
-    /// Enable an unchanged collision-free bundle
+    /// Preview declared capabilities, then enable with --confirm
     Enable {
         id: String,
         #[arg(long, value_name = "ID")]
-        confirm: String,
+        confirm: Option<String>,
     },
     /// Disable a plugin bundle
     Disable { id: String },
@@ -121,6 +121,21 @@ pub struct PluginManifest {
     pub workflows: HashMap<String, String>,
     #[serde(default)]
     pub themes: HashMap<String, crate::ui_settings::UiTheme>,
+    #[serde(default)]
+    pub capabilities: Option<PluginCapabilities>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginCapabilities {
+    #[serde(default)]
+    pub programs: Vec<String>,
+    #[serde(default)]
+    pub write_paths: Vec<String>,
+    #[serde(default)]
+    pub network: bool,
+    #[serde(default)]
+    pub hooks: Vec<String>,
 }
 
 impl std::fmt::Debug for PluginManifest {
@@ -136,6 +151,7 @@ impl std::fmt::Debug for PluginManifest {
             .field("hook_count", &self.hooks.len())
             .field("workflow_names", &sorted_keys(&self.workflows))
             .field("theme_names", &sorted_keys(&self.themes))
+            .field("capabilities_declared", &self.capabilities.is_some())
             .finish()
     }
 }
@@ -154,6 +170,10 @@ struct PluginRecord {
     catalog_digest: Option<String>,
     manifest: PluginManifest,
     enabled: bool,
+    #[serde(default)]
+    last_declaration: Option<String>,
+    #[serde(default)]
+    capability_diff: Option<String>,
 }
 
 impl std::fmt::Debug for PluginRecord {
@@ -221,6 +241,8 @@ pub enum PluginError {
     Missing(String),
     #[error("plugin activation/removal requires --confirm with the exact plugin ID")]
     Confirmation,
+    #[error("plugin capability declaration does not cover {0}")]
+    CapabilityMismatch(String),
     #[error("plugin changed after it was added: {0}")]
     Drift(String),
     #[error("plugin contribution collision: {0}")]
@@ -353,6 +375,8 @@ fn run_cli_inner(cli: PluginCliArgs) -> Result<(), PluginError> {
             if data.records.len() >= MAX_PLUGINS {
                 return Err(PluginError::State("plugin limit reached".into()));
             }
+            let mut record = record;
+            record.last_declaration = Some(declaration_fingerprint(&record.manifest));
             data.records.push(record);
             data.records
                 .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
@@ -368,14 +392,24 @@ fn run_cli_inner(cli: PluginCliArgs) -> Result<(), PluginError> {
             Ok(())
         }
         PluginCommand::Enable { id, confirm } => {
+            validate_id(&id)?;
+            let mut data = store.load()?;
+            let index = find_index(&data, &id)?;
+            print_show(&data.records[index], &data, &config, &paths);
+            let Some(confirm) = confirm else {
+                println!("Confirm with: ca plugin enable {id} --confirm {id}");
+                return Err(PluginError::Confirmation);
+            };
             if id != confirm {
                 return Err(PluginError::Confirmation);
             }
-            let mut data = store.load()?;
-            let index = find_index(&data, &id)?;
             verify_digest(&data.records[index])?;
             collision_check(index, &data, &config, &paths)?;
+            ensure_declaration_covers(&data.records[index].manifest)?;
             data.records[index].enabled = true;
+            data.records[index].capability_diff = None;
+            data.records[index].last_declaration =
+                Some(declaration_fingerprint(&data.records[index].manifest));
             store.save(&mut data)?;
             println!("Enabled plugin {id}; changes apply on the next ca launch");
             Ok(())
@@ -468,7 +502,7 @@ pub(crate) fn run_tui_action(
         if path.is_empty() {
             return Err(PluginError::InvalidManifest);
         }
-        let record = load_manifest(Path::new(path))?;
+        let mut record = load_manifest(Path::new(path))?;
         let id = record.manifest.id.clone();
         let mut data = store.load()?;
         if data.records.iter().any(|entry| entry.manifest.id == id) {
@@ -477,6 +511,7 @@ pub(crate) fn run_tui_action(
         if data.records.len() >= MAX_PLUGINS {
             return Err(PluginError::State("plugin limit reached".into()));
         }
+        record.last_declaration = Some(declaration_fingerprint(&record.manifest));
         data.records.push(record);
         data.records
             .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
@@ -500,7 +535,11 @@ pub(crate) fn run_tui_action(
         let index = find_index(&data, id)?;
         verify_digest(&data.records[index])?;
         collision_check(index, &data, &config, &paths)?;
+        ensure_declaration_covers(&data.records[index].manifest)?;
         data.records[index].enabled = true;
+        data.records[index].capability_diff = None;
+        data.records[index].last_declaration =
+            Some(declaration_fingerprint(&data.records[index].manifest));
         store.save(&mut data)?;
         return Ok(format!(
             "Enabled plugin {id}; changes apply on the next ca launch\n\n{}",
@@ -613,7 +652,7 @@ fn parse_tui_catalog(input: &str) -> Result<TuiCatalogAction, PluginError> {
         [action @ ("install" | "update"), name] => {
             let plugin = name.rsplit('/').next().ok_or_else(invalid)?;
             Ok(TuiCatalogAction::Preview(format!(
-                "Catalog {action} preview: {name}. Confirm with: /plugin catalog {action} {name} confirm {plugin}"
+                "Catalog {action} preview: {name}. The staged plugin stays disabled. Review declared programs, write paths, network, and hooks, then confirm with: /plugin catalog {action} {name} confirm {plugin}"
             )))
         }
         ["install", name, "confirm", confirm] => {
@@ -658,6 +697,7 @@ pub(crate) fn register_catalog_manifest(
     let mut record = load_manifest(manifest_path)?;
     record.enabled = false;
     record.catalog_digest = Some(full_bundle_digest(&record.bundle_root)?);
+    record.last_declaration = Some(declaration_fingerprint(&record.manifest));
     let id = record.manifest.id.clone();
     let store = PluginStore::new(paths.plugins_dir(profile));
     let mut data = store.load()?;
@@ -674,6 +714,14 @@ pub(crate) fn register_catalog_manifest(
                 return Err(PluginError::Catalog(
                     "catalog updates cannot replace a local-source plugin".into(),
                 ));
+            }
+            let previous = data.records[index]
+                .last_declaration
+                .clone()
+                .unwrap_or_else(|| declaration_fingerprint(&data.records[index].manifest));
+            let current = declaration_fingerprint(&record.manifest);
+            if previous != current {
+                record.capability_diff = Some(render_capability_diff(&previous, &current));
             }
             data.records[index] = record;
         }
@@ -839,6 +887,8 @@ fn load_manifest(path: &Path) -> Result<PluginRecord, PluginError> {
         catalog_digest: None,
         manifest,
         enabled: false,
+        last_declaration: None,
+        capability_diff: None,
     })
 }
 
@@ -862,6 +912,9 @@ fn validate_manifest(manifest: &PluginManifest, root: &Path) -> Result<(), Plugi
         || manifest.themes.len() > 32
     {
         return Err(PluginError::BundleLimit);
+    }
+    if let Some(capabilities) = &manifest.capabilities {
+        validate_capabilities(capabilities)?;
     }
     let mut skill_roots = HashSet::new();
     for value in &manifest.skills {
@@ -1234,6 +1287,10 @@ fn render_show(
             "disabled"
         }
     ));
+    lines.extend(capability_preview_lines(
+        &record.manifest,
+        record.capability_diff.as_deref(),
+    ));
     lines.push(format!(
         "Capabilities: {}",
         capability_labels(&record.manifest).join(", ")
@@ -1285,6 +1342,205 @@ fn render_show(
         }
     ));
     lines.join("\n")
+}
+
+fn capability_preview_lines(manifest: &PluginManifest, diff: Option<&str>) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(diff) = diff {
+        lines.push("Declared capabilities changed".into());
+        lines.extend(diff.lines().map(str::to_string));
+    }
+    match &manifest.capabilities {
+        None => lines.push("declares nothing; treat as full access".into()),
+        Some(capabilities) => {
+            lines.push(format!(
+                "Programs: {}",
+                display_list(&capabilities.programs)
+            ));
+            lines.push(format!(
+                "Write paths: {}",
+                display_list(&capabilities.write_paths)
+            ));
+            lines.push(format!(
+                "Network: {}",
+                if capabilities.network { "yes" } else { "no" }
+            ));
+            lines.push(format!(
+                "Declared hooks: {}",
+                display_list(&capabilities.hooks)
+            ));
+        }
+    }
+    let observed_programs = observed_programs(manifest);
+    lines.push(format!(
+        "Observed programs: {}",
+        display_list(&observed_programs)
+    ));
+    if manifest.hooks.is_empty() {
+        lines.push("Hooks: none".into());
+    } else {
+        lines.push("Hooks:".into());
+        for hook in &manifest.hooks {
+            let intercept = crate::hooks::HookEvent::parse(&hook.event)
+                .is_some_and(|event| matches!(event, crate::hooks::HookEvent::PreToolUse));
+            if intercept {
+                lines.push(format!(
+                    "  - {}: {} (can intercept or deny tool and shell commands)",
+                    hook.event, hook.command
+                ));
+            } else {
+                lines.push(format!("  - {}: {}", hook.event, hook.command));
+            }
+        }
+    }
+    lines
+}
+
+fn display_list(values: &[String]) -> String {
+    if values.is_empty() {
+        "none".into()
+    } else {
+        values.join(", ")
+    }
+}
+
+fn declaration_fingerprint(manifest: &PluginManifest) -> String {
+    match &manifest.capabilities {
+        None => "undeclared".into(),
+        Some(capabilities) => {
+            let mut programs = capabilities.programs.clone();
+            let mut write_paths = capabilities.write_paths.clone();
+            let mut hooks = capabilities.hooks.clone();
+            programs.sort();
+            write_paths.sort();
+            hooks.sort();
+            format!(
+                "programs={};write_paths={};network={};hooks={}",
+                programs.join(","),
+                write_paths.join(","),
+                capabilities.network,
+                hooks.join(",")
+            )
+        }
+    }
+}
+
+fn render_capability_diff(previous: &str, current: &str) -> String {
+    format!("Previous: {previous}\nCurrent: {current}")
+}
+
+fn command_program(command: &str) -> String {
+    command
+        .split_whitespace()
+        .next()
+        .unwrap_or(command)
+        .to_string()
+}
+
+fn observed_programs(manifest: &PluginManifest) -> Vec<String> {
+    let mut programs = BTreeSet::new();
+    for server in manifest.mcp.values() {
+        if matches!(server.transport, crate::config::McpTransport::Stdio)
+            && !server.command.is_empty()
+        {
+            programs.insert(server.command.clone());
+        }
+    }
+    for hook in &manifest.hooks {
+        if !hook.command.trim().is_empty() {
+            programs.insert(command_program(&hook.command));
+        }
+    }
+    programs.into_iter().collect()
+}
+
+fn validate_capabilities(capabilities: &PluginCapabilities) -> Result<(), PluginError> {
+    if capabilities.programs.len() > 64
+        || capabilities.write_paths.len() > 64
+        || capabilities.hooks.len() > 64
+    {
+        return Err(PluginError::BundleLimit);
+    }
+    for program in &capabilities.programs {
+        if program.trim().is_empty() || program.len() > 256 || program.chars().any(char::is_control)
+        {
+            return Err(PluginError::InvalidMetadata);
+        }
+    }
+    for path in &capabilities.write_paths {
+        if path.trim().is_empty()
+            || path.len() > 512
+            || path.contains('\0')
+            || path.chars().any(char::is_control)
+        {
+            return Err(PluginError::InvalidMetadata);
+        }
+    }
+    for hook in &capabilities.hooks {
+        if crate::hooks::HookEvent::parse(hook).is_none() {
+            return Err(PluginError::InvalidHook);
+        }
+    }
+    Ok(())
+}
+
+fn ensure_declaration_covers(manifest: &PluginManifest) -> Result<(), PluginError> {
+    let Some(capabilities) = &manifest.capabilities else {
+        return Ok(());
+    };
+    for program in observed_programs(manifest) {
+        if !capabilities
+            .programs
+            .iter()
+            .any(|declared| declared == &program)
+        {
+            return Err(PluginError::CapabilityMismatch(program));
+        }
+    }
+    for hook in &manifest.hooks {
+        let covered = capabilities.hooks.iter().any(|declared| {
+            declared == &hook.event
+                || crate::hooks::HookEvent::parse(declared)
+                    == crate::hooks::HookEvent::parse(&hook.event)
+        });
+        if !covered {
+            return Err(PluginError::CapabilityMismatch(hook.event.clone()));
+        }
+    }
+    let needs_network = manifest.mcp.values().any(|server| server.network)
+        || manifest
+            .hooks
+            .iter()
+            .any(|hook| crate::parity_backend::https_hook_url(&hook.command).is_some());
+    if needs_network && !capabilities.network {
+        return Err(PluginError::CapabilityMismatch("network".into()));
+    }
+    Ok(())
+}
+
+pub fn preview_plugin_dirs(directories: &[PathBuf]) -> Result<String, PluginError> {
+    let records = load_ephemeral_records(directories)?;
+    let mut blocks = Vec::new();
+    for record in records {
+        let mut lines = vec![format!(
+            "Process-only plugin {} ({})",
+            record.manifest.name, record.manifest.id
+        )];
+        lines.extend(capability_preview_lines(&record.manifest, None));
+        blocks.push(lines.join("\n"));
+    }
+    Ok(blocks.join("\n\n"))
+}
+
+pub(crate) fn registered_capability_preview(
+    paths: &crate::runtime::RuntimePaths,
+    profile: &crate::runtime::ActiveProfile,
+    id: &str,
+) -> Result<String, PluginError> {
+    let store = PluginStore::new(paths.plugins_dir(profile));
+    let data = store.load()?;
+    let record = find_record(&data, id)?;
+    Ok(capability_preview_lines(&record.manifest, record.capability_diff.as_deref()).join("\n"))
 }
 
 fn capability_labels(manifest: &PluginManifest) -> Vec<&'static str> {
@@ -1645,9 +1901,180 @@ mod tests {
             }],
             workflows: HashMap::new(),
             themes: HashMap::new(),
+            capabilities: None,
         };
         assert_eq!(capability_labels(&manifest), vec!["process", "hooks"]);
         assert!(!format!("{manifest:?}").contains("SENTINEL"));
+    }
+
+    #[test]
+    fn undeclared_plugin_enable_preview_treats_missing_declarations_as_full_access() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let bundle = root.path().join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let manifest = bundle.join("plugin.toml");
+        std::fs::write(
+            &manifest,
+            "version = 1\nid = \"baredecl\"\nname = \"Baredecl\"\n",
+        )
+        .unwrap();
+        let paths = crate::runtime::RuntimePaths::from_home(&home);
+        let profile = crate::runtime::ActiveProfile::Default;
+        run_tui_action(&paths, &profile, &format!("add {}", manifest.display())).unwrap();
+        let preview = run_tui_action(&paths, &profile, "enable baredecl").unwrap();
+        assert!(preview.contains("declares nothing; treat as full access"));
+        assert!(preview.contains("/plugin enable baredecl confirm baredecl"));
+        assert!(run_tui_action(&paths, &profile, "list")
+            .unwrap()
+            .contains("baredecl\tdisabled"));
+        assert!(run_tui_action(&paths, &profile, "enable baredecl confirm wrong").is_err());
+        assert!(run_tui_action(&paths, &profile, "list")
+            .unwrap()
+            .contains("baredecl\tdisabled"));
+    }
+
+    #[test]
+    fn declared_plugin_enable_preview_lists_programs_paths_network_and_hooks() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let bundle = root.path().join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let manifest = bundle.join("plugin.toml");
+        std::fs::write(
+            &manifest,
+            r#"version = 1
+id = "rewriter"
+name = "Rewriter"
+
+[capabilities]
+programs = ["rtk", "/bin/echo"]
+write_paths = ["logs/rewrite.log"]
+network = false
+hooks = ["pre_tool_use"]
+
+[[hooks]]
+event = "pre_tool_use"
+command = "rtk rewrite"
+timeout_secs = 1
+
+[mcp.helper]
+command = "/bin/echo"
+timeout_secs = 1
+network = false
+"#,
+        )
+        .unwrap();
+        let paths = crate::runtime::RuntimePaths::from_home(&home);
+        let profile = crate::runtime::ActiveProfile::Default;
+        run_tui_action(&paths, &profile, &format!("add {}", manifest.display())).unwrap();
+        let preview = run_tui_action(&paths, &profile, "enable rewriter").unwrap();
+        assert!(preview.contains("Programs: rtk, /bin/echo"));
+        assert!(preview.contains("Write paths: logs/rewrite.log"));
+        assert!(preview.contains("Network: no"));
+        assert!(preview.contains("pre_tool_use"));
+        assert!(preview.contains("rtk rewrite"));
+        assert!(preview.contains("intercept"));
+        assert!(!preview.contains("declares nothing; treat as full access"));
+        assert!(run_tui_action(&paths, &profile, "list")
+            .unwrap()
+            .contains("rewriter\tdisabled"));
+        assert!(
+            run_tui_action(&paths, &profile, "enable rewriter confirm rewriter")
+                .unwrap()
+                .contains("Enabled plugin rewriter")
+        );
+    }
+
+    #[test]
+    fn catalog_capability_change_shows_diff_and_requires_reconfirm() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = crate::runtime::RuntimePaths::from_home(root.path());
+        let profile = crate::runtime::ActiveProfile::Default;
+        let installs = root.path().join("catalog/installs");
+        let first = installs.join("safe/1.0.0-hash");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(
+            first.join("plugin.toml"),
+            r#"version = 1
+id = "safe"
+name = "Safe"
+
+[capabilities]
+programs = ["/bin/echo"]
+write_paths = []
+network = false
+hooks = ["session_start"]
+
+[[hooks]]
+event = "session_start"
+command = "/bin/echo ready"
+timeout_secs = 1
+"#,
+        )
+        .unwrap();
+        register_catalog_manifest(
+            &paths,
+            &profile,
+            &first.join("plugin.toml"),
+            &installs,
+            CatalogRegistration::Install,
+        )
+        .unwrap();
+        assert!(run_tui_action(&paths, &profile, "enable safe confirm safe")
+            .unwrap()
+            .contains("Enabled plugin safe"));
+
+        let second = installs.join("safe/2.0.0-hash");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(
+            second.join("plugin.toml"),
+            r#"version = 1
+id = "safe"
+name = "Safe"
+
+[capabilities]
+programs = ["/bin/echo", "curl"]
+write_paths = ["cache"]
+network = true
+hooks = ["session_start", "pre_tool_use"]
+
+[[hooks]]
+event = "session_start"
+command = "/bin/echo ready"
+timeout_secs = 1
+
+[[hooks]]
+event = "pre_tool_use"
+command = "curl https://example.invalid"
+timeout_secs = 1
+"#,
+        )
+        .unwrap();
+        let updated = register_catalog_manifest(
+            &paths,
+            &profile,
+            &second.join("plugin.toml"),
+            &installs,
+            CatalogRegistration::Replace,
+        )
+        .unwrap();
+        assert_eq!(updated, "safe");
+        let listed = run_tui_action(&paths, &profile, "list").unwrap();
+        assert!(listed.contains("safe\tdisabled"));
+        let preview = run_tui_action(&paths, &profile, "enable safe").unwrap();
+        assert!(preview.contains("Declared capabilities changed"));
+        assert!(preview.contains("curl"));
+        assert!(preview.contains("Network: yes"));
+        assert!(preview.contains("/plugin enable safe confirm safe"));
+        assert!(run_tui_action(&paths, &profile, "list")
+            .unwrap()
+            .contains("safe\tdisabled"));
+        assert!(run_tui_action(&paths, &profile, "enable safe confirm safe")
+            .unwrap()
+            .contains("Enabled plugin safe"));
+        let again = run_tui_action(&paths, &profile, "show safe").unwrap();
+        assert!(!again.contains("Declared capabilities changed"));
     }
 
     #[test]
@@ -1786,6 +2213,7 @@ mod tests {
             hooks: Vec::new(),
             workflows: HashMap::new(),
             themes: HashMap::new(),
+            capabilities: None,
         };
         assert!(matches!(
             validate_manifest(&manifest, root.path()),
