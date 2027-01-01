@@ -371,8 +371,10 @@ terminal_progress_title = false
 `false`, `no`, and `off` turn it off. The mode drops syntax color, writes
 approval and tool state as the words pending, accepted, denied, and failed,
 wraps a selection that would otherwise be only a color in `⟦ ⟧`, and replaces
-spinners with static text. It still enters the alternate screen. Staying in
-the terminal's normal scrollback is a follow-up.
+spinners with static text. The session stays on the terminal's main screen
+instead of the alternate screen, so a screen reader and the terminal
+scrollback can keep the transcript. Default mode still uses the alternate
+screen.
 
 ## User theme files
 
