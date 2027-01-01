@@ -8,7 +8,9 @@ first names the directory, model, context, tokens remaining until automatic
 compaction, prompt-cache warmth, and approval mode. The second names
 the keys for the current focus. Tab leaves the composer for the transcript.
 Up and Down select a block, Left and Right fold a tool run or thought, Enter
-opens it, and Alt+Q quotes it into the composer. `/links` labels visible
+opens it, and Alt+Q quotes it into the composer. Left-drag selects visible
+transcript text and copies it on release. Double-click selects a word;
+triple-click selects the wrapped line. `/links` labels visible
 transcript links so you can type a hint, press `c` to copy the address, or
 press `o` or Enter to open an `http` or `https` destination. Esc leaves that
 mode and keeps the composer unchanged. Questions and approvals sit

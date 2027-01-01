@@ -1413,7 +1413,7 @@ fn shortcut_help(state: &crate::app::AppState) -> String {
     }));
     lines.push(String::new());
     lines.push(
-        "Mouse: wheel/trackpad scrolls the transcript; over the input box, paste preview, or a long user message it scrolls that box. Click the input box to place the caret; left-drag selects visible transcript text and copies it on release."
+        "Mouse: wheel/trackpad scrolls the transcript; over the input box, paste preview, or a long user message it scrolls that box. Click the input box to place the caret; left-drag selects visible transcript text and copies it on release. Double-click selects a word; triple-click selects the wrapped line."
             .into(),
     );
     lines.join("\n")
@@ -1554,10 +1554,26 @@ where
     };
     match event.phase {
         MouseSelectionPhase::Start => {
-            selection.begin_selection(event.column, event.row);
+            let count = selection.note_click(event.column, event.row);
+            match count {
+                2 => {
+                    selection.select_word_at(event.column, event.row);
+                }
+                3 => {
+                    selection.select_line_at(event.column, event.row);
+                }
+                _ => {
+                    selection.begin_selection(event.column, event.row);
+                }
+            }
         }
         MouseSelectionPhase::Drag => {
-            selection.update_selection(event.column, event.row);
+            if !selection.unit_holds_on_drag(event.column, event.row) {
+                if let Some((press_x, press_y)) = selection.break_unit_selection() {
+                    selection.begin_selection(press_x, press_y);
+                }
+                selection.update_selection(event.column, event.row);
+            }
         }
         MouseSelectionPhase::End => {
             let clicked_activity = if state.pager_open {
@@ -1565,7 +1581,12 @@ where
             } else {
                 selection.activity_key_for_click_release(event.column, event.row)
             };
-            if let Some(text) = selection.finish_selection(event.column, event.row) {
+            let copied = if selection.keeps_unit_on_release() {
+                selection.finish_unit_selection()
+            } else {
+                selection.finish_selection(event.column, event.row)
+            };
+            if let Some(text) = copied {
                 let characters = text.chars().count();
                 state.status_message = Some(if copy(&text).is_ok() {
                     format!("Copied selection · {characters} chars")
@@ -2235,6 +2256,159 @@ mod lazy_session_history_input_tests {
             Some("Clipboard unavailable; selection retained")
         );
         assert!(state.transcript_scroll.has_selection());
+    }
+
+    fn click_transcript(
+        state: &mut crate::app::AppState,
+        column: u16,
+        row: u16,
+        copied: &RefCell<Option<String>>,
+    ) {
+        assert!(handle_mouse_selection(
+            state,
+            selection_event(MouseSelectionPhase::Start, column, row),
+            |_| Ok(()),
+        ));
+        assert!(handle_mouse_selection(
+            state,
+            selection_event(MouseSelectionPhase::End, column, row),
+            |text| {
+                *copied.borrow_mut() = Some(text.to_string());
+                Ok(())
+            },
+        ));
+    }
+
+    #[test]
+    fn double_click_selects_a_word_and_copies_with_injected_timing() {
+        let mut buffer = Buffer::empty(Rect::new(0, 1, 16, 1));
+        buffer.set_string(0, 1, "select me now", Style::default());
+        let mut state = crate::app::AppState::new(crate::context::ShellHistory::in_memory());
+        state
+            .transcript_scroll
+            .capture_selectable_frame(&buffer, Rect::new(0, 1, 16, 1));
+        let t0 = std::time::Instant::now();
+        state.transcript_scroll.set_click_now(t0);
+        let copied = RefCell::new(None);
+        click_transcript(&mut state, 2, 1, &copied);
+        assert!(copied.borrow().is_none());
+        assert!(!state.transcript_scroll.has_selection());
+
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(120));
+        click_transcript(&mut state, 2, 1, &copied);
+        assert_eq!(copied.borrow().as_deref(), Some("select"));
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Copied selection · 6 chars")
+        );
+        assert!(state.transcript_scroll.has_selection());
+    }
+
+    #[test]
+    fn triple_click_selects_the_wrapped_line_and_copies() {
+        let mut buffer = Buffer::empty(Rect::new(0, 1, 8, 2));
+        buffer.set_string(0, 1, "hello wo", Style::default());
+        buffer.set_string(0, 2, "rld next", Style::default());
+        let mut state = crate::app::AppState::new(crate::context::ShellHistory::in_memory());
+        state
+            .transcript_scroll
+            .capture_selectable_frame(&buffer, Rect::new(0, 1, 8, 2));
+        let t0 = std::time::Instant::now();
+        let copied = RefCell::new(None);
+        state.transcript_scroll.set_click_now(t0);
+        click_transcript(&mut state, 1, 1, &copied);
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(80));
+        click_transcript(&mut state, 1, 1, &copied);
+        assert_eq!(copied.borrow().as_deref(), Some("hello"));
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(160));
+        click_transcript(&mut state, 1, 1, &copied);
+        assert_eq!(copied.borrow().as_deref(), Some("hello wo"));
+        assert!(state.transcript_scroll.has_selection());
+    }
+
+    #[test]
+    fn multi_click_expires_after_the_interval_and_respects_position_tolerance() {
+        let mut buffer = Buffer::empty(Rect::new(0, 1, 16, 1));
+        buffer.set_string(0, 1, "select me now", Style::default());
+        let mut state = crate::app::AppState::new(crate::context::ShellHistory::in_memory());
+        state
+            .transcript_scroll
+            .capture_selectable_frame(&buffer, Rect::new(0, 1, 16, 1));
+        let t0 = std::time::Instant::now();
+        let copied = RefCell::new(None);
+        state.transcript_scroll.set_click_now(t0);
+        click_transcript(&mut state, 2, 1, &copied);
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(501));
+        click_transcript(&mut state, 2, 1, &copied);
+        assert!(copied.borrow().is_none());
+        assert!(!state.transcript_scroll.has_selection());
+
+        *copied.borrow_mut() = None;
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(1100));
+        click_transcript(&mut state, 2, 1, &copied);
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(1190));
+        click_transcript(&mut state, 3, 1, &copied);
+        assert_eq!(copied.borrow().as_deref(), Some("select"));
+
+        *copied.borrow_mut() = None;
+        state.transcript_scroll.clear_selection();
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(1800));
+        click_transcript(&mut state, 2, 1, &copied);
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(1890));
+        click_transcript(&mut state, 8, 1, &copied);
+        assert!(copied.borrow().is_none());
+        assert!(!state.transcript_scroll.has_selection());
+    }
+
+    #[test]
+    fn double_click_selects_cjk_and_osc8_visible_text() {
+        let mut buffer = Buffer::empty(Rect::new(0, 1, 20, 2));
+        buffer.set_string(0, 1, "ab 世界 cd", Style::default());
+        let destination = "https://example.test/path";
+        for (index, symbol) in ["d", "o", "c", "s"].into_iter().enumerate() {
+            buffer[(index as u16, 2)]
+                .set_symbol(&crate::terminal_awareness::osc8_cell(symbol, destination));
+        }
+        let mut state = crate::app::AppState::new(crate::context::ShellHistory::in_memory());
+        state
+            .transcript_scroll
+            .capture_selectable_frame(&buffer, Rect::new(0, 1, 20, 2));
+        let t0 = std::time::Instant::now();
+        let copied = RefCell::new(None);
+
+        state.transcript_scroll.set_click_now(t0);
+        click_transcript(&mut state, 4, 1, &copied);
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(70));
+        click_transcript(&mut state, 4, 1, &copied);
+        assert_eq!(copied.borrow().as_deref(), Some("世界"));
+
+        *copied.borrow_mut() = None;
+        state.transcript_scroll.set_click_now(t0);
+        click_transcript(&mut state, 1, 2, &copied);
+        state
+            .transcript_scroll
+            .set_click_now(t0 + std::time::Duration::from_millis(70));
+        click_transcript(&mut state, 1, 2, &copied);
+        assert_eq!(copied.borrow().as_deref(), Some("docs"));
+        assert!(!copied.borrow().as_deref().unwrap_or("").contains('\u{1b}'));
     }
 
     fn install_empty_composer_hit(state: &mut crate::app::AppState) {
