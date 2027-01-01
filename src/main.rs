@@ -4356,7 +4356,6 @@ fn build_system_prompt_parts_with_context_policy(
         .replace("{{cwd}}", cwd)
         .replace("{{platform}}", display_platform(std::env::consts::OS));
 
-    // Append project instructions from AGENTS.md / CLAUDE.md
     let instructions = if include_workspace_context {
         workspace.map_or_else(
             || load_project_instructions(cwd),
@@ -4589,7 +4588,6 @@ pub fn load_project_instructions(cwd: &str) -> String {
 fn load_global_instruction_parts() -> Vec<String> {
     let mut parts = Vec::new();
 
-    // Global instructions
     let globals = runtime::RuntimePaths::discover()
         .map(|paths| paths.global_instruction_files().to_vec())
         .unwrap_or_default();
@@ -5517,14 +5515,12 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         state.status_message = Some("Loaded ephemeral conversation history".into());
     }
 
-    // Load approval mode from config
     state.approval = match config.agent.approval_mode.as_str() {
         "yolo" | "run-everything" | "everything" => ApprovalMode::RunEverything,
         "auto-review" | "autoreview" | "auto" => ApprovalMode::AutoReview,
         _ => ApprovalMode::Allowlist,
     };
 
-    // --session <id>: resume specific session
     if let Some(ref sid) = cli.resume_session {
         match session_store.load_recent(sid, session::SESSION_HISTORY_PAGE_SIZE) {
             Ok(session) => apply_recent_session(&mut state, session),
@@ -5532,7 +5528,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         }
     }
 
-    // -c: continue most recent session
     if cli.continue_last {
         let sessions = session_store.list().unwrap_or_default();
         if let Some(summary) = sessions.iter().max_by(|left, right| {
@@ -5599,7 +5594,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         state.pending_git_context = Some(snapshot);
     }
 
-    // -r: open session picker at startup
     if cli.open_dashboard {
         if state.run_capabilities.session_persistence {
             state.session_list = session_store.list().unwrap_or_default();
@@ -5722,7 +5716,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     if state.terminal_theme_auto {
         let _ = tui.request_theme_detection();
     }
-    // Sync cursor color with theme accent
     {
         let theme_palette = crate::tui::render::theme_accent_rgb(&state);
         tui::event::set_cursor_color(theme_palette.0, theme_palette.1, theme_palette.2);
@@ -7393,16 +7386,13 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     continue;
                                 }
 
-                                // Handle external editor
                                 if state.external_editor_pending.is_some() {
                                     if let tui::Event::Key(KeyCode::Enter, KeyModifiers::NONE) = &event {
-                                        // Editor has finished — input already restored
                                     }
                                     tui.draw(&state)?;
                                     continue;
                                 }
 
-                                // Handle approval keys
                                 if state.interaction.is_none()
                                     && handle_inline_approval_edit_event(
                                         &mut state,
@@ -7523,7 +7513,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         }
                                         match resolved {
                                             KeyCode::Char('y') => {
-                                                // Approve: take current, mark in_flight, spawn async execution
                                                 let card_id = state.approval_queue.current_card_id();
                                                 let accepted = card_id.is_some_and(|id| {
                                                     state
@@ -7715,7 +7704,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }
                                             }
                                             KeyCode::Char('n') | KeyCode::Esc => {
-                                                // Deny synchronously: write denial, resolve, advance or continue
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     if checkpoint::is_turn_card(&pa.tool_id) {
                                                         if let Some(record) = checkpoint::deny_card(&pa.tool_id) {
@@ -7830,7 +7818,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }
                                             }
                                             KeyCode::Char('a') => {
-                                                // YOLO + approve
                                                 state.approval = ApprovalMode::RunEverything;
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     if state.approval_queue.mark_in_flight() {
@@ -7867,7 +7854,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }
                                             }
                                             KeyCode::Char('s') => {
-                                                // Save allow rule + approve
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     let rule = crate::permission::PermissionRule {
                                                         decision: crate::permission::PermissionDecision::Allow,
@@ -7887,7 +7873,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }
                                             }
                                             KeyCode::Char('x') => {
-                                                // Save deny rule + deny
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     let rule = crate::permission::PermissionRule {
                                                         decision: crate::permission::PermissionDecision::Deny,
@@ -7907,7 +7892,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }
                                             }
                                             KeyCode::Char('e') => {
-                                                // Edit tool arguments before approval
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     if pa.tool_name == "run_command" {
                                                         state.status_message = Some(if state.approval_queue.begin_command_edit() {
@@ -8015,7 +7999,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         continue;
                                     }
 
-                                    // Shell mode: ! foreground, !! silent foreground, !& background.
                                     if let Some(shell) = parse_direct_shell_input(&input) {
                                         let background = shell.background;
                                         let silent = shell.silent;
@@ -8114,14 +8097,12 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         continue;
                                     }
 
-                                    // Interrupt current stream if active
                                     if state.streaming.is_some() {
                                         if let Some(h) = cancel_handle.take() {
                                             h.abort();
                                         }
                                         observe_goal_turn_usage(&mut state);
                                         finish_active_usage(&state, usage::UsageOutcome::Cancelled);
-                                        // Save partial streamed content as interrupted
                                         if let Some(s) = state.streaming.take() {
                                             // Partial tool calls were never completed and cannot be replayed as
                                             if !s.content.is_empty() {
@@ -11720,7 +11701,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     }
                                 }
 
-                                // Advance cursor blink phase on idle ticks; fade status messages.
                                 if let tui::Event::Tick = &event {
                                     if undo_hunk_read.as_ref().is_some_and(|handle| handle.is_finished())
                                     {
@@ -12086,7 +12066,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     stream_tx = sender.clone();
                                 }
                                 let msg = envelope.message;
-                                // Discard stale messages from previous streams
                                 let msg_gen = match &msg {
                                     StreamMsg::ContinuationRetryReady(_,g) | StreamMsg::RecoveryPrepared(_, g) | StreamMsg::RecoveryBranchReady(_, g)
                                     | StreamMsg::HarnessPrepared(_, g) | StreamMsg::AwaitingProvider(g) | StreamMsg::ContextPrepared(_, _, g) | StreamMsg::Delta(_, g) | StreamMsg::Finish(g) | StreamMsg::Error { generation: g, .. } | StreamMsg::ToolSelectionFailed(_, g)
@@ -13244,7 +13223,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             }
                                         }
                                         finish_active_usage(&state, usage::UsageOutcome::Completed);
-                                        // Accumulate token usage
                                         if let Some(ref s) = state.streaming {
                                             if let Some(usage) = &s.last_usage {
                                                 state.token_count.0 = state
@@ -13716,7 +13694,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         tui.draw(&state)?;
                                     }
                                     StreamMsg::ToolApproved(tool_id, execution, _) => {
-                                        // Async execution completed — validate and resolve queue
                                         approval_task_handle = None;
                                         if state
                                             .pending_privilege_secret
@@ -13762,9 +13739,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             continue;
                                         }
                                         match state.approval_queue.complete_in_flight(&tool_id) {
-                                            ResolutionAction::Idle => {
-                                                // Stale or duplicate ToolApproved — ignore
-                                            }
+                                            ResolutionAction::Idle => {}
                                             ResolutionAction::Advance { .. } => {
                                                 observe_execution_for_loop_guard(
                                                     &mut state,
@@ -35857,11 +35832,9 @@ fn start_context_checkpoint(
             return None;
         }
         if window.is_some_and(|window| used > window) {
-            let Some(fitted) = window.and_then(|window| {
+            let fitted = window.and_then(|window| {
                 context::checkpoint_boundary_fitting_window(&state.messages, window)
-            }) else {
-                return None;
-            };
+            })?;
             boundary = fitted;
         }
         if !context::should_start_automatic_checkpoint(
@@ -45541,9 +45514,7 @@ fn apply_resolution_action(
                 }
             }
         }
-        ResolutionAction::Idle => {
-            // No current item; no-op
-        }
+        ResolutionAction::Idle => {}
     }
 }
 
@@ -45901,7 +45872,6 @@ async fn perform_maintenance_run(
             };
             let variant_config = &config.learning.dream_variants;
             if variant_config.enabled && variant_config.strategies.len() >= 2 {
-                // Best-of-N parallel variant execution
                 let futures: Vec<_> = variant_config
                     .strategies
                     .iter()
@@ -45916,7 +45886,6 @@ async fn perform_maintenance_run(
                             &workspace_memory,
                             strategy,
                             options.clone(),
-                            // Each variant gets its own recorder for tracking
                             usage::UsageRecorder::new(
                                 usage_ledger.clone(),
                                 kind.usage_kind(),
@@ -45930,7 +45899,6 @@ async fn perform_maintenance_run(
                 match learning::select_best_variant(results, &variant_config.strategies) {
                     Some((generated, mut comparison)) => {
                         comparison.run_id = run_id.to_string();
-                        // Save variant comparison
                         let analysis_dir = paths.data_dir.join("analysis");
                         let _ = std::fs::create_dir_all(&analysis_dir);
                         if let Ok(json) = serde_json::to_string_pretty(&comparison) {
@@ -45949,7 +45917,6 @@ async fn perform_maintenance_run(
                         )
                     }
                     None => {
-                        // All variants failed — fall back to single-call Dream
                         match learning::generate_dream(
                             &client,
                             &selection.provider,
@@ -45986,7 +45953,6 @@ async fn perform_maintenance_run(
                     }
                 }
             } else {
-                // Standard single-call Dream
                 match learning::generate_dream(
                     &client,
                     &selection.provider,
@@ -46053,14 +46019,11 @@ async fn perform_maintenance_run(
             }
         },
         learning::MaintenanceKind::Analyze => {
-            // Analyze: read recent session outcomes, produce numeric summary,
-            // then call the LLM for structured failure analysis.
             let data_dir = paths.data_dir.clone();
             match crate::session_outcome::recent_outcomes(20, &data_dir) {
                 Ok(outcomes) if !outcomes.is_empty() => {
                     let stability = crate::task_stability::compute_stability(&outcomes, &[]);
 
-                    // Existing: write numeric summary
                     let report_table = crate::session_outcome::format_outcomes_table(&outcomes);
                     let summary = format!(
                         "Analysis of {} sessions (composite score: {:.1}%):\n{}\nTool stability:\n{}",
@@ -46073,7 +46036,6 @@ async fn perform_maintenance_run(
                     let _ = std::fs::create_dir_all(&analysis_dir);
                     let _ = std::fs::write(analysis_dir.join("latest_report.txt"), &summary);
 
-                    // LLM-powered failure analysis
                     match learning::generate_analyze(
                         &client,
                         &selection.provider,
@@ -46088,7 +46050,6 @@ async fn perform_maintenance_run(
                     .await
                     {
                         Ok(generated) => {
-                            // Write structured report
                             if let Ok(report_json) = serde_json::to_string_pretty(&generated.report)
                             {
                                 let _ = std::fs::write(
@@ -46097,11 +46058,8 @@ async fn perform_maintenance_run(
                                 );
                             }
 
-                            // Write human-readable overview
                             let overview = format_analyze_overview(&generated.report);
                             let _ = std::fs::write(analysis_dir.join("overview.md"), &overview);
-
-                            // Write per-domain detail files
 
                             let detail_dir = analysis_dir.join("detail");
                             let _ = std::fs::create_dir_all(&detail_dir);
@@ -46119,13 +46077,10 @@ async fn perform_maintenance_run(
                                 conflicts: Vec::new(),
                             })
                         }
-                        Err(error) => {
-                            // LLM analysis failed — fall back to numeric-only report
-                            Ok(learning::ApplyOutcome {
-                                changes: 0,
-                                conflicts: vec![format!("analyze LLM call failed: {error}")],
-                            })
-                        }
+                        Err(error) => Ok(learning::ApplyOutcome {
+                            changes: 0,
+                            conflicts: vec![format!("analyze LLM call failed: {error}")],
+                        }),
                     }
                 }
                 Ok(_) => Ok(learning::ApplyOutcome {
@@ -46317,7 +46272,6 @@ fn run_harness_cli(args: Vec<std::ffi::OsString>) -> i32 {
             let analysis_dir = data_dir.join("analysis");
             let domain_filter = args.get(1).and_then(|a| a.to_str());
             if let Some("--domain") = domain_filter {
-                // Show detail for a specific domain
                 let domain_name = args.get(2).and_then(|a| a.to_str()).unwrap_or("");
                 if !matches!(
                     domain_name,
@@ -46340,11 +46294,9 @@ fn run_harness_cli(args: Vec<std::ffi::OsString>) -> i32 {
                     Err(_) => eprintln!("No detail file for domain: {domain_name}"),
                 }
             } else {
-                // Show the latest overview
                 match std::fs::read_to_string(analysis_dir.join("overview.md")) {
                     Ok(content) => println!("{content}"),
                     Err(_) => {
-                        // Fall back to latest_report.txt
                         match std::fs::read_to_string(analysis_dir.join("latest_report.txt")) {
                             Ok(content) => println!("{content}"),
                             Err(_) => eprintln!(
@@ -58269,7 +58221,6 @@ model = "base"
         std::fs::create_dir_all(&rules_dir).unwrap();
         std::fs::write(rules_dir.join("style.md"), "Always use snake_case.").unwrap();
         std::fs::write(rules_dir.join("testing.md"), "Write tests first.").unwrap();
-        // Non-.md files are ignored
         std::fs::write(rules_dir.join("notes.txt"), "Ignored.").unwrap();
 
         let instructions = load_project_instructions(nested.to_str().unwrap());
@@ -64338,7 +64289,6 @@ model = "base"
             queue.current().unwrap().tool_args,
             r#"{"path":"/tmp/b.txt"}"#
         );
-        // tool_name and tool_id unchanged
         assert_eq!(queue.current().unwrap().tool_name, "read_file");
         assert_eq!(queue.current().unwrap().tool_id, "call-1");
     }
@@ -65145,12 +65095,10 @@ tools = ["read_file", "search_files", "list_dir"]
         .await;
         let results = outcome.results;
 
-        // Must produce exactly two results with distinct tool IDs
         assert_eq!(results.len(), 2, "expected two results for two tool calls");
         assert_eq!(results[0].tool_id, "call_1");
         assert_eq!(results[1].tool_id, "call_2");
 
-        // Both must carry the denial message
         for (i, r) in results.iter().enumerate() {
             assert!(
                 r.output.contains("Denied"),
@@ -65159,7 +65107,6 @@ tools = ["read_file", "search_files", "list_dir"]
             );
         }
 
-        // Both must have Error status — this is the critical assertion
         assert_eq!(
             results[0].status,
             ResolvedToolStatus::Error,
