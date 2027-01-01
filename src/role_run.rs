@@ -3055,7 +3055,15 @@ pub async fn execute_role_run_blame(
                 ) != 0
                     || current.st_dev as u64 != git_entry.device
                     || current.st_ino as u64 != git_entry.inode
-                    || u32::from(current.st_mode & libc::S_IFMT) != git_entry.file_type
+                    || {
+                        #[allow(
+                            clippy::useless_conversion,
+                            reason = "libc st_mode and S_IFMT are u16 on macOS and u32 on Linux"
+                        )]
+                        {
+                            u32::from(current.st_mode & libc::S_IFMT) != git_entry.file_type
+                        }
+                    }
                 {
                     return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
                 }
@@ -3138,7 +3146,15 @@ fn role_run_workspace_git_repository(
             return Some(RoleRunGitEntryIdentity {
                 device: metadata.dev(),
                 inode: metadata.ino(),
-                file_type: metadata.mode() & u32::from(libc::S_IFMT),
+                file_type: metadata.mode() & {
+                    #[allow(
+                        clippy::useless_conversion,
+                        reason = "libc S_IFMT is u16 on macOS and u32 on Linux"
+                    )]
+                    {
+                        u32::from(libc::S_IFMT)
+                    }
+                },
             });
         }
         RoleRunBoundNode::File(file) => {
@@ -3148,7 +3164,15 @@ fn role_run_workspace_git_repository(
                 RoleRunGitEntryIdentity {
                     device: metadata.dev(),
                     inode: metadata.ino(),
-                    file_type: metadata.mode() & u32::from(libc::S_IFMT),
+                    file_type: metadata.mode() & {
+                        #[allow(
+                            clippy::useless_conversion,
+                            reason = "libc S_IFMT is u16 on macOS and u32 on Linux"
+                        )]
+                        {
+                            u32::from(libc::S_IFMT)
+                        }
+                    },
                 },
                 bytes,
             )

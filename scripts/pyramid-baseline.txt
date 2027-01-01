@@ -67,7 +67,7 @@ comment src/agent/provider.rs 20
 comment src/agent/registry.rs 2
 comment src/agent/stream.rs 6
 comment src/agent/stream_anomaly.rs 2
-comment src/agent/subagent.rs 61
+comment src/agent/subagent.rs 59
 comment src/agent/tools.rs 29
 comment src/agent_graph.rs 19
 comment src/app.rs 3
@@ -156,7 +156,7 @@ comment src/keymap.rs 5
 comment src/learning.rs 21
 comment src/learning_automation.rs 2
 comment src/local_models.rs 7
-comment src/main.rs 228
+comment src/main.rs 184
 comment src/markdown.rs 1
 comment src/mcp.rs 4
 comment src/mcp_oauth.rs 1
