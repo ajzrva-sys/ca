@@ -346,6 +346,16 @@ pub(crate) fn authored_skill_body(name: &str) -> String {
 /// are reported; nothing is installed or executed on their behalf.
 #[allow(dead_code)]
 pub(crate) fn missing_prerequisite_commands(guidance: &str) -> Vec<String> {
+    missing_prerequisite_commands_on_path(
+        guidance,
+        crate::run_environment::var_os("PATH").as_deref(),
+    )
+}
+
+fn missing_prerequisite_commands_on_path(
+    guidance: &str,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Vec<String> {
     let mut missing = Vec::new();
     for line in guidance.lines() {
         let Some(rest) = line.trim().strip_prefix("Requires the command `") else {
@@ -361,15 +371,36 @@ pub(crate) fn missing_prerequisite_commands(guidance: &str) -> Vec<String> {
         {
             continue;
         }
-        let found = std::process::Command::new("command")
-            .args(["-v", name])
-            .status()
-            .is_ok_and(|status| status.success());
-        if !found {
+        if !command_available_on_path(name, search_path) {
             missing.push(name.to_string());
         }
     }
     missing
+}
+
+fn command_available_on_path(name: &str, search_path: Option<&std::ffi::OsStr>) -> bool {
+    let Some(search_path) = search_path else {
+        return false;
+    };
+    std::env::split_paths(search_path).any(|directory| executable_file(&directory.join(name)))
+}
+
+fn executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn new_skill(name: &str, destination: &Path, confirm: Option<&str>) -> Result<(), String> {
@@ -456,11 +487,28 @@ mod tests {
         ] {
             assert!(body.contains(heading), "{heading}");
         }
-        assert!(
-            missing_prerequisite_commands("Requires the command `ca-missing-iso337-tool`.")
-                .contains(&"ca-missing-iso337-tool".to_string())
-        );
-        assert!(missing_prerequisite_commands("Requires the command `true`.").is_empty());
+        let search = tempfile::tempdir().unwrap();
+        write_executable(&search.path().join("true"));
+        let search_path = search.path().as_os_str();
+        assert!(missing_prerequisite_commands_on_path(
+            "Requires the command `ca-missing-iso337-tool`.",
+            Some(search_path),
+        )
+        .contains(&"ca-missing-iso337-tool".to_string()));
+        assert!(missing_prerequisite_commands_on_path(
+            "Requires the command `true`.",
+            Some(search_path)
+        )
+        .is_empty());
+    }
+
+    fn write_executable(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     #[test]
@@ -546,7 +594,10 @@ mod tests {
         let missing = root.path().join("missing-source");
         workflow_skill(&missing, "ca-missing-iso337-tool");
         let guidance = std::fs::read_to_string(missing.join("iso337-workflow/SKILL.md")).unwrap();
-        let missing_commands = missing_prerequisite_commands(&guidance);
+        let search = tempfile::tempdir().unwrap();
+        write_executable(&search.path().join("true"));
+        let missing_commands =
+            missing_prerequisite_commands_on_path(&guidance, Some(search.path().as_os_str()));
         assert_eq!(missing_commands, vec!["ca-missing-iso337-tool".to_string()]);
         assert!(!root.path().join("auto-installed").exists());
     }

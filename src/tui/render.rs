@@ -683,6 +683,40 @@ fn no_color_enabled() -> bool {
     no_color_from_env()
 }
 
+#[cfg(test)]
+thread_local! {
+    static PINNED_SHIFT_ENTER_NEWLINE_HINT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct ShiftEnterNewlineHintGuard {
+    previous: Option<bool>,
+}
+
+#[cfg(test)]
+impl ShiftEnterNewlineHintGuard {
+    pub(super) fn pin(advertised: bool) -> Self {
+        let previous = PINNED_SHIFT_ENTER_NEWLINE_HINT.with(|cell| cell.replace(Some(advertised)));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ShiftEnterNewlineHintGuard {
+    fn drop(&mut self) {
+        PINNED_SHIFT_ENTER_NEWLINE_HINT.with(|cell| cell.set(self.previous));
+    }
+}
+
+fn shift_enter_newline_hint_advertised() -> bool {
+    #[cfg(test)]
+    if let Some(pinned) = PINNED_SHIFT_ENTER_NEWLINE_HINT.with(std::cell::Cell::get) {
+        return pinned;
+    }
+    cfg!(target_os = "macos")
+}
+
 fn base_palette(state: &AppState) -> ThemePalette {
     if no_color_enabled() {
         return mono_palette();
@@ -6757,7 +6791,7 @@ fn running_key_line(state: &AppState) -> Option<String> {
 }
 
 fn newline_key_line() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if shift_enter_newline_hint_advertised() {
         "Enter send · Shift+Enter newline · Ctrl+J newline"
     } else {
         "Enter send · Ctrl+J newline"
