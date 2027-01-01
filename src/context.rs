@@ -612,6 +612,7 @@ pub fn checkpoint_result_is_current(
     generation_is_current(incoming_generation, live_generation) && incoming_owner == live_owner
 }
 
+#[cfg(test)]
 pub fn route_checkpoint_decision(
     window: Option<u64>,
     used: u64,

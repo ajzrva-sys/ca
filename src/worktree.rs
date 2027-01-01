@@ -973,11 +973,13 @@ fn is_full_oid(value: &str) -> bool {
 /// each directory, as one call) is `clonefile` with flags 0, which clones
 /// file data; failure falls back to [`std::fs::copy`]. Symlinks are recreated
 /// because flags 0 follows them.
+#[cfg(any(test, target_os = "macos"))]
 fn populate_worktree_tree(source_root: &Path, target: &Path) -> Result<(), std::io::Error> {
     std::fs::create_dir_all(target)?;
     copy_worktree_entries(source_root, target, true)
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn copy_worktree_entries(
     source: &Path,
     destination: &Path,
@@ -1014,6 +1016,7 @@ fn copy_worktree_entries(
     Ok(())
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn clone_or_copy_worktree_file(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
     if clone_worktree_path(source, destination) {
         return Ok(());
@@ -1021,6 +1024,7 @@ fn clone_or_copy_worktree_file(source: &Path, destination: &Path) -> Result<(), 
     std::fs::copy(source, destination).map(|_| ())
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn clone_worktree_path(source: &Path, destination: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -1048,6 +1052,7 @@ fn clone_worktree_path(source: &Path, destination: &Path) -> bool {
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn copy_worktree_symlink(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
     let link = std::fs::read_link(source)?;
     #[cfg(unix)]

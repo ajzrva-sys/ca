@@ -10,7 +10,7 @@ use uuid::Uuid;
 pub enum SessionActionRequest {
     RecoveryList,
     RecoveryPreview(Uuid),
-    RecoveryRestore(RecoveryPreview),
+    RecoveryRestore(Box<RecoveryPreview>),
     History(crate::undo::UndoDirection),
     Family(usize),
     AcceptHandoff(Box<crate::branch_handoff::HandoffPreview>),
@@ -57,7 +57,7 @@ pub fn request(state: &mut AppState, recovery: bool, arguments: &str) {
                 .as_ref()
                 .filter(|preview| preview.token == *token)
                 .cloned()
-                .map(SessionActionRequest::RecoveryRestore)
+                .map(|preview| SessionActionRequest::RecoveryRestore(Box::new(preview)))
                 .ok_or("Preview this recovery turn and use its exact confirmation token."),
             _ => Err("Usage: /recover [list|preview TURN_UUID|restore TOKEN]"),
         }
