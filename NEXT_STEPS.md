@@ -1,5 +1,10 @@
 # Next steps
 
+## TUI auto-compact countdown and prompt-cache expiry
+
+Status: Done
+The identity status line shows tokens remaining until automatic compaction, using `auto_compact_threshold`, and `cache warm, expires in N min` or `cache cold` from `src/prompt_cache_warm.rs`. Unknown windows, unknown TTLs, and narrow terminals omit the extra signals. This is not the queue.
+
 ## Multi-run actual cost per accepted draft
 
 Status: Done
@@ -23,7 +28,7 @@ GPT-5.4 and later on OpenAI Responses keep the cached top-level `tools` list whe
 ## Inline `/diff` review comments
 
 Status: Done
-`/diff` inspect mode can select a line range, queue comments, and send them as one user message. Commit review keys stay the same. This is not the queue.
+`/diff` inspect mode can select a line range, queue comments, list or discard pending comments, and send them as one user message. `i` opens the pending list, `x` removes the selected comment, and `D` discards the queue. Commit review keys stay the same. This is not the queue.
 
 ## Untrusted `web_fetch` URL approval
 

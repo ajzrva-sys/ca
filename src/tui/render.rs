@@ -6441,6 +6441,66 @@ fn context_meter(state: &AppState) -> Option<String> {
     ))
 }
 
+fn auto_compact_countdown(state: &AppState, width: u16) -> Option<(String, StatuslineTone)> {
+    if width < 40 {
+        return None;
+    }
+    let remaining = crate::context::auto_compact_tokens_remaining(
+        state.current_context_tokens,
+        state.current_auto_compact_threshold,
+    )?;
+    let tone = if remaining == 0
+        || state
+            .current_auto_compact_threshold
+            .is_some_and(|threshold| remaining.saturating_mul(10) <= threshold)
+    {
+        StatuslineTone::Warning
+    } else {
+        StatuslineTone::Muted
+    };
+    let label = if remaining == 0 {
+        "compact due".to_string()
+    } else if width < 72 {
+        format!("{} left", compact_token_count(remaining))
+    } else {
+        format!("compact in {}", compact_token_count(remaining))
+    };
+    Some((label, tone))
+}
+
+fn prompt_cache_indicator(state: &AppState, width: u16) -> Option<(String, StatuslineTone)> {
+    if width < 48 {
+        return None;
+    }
+    let life = state.prompt_cache_life.get()?;
+    match life.temperature {
+        crate::prompt_cache_warm::Temperature::Unknown => None,
+        crate::prompt_cache_warm::Temperature::Cold => {
+            Some(("cache cold".into(), StatuslineTone::Warning))
+        }
+        crate::prompt_cache_warm::Temperature::Warm => {
+            let minutes = crate::prompt_cache_warm::cache_minutes_remaining(life.remaining);
+            let tone = if minutes == 0 {
+                StatuslineTone::Warning
+            } else {
+                StatuslineTone::Muted
+            };
+            let label = if width < 72 {
+                if minutes == 0 {
+                    "cache <1m".into()
+                } else {
+                    format!("cache {minutes}m")
+                }
+            } else if minutes == 0 {
+                "cache warm, expires in <1 min".into()
+            } else {
+                format!("cache warm, expires in {minutes} min")
+            };
+            Some((label, tone))
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatuslineTone {
     Muted,
@@ -6478,7 +6538,7 @@ fn push_identity(parts: &mut Vec<(String, StatuslineTone)>, text: String, tone: 
     }
 }
 
-fn identity_segments(state: &AppState) -> Vec<(String, StatuslineTone)> {
+fn identity_segments(state: &AppState, width: u16) -> Vec<(String, StatuslineTone)> {
     let mut parts = Vec::new();
     let workspace = workspace_basename(&state.cwd);
     if !workspace.is_empty() {
@@ -6495,6 +6555,12 @@ fn identity_segments(state: &AppState) -> Vec<(String, StatuslineTone)> {
     push_identity(&mut parts, format!("model {model}"), StatuslineTone::Muted);
     if let Some(context) = context_meter(state) {
         push_identity(&mut parts, context, StatuslineTone::Muted);
+    }
+    if let Some((text, tone)) = auto_compact_countdown(state, width) {
+        push_identity(&mut parts, text, tone);
+    }
+    if let Some((text, tone)) = prompt_cache_indicator(state, width) {
+        push_identity(&mut parts, text, tone);
     }
     if state.turn_lifecycle.phase == crate::activity::ActivityPhase::Paused {
         push_identity(
@@ -6592,7 +6658,7 @@ fn render_identity(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
         return;
     }
     let theme = palette(state);
-    let segments = identity_segments(state);
+    let segments = identity_segments(state, area.width);
     let full = segments
         .iter()
         .map(|(text, _)| text.as_str())
@@ -16971,7 +17037,7 @@ fn inspect_diff_hint(hunk_index: usize, hunk_count: usize) -> String {
 }
 
 fn inspect_comment_hint(comment_count: usize) -> String {
-    format!("c comment · v select · S send {comment_count} comments")
+    format!("c comment · v select · i list · S send {comment_count} comments")
 }
 
 fn current_hunk_index(offsets: &[u16], hunk_index: usize) -> usize {
@@ -17002,6 +17068,43 @@ fn inspect_row_style(style: Style, cursor: bool, selected: bool, theme: &ThemePa
     } else {
         style
     }
+}
+
+fn render_review_comment_list(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let theme = palette(state);
+    if state.change_review.comments.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No pending review comments").style(Style::default().fg(theme.muted)),
+            area,
+        );
+        return;
+    }
+    let available = area.height as usize;
+    let selected = state
+        .change_review
+        .comment_list_index
+        .min(state.change_review.comments.len() - 1);
+    let first = selected.saturating_sub(available.saturating_sub(1));
+    let items = state
+        .change_review
+        .comments
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(available)
+        .map(|(index, comment)| {
+            let line = crate::changes::review_comment_list_line(comment);
+            let style = if index == selected {
+                Style::default()
+                    .fg(theme.accent_foreground)
+                    .bg(theme.accent)
+            } else {
+                Style::default().fg(theme.text)
+            };
+            ListItem::new(Line::from(Span::styled(line, style)))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(List::new(items), area);
 }
 
 fn render_inspect_diff(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
@@ -17180,6 +17283,10 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
         .unwrap_or_default();
     let title = match state.change_review.mode {
         ChangeViewMode::List => format!(" {title_prefix}{integrity} "),
+        ChangeViewMode::Comments => format!(
+            " Pending review comments · {} ",
+            state.change_review.comments.len()
+        ),
         ChangeViewMode::Diff if !state.change_review.is_commit() => inspect_diff_title(state),
         ChangeViewMode::Diff => format!(
             " {title_prefix} · {} ",
@@ -17215,6 +17322,7 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
     }
     let footer_height = match state.change_review.mode {
         ChangeViewMode::Diff if !state.change_review.is_commit() => 3,
+        ChangeViewMode::Comments => 2,
         ChangeViewMode::Confirm | ChangeViewMode::List | ChangeViewMode::Diff => 2,
         ChangeViewMode::Subject => 1,
     };
@@ -17358,6 +17466,9 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
                     frame.render_widget(List::new(items), chunks[1]);
                 }
             }
+            ChangeViewMode::Comments => {
+                render_review_comment_list(frame, chunks[1], state);
+            }
             ChangeViewMode::Diff if !state.change_review.is_commit() => {
                 render_inspect_diff(frame, chunks[1], state);
             }
@@ -17499,6 +17610,7 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
             "↑↓ select · Enter diff · s stage · u unstage · c commit · r refresh · Esc close"
         }
         ChangeViewMode::List => "↑↓ · Enter diff · n/p files · m reviewed · Esc close",
+        ChangeViewMode::Comments => "↑↓ select · x remove · D discard · S send · Esc back",
         ChangeViewMode::Diff if state.change_review.is_commit() => {
             "↑↓/Pg scroll · s stage · u unstage · c commit · Esc list"
         }

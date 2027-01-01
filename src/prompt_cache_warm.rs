@@ -32,6 +32,12 @@ pub enum Temperature {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheLife {
+    pub temperature: Temperature,
+    pub remaining: Duration,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     Replay { delay: Duration, output_cap: u32 },
@@ -276,16 +282,27 @@ impl Controller {
     }
 
     pub fn temperature(&self, route: &str) -> Temperature {
-        let Some(entry) = self.routes.get(route) else {
-            return Temperature::Unknown;
-        };
+        self.cache_life(route)
+            .map(|life| life.temperature)
+            .unwrap_or(Temperature::Unknown)
+    }
+
+    pub fn cache_life(&self, route: &str) -> Option<CacheLife> {
+        let entry = self.routes.get(route)?;
         if entry.ttl.is_zero() || entry.cached_tokens == 0 {
-            return Temperature::Unknown;
+            return None;
         }
-        if self.now.saturating_sub(entry.anchor) >= entry.ttl {
-            Temperature::Cold
+        let elapsed = self.now.saturating_sub(entry.anchor);
+        if elapsed >= entry.ttl {
+            Some(CacheLife {
+                temperature: Temperature::Cold,
+                remaining: Duration::ZERO,
+            })
         } else {
-            Temperature::Warm
+            Some(CacheLife {
+                temperature: Temperature::Warm,
+                remaining: entry.ttl.saturating_sub(elapsed),
+            })
         }
     }
 
@@ -485,6 +502,19 @@ pub fn temperature(provider: &str, model: &str) -> Temperature {
     }
 }
 
+pub fn cache_life(provider: &str, model: &str) -> Option<CacheLife> {
+    let mut controller = lock();
+    controller.sync_real_clock();
+    let exact = format!("{provider}/{model}");
+    controller
+        .cache_life(&exact)
+        .or_else(|| controller.cache_life(model))
+}
+
+pub fn cache_minutes_remaining(remaining: Duration) -> u64 {
+    remaining.as_secs() / 60
+}
+
 pub fn warm_rates(provider: &str, model: &str) -> Option<WarmRates> {
     let controller = lock();
     let exact = format!("{provider}/{model}");
@@ -670,6 +700,35 @@ mod tests {
         assert_eq!(controller.temperature("even/model"), Temperature::Warm);
         controller.advance(Duration::from_secs(1));
         assert_eq!(controller.temperature("even/model"), Temperature::Cold);
+    }
+
+    #[test]
+    fn cache_life_counts_remaining_ttl_and_omits_unknown_routes() {
+        let mut controller = Controller::new();
+        controller.set_route(
+            "anthropic/claude",
+            Some(Duration::from_secs(300)),
+            Some(rates("0.30", "3.75")),
+        );
+        assert_eq!(controller.cache_life("anthropic/claude"), None);
+        controller.note_usage("anthropic/claude", 4_000, 0);
+        let warm = controller.cache_life("anthropic/claude").unwrap();
+        assert_eq!(warm.temperature, Temperature::Warm);
+        assert_eq!(warm.remaining, Duration::from_secs(300));
+        assert_eq!(cache_minutes_remaining(warm.remaining), 5);
+        controller.advance(Duration::from_secs(90));
+        let later = controller.cache_life("anthropic/claude").unwrap();
+        assert_eq!(later.temperature, Temperature::Warm);
+        assert_eq!(later.remaining, Duration::from_secs(210));
+        assert_eq!(cache_minutes_remaining(later.remaining), 3);
+        controller.advance(Duration::from_secs(210));
+        let cold = controller.cache_life("anthropic/claude").unwrap();
+        assert_eq!(cold.temperature, Temperature::Cold);
+        assert_eq!(cold.remaining, Duration::ZERO);
+        controller.set_route("plain/model", None, Some(rates("0.30", "3.75")));
+        controller.note_usage("plain/model", 4_000, 0);
+        assert_eq!(controller.cache_life("plain/model"), None);
+        assert_eq!(controller.cache_life("missing"), None);
     }
 
     #[test]
