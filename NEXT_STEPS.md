@@ -1,5 +1,10 @@
 # Next steps
 
+## Destructive edit approval
+
+Status: Done
+An edit or write that would delete more than half of a non-trivial existing file asks again even under `/yolo`, auto-review, or an allow rule. The card names the loss. Headless yolo fails the call. The plan is [SEC-destructive-edit-approval](docs/exec-plans/completed/SEC-destructive-edit-approval.md). This is not the queue.
+
 ## Linux confinement helper for `--bin ca` tests
 
 Status: Done
