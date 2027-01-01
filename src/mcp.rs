@@ -5780,6 +5780,27 @@ mod tests {
         stream.write_all(&body).await.unwrap();
     }
 
+    async fn write_http_fixture_bytes(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        session: bool,
+        body: &[u8],
+    ) {
+        let mut headers = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if !body.is_empty() {
+            headers.push_str("Content-Type: application/json\r\n");
+        }
+        if session {
+            headers.push_str("Mcp-Session-Id: ca-http-fixture\r\n");
+        }
+        headers.push_str("\r\n");
+        let _ = stream.write_all(headers.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+    }
+
     async fn start_http_mcp_fixture() -> (
         String,
         tokio::sync::mpsc::UnboundedReceiver<HttpFixtureRequest>,
@@ -5987,6 +6008,10 @@ mod tests {
                                         "properties": {"text": {"type": "string"}},
                                         "required": ["text"]
                                     }
+                                },{
+                                    "name": "huge",
+                                    "description": "Return an oversized tool result",
+                                    "inputSchema": {"type": "object"}
                                 }]}
                             })),
                         )
@@ -6010,22 +6035,40 @@ mod tests {
                         .await;
                     }
                     ("POST", "tools/call") => {
-                        let text = body
+                        let name = body
                             .as_ref()
-                            .and_then(|body| body.pointer("/params/arguments/text"))
+                            .and_then(|body| body.pointer("/params/name"))
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default();
-                        write_http_fixture_response(
-                            &mut stream,
-                            "200 OK",
-                            false,
-                            Some(serde_json::json!({
+                        if name == "huge" {
+                            const MARKER: &str = "mcp-http-oversized-tool-marker";
+                            let mut text = String::from(MARKER);
+                            text.push_str(&"x".repeat(9 * 1024 * 1024));
+                            let payload = serde_json::to_vec(&serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {"content": [{"type": "text", "text": text}]}
-                            })),
-                        )
-                        .await;
+                            }))
+                            .unwrap();
+                            write_http_fixture_bytes(&mut stream, "200 OK", false, &payload).await;
+                        } else {
+                            let text = body
+                                .as_ref()
+                                .and_then(|body| body.pointer("/params/arguments/text"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default();
+                            write_http_fixture_response(
+                                &mut stream,
+                                "200 OK",
+                                false,
+                                Some(serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"content": [{"type": "text", "text": text}]}
+                                })),
+                            )
+                            .await;
+                        }
                     }
                     ("POST", "resources/read") => {
                         write_http_fixture_response(
@@ -6163,7 +6206,7 @@ try:
             else:
                 second_page = [
                     {"name":"binary","inputSchema":{"type":"object"}},
-                    {"name":"huge","inputSchema":{"type":"object"}},
+                    {"name":"huge","inputSchema":{"type":"object","properties":{"size":{"type":"integer"}}}},
                     {"name":"network_probe","inputSchema":{"type":"object","properties":{"host":{"type":"string"},"port":{"type":"integer"}},"required":["host","port"]}}
                 ]
                 if changed or (drift_file and os.path.exists(drift_file)):
@@ -6200,6 +6243,13 @@ try:
                 except Exception:
                     value = "denied"
                 content = [{"type":"text","text":value}]
+            elif name == "huge":
+                size = args.get("size", 300000)
+                if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                    size = 300000
+                if size > 16 * 1024 * 1024:
+                    size = 16 * 1024 * 1024
+                content = [{"type":"text","text":"x" * size}]
             else:
                 content = [{"type":"text","text":"x" * 300000}]
             typed_error = name == "echo" and args.get("text") == "typed-error"
@@ -7010,6 +7060,74 @@ finally:
     }
 
     #[tokio::test]
+    async fn oversized_http_tool_result_errors_and_next_call_still_works() {
+        const MARKER: &str = "mcp-http-oversized-tool-marker";
+        let (url, _requests, stop, server) = start_http_mcp_fixture().await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = CaConfig::default();
+        config.mcp.servers.insert(
+            "http".into(),
+            McpServerConfig {
+                transport: McpTransport::StreamableHttp,
+                command: String::new(),
+                args: Vec::new(),
+                env: HashMap::new(),
+                url: Some(url.clone()),
+                headers: HashMap::new(),
+                enabled: true,
+                timeout_secs: 5,
+                network: true,
+                oauth: Default::default(),
+                idle_timeout_secs: None,
+            },
+        );
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        manager.grant_network_for_server("http").await.unwrap();
+        let catalog = manager.catalog().await;
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+        assert!(catalog
+            .registry
+            .as_ref()
+            .unwrap()
+            .get("mcp__http__huge")
+            .is_some());
+
+        let oversized = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.call_tool("mcp__http__huge", serde_json::json!({})),
+        )
+        .await
+        .expect("oversized HTTP tool call must not hang")
+        .unwrap_err();
+        let oversized_text = oversized.to_string();
+        assert!(
+            matches!(
+                &oversized,
+                McpError::Protocol { detail, .. } if detail == "HTTP tool call failed"
+            ),
+            "{oversized_text}"
+        );
+        assert!(!oversized_text.contains(MARKER));
+        assert!(!oversized_text.contains(&"x".repeat(64)));
+        assert!(!oversized_text.contains(&url));
+
+        let echo = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.call_tool("mcp__http__echo", serde_json::json!({"text":"after-huge"})),
+        )
+        .await
+        .expect("the next HTTP tool call must not hang")
+        .unwrap();
+        assert_eq!(echo.model_text(), "after-huge");
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
+
+        manager.shutdown().await;
+        let _ = stop.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn streamable_http_refuses_redirects_and_redacts_http_failures() {
         const MARKER: &str = "mcp062-private-http-error-body";
         const CHALLENGE: &str = "Bearer realm=\"mcp062-secret-realm\"";
@@ -7532,6 +7650,67 @@ finally:
             "server must observe stdin close on shutdown"
         );
         assert!(temporary_directories.iter().all(|path| !path.exists()));
+    }
+
+    #[tokio::test]
+    async fn oversized_stdio_tool_result_errors_and_next_call_still_works() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("closed");
+        let mut config = fake_config(&script, &marker, "normal");
+        config.mcp.servers.get_mut("fake").unwrap().timeout_secs = 15;
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        let catalog = manager.catalog().await;
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+
+        let huge = manager
+            .call_tool("mcp__fake__huge", serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(huge, McpError::OutputLimit(MAX_OUTPUT_BYTES));
+        let huge_text = huge.to_string();
+        assert!(!huge_text.contains(&"x".repeat(64)));
+
+        let echo = manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"after-huge"}))
+            .await
+            .unwrap();
+        assert_eq!(echo.model_text(), "after-huge");
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
+
+        let nine_mib = manager
+            .call_tool(
+                "mcp__fake__huge",
+                serde_json::json!({"size": 9 * 1024 * 1024}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(nine_mib, McpError::OutputLimit(MAX_OUTPUT_BYTES));
+        let nine_mib_text = nine_mib.to_string();
+        assert!(!nine_mib_text.contains(&"x".repeat(64)));
+
+        let echo_again = manager
+            .call_tool(
+                "mcp__fake__echo",
+                serde_json::json!({"text":"after-nine-mib"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(echo_again.model_text(), "after-nine-mib");
+        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
+
+        manager.shutdown().await;
+        for _ in 0..20 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            marker.exists(),
+            "server must observe stdin close on shutdown"
+        );
     }
 
     #[tokio::test]
