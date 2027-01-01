@@ -1733,6 +1733,8 @@ async fn execute_inner(
         stdout_omitted_bytes: output.stdout.omitted(),
         stderr_omitted_bytes: output.stderr.omitted(),
         background: false,
+        quiet_for: None,
+        resumed_after: None,
     };
     let success = matches!(
         job.status,

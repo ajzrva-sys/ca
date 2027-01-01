@@ -7421,6 +7421,7 @@ fn render_exploration_group(
                         theme,
                         clock,
                         screen_reader,
+                        activity_note: None,
                     },
                 ),
                 ExplorationCallRef::Partial(call) => render_partial_tool_call(
@@ -7702,6 +7703,7 @@ fn push_activity_command_rows(
     call: ActivityCallRef<'_>,
     width: u16,
     theme: &ThemePalette,
+    activity_note: Option<&str>,
 ) {
     let (arguments, active, error) = match call {
         ActivityCallRef::Complete(call) => (
@@ -7711,13 +7713,17 @@ fn push_activity_command_rows(
         ),
         ActivityCallRef::Partial(call) => (&call.arguments, true, false),
     };
-    let label = if error {
-        "Command failed"
+    let mut label = if error {
+        "Command failed".to_string()
     } else if active {
-        "Running command…"
+        "Running command…".to_string()
     } else {
-        "Ran command"
+        "Ran command".to_string()
     };
+    if let Some(note) = activity_note {
+        label.push_str(" · ");
+        label.push_str(note);
+    }
     lines.push(Line::from(Span::styled(
         crate::tui::selection::truncate_cells(&format!("    ▣ {label}"), usize::from(width)),
         Style::default().fg(theme.muted),
@@ -7766,8 +7772,13 @@ fn render_activity_group(
     };
     let chevron = if expanded { '▾' } else { '▸' };
     let fixed = unicode_width::UnicodeWidthStr::width(format!("  [ {icon}  {chevron} ]").as_str());
+    let mut summary_text = activity_group_summary(group);
+    if let Some(note) = activity_group_output_note(state, group) {
+        summary_text.push_str(" · ");
+        summary_text.push_str(&note);
+    }
     let summary = crate::tui::selection::truncate_cells(
-        &activity_group_summary(group),
+        &summary_text,
         usize::from(width).saturating_sub(fixed),
     );
     let header = format!("[ {icon} {summary} {chevron} ]");
@@ -7792,7 +7803,8 @@ fn render_activity_group(
                 push_activity_file_rows(lines, state, *call, width, &style_theme);
             }
             Some(crate::agent::registry::ToolActivityKind::Command) => {
-                push_activity_command_rows(lines, *call, width, &style_theme);
+                let note = activity_call_output_note(state, *call);
+                push_activity_command_rows(lines, *call, width, &style_theme, note.as_deref());
             }
             None => continue,
         }
@@ -7955,6 +7967,51 @@ struct ToolCallPaint<'a> {
     theme: &'a ThemePalette,
     clock: MotionClock,
     screen_reader: bool,
+    activity_note: Option<String>,
+}
+
+fn running_job_activity_note(state: &AppState, call: &ToolCall) -> Option<String> {
+    if call.status != ToolStatus::Running {
+        return None;
+    }
+    let job = if call.name == "await_job" {
+        let id = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()?
+            .get("job_id")?
+            .as_str()?
+            .to_owned();
+        state.job_list.iter().find(|job| job.id.to_string() == id)?
+    } else if call.name == "run_command" {
+        let id = state.foreground_job?;
+        state.job_list.iter().find(|job| job.id == id)?
+    } else {
+        return None;
+    };
+    job.output_activity_note()
+}
+
+fn activity_call_output_note(state: &AppState, call: ActivityCallRef<'_>) -> Option<String> {
+    match call {
+        ActivityCallRef::Complete(call) => running_job_activity_note(state, call),
+        ActivityCallRef::Partial(call) => {
+            if call.name.as_deref() != Some("run_command") {
+                return None;
+            }
+            let id = state.foreground_job?;
+            state
+                .job_list
+                .iter()
+                .find(|job| job.id == id && !job.status.is_terminal())?
+                .output_activity_note()
+        }
+    }
+}
+
+fn activity_group_output_note(state: &AppState, group: &ActivityGroup<'_>) -> Option<String> {
+    group
+        .calls
+        .iter()
+        .find_map(|call| activity_call_output_note(state, *call))
 }
 
 fn render_tool_call(lines: &mut Vec<Line<'static>>, call: &ToolCall, paint: ToolCallPaint<'_>) {
@@ -7965,6 +8022,7 @@ fn render_tool_call(lines: &mut Vec<Line<'static>>, call: &ToolCall, paint: Tool
         theme,
         clock,
         screen_reader,
+        activity_note,
     } = paint;
     if matches!(
         call.name.as_str(),
@@ -8025,6 +8083,12 @@ fn render_tool_call(lines: &mut Vec<Line<'static>>, call: &ToolCall, paint: Tool
     if let Some(elapsed) = tool_elapsed_label(call, clock.now) {
         spans.push(Span::styled(
             format!(" · {elapsed}"),
+            Style::default().fg(theme.state_working),
+        ));
+    }
+    if let Some(note) = activity_note.as_deref() {
+        spans.push(Span::styled(
+            format!(" · {note}"),
             Style::default().fg(theme.state_working),
         ));
     }
@@ -8674,6 +8738,7 @@ fn conversation_content(
                                         theme: &palette(state),
                                         clock: motion_clock(state),
                                         screen_reader: state.screen_reader,
+                                        activity_note: running_job_activity_note(state, tc),
                                     },
                                 );
                                 remember_block(
@@ -8697,6 +8762,7 @@ fn conversation_content(
                                     theme: &palette(state),
                                     clock: motion_clock(state),
                                     screen_reader: state.screen_reader,
+                                    activity_note: running_job_activity_note(state, tc),
                                 },
                             );
                             remember_block(
@@ -10669,8 +10735,12 @@ pub(crate) fn awaited_managed_job(state: &AppState) -> Option<&crate::jobs::JobI
 }
 
 fn awaited_job_preview(job: &crate::jobs::JobInfo) -> Vec<String> {
+    let activity = job
+        .output_activity_note()
+        .map(|note| format!(" · {note}"))
+        .unwrap_or_default();
     let mut lines = vec![format!(
-        " ◉ {} · {} · {:.0}s · /jobs",
+        " ◉ {} · {} · {:.0}s{activity} · /jobs",
         job.command,
         job.status.label(),
         job.elapsed.as_secs_f64()
@@ -10799,9 +10869,12 @@ fn render_background_activity(frame: &mut ratatui::Frame, area: Rect, state: &Ap
                     .filter(|line| !line.is_empty())
                     .map_or_else(String::new, |line| format!(" · {line}"));
                 format!(
-                    "managed job · {} · {:.0}s{recent}",
+                    "managed job · {} · {:.0}s{}{recent}",
                     job.status.label(),
-                    job.elapsed.as_secs_f64()
+                    job.elapsed.as_secs_f64(),
+                    job.output_activity_note()
+                        .map(|note| format!(" · {note}"))
+                        .unwrap_or_default()
                 )
             }),
         Some(crate::app::BackgroundActivityRef::Watch(id)) => state
@@ -10838,9 +10911,12 @@ fn render_background_activity(frame: &mut ratatui::Frame, area: Rect, state: &Ap
             .find(|job| job.background && !job.status.is_terminal())
             .map(|job| {
                 format!(
-                    "managed job · {} · {:.0}s",
+                    "managed job · {} · {:.0}s{}",
                     job.status.label(),
-                    job.elapsed.as_secs_f64()
+                    job.elapsed.as_secs_f64(),
+                    job.output_activity_note()
+                        .map(|note| format!(" · {note}"))
+                        .unwrap_or_default()
                 )
             })
     })
@@ -18048,8 +18124,12 @@ fn render_jobs_view(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
             } else {
                 "foreground"
             };
+            let activity = job
+                .output_activity_note()
+                .map(|note| format!("\nOutput: {note}"))
+                .unwrap_or_default();
             let output = crate::changes::sanitize_terminal_text(&format!(
-                "Command: {}\nDirectory: {}\nMode: {mode}\nStatus: {}\nElapsed: {:.1}s\n\nstdout:\n{}\n\nstderr:\n{}",
+                "Command: {}\nDirectory: {}\nMode: {mode}\nStatus: {}\nElapsed: {:.1}s{activity}\n\nstdout:\n{}\n\nstderr:\n{}",
                 job.command,
                 job.cwd,
                 job.status.label(),
@@ -18160,8 +18240,12 @@ fn render_jobs_view(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
                     .map(crate::changes::sanitize_terminal_text)
                     .filter(|line| !line.is_empty())
                     .map_or_else(String::new, |line| format!(" · {line}"));
+                let activity = job
+                    .output_activity_note()
+                    .map(|note| format!(" · {note}"))
+                    .unwrap_or_default();
                 let line = format!(
-                    " [job] {short_id}  {mode}  {:<15} {:>7.1}s  {command}{recent}",
+                    " [job] {short_id}  {mode}  {:<15} {:>7.1}s  {command}{activity}{recent}",
                     job.status.label(),
                     job.elapsed.as_secs_f64(),
                 );
