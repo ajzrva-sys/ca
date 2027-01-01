@@ -39,7 +39,7 @@ Options:
       --show-thinking
           Include provider reasoning events when supported
       --auto-review
-          Automatically execute read-only tools in headless mode using CA-local safe-tool evaluation (not a remote classifier)
+          Auto-run local tools, including file writes and shell commands, inside the sandbox. Still asks for network, privilege, external communication, destructive edits, provenance-held fetches, checkpoints, and deny/ask rules. Headless defaults to require-approval unless this flag or --yolo is set. CA-local evaluation, not a remote classifier
       --yolo
           Bypass interactive approval prompts (boundaries still apply; exclusive with --auto-review)
       --allow-network

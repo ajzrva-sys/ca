@@ -1,5 +1,10 @@
 # Next steps
 
+## Auto-review honesty and card yolo confirm
+
+Status: Done
+`--auto-review` help, CLI_REFERENCE, USER_GUIDE, GETTING_STARTED, doctor, and TUI labels describe auto-review as auto-running local tools, including file writes and shell commands, inside the sandbox, while named gates still ask. TUI sessions default to auto-review; headless runs default to require-approval unless `--auto-review` or `--yolo` is set. Approval-card `a` asks for a second `a` within 3 seconds before switching the session to yolo. `auto_review_safe_invocation` is unchanged. The plan is [SEC-auto-review-honesty](docs/exec-plans/completed/SEC-auto-review-honesty.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
