@@ -397,6 +397,18 @@ Use `/skills` to inspect the catalog explicitly. When available, the agent uses
 for exact instructions or files. Active skills and explicit skill requests stay
 in context; discovery alone does not activate them.
 
+`ca audit` is a read-only local check. It keeps the existing harness security
+scan and also lints `AGENTS.md` files and skill bundles under `.ca/skills` and
+the user skill directories ca loads. The lint reports instruction files over the
+64 KiB harness-file budget, broken relative links, missing file or command
+references, and cheap contradictory rules between nested `AGENTS.md` files. For
+skills it reports missing or invalid `name`/`description` frontmatter, duplicate
+names, oversize bodies, missing helper files, scripts that are not executable,
+and descriptions longer than the 1024-character catalog limit. It never runs
+skill scripts. Default output is text; `--json` is for CI. Errors exit non-zero.
+Warnings exit 0 unless `--strict` is set. `/audit` shows the same report in the
+pager.
+
 ## Service and editor integration
 
 `ca serve --stdio` exposes the versioned JSONL service. A loopback service and
