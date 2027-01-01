@@ -1950,6 +1950,7 @@ async fn execute_builtin(
                         + Duration::from_secs(context.timeout_secs.clamp(1, 30));
                     let mut limited = false;
                     let mut bytes = 0;
+                    let mut cloud_skipped = 0;
                     while let Ok(Some(entry)) = entries.next_entry().await {
                         let name = entry.file_name().to_string_lossy().to_string();
                         bytes += name.len() + 2;
@@ -1961,6 +1962,10 @@ async fn execute_builtin(
                             break;
                         }
                         let is_dir = entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
+                        if !is_dir && crate::cloud_files::is_cloud_only(&entry.path()) {
+                            cloud_skipped += 1;
+                            continue;
+                        }
                         items.push(if is_dir { format!("{}/", name) } else { name });
                     }
                     items.sort();
@@ -1971,6 +1976,7 @@ async fn execute_builtin(
                         );
                     }
                     let mut text = items.join("\n");
+                    crate::cloud_files::append_skip_note(&mut text, cloud_skipped);
                     append_lookup_note(&mut text, located.note);
                     text
                 }
@@ -3021,6 +3027,7 @@ pub(crate) fn read_private_file_range_blocking(
 ) -> Result<(String, String), String> {
     let path = resolved.to_string();
     let requested_path = requested_path.to_string();
+    let cloud_only = crate::cloud_files::is_cloud_only(std::path::Path::new(&path));
     let start = start_line.unwrap_or(1);
     if start == 0 {
         return Err("start_line must be at least 1".into());
@@ -3088,6 +3095,11 @@ pub(crate) fn read_private_file_range_blocking(
         total_lines,
         source.as_bytes(),
     );
+    let mut output = output;
+    if cloud_only {
+        output.push('\n');
+        output.push_str(crate::cloud_files::read_note());
+    }
     Ok((output, origin))
 }
 
@@ -3104,6 +3116,7 @@ pub(crate) async fn read_file_range(
     if let Some(refusal) = crate::device_paths::refusal(std::path::Path::new(resolved)) {
         return Err(refusal.to_string());
     }
+    let cloud_only = crate::cloud_files::is_cloud_only(std::path::Path::new(resolved));
     let start = start_line.unwrap_or(1);
     if start == 0 {
         return Err("start_line must be at least 1".into());
@@ -3242,6 +3255,11 @@ pub(crate) async fn read_file_range(
         total_lines,
         &digest,
     );
+    let mut output = output;
+    if cloud_only {
+        output.push('\n');
+        output.push_str(crate::cloud_files::read_note());
+    }
     Ok(output)
 }
 
@@ -4167,8 +4185,15 @@ fn bounded_file_query_projected(
                     return "No files matched".into();
                 }
             }
-            return if canonical.is_file() && !is_hidden_or_skippable_file(&canonical) {
+            return if canonical.is_file()
+                && !is_hidden_or_skippable_file(&canonical)
+                && !crate::cloud_files::is_cloud_only(&canonical)
+            {
                 canonical.to_string_lossy().into_owned()
+            } else if canonical.is_file() && crate::cloud_files::is_cloud_only(&canonical) {
+                let mut output = "No files matched".to_string();
+                crate::cloud_files::append_skip_note(&mut output, 1);
+                output
             } else {
                 "No files matched".into()
             };
@@ -4180,6 +4205,7 @@ fn bounded_file_query_projected(
     let mut visited = 0;
     let mut total_bytes = 0;
     let mut skipped = 0;
+    let mut cloud_skipped = 0;
     let mut limited = None;
     while let Some(path) = stack.pop() {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
@@ -4265,6 +4291,12 @@ fn bounded_file_query_projected(
             || crate::device_paths::refusal(&path).is_some()
         {
             skipped += 1;
+            continue;
+        }
+        if crate::cloud_files::is_cloud_only_with_metadata(&canonical, &metadata)
+            || crate::cloud_files::is_cloud_only_with_metadata(&path, &metadata)
+        {
+            cloud_skipped += 1;
             continue;
         }
         let mut append = |line: String| -> Option<usize> {
@@ -4429,6 +4461,7 @@ fn bounded_file_query_projected(
     }
     let search = matches!(query, FileQuery::Search(_));
     output = finish_search_output(output, search, limited, skipped);
+    crate::cloud_files::append_skip_note(&mut output, cloud_skipped);
     append_lookup_note(&mut output, lookup_note);
     output
 }
@@ -7943,5 +7976,185 @@ mod job_tool_tests {
         .await;
         assert!(matches!(rejected, ToolExecutionResult::Failure(_)));
         assert!(!rejected.model_text().contains("secret"));
+    }
+
+    fn write_cloud_fixture(root: &std::path::Path) {
+        std::fs::write(root.join("local.txt"), "alpha-local-hit\n").unwrap();
+        std::fs::write(root.join("cloud-a.txt"), "omega-cloud-hit\n").unwrap();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/cloud-b.txt"), "omega-cloud-hit\n").unwrap();
+        std::fs::write(root.join("nested/keep.txt"), "alpha-local-hit\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn search_files_skips_injected_cloud_only_files_and_reports_count() {
+        let temp = tempfile::tempdir().unwrap();
+        write_cloud_fixture(temp.path());
+        let _guard = crate::cloud_files::FakeCloudOnlyGuard::install(
+            temp.path(),
+            &["cloud-a.txt", "cloud-b.txt"],
+        );
+        let result = execute_tool(
+            "search_files",
+            &json!({"pattern": "hit", "path": temp.path()}),
+            temp.path().to_str().unwrap(),
+            5,
+        )
+        .await;
+        let text = result.model_text();
+        assert!(result.is_success(), "{text}");
+        assert!(text.contains("alpha-local-hit"), "{text}");
+        assert!(!text.contains("omega-cloud-hit"), "{text}");
+        assert!(!text.contains("cloud-a.txt"), "{text}");
+        assert!(!text.contains("cloud-b.txt"), "{text}");
+        assert!(text.contains("skipped 2 cloud-only files"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn glob_skips_injected_cloud_only_files_and_reports_count() {
+        let temp = tempfile::tempdir().unwrap();
+        write_cloud_fixture(temp.path());
+        let _guard = crate::cloud_files::FakeCloudOnlyGuard::install(
+            temp.path(),
+            &["cloud-a.txt", "cloud-b.txt"],
+        );
+        let result = execute_tool(
+            "glob",
+            &json!({"pattern": "**/*.txt", "path": temp.path()}),
+            temp.path().to_str().unwrap(),
+            5,
+        )
+        .await;
+        let text = result.model_text();
+        assert!(result.is_success(), "{text}");
+        assert!(text.contains("local.txt"), "{text}");
+        assert!(text.contains("keep.txt"), "{text}");
+        assert!(!text.contains("cloud-a.txt"), "{text}");
+        assert!(!text.contains("cloud-b.txt"), "{text}");
+        assert!(text.contains("skipped 2 cloud-only files"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn list_dir_skips_injected_cloud_only_files_and_reports_count() {
+        let temp = tempfile::tempdir().unwrap();
+        write_cloud_fixture(temp.path());
+        let _guard = crate::cloud_files::FakeCloudOnlyGuard::install(temp.path(), &["cloud-a.txt"]);
+        let result = execute_tool(
+            "list_dir",
+            &json!({"path": temp.path()}),
+            temp.path().to_str().unwrap(),
+            5,
+        )
+        .await;
+        let text = result.model_text();
+        assert!(result.is_success(), "{text}");
+        assert!(text.contains("local.txt"), "{text}");
+        assert!(text.contains("nested/"), "{text}");
+        assert!(!text.lines().any(|line| line == "cloud-a.txt"), "{text}");
+        assert!(text.contains("skipped 1 cloud-only file"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn search_and_list_report_thirty_seven_skipped_cloud_only_files() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("local.txt"), "alpha-local-hit\n").unwrap();
+        let mut names = Vec::new();
+        for index in 0..37 {
+            let name = format!("cloud-{index:02}.txt");
+            std::fs::write(temp.path().join(&name), "omega-cloud-hit\n").unwrap();
+            names.push(name);
+        }
+        let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let _guard = crate::cloud_files::FakeCloudOnlyGuard::install(temp.path(), &name_refs);
+        let search = execute_tool(
+            "search_files",
+            &json!({"pattern": "hit", "path": temp.path()}),
+            temp.path().to_str().unwrap(),
+            5,
+        )
+        .await;
+        let search_text = search.model_text();
+        assert!(search.is_success(), "{search_text}");
+        assert!(search_text.contains("alpha-local-hit"), "{search_text}");
+        assert!(!search_text.contains("omega-cloud-hit"), "{search_text}");
+        assert!(
+            search_text.contains("skipped 37 cloud-only files"),
+            "{search_text}"
+        );
+        let listed = execute_tool(
+            "list_dir",
+            &json!({"path": temp.path()}),
+            temp.path().to_str().unwrap(),
+            5,
+        )
+        .await;
+        let listed_text = listed.model_text();
+        assert!(listed.is_success(), "{listed_text}");
+        assert!(listed_text.contains("local.txt"), "{listed_text}");
+        assert!(
+            listed_text.contains("skipped 37 cloud-only files"),
+            "{listed_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_still_reads_an_injected_cloud_only_named_file_and_notes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cloud-a.txt");
+        std::fs::write(&path, "omega-cloud-hit\n").unwrap();
+        let _guard = crate::cloud_files::FakeCloudOnlyGuard::install(temp.path(), &["cloud-a.txt"]);
+        let result = execute_tool(
+            "read_file",
+            &json!({"path": path}),
+            temp.path().to_str().unwrap(),
+            5,
+        )
+        .await;
+        let text = result.model_text();
+        assert!(result.is_success(), "{text}");
+        assert!(text.contains("omega-cloud-hit"), "{text}");
+        assert!(
+            text.contains("Note: this file is cloud-only; reading it may download the contents."),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_search_glob_and_list_keep_local_files_without_a_cloud_skip_note() {
+        let temp = tempfile::tempdir().unwrap();
+        write_cloud_fixture(temp.path());
+        let search = execute_tool(
+            "search_files",
+            &json!({"pattern": "omega-cloud-hit", "path": temp.path()}),
+            temp.path().to_str().unwrap(),
+            5,
+        )
+        .await;
+        let search_text = search.model_text();
+        assert!(search.is_success(), "{search_text}");
+        assert!(search_text.contains("cloud-a.txt"), "{search_text}");
+        assert!(!search_text.contains("cloud-only"), "{search_text}");
+        let glob = execute_tool(
+            "glob",
+            &json!({"pattern": "**/*.txt", "path": temp.path()}),
+            temp.path().to_str().unwrap(),
+            5,
+        )
+        .await;
+        let glob_text = glob.model_text();
+        assert!(glob.is_success(), "{glob_text}");
+        assert!(glob_text.contains("cloud-a.txt"), "{glob_text}");
+        assert!(!glob_text.contains("cloud-only"), "{glob_text}");
+        let listed = execute_tool(
+            "list_dir",
+            &json!({"path": temp.path()}),
+            temp.path().to_str().unwrap(),
+            5,
+        )
+        .await;
+        let listed_text = listed.model_text();
+        assert!(listed.is_success(), "{listed_text}");
+        assert!(listed_text.contains("cloud-a.txt"), "{listed_text}");
+        assert!(!listed_text.contains("cloud-only"), "{listed_text}");
     }
 }

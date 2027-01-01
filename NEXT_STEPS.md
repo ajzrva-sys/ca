@@ -1,5 +1,10 @@
 # Next steps
 
+## Skip cloud-only files in search and listing
+
+Status: Done
+`search_files`, `glob`, and `list_dir` skip cloud-only placeholder files and report `skipped N cloud-only files`. An explicit `read_file` of a named path still reads the file and notes that it is cloud-only. Detection uses macOS `SF_DATALESS` and Windows recall/offline attributes behind `src/cloud_files.rs`; tests inject the detector. Linux production finds nothing to skip. This is not the queue.
+
 ## Plugin capability preview before enable
 
 Status: Done

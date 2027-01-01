@@ -35,6 +35,7 @@ mod chatgpt_shim_query;
 mod checkpoint;
 mod child_mediation;
 mod child_resume;
+mod cloud_files;
 mod codex_auth;
 mod codex_learning;
 mod command_mutations;
