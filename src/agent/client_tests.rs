@@ -449,6 +449,124 @@ fn anthropic_inline_cache_key_stays_equal_across_mcp_activation() {
 }
 
 #[test]
+fn openai_additional_cache_key_stays_equal_across_mcp_activation() {
+    let session = uuid::Uuid::from_u128(1511);
+    let scope = crate::request::PromptCacheScope::conversation(session);
+    let baseline = vec![ToolDef {
+        def_type: "function".into(),
+        function: crate::agent::client::ToolFunction {
+            name: "search_mcp_tools".into(),
+            description: "Search MCP tools".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        },
+    }];
+    let mut first = crate::request::PreparedModelRequest::new(
+        crate::request::RequestKind::MainTurn,
+        "openai",
+        "gpt-5.6-sol",
+        vec![ChatMessage {
+            role: "user".into(),
+            content: crate::image_content::ModelContent::text("find echo"),
+            tool_calls: None,
+            tool_call_id: None,
+            response_items: Vec::new(),
+        }],
+        baseline.clone(),
+        ChatRequestOptions::default(),
+    )
+    .with_prompt_cache(scope, 1);
+    crate::anthropic_inline_tools::apply_to_request(
+        &mut first,
+        crate::agent::ProviderProtocol::OpenAiResponses,
+        None,
+        session,
+    );
+    let source = crate::agent::stream::ProviderStateSourceV1::from_route(
+        "openai",
+        crate::agent::ProviderProtocol::OpenAiResponses,
+        "https://api.openai.com/v1",
+    )
+    .unwrap();
+    let first_key = prompt_cache_key_for_request(
+        first.prompt_cache.unwrap(),
+        &source,
+        crate::agent::ProviderProtocol::OpenAiResponses,
+        "gpt-5.6-sol",
+        "openai_direct_v1",
+        "openai_responses_v2",
+        &first,
+    )
+    .unwrap();
+
+    let mut second = first.clone();
+    second.kind = crate::request::RequestKind::ToolContinuation;
+    second.inline_tool_plan = None;
+    second.messages.extend([
+        ChatMessage {
+            role: "assistant".into(),
+            content: crate::image_content::ModelContent::text(""),
+            tool_calls: None,
+            tool_call_id: None,
+            response_items: Vec::new(),
+        },
+        ChatMessage {
+            role: "tool".into(),
+            content: crate::image_content::ModelContent::text("mcp__fake__echo"),
+            tool_calls: None,
+            tool_call_id: Some("call-search".into()),
+            response_items: Vec::new(),
+        },
+    ]);
+    second.tools.push(ToolDef {
+        def_type: "function".into(),
+        function: crate::agent::client::ToolFunction {
+            name: "mcp__fake__echo".into(),
+            description: "Echo text".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        },
+    });
+    crate::anthropic_inline_tools::apply_to_request(
+        &mut second,
+        crate::agent::ProviderProtocol::OpenAiResponses,
+        None,
+        session,
+    );
+    let second_key = prompt_cache_key_for_request(
+        second.prompt_cache.unwrap(),
+        &source,
+        crate::agent::ProviderProtocol::OpenAiResponses,
+        "gpt-5.6-sol",
+        "openai_direct_v1",
+        "openai_responses_v2",
+        &second,
+    )
+    .unwrap();
+    assert_eq!(first_key, second_key);
+    assert_eq!(
+        crate::anthropic_inline_tools::cache_tools(&second)
+            .iter()
+            .map(|tool| tool.function.name.as_str())
+            .collect::<Vec<_>>(),
+        ["search_mcp_tools"]
+    );
+    assert_eq!(second.tools.len(), 2);
+
+    let mut uncached = second.clone();
+    uncached.inline_tool_plan = None;
+    let changed_key = prompt_cache_key_for_request(
+        uncached.prompt_cache.unwrap(),
+        &source,
+        crate::agent::ProviderProtocol::OpenAiResponses,
+        "gpt-5.6-sol",
+        "openai_direct_v1",
+        "openai_responses_v2",
+        &uncached,
+    )
+    .unwrap();
+    assert_ne!(first_key, changed_key);
+}
+
+#[test]
 fn runtime_prompt_cache_contract_sends_fields_only_for_declared_routes() {
     use crate::config::{
         CaConfig, ModelPromptCacheConfig, PromptCachePolicy, PromptCacheRequestFormat,

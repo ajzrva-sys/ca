@@ -355,6 +355,7 @@ impl FirstPartyContract {
                 .then(|| "reasoning_content".into()),
             tool_call_format: self.tool_call_format(),
             anthropic_inline_tools: None,
+            openai_additional_tools: None,
         }
     }
 

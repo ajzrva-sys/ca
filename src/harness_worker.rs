@@ -251,6 +251,7 @@ pub async fn run_stdio() -> i32 {
         role_run_workspace_identity: None,
         output_redactions: Default::default(),
         anthropic_inline_tools: None,
+        openai_additional_tools: None,
     };
     let backend = ParentBackend {
         hints: setup.hints,

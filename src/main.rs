@@ -3763,6 +3763,11 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
             .effective_model_profile(&selected_provider, &model_id)
             .as_ref(),
     );
+    let openai_additional_tools = crate::anthropic_inline_tools::openai_configured_flag(
+        config
+            .effective_model_profile(&selected_provider, &model_id)
+            .as_ref(),
+    );
     let tools_supported = config
         .effective_model_profile(&selected_provider, &model_id)
         .is_none_or(|profile| profile.supports_tools != Some(false));
@@ -4040,6 +4045,7 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
                 automation_policy,
                 output_redactions: headless::HeadlessOutputRedactions::default(),
                 anthropic_inline_tools,
+                openai_additional_tools,
             },
             &mut stdout,
             &mut stderr,
@@ -38682,6 +38688,11 @@ fn start_llm_turn(
                     model_profiles
                         .get(&format!("{attempt_provider}/{attempt_model}"))
                         .and_then(|profile| profile.anthropic_inline_tools),
+                )
+                .with_openai_additional_tools(
+                    model_profiles
+                        .get(&format!("{attempt_provider}/{attempt_model}"))
+                        .and_then(|profile| profile.openai_additional_tools),
                 );
                 let client = agent::AgentClient::with_request_store(
                     attempt_provider,

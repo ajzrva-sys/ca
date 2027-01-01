@@ -2835,6 +2835,12 @@ enum OpenAiResponsesInputItem {
         call_id: String,
         output: String,
     },
+    AdditionalTools {
+        #[serde(rename = "type")]
+        item_type: &'static str,
+        role: &'static str,
+        tools: Vec<serde_json::Value>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2908,6 +2914,8 @@ fn openai_responses_request(
                 .collect()
         });
     let mut privacy_prefixes = Vec::new();
+    let mut message_end = Vec::with_capacity(request.messages.len().saturating_add(1));
+    message_end.push(input.len());
     for (message_index, message) in request.messages.iter().enumerate() {
         match message.role.as_str() {
             "system" | "developer" | "user" => {
@@ -3013,12 +3021,40 @@ fn openai_responses_request(
                 ));
             }
         }
+        message_end.push(input.len());
     }
     let xai = contract.is_some_and(|contract| {
         contract.family() == crate::provider_contract::FirstPartyProvider::Xai
     });
+    let additional_plan = (!xai)
+        .then(|| {
+            request.inline_tool_plan.as_ref().filter(|plan| {
+                plan.active
+                    && crate::anthropic_inline_tools::openai_additional_tools_active(request)
+            })
+        })
+        .flatten();
+    if let Some(plan) = additional_plan {
+        if !plan.changes.is_empty()
+            && !insert_openai_additional_tools(
+                &mut input,
+                &mut privacy_prefixes,
+                &message_end,
+                &plan.changes,
+            )
+        {
+            let mut fallback = request.clone();
+            if let Some(plan) = fallback.inline_tool_plan.as_mut() {
+                plan.active = false;
+            }
+            return openai_responses_request(&fallback, source, contract, options, prompt_cache);
+        }
+    }
+    let wire_tools = additional_plan
+        .map(|plan| plan.wire_tools.as_slice())
+        .unwrap_or(request.tools.as_slice());
     let mut tool_values = Vec::new();
-    for tool in &request.tools {
+    for tool in wire_tools {
         if tool.def_type != "function" {
             return Err(ProviderError::Protocol(
                 "openai_responses supports function tools only".into(),
@@ -3102,6 +3138,61 @@ fn openai_responses_request(
         prompt_cache_key,
         prompt_cache_options,
     })
+}
+
+fn insert_openai_additional_tools(
+    input: &mut Vec<OpenAiResponsesInputItem>,
+    privacy_prefixes: &mut [(usize, String)],
+    message_end: &[usize],
+    changes: &[crate::anthropic_inline_tools::InlineToolChange],
+) -> bool {
+    let mut inserted = 0usize;
+    for change in changes {
+        if change.anchor_message_index >= message_end.len() {
+            return false;
+        }
+        let mut tools = Vec::new();
+        for tool in &change.added_or_changed {
+            if tool.def_type != "function" {
+                return false;
+            }
+            let Ok(value) = serde_json::to_value(OpenAiResponsesTool {
+                tool_type: "function",
+                name: tool.function.name.clone(),
+                description: tool.function.description.clone(),
+                parameters: tool.function.parameters.clone(),
+                strict: false,
+            }) else {
+                return false;
+            };
+            tools.push(value);
+        }
+        if tools.is_empty() {
+            if !change.removed.is_empty() {
+                return false;
+            }
+            continue;
+        }
+        let index = message_end[change.anchor_message_index].saturating_add(inserted);
+        if index > input.len() {
+            return false;
+        }
+        input.insert(
+            index,
+            OpenAiResponsesInputItem::AdditionalTools {
+                item_type: "additional_tools",
+                role: "developer",
+                tools,
+            },
+        );
+        for (prefix_index, _) in privacy_prefixes.iter_mut() {
+            if *prefix_index >= index {
+                *prefix_index = prefix_index.saturating_add(1);
+            }
+        }
+        inserted = inserted.saturating_add(1);
+    }
+    true
 }
 
 fn openai_responses_content(
@@ -4478,6 +4569,234 @@ mod tests {
             uuid::Uuid::from_u128(107),
         );
         assert_eq!(chat_completions_json_for_test(&prepared), before);
+    }
+
+    fn openai_inline_request(
+        model: &str,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDef>,
+    ) -> crate::request::PreparedModelRequest {
+        crate::request::PreparedModelRequest::new(
+            crate::request::RequestKind::MainTurn,
+            "openai",
+            model,
+            messages,
+            tools,
+            crate::agent::client::ChatRequestOptions::default(),
+        )
+    }
+
+    #[test]
+    fn openai_additional_mcp_activation_keeps_tools_and_inserts_additional_tools() {
+        let session = uuid::Uuid::from_u128(201);
+        let baseline = vec![inline_tool("search_mcp_tools", "Search MCP tools")];
+        let mut first = openai_inline_request(
+            "gpt-5.6-sol",
+            vec![
+                inline_chat("system", "rules"),
+                inline_chat("user", "find echo"),
+            ],
+            baseline.clone(),
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut first,
+            ProviderProtocol::OpenAiResponses,
+            None,
+            session,
+        );
+        let first_bytes = openai_responses_bytes_for_test(&first).unwrap();
+        let first_value: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
+
+        let search_call = crate::agent::client::ToolCallMsg {
+            id: "call-search".into(),
+            call_type: "function".into(),
+            function: crate::agent::client::FunctionCall {
+                arguments_retrieved_spans: Vec::new(),
+                name: "search_mcp_tools".into(),
+                arguments: "{\"query\":\"echo\"}".into(),
+            },
+        };
+        let mut second = openai_inline_request(
+            "gpt-5.6-sol",
+            vec![
+                inline_chat("system", "rules"),
+                inline_chat("user", "find echo"),
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: crate::image_content::ModelContent::text(""),
+                    tool_calls: Some(vec![search_call]),
+                    tool_call_id: None,
+                    response_items: Vec::new(),
+                },
+                inline_tool_result("call-search", "mcp__fake__echo"),
+            ],
+            vec![
+                inline_tool("search_mcp_tools", "Search MCP tools"),
+                inline_tool("mcp__fake__echo", "Echo text"),
+            ],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut second,
+            ProviderProtocol::OpenAiResponses,
+            None,
+            session,
+        );
+        let second_bytes = openai_responses_bytes_for_test(&second).unwrap();
+        let second_value: serde_json::Value = serde_json::from_slice(&second_bytes).unwrap();
+        assert_eq!(second_value["tools"], first_value["tools"]);
+        assert_eq!(
+            second_value["input"][0], first_value["input"][0],
+            "cached system prefix stays identical"
+        );
+        assert_eq!(second_value["input"][1], first_value["input"][1]);
+        let input = second_value["input"].as_array().unwrap();
+        let added = input
+            .iter()
+            .position(|item| item["type"] == "additional_tools")
+            .expect("MCP activation appends additional_tools");
+        assert_eq!(input[added]["role"], "developer");
+        assert_eq!(input[added]["tools"][0]["name"], "mcp__fake__echo");
+        assert_eq!(input[added]["tools"][0]["description"], "Echo text");
+        assert_eq!(input[added - 1]["type"], "function_call_output");
+        assert_eq!(second.tools.len(), 2);
+        assert_eq!(second.tools[1].function.name, "mcp__fake__echo");
+    }
+
+    #[test]
+    fn openai_additional_mode_off_keeps_request_bytes_identical() {
+        let request = openai_inline_request(
+            "gpt-5.3",
+            vec![inline_chat("user", "hello")],
+            vec![inline_tool("read_file", "Read a file")],
+        );
+        let before = openai_responses_bytes_for_test(&request).unwrap();
+        let mut prepared = request.clone();
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut prepared,
+            ProviderProtocol::OpenAiResponses,
+            None,
+            uuid::Uuid::from_u128(202),
+        );
+        assert!(!crate::anthropic_inline_tools::openai_additional_tools_active(&prepared));
+        assert_eq!(openai_responses_bytes_for_test(&prepared).unwrap(), before);
+    }
+
+    #[test]
+    fn openai_additional_baseline_schema_change_sends_full_tools() {
+        let session = uuid::Uuid::from_u128(203);
+        let mut first = openai_inline_request(
+            "gpt-5.6-sol",
+            vec![inline_chat("user", "hi")],
+            vec![
+                inline_tool("read_file", "Read a file"),
+                inline_tool("mcp__fake__echo", "Echo text"),
+            ],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut first,
+            ProviderProtocol::OpenAiResponses,
+            None,
+            session,
+        );
+        let mut changed = inline_tool("mcp__fake__echo", "Echo text twice");
+        changed.function.parameters =
+            serde_json::json!({"type":"object","properties":{"text":{"type":"string"}}});
+        let mut second = openai_inline_request(
+            "gpt-5.6-sol",
+            vec![
+                inline_chat("user", "hi"),
+                inline_chat("assistant", "ok"),
+                inline_chat("user", "again"),
+            ],
+            vec![inline_tool("read_file", "Read a file"), changed],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut second,
+            ProviderProtocol::OpenAiResponses,
+            None,
+            session,
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&openai_responses_bytes_for_test(&second).unwrap()).unwrap();
+        assert_eq!(value["tools"][1]["description"], "Echo text twice");
+        assert!(value["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["type"] != "additional_tools"));
+    }
+
+    #[test]
+    fn openai_additional_removed_mcp_tool_sends_full_tools() {
+        let session = uuid::Uuid::from_u128(204);
+        let mut first = openai_inline_request(
+            "gpt-5.6-sol",
+            vec![inline_chat("user", "hi")],
+            vec![
+                inline_tool("read_file", "Read a file"),
+                inline_tool("mcp__fake__echo", "Echo text"),
+            ],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut first,
+            ProviderProtocol::OpenAiResponses,
+            None,
+            session,
+        );
+        let mut second = openai_inline_request(
+            "gpt-5.6-sol",
+            vec![
+                inline_chat("user", "hi"),
+                inline_chat("assistant", "ok"),
+                inline_chat("user", "again"),
+            ],
+            vec![inline_tool("read_file", "Read a file")],
+        );
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut second,
+            ProviderProtocol::OpenAiResponses,
+            None,
+            session,
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&openai_responses_bytes_for_test(&second).unwrap()).unwrap();
+        assert_eq!(value["tools"].as_array().unwrap().len(), 1);
+        assert!(value["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["type"] != "additional_tools"));
+    }
+
+    #[test]
+    fn chat_completions_bytes_ignore_openai_additional_plan() {
+        let request = openai_inline_request(
+            "gpt-5.6-sol",
+            vec![inline_chat("user", "hello")],
+            vec![inline_tool("read_file", "Read a file")],
+        );
+        let before = chat_completions_json_for_test(&request);
+        let mut prepared = request.clone();
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut prepared,
+            ProviderProtocol::ChatCompletions,
+            Some(true),
+            uuid::Uuid::from_u128(205),
+        );
+        prepared
+            .tools
+            .push(inline_tool("mcp__fake__echo", "Echo text"));
+        prepared.inline_tool_plan = None;
+        crate::anthropic_inline_tools::apply_to_request(
+            &mut prepared,
+            ProviderProtocol::ChatCompletions,
+            Some(true),
+            uuid::Uuid::from_u128(205),
+        );
+        let after = chat_completions_json_for_test(&prepared);
+        assert_ne!(after, before);
+        assert_eq!(after["tools"].as_array().unwrap().len(), 2);
+        assert!(!prepared.inline_tool_plan.as_ref().unwrap().active);
     }
 
     #[test]

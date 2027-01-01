@@ -111,6 +111,7 @@ pub struct HeadlessRunConfig {
     /// only the selected route's resolved credential.
     pub output_redactions: HeadlessOutputRedactions,
     pub anthropic_inline_tools: Option<bool>,
+    pub openai_additional_tools: Option<bool>,
 }
 
 pub fn review_changes_for_headless(
@@ -2450,7 +2451,8 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             crate::request::PromptCacheScope::conversation(config.run_id),
             stable_prefix_messages,
         )
-        .with_anthropic_inline_tools(config.anthropic_inline_tools);
+        .with_anthropic_inline_tools(config.anthropic_inline_tools)
+        .with_openai_additional_tools(config.openai_additional_tools);
         let prepared = backend.prepare_harness_request(prepared).await;
         let reservation = if let Some(dispatch) = &automation_dispatch {
             let result = dispatch
@@ -4695,7 +4697,8 @@ async fn run_verification<B: ChatBackend + ?Sized>(
             crate::request::PromptCacheScope::conversation(config.run_id),
             stable_prefix_messages,
         )
-        .with_anthropic_inline_tools(config.anthropic_inline_tools);
+        .with_anthropic_inline_tools(config.anthropic_inline_tools)
+        .with_openai_additional_tools(config.openai_additional_tools);
         let stream_result = tokio::select! {
             result = backend.stream_prepared(&prepared) => result.map(Some),
             _ = interruption_signal() => Ok(None),
@@ -5561,6 +5564,7 @@ mod tests {
             role_run_workspace_identity: None,
             output_redactions: HeadlessOutputRedactions::default(),
             anthropic_inline_tools: None,
+            openai_additional_tools: None,
         }
     }
 
