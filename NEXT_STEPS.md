@@ -5,6 +5,11 @@
 Status: Done
 Permission, ChatGPT plan-store, schema-count, local-turn, and skill CLI tests no longer depend on `/exec-daemon/rg`, unset `XDG_CONFIG_HOME`, a missing Tokio runtime, or the `command` shell builtin. The eager Bare schema count is 64 plus privilege capability. This is not the queue.
 
+## Linux TUI newline-hint snapshots
+
+Status: Done
+Snapshot renders pin the Shift+Enter newline-hint capability so the seven Linux `tui::render` failures (`multiline_overflow`, `prompt_stash`, `skill_suggestions`, `split_panes`, `unicode_cursor`, `voice_failure`, `voice_ready`) match the existing macOS snapshot text. Live Linux rendering still omits `Shift+Enter`. This is not the queue.
+
 ## Transcript keyboard link hints
 
 Status: Done

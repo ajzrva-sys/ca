@@ -3,7 +3,9 @@ use crate::app::{
     ToolStatus,
 };
 use crate::context::ShellHistory;
-use crate::tui::test_support::{render_to_text, test_state, try_render_to_text};
+use crate::tui::test_support::{
+    render_to_text, render_to_text_live_newline_hint, test_state, try_render_to_text,
+};
 use ratatui::backend::{Backend, TestBackend};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
@@ -1171,13 +1173,39 @@ fn nonempty_draft_names_the_newline_chord() {
     let mut state = test_state();
     state.input = "draft".into();
     state.input_cursor = state.input.len();
-    let text = render_to_text(&state, 100, 24);
+    let text = render_to_text_live_newline_hint(&state, 100, 24);
     assert!(text.contains("Enter send"), "{text}");
     assert!(text.contains("Ctrl+J newline"), "{text}");
     if cfg!(target_os = "macos") {
         assert!(text.contains("Shift+Enter newline"), "{text}");
     } else {
         assert!(!text.contains("Shift+Enter"), "{text}");
+    }
+}
+
+#[test]
+fn pinned_shift_enter_capability_keeps_newline_hint_snapshots_portable() {
+    let mut state = test_state();
+    state.input = "draft".into();
+    state.input_cursor = state.input.len();
+    let pinned = render_to_text(&state, 100, 24);
+    assert!(
+        pinned.contains("Enter send · Shift+Enter newline · Ctrl+J newline"),
+        "{pinned}"
+    );
+    {
+        let _hint = crate::tui::render::ShiftEnterNewlineHintGuard::pin(false);
+        let linux = render_to_text_live_newline_hint(&state, 100, 24);
+        assert!(linux.contains("Enter send · Ctrl+J newline"), "{linux}");
+        assert!(!linux.contains("Shift+Enter"), "{linux}");
+    }
+    {
+        let _hint = crate::tui::render::ShiftEnterNewlineHintGuard::pin(true);
+        let macos = render_to_text_live_newline_hint(&state, 100, 24);
+        assert!(
+            macos.contains("Enter send · Shift+Enter newline · Ctrl+J newline"),
+            "{macos}"
+        );
     }
 }
 
