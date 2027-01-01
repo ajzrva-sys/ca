@@ -1,5 +1,10 @@
 # Next steps
 
+## Durable turn-journal lock and persist errors
+
+Status: Done
+Non-Unix targets take a real exclusive journal lock through `File::try_lock`. Cancel and close return persist errors, and interrupt or turn completion shows the failure on TUI status and stderr. Resume still retries a brief busy lock for 1s. The plan is [SES-turn-journal-durable-lock](docs/exec-plans/completed/SES-turn-journal-durable-lock.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done

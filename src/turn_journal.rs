@@ -8,6 +8,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+#[cfg(any(test, not(unix)))]
+use std::fs::TryLockError;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -438,6 +440,22 @@ fn preface_text(
     text
 }
 
+fn lock_busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "in-flight turn journal is owned by a live process",
+    )
+}
+
+#[cfg(any(test, not(unix)))]
+fn lock_file_exclusive(file: &File) -> io::Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(lock_busy()),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 fn lock_exclusive(file: &File) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -447,17 +465,13 @@ fn lock_exclusive(file: &File) -> io::Result<()> {
         }
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::WouldBlock {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "in-flight turn journal is owned by a live process",
-            ));
+            return Err(lock_busy());
         }
         Err(error)
     }
     #[cfg(not(unix))]
     {
-        let _ = file;
-        Ok(())
+        lock_file_exclusive(file)
     }
 }
 
@@ -937,7 +951,7 @@ pub(crate) fn after_tool(
 pub(crate) fn cancel_unfinished_tools(
     session_id: Uuid,
     pending: &[(&str, &str, &str)],
-) -> Vec<(String, String)> {
+) -> io::Result<Vec<(String, String)>> {
     let mut marked = Vec::new();
     let mut fenced = Vec::new();
     if let Ok(mut open) = journals().lock() {
@@ -997,14 +1011,14 @@ pub(crate) fn cancel_unfinished_tools(
                 journal.live_fence.extend(fenced.iter().cloned());
                 if !marked.is_empty() {
                     journal.document.open = true;
-                    let _ = store_document(&journal.path, &journal.document);
+                    store_document(&journal.path, &journal.document)?;
                 }
             } else {
                 journal
                     .live_fence
                     .extend(pending.iter().map(|(id, _, _)| (*id).to_string()));
             }
-            return marked;
+            return Ok(marked);
         }
     }
     let pending_ids = pending
@@ -1013,31 +1027,36 @@ pub(crate) fn cancel_unfinished_tools(
         .map(|(id, _, _)| (*id).to_string())
         .collect::<Vec<_>>();
     fence_ids(session_id, pending_ids);
-    marked
+    Ok(marked)
 }
 
-pub(crate) fn close(session_id: Uuid) {
-    let Ok(mut open) = journals().lock() else {
-        return;
-    };
-    let Some(journal) = open.remove(&session_id) else {
+pub(crate) fn close(session_id: Uuid) -> io::Result<()> {
+    let mut open = journals()
+        .lock()
+        .map_err(|_| io::Error::other("in-flight turn journal coordinator is unavailable"))?;
+    let Some(journal) = open.get(&session_id) else {
+        drop(open);
         clear_fence(session_id);
-        return;
+        return Ok(());
     };
-    clear_fence(session_id);
     if journal.quarantined {
-        return;
+        open.remove(&session_id);
+        drop(open);
+        clear_fence(session_id);
+        return Ok(());
     }
-    let mut document = journal.document;
+    let mut document = journal.document.clone();
+    let path = journal.path.clone();
     document.open = false;
     document.tools.clear();
-    if document.checkpoint.is_some() {
-        let _ = store_document(&journal.path, &document);
-        return;
+    store_document(&path, &document)?;
+    if document.checkpoint.is_none() {
+        let _ = fs::remove_file(&path);
     }
-    if store_document(&journal.path, &document).is_ok() {
-        let _ = fs::remove_file(&journal.path);
-    }
+    open.remove(&session_id);
+    drop(open);
+    clear_fence(session_id);
+    Ok(())
 }
 
 pub(crate) fn record_checkpoint(
@@ -1138,7 +1157,7 @@ mod tests {
         assert!(text.contains("\"event\":\"mutating_tool\""));
         assert!(!text.contains("approved"));
         assert!(!text.contains("run everything"));
-        close(session);
+        close(session).unwrap();
         assert!(journal_path(dir.path(), session).is_file());
         assert!(resume(dir.path(), session).unwrap().is_none());
         assert!(journal_path(dir.path(), session).is_file());
@@ -1171,7 +1190,7 @@ mod tests {
         )
         .unwrap();
         after_tool(Some(&session.to_string()), "read-1", None).unwrap();
-        close(session);
+        close(session).unwrap();
         assert!(resume(dir.path(), session).unwrap().is_none());
         assert!(!journal_path(dir.path(), session).exists());
     }
@@ -1507,7 +1526,7 @@ mod tests {
         )
         .unwrap();
         crash_at(boundary, "after_before_command");
-        cancel_unfinished_tools(session, &[]);
+        cancel_unfinished_tools(session, &[]).unwrap();
         crash_at(boundary, "after_cancel");
         crate::checkpoint::arm(
             Some(&session_text),
@@ -1523,7 +1542,7 @@ mod tests {
         record_checkpoint(Some(&dir), Some(&session_text), &record).unwrap();
         crash_at(boundary, "after_checkpoint");
         crash_at(boundary, "before_close");
-        close(session);
+        close(session).unwrap();
         std::process::abort();
     }
 
@@ -1764,7 +1783,7 @@ mod tests {
                 "resume must not repeat the finished mutation at {boundary}"
             );
             assert_journal_hides_secrets(&journal);
-            close(session);
+            close(session).unwrap();
         }
     }
 
@@ -1808,7 +1827,7 @@ mod tests {
         assert!(!plan.needs_confirmation());
         assert!(torn.is_file());
         assert_skip(session, "write-1", "write_file", WRITE_ARGS);
-        close(session);
+        close(session).unwrap();
     }
 
     fn release_journal_handle(session: Uuid) {
@@ -1837,7 +1856,7 @@ mod tests {
         )
         .unwrap();
         after_tool(Some(&session.to_string()), "read-1", None).unwrap();
-        let marked = cancel_unfinished_tools(session, &[]);
+        let marked = cancel_unfinished_tools(session, &[]).unwrap();
         assert_eq!(marked.len(), 1);
         assert_eq!(marked[0].0, "cmd-1");
         assert_eq!(marked[0].1, arguments_digest(secret));
@@ -1846,7 +1865,7 @@ mod tests {
         assert!(text.contains("\"phase\":\"finished\""));
         assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
         assert!(!text.contains("echo"));
-        close(session);
+        close(session).unwrap();
     }
 
     #[test]
@@ -1862,7 +1881,7 @@ mod tests {
             ApprovalDecision::UserApproved,
         )
         .unwrap();
-        cancel_unfinished_tools(session, &[]);
+        cancel_unfinished_tools(session, &[]).unwrap();
         release_journal_handle(session);
         let plan = resume(dir.path(), session).unwrap().unwrap();
         assert!(plan.needs_confirmation());
@@ -1896,7 +1915,7 @@ mod tests {
             .unwrap(),
             ToolGate::Run
         ));
-        close(session);
+        close(session).unwrap();
     }
 
     #[test]
@@ -1914,7 +1933,7 @@ mod tests {
         assert_eq!(plan.ask[0].tool_call_id, "cmd-1");
         assert!(!plan.notice.contains("cancelled by user"));
         assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
-        close(session);
+        close(session).unwrap();
     }
 
     #[test]
@@ -1938,7 +1957,7 @@ mod tests {
         assert_eq!(plan.ask.len(), 1);
         assert!(!plan.notice.contains("cancelled by user"));
         assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
-        close(session);
+        close(session).unwrap();
     }
 
     #[test]
@@ -1953,7 +1972,7 @@ mod tests {
             ApprovalDecision::ModeAllowed,
         )
         .unwrap();
-        cancel_unfinished_tools(session, &[]);
+        cancel_unfinished_tools(session, &[]).unwrap();
         assert!(matches!(
             before_tool(
                 Some(&session.to_string()),
@@ -1965,7 +1984,7 @@ mod tests {
             .unwrap(),
             ToolGate::Hold { .. }
         ));
-        close(session);
+        close(session).unwrap();
     }
 
     #[test]
@@ -1973,7 +1992,8 @@ mod tests {
         let (dir, session) = scope();
         let secret = r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#;
         begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
-        let marked = cancel_unfinished_tools(session, &[("pending-1", "run_command", secret)]);
+        let marked =
+            cancel_unfinished_tools(session, &[("pending-1", "run_command", secret)]).unwrap();
         assert_eq!(marked.len(), 1);
         assert_eq!(marked[0].0, "pending-1");
         assert_eq!(marked[0].1, arguments_digest(secret));
@@ -1993,7 +2013,7 @@ mod tests {
             .unwrap(),
             ToolGate::Hold { .. }
         ));
-        close(session);
+        close(session).unwrap();
     }
 
     #[test]
@@ -2008,12 +2028,12 @@ mod tests {
             ApprovalDecision::UserApproved,
         )
         .unwrap();
-        cancel_unfinished_tools(session, &[]);
+        cancel_unfinished_tools(session, &[]).unwrap();
         after_tool(Some(&session.to_string()), "cmd-1", None).unwrap();
         let text = String::from_utf8(fs::read(journal_path(dir.path(), session)).unwrap()).unwrap();
         assert!(text.contains("\"phase\":\"cancelled\""));
         assert!(!text.contains("\"phase\":\"finished\""));
-        close(session);
+        close(session).unwrap();
     }
 
     #[test]
@@ -2028,13 +2048,13 @@ mod tests {
             ApprovalDecision::UserApproved,
         )
         .unwrap();
-        cancel_unfinished_tools(session, &[]);
+        cancel_unfinished_tools(session, &[]).unwrap();
         assert_eq!(cancelled_tool_ids(session), vec!["cmd-1".to_string()]);
         release_journal_handle(session);
         let plan = resume(dir.path(), session).unwrap().unwrap();
         assert!(plan.notice.contains("cancelled by user"));
         assert_eq!(cancelled_tool_ids(session), vec!["cmd-1".to_string()]);
-        close(session);
+        close(session).unwrap();
     }
 
     #[test]
@@ -2062,10 +2082,10 @@ mod tests {
             &[("cmd-1", "run_command"), ("read-1", "read_file")]
         ));
         assert!(!execution_blocked(session, &[("read-1", "read_file")]));
-        cancel_unfinished_tools(session, &[]);
+        cancel_unfinished_tools(session, &[]).unwrap();
         assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
         assert!(!execution_blocked(session, &[("read-1", "read_file")]));
-        close(session);
+        close(session).unwrap();
     }
 
     #[test]
@@ -2109,7 +2129,7 @@ mod tests {
         let plan = plan.expect("resume must recover after a brief foreign lock holder exits");
         assert!(plan.needs_confirmation());
         assert_eq!(plan.ask.len(), 1);
-        close(session);
+        close(session).unwrap();
     }
 
     fn hold_lock_child() {
@@ -2129,5 +2149,175 @@ mod tests {
         marker.write_all(b"ready").unwrap();
         marker.sync_all().unwrap();
         std::thread::sleep(Duration::from_millis(200));
+    }
+
+    #[cfg(unix)]
+    struct RestoreDirPerms {
+        path: PathBuf,
+        original: fs::Permissions,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreDirPerms {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, self.original.clone());
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_journal_dir_readonly(scope: &Path) -> RestoreDirPerms {
+        use std::os::unix::fs::PermissionsExt;
+        let path = journal_dir(scope);
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_mode(0o555);
+        fs::set_permissions(&path, readonly).unwrap();
+        RestoreDirPerms { path, original }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_persist_failure_is_reported() {
+        let (dir, session) = scope();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "cmd-1",
+            "run_command",
+            r#"{"command":"sleep 1"}"#,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        let restore = make_journal_dir_readonly(dir.path());
+        let error = cancel_unfinished_tools(session, &[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(cancelled_tool_ids(session), vec!["cmd-1".to_string()]);
+        drop(restore);
+        let text = String::from_utf8(fs::read(journal_path(dir.path(), session)).unwrap()).unwrap();
+        assert!(text.contains("\"phase\":\"started\""));
+        assert!(!text.contains("\"phase\":\"cancelled\""));
+        close(session).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_persist_failure_is_reported_and_keeps_the_journal() {
+        let (dir, session) = scope();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "read-1",
+            "read_file",
+            r#"{"path":"note.txt"}"#,
+            ApprovalDecision::ModeAllowed,
+        )
+        .unwrap();
+        after_tool(Some(&session.to_string()), "read-1", None).unwrap();
+        let restore = make_journal_dir_readonly(dir.path());
+        let error = close(session).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(journal_path(dir.path(), session).is_file());
+        assert!(resume(dir.path(), session).unwrap().is_none());
+        drop(restore);
+        close(session).unwrap();
+        assert!(!journal_path(dir.path(), session).exists());
+    }
+
+    #[test]
+    fn portable_exclusive_file_lock_fails_closed_when_held() {
+        if std::env::var_os("CA_TURN_JOURNAL_HOLD_PORTABLE_LOCK").is_some() {
+            hold_portable_lock_child();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.lock");
+        let holder = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        lock_file_exclusive(&holder).unwrap();
+        let waiter = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let same_process = lock_file_exclusive(&waiter).unwrap_err();
+        assert_eq!(same_process.kind(), io::ErrorKind::WouldBlock);
+        drop(waiter);
+        drop(holder);
+
+        let ready = dir.path().join("ready");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .arg("--exact")
+            .arg("turn_journal::tests::portable_exclusive_file_lock_fails_closed_when_held")
+            .env("CA_TURN_JOURNAL_HOLD_PORTABLE_LOCK", "1")
+            .env("CA_TURN_JOURNAL_LOCK", &path)
+            .env("CA_TURN_JOURNAL_READY", &ready)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = child.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.is_file() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("portable lock holder child did not become ready");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let blocked = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let error = lock_file_exclusive(&blocked).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let _ = child.kill();
+        let _ = child.wait();
+        lock_file_exclusive(&blocked).unwrap();
+    }
+
+    fn hold_portable_lock_child() {
+        let path = PathBuf::from(std::env::var("CA_TURN_JOURNAL_LOCK").unwrap());
+        let ready = PathBuf::from(std::env::var("CA_TURN_JOURNAL_READY").unwrap());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        lock_file_exclusive(&file).unwrap();
+        let mut marker = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(ready)
+            .unwrap();
+        marker.write_all(b"ready").unwrap();
+        marker.sync_all().unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_lock_exclusive_fails_closed_when_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.lock");
+        let holder = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        lock_exclusive(&holder).unwrap();
+        let waiter = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let error = lock_exclusive(&waiter).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
 }

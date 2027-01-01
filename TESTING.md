@@ -37,6 +37,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+Turn-journal lock and persist selectors: `cancel_persist_failure_is_reported`, `close_persist_failure_is_reported_and_keeps_the_journal`, `portable_exclusive_file_lock_fails_closed_when_held`, `interrupt_reports_turn_journal_cancel_persist_failure`, `close_persist_warning_is_appended_to_status`, `resume_waits_out_a_brief_foreign_lock_holder`, `turn_journal`.
+
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
 Auto-compact countdown and prompt-cache statusline selectors: `automatic_threshold_defaults_to_eighty_percent_only_for_known_windows`, `cache_life_counts_remaining_ttl_and_omits_unknown_routes`, `auto_compact_countdown_uses_the_published_threshold`, `prompt_cache_indicator_shows_warm_expiry_and_cold`.
