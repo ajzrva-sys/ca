@@ -362,7 +362,8 @@ async fn run(
         read_only_roots: workspace.roots().iter().map(|r| r.path.clone()).collect(),
         temporary_directory: temporary.path().to_path_buf(),
         network_allowed: false,
-        host_credentials: true,
+        host_credentials: false,
+        host_credentials_writable: false,
         proxy_port: None,
         hide_other_processes: true,
     };

@@ -1,5 +1,10 @@
 # Next steps
 
+## MCP and formatter host-credential writes
+
+Status: Done
+Networked stdio MCP servers read host Git, SSH, and GitHub credential files and cannot write them unless user config sets `host_credentials = "read-write"`. Project `.ca/mcp.toml` still needs the existing trust gate before that write grant applies. The formatter receives no host-credential grant. Ordinary `run_command` credential writes are unchanged. The plan is [SEC-mcp-credential-readonly](docs/exec-plans/completed/SEC-mcp-credential-readonly.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done

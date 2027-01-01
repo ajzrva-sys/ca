@@ -1957,6 +1957,7 @@ impl McpManager {
                     temporary_directory: temporary_directory.path().to_path_buf(),
                     network_allowed,
                     host_credentials: true,
+                    host_credentials_writable: false,
                     proxy_port: None,
                     hide_other_processes: false,
                 },
@@ -2137,6 +2138,7 @@ impl McpManager {
                     temporary_directory: temporary_directory.path().to_path_buf(),
                     network_allowed: false,
                     host_credentials: true,
+                    host_credentials_writable: false,
                     proxy_port: None,
                     hide_other_processes: true,
                 },
@@ -2330,6 +2332,7 @@ impl McpManager {
                     temporary_directory: temporary_directory.path().to_path_buf(),
                     network_allowed,
                     host_credentials: true,
+                    host_credentials_writable: false,
                     proxy_port: None,
                     hide_other_processes: true,
                 },
@@ -2943,6 +2946,7 @@ impl McpManager {
                     temporary_directory: temporary_directory.to_path_buf(),
                     network_allowed: definition.config.network,
                     host_credentials: true,
+                    host_credentials_writable: mcp_host_credentials_writable(definition),
                     proxy_port: None,
                     hide_other_processes: false,
                 },
@@ -4121,6 +4125,16 @@ pub(crate) fn validate_server_config(config: &McpServerConfig) -> Result<(), Mcp
     Ok(())
 }
 
+fn mcp_host_credentials_writable(definition: &ServerDefinition) -> bool {
+    if !definition.config.host_credentials.is_read_write() {
+        return false;
+    }
+    match definition.origin {
+        McpConfigOrigin::User => true,
+        McpConfigOrigin::Project => definition.trusted,
+    }
+}
+
 fn validate_oauth_config(config: &McpServerConfig, resource: &str) -> Result<(), McpError> {
     let oauth = &config.oauth;
     if !oauth.enabled {
@@ -4906,6 +4920,7 @@ mod tests {
                 network: false,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         if access == "delegate" {
@@ -5473,6 +5488,7 @@ mod tests {
                 network: false,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         config.mcp.mechanistic = crate::config::MechanisticMcpConfig {
@@ -5573,6 +5589,7 @@ mod tests {
                 network: false,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         config.mcp.mechanistic = crate::config::MechanisticMcpConfig {
@@ -6154,6 +6171,7 @@ mod tests {
                 network: true,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let manager =
@@ -6207,7 +6225,8 @@ try:
                 second_page = [
                     {"name":"binary","inputSchema":{"type":"object"}},
                     {"name":"huge","inputSchema":{"type":"object","properties":{"size":{"type":"integer"}}}},
-                    {"name":"network_probe","inputSchema":{"type":"object","properties":{"host":{"type":"string"},"port":{"type":"integer"}},"required":["host","port"]}}
+                    {"name":"network_probe","inputSchema":{"type":"object","properties":{"host":{"type":"string"},"port":{"type":"integer"}},"required":["host","port"]}},
+                    {"name":"credential_probe","inputSchema":{"type":"object"}}
                 ]
                 if changed or (drift_file and os.path.exists(drift_file)):
                     second_page.append({"name":"refreshed","inputSchema":{"type":"object"}})
@@ -6234,6 +6253,28 @@ try:
                 content = [{"type":"text","text":json.dumps(sorted(os.environ.keys()))}]
             elif name == "binary":
                 content = [{"type":"image","data":"AA==","mimeType":"image/png"}]
+            elif name == "credential_probe":
+                home = os.environ.get("HOME", "")
+                ssh = os.path.join(home, ".ssh", "config")
+                creds = os.path.join(home, ".git-credentials")
+                def read_text(path):
+                    try:
+                        with open(path) as handle:
+                            handle.read()
+                        return "ok"
+                    except OSError:
+                        return "err"
+                def write_text(path):
+                    try:
+                        with open(path, "a") as handle:
+                            handle.write("x")
+                        return "ok"
+                    except OSError:
+                        return "err"
+                value = "ssh_read=%s;creds_read=%s;ssh_write=%s;creds_write=%s" % (
+                    read_text(ssh), read_text(creds), write_text(ssh), write_text(creds)
+                )
+                content = [{"type":"text","text":value}]
             elif name == "network_probe":
                 import socket
                 try:
@@ -6300,6 +6341,7 @@ finally:
                 network: false,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         config
@@ -6466,6 +6508,7 @@ finally:
                 network: true,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let manager =
@@ -6509,6 +6552,7 @@ finally:
             network: true,
             oauth: Default::default(),
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         validate_server_config(&safe).unwrap();
         let parsed: ProjectMcpFile =
@@ -6558,6 +6602,7 @@ finally:
             network: true,
             oauth: Default::default(),
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         for (name, value) in [
             ("X-Api-Key", "literal-secret"),
@@ -6611,6 +6656,7 @@ finally:
                 scopes: vec!["tools.read".into()],
             },
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         validate_server_config(&config).unwrap();
         let debug = format!("{config:?}");
@@ -6675,6 +6721,7 @@ finally:
                 ..Default::default()
             },
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         for issuer in [
             "http://login.invalid",
@@ -6717,6 +6764,7 @@ finally:
                 network: true,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let manager =
@@ -6816,6 +6864,7 @@ finally:
                     ..Default::default()
                 },
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let manager = McpManager::load_with_oauth_dependencies(
@@ -6898,6 +6947,7 @@ finally:
                     ..Default::default()
                 },
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let manager = McpManager::load_with_oauth_dependencies(
@@ -7009,6 +7059,7 @@ finally:
                 network: true,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let manager =
@@ -7079,6 +7130,7 @@ finally:
                 network: true,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let manager =
@@ -7236,6 +7288,7 @@ finally:
                 network: false,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let _manager =
@@ -8224,6 +8277,7 @@ for line in sys.stdin:
                 network: false,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         config
@@ -8649,5 +8703,150 @@ for line in sys.stdin:
             .get("mcp__fake__echo")
             .is_some());
         manager.shutdown().await;
+    }
+
+    fn credential_home() -> TempDir {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/config"), "Host example\n").unwrap();
+        std::fs::write(home.path().join(".git-credentials"), "https://example\n").unwrap();
+        home
+    }
+
+    async fn probe_stdio_credentials(
+        writable: bool,
+        home: &TempDir,
+        workspace_temp: &TempDir,
+    ) -> String {
+        let script = write_fake_server(workspace_temp);
+        let marker = workspace_temp.path().join(if writable {
+            "writable-credentials-closed"
+        } else {
+            "readonly-credentials-closed"
+        });
+        let mut config = fake_config(&script, &marker, "normal");
+        let server = config.mcp.servers.get_mut("fake").unwrap();
+        server.network = true;
+        server.timeout_secs = 10;
+        if writable {
+            server.host_credentials = crate::config::McpHostCredentialAccess::ReadWrite;
+        }
+        let mut manager = McpManager::load(
+            &config,
+            workspace(workspace_temp),
+            SandboxMode::Required,
+            true,
+        )
+        .unwrap();
+        manager
+            .base_environment
+            .insert("HOME".into(), home.path().to_string_lossy().into_owned());
+        let catalog = manager.catalog().await;
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+        let search = manager
+            .search_tools("credential_probe", Some("fake"), 1)
+            .await;
+        assert!(search.is_success(), "{}", search.model_text());
+        let result = manager
+            .call_tool("mcp__fake__credential_probe", serde_json::json!({}))
+            .await
+            .unwrap();
+        manager.shutdown().await;
+        result.model_text().to_string()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_stdio_mcp_reads_host_credentials_and_denies_writes_by_default() {
+        assert!(
+            crate::linux_sandbox::confinement_available(),
+            "this host cannot fail-close linux confinement"
+        );
+        let workspace_temp = tempfile::tempdir().unwrap();
+        let home = credential_home();
+        let report = probe_stdio_credentials(false, &home, &workspace_temp).await;
+        assert!(report.contains("ssh_read=ok"), "{report}");
+        assert!(report.contains("creds_read=ok"), "{report}");
+        assert!(report.contains("ssh_write=err"), "{report}");
+        assert!(report.contains("creds_write=err"), "{report}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".ssh/config")).unwrap(),
+            "Host example\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".git-credentials")).unwrap(),
+            "https://example\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_stdio_mcp_read_write_opt_in_restores_credential_writes() {
+        assert!(
+            crate::linux_sandbox::confinement_available(),
+            "this host cannot fail-close linux confinement"
+        );
+        let workspace_temp = tempfile::tempdir().unwrap();
+        let home = credential_home();
+        let report = probe_stdio_credentials(true, &home, &workspace_temp).await;
+        assert!(report.contains("ssh_read=ok"), "{report}");
+        assert!(report.contains("creds_read=ok"), "{report}");
+        assert!(report.contains("ssh_write=ok"), "{report}");
+        assert!(report.contains("creds_write=ok"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn project_mcp_read_write_credentials_require_the_existing_trust_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join(".ca")).unwrap();
+        let raw = br#"[servers.project]
+command = "/bin/echo"
+host_credentials = "read-write"
+"#;
+        std::fs::write(temp.path().join(".ca/mcp.toml"), raw).unwrap();
+        let config = CaConfig::default();
+        let untrusted =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        assert_eq!(
+            untrusted.statuses().await[0].state,
+            McpServerState::Untrusted
+        );
+        assert!(matches!(
+            untrusted.ensure_started("project").await,
+            Err(McpError::Untrusted(_))
+        ));
+
+        let mut trusted_config = CaConfig::default();
+        trusted_config.mcp.trusted_projects.push(ProjectMcpTrust {
+            workspace: temp.path().canonicalize().unwrap(),
+            sha256: hex_digest(raw),
+            network: false,
+        });
+        let trusted = McpManager::load(
+            &trusted_config,
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        let definition = trusted
+            .inner
+            .lock()
+            .await
+            .definitions
+            .get("project")
+            .cloned()
+            .unwrap();
+        assert!(definition.trusted);
+        assert!(mcp_host_credentials_writable(&definition));
+        let untrusted_definition = untrusted
+            .inner
+            .lock()
+            .await
+            .definitions
+            .get("project")
+            .cloned()
+            .unwrap();
+        assert!(!mcp_host_credentials_writable(&untrusted_definition));
     }
 }

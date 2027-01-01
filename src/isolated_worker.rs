@@ -444,6 +444,7 @@ pub fn launch_confined(
         temporary_directory: channel.clone(),
         network_allowed: false,
         host_credentials: false,
+        host_credentials_writable: false,
         proxy_port: None,
         hide_other_processes: true,
     };
@@ -660,6 +661,7 @@ mod tests {
             temporary_directory: directory.path().to_path_buf(),
             network_allowed: false,
             host_credentials: false,
+            host_credentials_writable: false,
             proxy_port: None,
             hide_other_processes: true,
         })
@@ -722,6 +724,7 @@ mod tests {
             temporary_directory: directory.path().to_path_buf(),
             network_allowed: false,
             host_credentials: false,
+            host_credentials_writable: false,
             proxy_port: None,
             hide_other_processes: true,
         };

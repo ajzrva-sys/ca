@@ -386,6 +386,7 @@ it is cloud-only. On Linux the detector usually finds nothing to skip.
 
 Skills, MCP, LSP, hooks, plugins, and managed local runtimes are optional.
 After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin of that canonical tool manifest in the profile config. A later change to tool names, descriptions, or input schemas is reported by `/mcp` and blocks calls until `/mcp trust-manifest <server> <sha256>` confirms the live hash. Key order in a schema does not count as drift.
+Networked stdio MCP servers can read host Git, SSH, and GitHub credential files. Writes stay denied unless the user config sets `host_credentials = "read-write"` for that server. That opt-in is a credential risk. A project `.ca/mcp.toml` write grant still needs the existing project trust gate.
 `--skill ID` selects an exact filesystem skill; `--plugin-dir DIR` loads a
 validated plugin for this process. Shell integration is available through
 `ca shell-integration zsh` and explicit install/uninstall commands.
