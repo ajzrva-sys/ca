@@ -716,7 +716,7 @@ pub async fn execute_tool_with_context(
             privacy.as_deref(),
         );
     }
-    attach_live_notices(name, args, &context.cwd, result)
+    attach_live_notices(name, args, &context.cwd, context.job_owner, result)
 }
 
 fn reencode_view_image(bytes: Vec<u8>) -> Vec<u8> {
@@ -747,6 +747,7 @@ fn attach_live_notices(
     name: &str,
     args: &Value,
     cwd: &std::path::Path,
+    owner: crate::jobs::JobOwner,
     result: ToolExecutionResult,
 ) -> ToolExecutionResult {
     if !result.is_success() {
@@ -784,7 +785,7 @@ fn attach_live_notices(
             }
         }
     }
-    if let Some(note) = crate::background_reminder::take_process_reminder() {
+    if let Some(note) = crate::background_reminder::take_reminder_for(owner) {
         extra.push('\n');
         extra.push_str(&note);
     }
@@ -2846,6 +2847,20 @@ async fn classify_job_result_owned(
             | crate::jobs::JobStatus::TimedOut
             | crate::jobs::JobStatus::Cancelled
     );
+    if matches!(
+        job.status,
+        crate::jobs::JobStatus::Completed { .. } | crate::jobs::JobStatus::Cancelled
+    ) {
+        crate::background_reminder::record_finished_for(
+            owner,
+            crate::background_reminder::FinishedJob::new(
+                job.id.to_string(),
+                job.command.clone(),
+                crate::background_reminder::BackgroundKind::Command,
+                matches!(job.status, crate::jobs::JobStatus::Cancelled),
+            ),
+        );
+    }
     let mut result = classify_job_result(job, network_requested);
     if terminal {
         if let Ok(Some(batch)) = crate::command_mutations::settle_command(owner).await {
@@ -2883,17 +2898,6 @@ fn classify_job_result(job: crate::jobs::JobInfo, network_requested: bool) -> To
             | crate::jobs::JobStatus::Running
             | crate::jobs::JobStatus::Cancelling
     );
-    if matches!(
-        job.status,
-        crate::jobs::JobStatus::Completed { .. } | crate::jobs::JobStatus::Cancelled
-    ) {
-        crate::background_reminder::record_finished(crate::background_reminder::FinishedJob::new(
-            job.id.to_string(),
-            job.command.clone(),
-            crate::background_reminder::BackgroundKind::Command,
-            matches!(job.status, crate::jobs::JobStatus::Cancelled),
-        ));
-    }
     match job.status {
         crate::jobs::JobStatus::Completed { .. }
         | crate::jobs::JobStatus::Failed { .. }
@@ -6841,27 +6845,35 @@ mod job_tool_tests {
             stderr_omitted_bytes: 0,
             background: true,
         };
+        let owner = crate::jobs::JobOwner::new(None);
+        crate::background_reminder::record_finished_for(
+            owner,
+            crate::background_reminder::FinishedJob::new(
+                job.id.to_string(),
+                job.command.clone(),
+                crate::background_reminder::BackgroundKind::Command,
+                true,
+            ),
+        );
         let classified = classify_job_result(job, false);
         assert!(classified.model_text().contains("cancelled") || !classified.is_success());
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("note.txt"), "hello\n").unwrap();
-        let result = execute_tool(
-            "read_file",
-            &json!({"path": "note.txt"}),
-            temp.path().to_str().unwrap(),
+        let workspace = crate::workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let context = ToolContext::native_read(
+            &workspace,
             2,
-        )
-        .await;
+            ToolProfile::Main,
+            crate::sandbox::SandboxMode::PolicyOnly,
+            owner,
+        );
+        let result =
+            execute_tool_with_context("read_file", &json!({"path": "note.txt"}), &context).await;
         let text = result.model_text().to_string();
         assert!(text.contains("deploy-canary"), "{text}");
         assert!(text.contains("do not restart it."), "{text}");
-        let again = execute_tool(
-            "read_file",
-            &json!({"path": "note.txt"}),
-            temp.path().to_str().unwrap(),
-            2,
-        )
-        .await;
+        let again =
+            execute_tool_with_context("read_file", &json!({"path": "note.txt"}), &context).await;
         assert!(!again.model_text().contains("deploy-canary"));
     }
 
@@ -7369,15 +7381,18 @@ mod job_tool_tests {
 
     #[tokio::test]
     async fn await_job_timeout_returns_running_status_instead_of_hanging() {
-        crate::background_reminder::record_finished(crate::background_reminder::FinishedJob::new(
-            format!("prior-{}", uuid::Uuid::new_v4()),
-            "earlier command",
-            crate::background_reminder::BackgroundKind::Command,
-            false,
-        ));
         let root = tempfile::tempdir().unwrap();
         let workspace = crate::workspace::WorkspaceContext::discover(root.path()).unwrap();
         let owner = crate::jobs::JobOwner::new(None);
+        crate::background_reminder::record_finished_for(
+            owner,
+            crate::background_reminder::FinishedJob::new(
+                format!("prior-{}", uuid::Uuid::new_v4()),
+                "earlier command",
+                crate::background_reminder::BackgroundKind::Command,
+                false,
+            ),
+        );
         let started = execute_tool_in_workspace_policy_owned(
             "run_command",
             &json!({"command": "sleep 30", "background": true}),

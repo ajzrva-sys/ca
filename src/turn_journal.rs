@@ -12,7 +12,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+const LOCK_RETRY_DEADLINE: Duration = Duration::from_secs(1);
+const LOCK_RETRY_POLL: Duration = Duration::from_millis(10);
 
 const VERSION: u32 = 1;
 const MAX_TOOLS: usize = 64;
@@ -587,6 +591,25 @@ fn install_lock(scope: &Path, session_id: Uuid) -> io::Result<(File, PathBuf)> {
     Ok((lock, path))
 }
 
+fn install_lock_retrying_brief_holders(
+    scope: &Path,
+    session_id: Uuid,
+) -> io::Result<(File, PathBuf)> {
+    let deadline = Instant::now() + LOCK_RETRY_DEADLINE;
+    loop {
+        match install_lock(scope, session_id) {
+            Ok(locked) => return Ok(locked),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+                std::thread::sleep(LOCK_RETRY_POLL);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io::Result<()> {
     let mut open = journals()
         .lock()
@@ -684,6 +707,26 @@ pub(crate) fn begin(scope: &Path, session_id: Uuid, user_message_id: &str) -> io
 }
 
 pub(crate) fn resume(scope: &Path, session_id: Uuid) -> io::Result<Option<ResumePlan>> {
+    {
+        let open = journals()
+            .lock()
+            .map_err(|_| io::Error::other("in-flight turn journal coordinator is unavailable"))?;
+        if let Some(existing) = open.get(&session_id) {
+            if existing.recovered {
+                return Ok(Some(plan_from(existing)));
+            }
+            return Ok(None);
+        }
+    }
+    let path = journal_path(scope, session_id);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let (lock, _) = match install_lock_retrying_brief_holders(scope, session_id) {
+        Ok(locked) => locked,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let mut open = journals()
         .lock()
         .map_err(|_| io::Error::other("in-flight turn journal coordinator is unavailable"))?;
@@ -693,15 +736,9 @@ pub(crate) fn resume(scope: &Path, session_id: Uuid) -> io::Result<Option<Resume
         }
         return Ok(None);
     }
-    let path = journal_path(scope, session_id);
     if !path.exists() {
         return Ok(None);
     }
-    let (lock, _) = match install_lock(scope, session_id) {
-        Ok(locked) => locked,
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-        Err(error) => return Err(error),
-    };
     match read_document(&path, session_id) {
         Ok(document) if !document.open || document.tools.is_empty() => {
             if document.checkpoint.is_none() {
@@ -2029,5 +2066,68 @@ mod tests {
         assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
         assert!(!execution_blocked(session, &[("read-1", "read_file")]));
         close(session);
+    }
+
+    #[test]
+    fn resume_waits_out_a_brief_foreign_lock_holder() {
+        if std::env::var_os("CA_TURN_JOURNAL_HOLD_LOCK").is_some() {
+            hold_lock_child();
+            return;
+        }
+        let (dir, session) = scope();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "cmd-1",
+            "run_command",
+            r#"{"command":"sleep 1"}"#,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        release_journal_handle(session);
+        let ready = dir.path().join("ready");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .arg("--exact")
+            .arg("turn_journal::tests::resume_waits_out_a_brief_foreign_lock_holder")
+            .env("CA_TURN_JOURNAL_HOLD_LOCK", "1")
+            .env("CA_TURN_JOURNAL_LOCK", lock_path(dir.path(), session))
+            .env("CA_TURN_JOURNAL_READY", &ready)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = child.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.is_file() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("lock holder child did not become ready");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let plan = resume(dir.path(), session).unwrap();
+        let _ = child.wait();
+        let plan = plan.expect("resume must recover after a brief foreign lock holder exits");
+        assert!(plan.needs_confirmation());
+        assert_eq!(plan.ask.len(), 1);
+        close(session);
+    }
+
+    fn hold_lock_child() {
+        let path = PathBuf::from(std::env::var("CA_TURN_JOURNAL_LOCK").unwrap());
+        let ready = PathBuf::from(std::env::var("CA_TURN_JOURNAL_READY").unwrap());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        lock_exclusive(&file).unwrap();
+        let mut marker = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(ready)
+            .unwrap();
+        marker.write_all(b"ready").unwrap();
+        marker.sync_all().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
     }
 }

@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::process::Command;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const BUSY_RETRY_POLL: Duration = Duration::from_millis(10);
 const MAX_LIST_BYTES: usize = 64 * 1024;
 const MAX_SESSIONS: usize = 500;
 
@@ -141,10 +142,19 @@ impl TmuxManager {
     pub fn attach(&self, name: &str) -> Result<ExitStatus, TerminalSessionError> {
         validate_existing_name(name)?;
         let target = format!("={name}");
-        let mut command = std::process::Command::new(&self.executable);
-        command.args(["attach-session", "-t", &target]);
-        crate::run_environment::apply_std(&mut command);
-        command.status().map_err(map_spawn_error)
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        loop {
+            let mut command = std::process::Command::new(&self.executable);
+            command.args(["attach-session", "-t", &target]);
+            crate::run_environment::apply_std(&mut command);
+            match command.status() {
+                Ok(status) => return Ok(status),
+                Err(error) if executable_busy(&error) && Instant::now() < deadline => {
+                    std::thread::sleep(BUSY_RETRY_POLL);
+                }
+                Err(error) => return Err(map_spawn_error(error)),
+            }
+        }
     }
 
     async fn run(&self, args: &[&str]) -> Result<std::process::Output, TerminalSessionError> {
@@ -160,18 +170,29 @@ impl TmuxManager {
         &self,
         args: &[&str],
     ) -> Result<std::process::Output, TerminalSessionError> {
-        let mut command = Command::new(&self.executable);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        crate::run_environment::apply_tokio(&mut command);
-        tokio::time::timeout(COMMAND_TIMEOUT, command.output())
-            .await
-            .map_err(|_| TerminalSessionError::TimedOut)?
-            .map_err(map_spawn_error)
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        loop {
+            let mut command = Command::new(&self.executable);
+            command
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            crate::run_environment::apply_tokio(&mut command);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TerminalSessionError::TimedOut);
+            }
+            match tokio::time::timeout(remaining, command.output()).await {
+                Ok(Ok(output)) => return Ok(output),
+                Ok(Err(error)) if executable_busy(&error) && Instant::now() < deadline => {
+                    tokio::time::sleep(BUSY_RETRY_POLL).await;
+                }
+                Ok(Err(error)) => return Err(map_spawn_error(error)),
+                Err(_) => return Err(TerminalSessionError::TimedOut),
+            }
+        }
     }
 }
 
@@ -201,6 +222,10 @@ fn validate_existing_name(name: &str) -> Result<(), TerminalSessionError> {
     valid_existing_name(name)
         .then_some(())
         .ok_or(TerminalSessionError::InvalidName)
+}
+
+fn executable_busy(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::ExecutableFileBusy
 }
 
 fn map_spawn_error(error: std::io::Error) -> TerminalSessionError {
@@ -233,14 +258,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("tmux");
         let log = root.path().join("argv.log");
-        std::fs::write(
-            &script,
-            format!(
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&script).unwrap();
+            write!(
+                file,
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{script_body}\n",
                 log.display()
-            ),
-        )
-        .unwrap();
+            )
+            .unwrap();
+            file.sync_all().unwrap();
+        }
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
@@ -265,6 +293,25 @@ mod tests {
         let sessions = manager.list().await.unwrap();
         assert_eq!(sessions[0].name, "alpha team");
         assert_eq!(sessions[0].attached_clients, 3);
+        assert_eq!(sessions[1].windows, 2);
+    }
+
+    #[tokio::test]
+    async fn list_retries_while_the_executable_is_still_open_for_write() {
+        let (root, manager, _log) =
+            fake_tmux("printf 'zeta\\t2\\t0\\t20\\nalpha team\\t1\\t3\\t10\\n'");
+        let script = root.path().join("tmux");
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(writer);
+        });
+        let sessions = manager.list().await.unwrap();
+        release.await.unwrap();
+        assert_eq!(sessions[0].name, "alpha team");
         assert_eq!(sessions[1].windows, 2);
     }
 

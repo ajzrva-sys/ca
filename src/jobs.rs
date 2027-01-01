@@ -2134,6 +2134,18 @@ impl BoundedText {
 mod tests {
     use super::*;
 
+    fn isolated_job_cwd() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn job_cwd(dir: &tempfile::TempDir) -> String {
+        dir.path().to_string_lossy().into_owned()
+    }
+
+    fn job_roots(dir: &tempfile::TempDir) -> Vec<std::path::PathBuf> {
+        vec![std::fs::canonicalize(dir.path()).unwrap()]
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn privacy_command_workspace_retains_admitted_invocation_and_terminal_evidence() {
@@ -2831,12 +2843,13 @@ mod tests {
 
     #[tokio::test]
     async fn streams_stdout_and_stderr_and_completes() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let mut events = manager.subscribe();
         let id = manager
             .start(
                 "printf out; printf err >&2",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 false,
                 Duration::from_secs(2),
             )
@@ -2892,11 +2905,12 @@ mod tests {
 
     #[tokio::test]
     async fn stdin_reaches_a_running_job() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let id = manager
             .start(
                 "read line; printf '%s' \"$line\"",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 false,
                 Duration::from_secs(2),
             )
@@ -2908,9 +2922,15 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_reaps_the_job() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let id = manager
-            .start("sleep 10", "/tmp", true, Duration::from_secs(20))
+            .start(
+                "sleep 10",
+                job_cwd(&job_cwd_dir),
+                true,
+                Duration::from_secs(20),
+            )
             .await
             .unwrap();
         manager.kill(id).await.unwrap();
@@ -2921,12 +2941,31 @@ mod tests {
         assert_eq!(job.status, JobStatus::Cancelled);
     }
 
-    /// Open descriptors of this process. `/dev/fd` is a live view on both
-    /// macOS and Linux; the listing handle is counted in both readings.
-    fn open_fd_count() -> usize {
-        std::fs::read_dir("/dev/fd")
-            .map(|entries| entries.count())
-            .unwrap_or(0)
+    fn capture_fd_count(owner: JobOwner) -> usize {
+        let key = owner.session_id.unwrap_or(owner.run_id).to_string();
+        let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                std::fs::read_link(entry.path()).ok().is_some_and(|target| {
+                    let text = target.to_string_lossy();
+                    text.contains("ca-inference-tests-") && text.contains(&key)
+                })
+            })
+            .count()
+    }
+
+    async fn wait_until(deadline: Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < deadline {
+            if ready() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ready()
     }
 
     /// Start a job that captures its output under an isolated owner, so the
@@ -2935,13 +2974,14 @@ mod tests {
         manager: &JobManager,
         owner: JobOwner,
         command: &str,
+        cwd: impl Into<String>,
         background: bool,
         timeout: Duration,
     ) -> Result<JobId, String> {
         manager
             .start_sandboxed_owned_with_policy_and_origin(
                 command,
-                "/tmp",
+                cwd,
                 background,
                 timeout,
                 Vec::new(),
@@ -2956,45 +2996,78 @@ mod tests {
 
     #[tokio::test]
     async fn capture_handles_close_when_a_job_finishes() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(Some(Uuid::new_v4()));
-        let warm = start_capture_job(&manager, owner, "true", true, Duration::from_secs(5))
-            .await
-            .unwrap();
+        let warm = start_capture_job(
+            &manager,
+            owner,
+            "true",
+            job_cwd(&job_cwd_dir),
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
         manager.await_job_owned(warm, owner).await.unwrap();
-        let baseline = open_fd_count();
-        let id = start_capture_job(&manager, owner, "read line", true, Duration::from_secs(10))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let during = open_fd_count();
+        let baseline = capture_fd_count(owner);
+        let id = start_capture_job(
+            &manager,
+            owner,
+            "read line",
+            job_cwd(&job_cwd_dir),
+            true,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
         assert!(
-            during > baseline,
-            "a live capture must hold descriptors: baseline {baseline}, live {during}"
+            wait_until(Duration::from_secs(2), || capture_fd_count(owner)
+                > baseline)
+            .await,
+            "a live capture must hold descriptors: baseline {baseline}, live {}",
+            capture_fd_count(owner)
         );
         manager.write_stdin_owned(id, "x\n", owner).await.unwrap();
         let job = manager.await_job_owned(id, owner).await.unwrap();
         assert_eq!(job.status, JobStatus::Completed { exit_code: 0 });
-        let after = open_fd_count();
         assert!(
-            after <= baseline,
-            "finished job leaked descriptors: baseline {baseline}, after {after}"
+            wait_until(Duration::from_secs(2), || capture_fd_count(owner)
+                <= baseline)
+            .await,
+            "finished job leaked descriptors: baseline {baseline}, after {}",
+            capture_fd_count(owner)
         );
     }
 
     #[tokio::test]
     async fn finished_jobs_release_their_capture_descriptors() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(Some(Uuid::new_v4()));
-        let warm = start_capture_job(&manager, owner, "true", true, Duration::from_secs(5))
+        let warm = start_capture_job(
+            &manager,
+            owner,
+            "true",
+            job_cwd(&job_cwd_dir),
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        manager.await_job_owned(warm, owner).await.unwrap();
+        let baseline = capture_fd_count(owner);
+        for _ in 0..50 {
+            let id = start_capture_job(
+                &manager,
+                owner,
+                "true",
+                job_cwd(&job_cwd_dir),
+                true,
+                Duration::from_secs(5),
+            )
             .await
             .unwrap();
-        manager.await_job_owned(warm, owner).await.unwrap();
-        let baseline = open_fd_count();
-        for _ in 0..50 {
-            let id = start_capture_job(&manager, owner, "true", true, Duration::from_secs(5))
-                .await
-                .unwrap();
             let job = manager.await_job_owned(id, owner).await.unwrap();
             assert_eq!(job.status, JobStatus::Completed { exit_code: 0 });
             assert!(
@@ -3004,15 +3077,18 @@ mod tests {
                 "job must have a committed capture for this test to mean anything"
             );
         }
-        let after = open_fd_count();
         assert!(
-            after <= baseline + 4,
-            "open descriptors grew from {baseline} to {after} across 50 finished jobs"
+            wait_until(Duration::from_secs(2), || capture_fd_count(owner)
+                <= baseline)
+            .await,
+            "open descriptors grew from {baseline} to {} across 50 finished jobs",
+            capture_fd_count(owner)
         );
     }
 
     #[tokio::test]
     async fn finished_job_records_are_bounded() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(Some(Uuid::new_v4()));
         let total = FINISHED_RETAINED + 10;
@@ -3021,6 +3097,7 @@ mod tests {
                 &manager,
                 owner,
                 &format!("printf '%s' {index}"),
+                job_cwd(&job_cwd_dir),
                 true,
                 Duration::from_secs(5),
             )
@@ -3047,9 +3124,15 @@ mod tests {
 
     #[tokio::test]
     async fn interrupting_foreground_waiter_stops_its_command() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let id = manager
-            .start("sleep 30 & wait", "/tmp", false, Duration::from_secs(40))
+            .start(
+                "sleep 30 & wait",
+                job_cwd(&job_cwd_dir),
+                false,
+                Duration::from_secs(40),
+            )
             .await
             .unwrap();
         let waiting_manager = manager.clone();
@@ -3072,12 +3155,13 @@ mod tests {
 
     #[tokio::test]
     async fn interrupting_waiter_leaves_promoted_and_other_owner_jobs_running() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::process();
         let id = manager
             .start_sandboxed_owned_with_origin(
                 "sleep 30",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 false,
                 Duration::from_secs(40),
                 Vec::new(),
@@ -3118,15 +3202,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn graceful_stop_waits_for_term_handler_and_preserves_final_output_once() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(None);
         let id = manager
             .start_sandboxed_owned_with_origin(
-                "trap 'printf graceful; exit 0' TERM; while :; do sleep 1; done",
-                "/tmp",
+                "trap 'printf graceful; exit 0' TERM; printf ready; while :; do sleep 1; done",
+                job_cwd(&job_cwd_dir),
                 true,
                 Duration::from_secs(20),
-                vec![std::fs::canonicalize("/tmp").unwrap()],
+                job_roots(&job_cwd_dir),
                 false,
                 crate::sandbox::SandboxMode::PolicyOnly,
                 owner,
@@ -3138,7 +3223,17 @@ mod tests {
             .reserve_completion_await_owned(id, owner)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = manager.get_owned(id, owner).await.unwrap();
+            if snapshot.stdout.contains("ready") {
+                break;
+            }
+            if Instant::now() >= ready_deadline {
+                panic!("graceful-stop job did not install its TERM trap: {snapshot:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let stopped = manager
             .stop_and_await_owned(id, owner, Duration::from_secs(2))
             .await
@@ -3159,16 +3254,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn graceful_stop_escalates_after_the_exact_grace_and_enforces_ownership() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(None);
         let other = JobOwner::new(None);
         let id = manager
             .start_sandboxed_owned_with_origin(
                 "trap '' TERM; while :; do sleep 1; done",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 true,
                 Duration::from_secs(20),
-                vec![std::fs::canonicalize("/tmp").unwrap()],
+                job_roots(&job_cwd_dir),
                 false,
                 crate::sandbox::SandboxMode::PolicyOnly,
                 owner,
@@ -3197,9 +3293,15 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_terminates_the_job() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let id = manager
-            .start("sleep 10", "/tmp", false, Duration::from_millis(30))
+            .start(
+                "sleep 10",
+                job_cwd(&job_cwd_dir),
+                false,
+                Duration::from_millis(30),
+            )
             .await
             .unwrap();
         let job = tokio::time::timeout(Duration::from_secs(2), manager.await_job(id))
@@ -3211,11 +3313,12 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_background_jobs_do_not_inherit_the_foreground_timeout() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let id = manager
             .start(
                 "sleep 0.08; printf done",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 true,
                 Duration::from_millis(20),
             )
@@ -3231,15 +3334,16 @@ mod tests {
 
     #[tokio::test]
     async fn promotion_wakes_foreground_waiter_and_removes_timeout_without_restart() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(None);
         let id = manager
             .start_sandboxed_owned_with_origin(
                 "printf before; sleep 0.08; printf after",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 false,
                 Duration::from_millis(35),
-                vec![std::fs::canonicalize("/tmp").unwrap()],
+                job_roots(&job_cwd_dir),
                 false,
                 crate::sandbox::SandboxMode::PolicyOnly,
                 owner,
@@ -3247,7 +3351,17 @@ mod tests {
             )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        let promote_deadline = Instant::now() + Duration::from_millis(30);
+        loop {
+            let snapshot = manager.get_owned(id, owner).await.unwrap();
+            if snapshot.stdout.contains("before") {
+                break;
+            }
+            if Instant::now() >= promote_deadline {
+                panic!("foreground job did not print before promotion: {snapshot:?}");
+            }
+            tokio::task::yield_now().await;
+        }
         let promoted = manager.promote_owned(id, owner).await.unwrap();
         assert!(promoted.background);
         assert!(matches!(
@@ -3265,15 +3379,16 @@ mod tests {
 
     #[tokio::test]
     async fn internal_jobs_cannot_be_promoted() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(None);
         let id = manager
             .start_sandboxed_owned(
                 "sleep 1",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 false,
                 Duration::from_secs(2),
-                vec![std::fs::canonicalize("/tmp").unwrap()],
+                job_roots(&job_cwd_dir),
                 false,
                 crate::sandbox::SandboxMode::PolicyOnly,
                 owner,
@@ -3286,15 +3401,16 @@ mod tests {
 
     #[tokio::test]
     async fn promotion_loses_safely_after_timeout_has_started() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(None);
         let id = manager
             .start_sandboxed_owned_with_origin(
                 "sleep 10",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 false,
                 Duration::from_millis(5),
-                vec![std::fs::canonicalize("/tmp").unwrap()],
+                job_roots(&job_cwd_dir),
                 false,
                 crate::sandbox::SandboxMode::PolicyOnly,
                 owner,
@@ -3302,7 +3418,17 @@ mod tests {
             )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let timeout_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = manager.get_owned(id, owner).await.unwrap();
+            if snapshot.status == JobStatus::TimedOut {
+                break;
+            }
+            if Instant::now() >= timeout_deadline {
+                panic!("job did not time out before promotion check: {snapshot:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(manager.promote_owned(id, owner).await.is_err());
         let finished = manager.await_job_owned(id, owner).await.unwrap();
         assert_eq!(finished.status, JobStatus::TimedOut);
@@ -3310,6 +3436,7 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_completion_claims_only_model_background_jobs_once() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(None);
         let mut ids = Vec::new();
@@ -3318,10 +3445,10 @@ mod tests {
                 manager
                     .start_sandboxed_owned_with_origin(
                         "printf done",
-                        "/tmp",
+                        job_cwd(&job_cwd_dir),
                         true,
                         Duration::from_secs(2),
-                        vec![std::fs::canonicalize("/tmp").unwrap()],
+                        job_roots(&job_cwd_dir),
                         false,
                         crate::sandbox::SandboxMode::PolicyOnly,
                         owner,
@@ -3345,15 +3472,16 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_await_reservation_prevents_automatic_completion_claim() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(None);
         let id = manager
             .start_sandboxed_owned_with_origin(
                 "sleep 0.03; printf done",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 true,
                 Duration::from_secs(2),
-                vec![std::fs::canonicalize("/tmp").unwrap()],
+                job_roots(&job_cwd_dir),
                 false,
                 crate::sandbox::SandboxMode::PolicyOnly,
                 owner,
@@ -3413,9 +3541,15 @@ mod tests {
 
     #[tokio::test]
     async fn output_buffers_keep_bounded_head_and_tail_with_exact_omission() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::with_buffer_bytes(8);
         let id = manager
-            .start("printf 1234567890", "/tmp", false, Duration::from_secs(2))
+            .start(
+                "printf 1234567890",
+                job_cwd(&job_cwd_dir),
+                false,
+                Duration::from_secs(2),
+            )
             .await
             .unwrap();
         let job = manager.await_job(id).await.unwrap();
@@ -3426,11 +3560,12 @@ mod tests {
 
     #[tokio::test]
     async fn stdout_and_stderr_have_independent_head_tail_bounds() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::with_buffer_bytes(8);
         let id = manager
             .start(
                 "printf 1234567890; printf abcdefghij >&2",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 false,
                 Duration::from_secs(2),
             )
@@ -3478,9 +3613,15 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_cancels_all_active_jobs() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let id = manager
-            .start("sleep 10", "/tmp", true, Duration::from_secs(20))
+            .start(
+                "sleep 10",
+                job_cwd(&job_cwd_dir),
+                true,
+                Duration::from_secs(20),
+            )
             .await
             .unwrap();
         manager.shutdown().await;
@@ -3537,16 +3678,17 @@ mod tests {
 
     #[tokio::test]
     async fn job_control_is_scoped_to_run_and_session_owner() {
+        let job_cwd_dir = isolated_job_cwd();
         let manager = JobManager::new();
         let owner = JobOwner::new(Some(Uuid::new_v4()));
         let other = JobOwner::new(owner.session_id);
         let id = manager
             .start_sandboxed_owned(
                 "sleep 10",
-                "/tmp",
+                job_cwd(&job_cwd_dir),
                 true,
                 Duration::from_secs(20),
-                vec![std::fs::canonicalize("/tmp").unwrap()],
+                job_roots(&job_cwd_dir),
                 false,
                 crate::sandbox::SandboxMode::PolicyOnly,
                 owner,
