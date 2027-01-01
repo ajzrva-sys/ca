@@ -6,7 +6,7 @@ Last updated: 2027-01-01
 
 ## Goal
 
-`cargo test --locked --offline --bin ca` with default threads no longer fails the jobs, recovery, sidecar, skill-directory reminder, identity-probe mtime, or background-job reminder tests that pass in isolation or with `--test-threads=1`.
+`cargo test --locked --offline --bin ca` with default threads no longer fails the jobs, recovery, sidecar, skill-directory reminder, identity-probe mtime, background-job reminder, turn-journal resume, or fake-tmux tests that pass in isolation or with `--test-threads=1`.
 
 ## Non-Goals
 
@@ -37,6 +37,8 @@ Allowed files:
 - `src/skill_proximity.rs`, `src/instruction_proximity.rs`
 - `src/background_reminder.rs`, `src/agent/tools.rs`
 - `src/external_runtime.rs` (cancelled-download mock and wait)
+- `src/turn_journal.rs` (resume retries a brief busy lock)
+- `src/terminal_sessions.rs` (spawn retries `ExecutableFileBusy`)
 - `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`, this plan
 
 Forbidden files/areas:
@@ -54,6 +56,8 @@ Runtime state affected: none. Tests use tempfile directories. Do not mutate user
 - Background reminders are keyed by `JobOwner`. `attach_live_notices` takes only that owner's queue.
 - Waits poll with a deadline. No `#[ignore]`.
 - Workspace overlap rules stay unchanged.
+- `turn_journal::resume` retries `WouldBlock` for up to 1s, then still treats a live owner as not a crash.
+- Tmux spawn retries `ExecutableFileBusy` inside the existing 3s command timeout.
 
 ## Milestones
 
@@ -79,6 +83,8 @@ Runtime state affected: none. Tests use tempfile directories. Do not mutate user
 - Skill reminder is named once per workspace even when other tests use other roots.
 - Background reminder stays on the next result for the same owner.
 - Recovery exclusive restore of a tempfile workspace succeeds while unrelated jobs run.
+- Journal resume recovers after a brief foreign lock holder exits, and a live owner is still not treated as a crash.
+- Fake-tmux list succeeds while the script write fd is released within 50ms.
 
 ## Validation
 
@@ -89,18 +95,18 @@ Focused:
 - `cargo fmt --all -- --check`: passed.
 
 Completion:
-- After rebase onto `main` at `6ab8260`, three full parallel `--bin ca` runs of `target/debug/deps/ca-ec6a30e6515f9e4b` with `RUST_MIN_STACK=16777216` and default threads:
-  - Run 1: 4921 passed, 15 failed, 44 ignored, 152.45s
-  - Run 2: 4921 passed, 15 failed, 44 ignored, 152.63s
-  - Run 3: 4921 passed, 15 failed, 44 ignored, 152.68s
-- The 15 remaining failures are identical across the three runs and are the out-of-scope `NO_COLOR` theme checks and Linux confinement tests. None of the known parallel flakes failed.
-- Baseline on `5e6749d` remaining after this change: 34 failed → 27 failed before sibling PRs landed. The seven tests that left that failure list are `read_file_names_a_nearby_skill_directory_once`, `cancelled_download_drops_staging_and_never_registers_the_runtime`, `capture_handles_close_when_a_job_finishes`, `finished_jobs_release_their_capture_descriptors`, `native_command_retains_workspace_activity_until_terminal_status`, `workspace_restore_blocks_native_command_before_process_spawn`, and `identity_probe_cache_rejects_same_length_rewrite_even_with_restored_mtime`.
-- Recovery (52), sidecar-named tests (5), `finished_background_command_is_named_on_the_next_tool_result`, and `bare_typed_file_mutation_obeys_global_workspace_restore_exclusion` passed in all three full runs. Recovery and the background reminder failed in the parallel group on baseline and passed after the jobs cwd and owner-keyed reminder fixes.
+- After rebase onto `main` at `beaf2e7`, three full parallel `--bin ca` runs of `target/debug/deps/ca-ec6a30e6515f9e4b` with `RUST_MIN_STACK=16777216` and default threads:
+  - Run 1: 4935 passed, 4 failed, 44 ignored, 150.65s
+  - Run 2: 4935 passed, 4 failed, 44 ignored, 150.80s
+  - Run 3: 4935 passed, 4 failed, 44 ignored, 151.45s
+- The 4 remaining failures are identical across the three runs and also fail in isolation: `isolated_child_command_runs_only_through_the_confined_worker`, `release_worker_runs_one_command_only_after_confinement_and_acceptance`, `linux_confinement_denies_sibling_io_and_blocks_tcp_and_udp`, and `write_access_native_export_and_seatbelt_copy_use_user_permissions`. The wrapper is not built on this host. None of the known parallel flakes failed.
+- Jobs (34), recovery (52), sidecar-named tests (5), terminal_sessions (8), `read_file_names_a_nearby_skill_directory_once`, `identity_probe_cache_rejects_same_length_rewrite_even_with_restored_mtime`, `finished_background_command_is_named_on_the_next_tool_result`, `crash_without_cancelled_marker_still_holds_started_tools`, `resume_pairs_cancelled_ids_without_reopening_the_live_fence`, `resume_waits_out_a_brief_foreign_lock_holder`, and `list_retries_while_the_executable_is_still_open_for_write` passed in all three full runs.
+- `terminal_sessions::` parallel module stress: 0/30 failed after the busy-exec retry. `turn_journal::` parallel module stress: 0/8 failed after the lock retry.
 - `cargo fmt --all -- --check`, `python3 scripts/check-pyramid.py`, and `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed after the rebase.
-- `python3 scripts/check-change.py` receipt `scratch/check-change/runs/20270101T045418Z-210540/report.json` passed pyramid, the focused selectors, and format. Lint failed because that script runs Clippy without `--no-deps` and reports pre-existing `crates/ca-automation` findings.
+- `python3 scripts/check-change.py` receipt `scratch/check-change/runs/20270101T061008Z-540566/report.json` passed pyramid, the focused selectors, and format. Lint failed because that script runs Clippy without `--no-deps` and reports pre-existing `crates/ca-automation` findings.
 
 Blocked checks:
-- Post-task install: this host has no `codesign` and no installed `ca`.
+- Post-task install: `bash tools/bug257_install.sh` exited 1 because this host has no `target/release/ca`, no installed `ca`, and no `codesign`.
 - `check-change.py` lint without `--no-deps`: pre-existing `crates/ca-automation` findings, out of scope.
 
 ## Progress
@@ -124,6 +130,8 @@ Blocked checks:
 - Full baseline recovery tests passed once; the jobs+recovery group failed recovery restore almost every run.
 - Sidecar tests did not fail in the group runs or the full baseline. They passed again after jobs stopped leasing `/tmp`.
 - `cancelled_download_drops_staging_and_never_registers_the_runtime` failed in the full parallel baseline and is included with the timing fixes.
+- After rebase onto `beaf2e7`, one parallel run failed `crash_without_cancelled_marker_still_holds_started_tools` and `resume_pairs_cancelled_ids_without_reopening_the_live_fence` with `resume(...).unwrap()` on `None`. `resume` maps `WouldBlock` to no plan. A child that inherits the lock fd across fork makes that look like a live owner. `resume_waits_out_a_brief_foreign_lock_holder` failed before the retry and passed after it.
+- `lists_sorted_safe_summaries` failed once with `CommandFailed("")`. Parallel module runs reproduced the same empty spawn error on other fake-tmux tests. A write-then-exec loop under spawn load hit `ETXTBSY` 20/400.
 
 ## Recovery and Rollback
 
@@ -131,8 +139,8 @@ Revert the branch commits. No runtime state is written.
 
 ## Completion Record
 
-Changed files: `src/jobs.rs`, `src/session.rs`, `src/skill_proximity.rs`, `src/instruction_proximity.rs`, `src/background_reminder.rs`, `src/agent/tools.rs`, `src/external_runtime.rs`, `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`, this plan.
-Commands and results: after rebase onto `6ab8260`, three full parallel `--bin ca` runs, each 4921 passed / 15 failed / 44 ignored; `cargo fmt --all -- --check`, pyramid, and `--no-deps` Clippy passed.
-Artifacts: `/tmp/ca-full-parallel-baseline.log`, `/tmp/ca-full-parallel-hermetic-{1,2,3}.log`.
-Remaining risks: out-of-scope host-env and snapshot failures remain. Default identity saves now re-read cached files to verify SHA-256.
+Changed files: `src/jobs.rs`, `src/session.rs`, `src/skill_proximity.rs`, `src/instruction_proximity.rs`, `src/background_reminder.rs`, `src/agent/tools.rs`, `src/external_runtime.rs`, `src/turn_journal.rs`, `src/terminal_sessions.rs`, `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`, this plan.
+Commands and results: after rebase onto `beaf2e7`, three full parallel `--bin ca` runs, each 4935 passed / 4 failed / 44 ignored; `cargo fmt --all -- --check`, pyramid, and `--no-deps` Clippy passed.
+Artifacts: `/tmp/ca-full-parallel-baseline.log`, `/tmp/ca-full-parallel-final-{1,2,3}.log`.
+Remaining risks: Linux confinement tests fail because the wrapper is not built. Default identity saves now re-read cached files to verify SHA-256. A journal lock held longer than 1s still looks like a live owner.
 Harness updates: `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`.
