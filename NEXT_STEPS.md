@@ -1,5 +1,10 @@
 # Next steps
 
+## Linux confinement helper for `--bin ca` tests
+
+Status: Done
+`cargo test --bin ca` now builds `target/debug/ca` once before the Linux confinement and isolated-worker unit tests that spawn it. The four tests that failed because the wrapper was missing can run under a plain `--bin ca` invocation. This is not the queue.
+
 ## Parallel `ca` binary test flakes
 
 Status: Done
