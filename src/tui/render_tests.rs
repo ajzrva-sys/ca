@@ -4669,6 +4669,233 @@ fn inline_agent_activity_collapsed_and_focused_snapshots() {
     );
 }
 
+fn two_turn_subagent_transcript() -> (
+    AppState,
+    uuid::Uuid,
+    uuid::Uuid,
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::Utc>,
+) {
+    let mut state = test_state();
+    let first_turn = uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+    let second_turn = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let first_user = fixed_time();
+    let first_assistant = first_user + chrono::Duration::seconds(1);
+    let second_user = first_user + chrono::Duration::seconds(2);
+    let second_assistant = first_user + chrono::Duration::seconds(3);
+    state.messages = vec![
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::User,
+            content: "Review the first change".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: first_user,
+            response_items: Vec::new(),
+        },
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "First turn finished.".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: first_assistant,
+            response_items: Vec::new(),
+        },
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::User,
+            content: "Review the second change".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: second_user,
+            response_items: Vec::new(),
+        },
+        Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "Second turn finished.".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: second_assistant,
+            response_items: Vec::new(),
+        },
+    ];
+    state.transcript_annotations = vec![
+        crate::app::TranscriptMessageAnnotation {
+            message_timestamp: first_assistant,
+            turn_id: first_turn,
+            reasoning_duration_ms: None,
+            provider: None,
+            model: None,
+            total_turn_duration_ms: None,
+            terminal_outcome: None,
+        },
+        crate::app::TranscriptMessageAnnotation {
+            message_timestamp: second_assistant,
+            turn_id: second_turn,
+            reasoning_duration_ms: None,
+            provider: None,
+            model: None,
+            total_turn_duration_ms: None,
+            terminal_outcome: None,
+        },
+    ];
+    state.transcript_agent_summaries = vec![
+        crate::app::TranscriptAgentSummary {
+            agent_id: crate::agent::subagent::AgentId(
+                uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+            ),
+            turn_id: first_turn,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            task: "Audit first turn".into(),
+            role: Some("Reviewer".into()),
+            model: Some("review-model".into()),
+            provider: Some("fixture".into()),
+            created_at: Some(first_assistant),
+            status: crate::agent::subagent::AgentStatus::Completed,
+            summary: "First turn review complete".into(),
+            updated_at: first_assistant + chrono::Duration::seconds(1),
+        },
+        crate::app::TranscriptAgentSummary {
+            agent_id: crate::agent::subagent::AgentId(
+                uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+            ),
+            turn_id: second_turn,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            task: "Audit second turn".into(),
+            role: Some("Reviewer".into()),
+            model: Some("review-model".into()),
+            provider: Some("fixture".into()),
+            created_at: Some(second_assistant),
+            status: crate::agent::subagent::AgentStatus::Completed,
+            summary: "Second turn review complete".into(),
+            updated_at: second_assistant + chrono::Duration::seconds(1),
+        },
+    ];
+    state.active_agent_turn_id = None;
+    (
+        state,
+        first_turn,
+        second_turn,
+        first_assistant,
+        second_assistant,
+    )
+}
+
+fn transcript_text(state: &AppState) -> String {
+    crate::tui::render::privacy_safe_transcript_text(state, 100)
+}
+
+#[test]
+fn compacted_turn_keeps_finished_subagent_results_visible() {
+    let (mut state, _, _, _, _) = two_turn_subagent_transcript();
+    let before = transcript_text(&state);
+    assert!(before.contains("First turn review complete"), "{before}");
+    assert!(before.contains("Second turn review complete"), "{before}");
+    assert!(before.contains("Subagents"), "{before}");
+
+    assert!(crate::commit_compacted_prefix(
+        &mut state.messages,
+        "Compacted earlier turns.",
+        2,
+        "",
+    ));
+    state.active_agent_turn_id = None;
+    let after = transcript_text(&state);
+    assert!(
+        after.contains("Compacted earlier turns."),
+        "compaction summary should stay visible:\n{after}"
+    );
+    assert!(
+        after.contains("First turn review complete"),
+        "compacted turn subagent result should stay visible:\n{after}"
+    );
+    assert!(
+        after.contains("Second turn review complete"),
+        "uncompacted turn subagent result should stay visible:\n{after}"
+    );
+    assert!(
+        after.contains("Subagent results from compacted turns"),
+        "compacted results should use the recovered group heading:\n{after}"
+    );
+    let summary_at = after
+        .find("Compacted earlier turns.")
+        .expect("compaction summary");
+    let heading_at = after
+        .find("Subagent results from compacted turns")
+        .expect("compacted results heading");
+    let first_result_at = after
+        .find("First turn review complete")
+        .expect("first compacted result");
+    let second_turn_at = after
+        .find("Second turn finished.")
+        .expect("uncompacted assistant");
+    assert!(
+        summary_at < heading_at && heading_at < first_result_at && first_result_at < second_turn_at,
+        "{after}"
+    );
+
+    let remaining = state.messages.len();
+    assert!(crate::commit_compacted_prefix(
+        &mut state.messages,
+        "Compacted remaining turns.",
+        remaining,
+        "",
+    ));
+    let both = transcript_text(&state);
+    assert!(both.contains("First turn review complete"), "{both}");
+    assert!(both.contains("Second turn review complete"), "{both}");
+    assert!(
+        both.contains("Subagent results from compacted turns"),
+        "{both}"
+    );
+}
+
+#[test]
+fn uncompacted_turns_keep_subagent_groups() {
+    let (state, _, _, _, _) = two_turn_subagent_transcript();
+    let text = transcript_text(&state);
+    let first = text
+        .find("First turn finished.")
+        .expect("first assistant message");
+    let first_result = text
+        .find("First turn review complete")
+        .expect("first subagent result");
+    let second = text
+        .find("Second turn finished.")
+        .expect("second assistant message");
+    let second_result = text
+        .find("Second turn review complete")
+        .expect("second subagent result");
+    assert!(first < first_result && first_result < second, "{text}");
+    assert!(second < second_result, "{text}");
+    assert!(
+        !text.contains("Subagent results from compacted turns"),
+        "{text}"
+    );
+}
+
+#[test]
+fn model_switch_keeps_subagent_groups_unchanged() {
+    let (mut state, _, _, _, _) = two_turn_subagent_transcript();
+    state.current_model = Some(ModelInfo {
+        id: "model-a".into(),
+        provider: "fixture".into(),
+        display_name: "Model A".into(),
+    });
+    let before = transcript_text(&state);
+    assert!(before.contains("First turn review complete"), "{before}");
+    assert!(before.contains("Second turn review complete"), "{before}");
+    state.current_model = Some(ModelInfo {
+        id: "model-b".into(),
+        provider: "fixture".into(),
+        display_name: "Model B".into(),
+    });
+    let after = transcript_text(&state);
+    assert_eq!(before, after);
+}
+
 fn colors_are_distinct(colors: &[Color]) -> bool {
     let mut seen = Vec::new();
     for color in colors {
@@ -10315,7 +10542,7 @@ fn working_tree_diff_snapshots() {
     assert!(unified.contains("▸ @@"), "{unified}");
     assert!(unified.contains("Esc close"), "{unified}");
     assert!(
-        unified.contains("c comment · v select · S send 0 comments"),
+        unified.contains("c comment · v select · i list · S send 0 comments"),
         "{unified}"
     );
     assert!(!unified.contains("+ added"), "{unified}");
@@ -10363,6 +10590,18 @@ fn inspect_diff_marks_commented_rows_and_draws_the_editor() {
         "{editor}"
     );
     assert!(editor.contains("Rename this."), "{editor}");
+    state.change_review.comment_editor = None;
+    state.change_review.open_comment_list();
+    let listed = render_to_text(&state, 100, 30);
+    assert!(listed.contains("Pending review comments"), "{listed}");
+    assert!(
+        listed.contains("src/main.rs (new line 1) · Rename this."),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("↑↓ select · x remove · D discard · S send · Esc back"),
+        "{listed}"
+    );
 }
 
 #[test]
@@ -15403,6 +15642,84 @@ fn context_percent_statusline_omits_an_unknown_window_and_shifts_color() {
     let over = render_to_text(&state, 100, 30);
     assert!(over.contains("229% context"), "{over}");
     assert_eq!(context_percent_color(&state, "229% context"), theme.error);
+}
+
+#[test]
+fn auto_compact_countdown_uses_the_published_threshold() {
+    let mut state = test_state();
+    state.current_context_tokens = 53_000;
+    state.current_auto_compact_threshold = Some(85_000);
+    let wide = render_to_text(&state, 100, 30);
+    assert!(wide.contains("compact in 32K"), "{wide}");
+
+    state.current_context_tokens = 85_000;
+    let due = render_to_text(&state, 100, 30);
+    assert!(due.contains("compact due"), "{due}");
+
+    state.current_auto_compact_threshold = None;
+    let hidden = render_to_text(&state, 100, 30);
+    assert!(!hidden.contains("compact in"), "{hidden}");
+    assert!(!hidden.contains("compact due"), "{hidden}");
+
+    state.current_auto_compact_threshold = Some(85_000);
+    state.current_context_tokens = 53_000;
+    let narrow = render_to_text(&state, 60, 30);
+    assert!(narrow.contains("32K left"), "{narrow}");
+    assert!(!narrow.contains("compact in"), "{narrow}");
+
+    let tiny = render_to_text(&state, 32, 30);
+    assert!(!tiny.contains("32K left"), "{tiny}");
+    assert!(!tiny.contains("compact in"), "{tiny}");
+}
+
+#[test]
+fn prompt_cache_indicator_shows_warm_expiry_and_cold() {
+    let state = test_state();
+    let hidden = render_to_text(&state, 100, 30);
+    assert!(!hidden.contains("cache warm"), "{hidden}");
+    assert!(!hidden.contains("cache cold"), "{hidden}");
+
+    state
+        .prompt_cache_life
+        .set(Some(crate::prompt_cache_warm::CacheLife {
+            temperature: crate::prompt_cache_warm::Temperature::Warm,
+            remaining: std::time::Duration::from_secs(240),
+        }));
+    let warm = render_to_text(&state, 100, 30);
+    assert!(warm.contains("cache warm, expires in 4 min"), "{warm}");
+
+    state
+        .prompt_cache_life
+        .set(Some(crate::prompt_cache_warm::CacheLife {
+            temperature: crate::prompt_cache_warm::Temperature::Warm,
+            remaining: std::time::Duration::from_secs(20),
+        }));
+    let soon = render_to_text(&state, 100, 30);
+    assert!(soon.contains("cache warm, expires in <1 min"), "{soon}");
+
+    state
+        .prompt_cache_life
+        .set(Some(crate::prompt_cache_warm::CacheLife {
+            temperature: crate::prompt_cache_warm::Temperature::Cold,
+            remaining: std::time::Duration::ZERO,
+        }));
+    let cold = render_to_text(&state, 100, 30);
+    assert!(cold.contains("cache cold"), "{cold}");
+    assert!(!cold.contains("expires in"), "{cold}");
+
+    state
+        .prompt_cache_life
+        .set(Some(crate::prompt_cache_warm::CacheLife {
+            temperature: crate::prompt_cache_warm::Temperature::Warm,
+            remaining: std::time::Duration::from_secs(240),
+        }));
+    let narrow = render_to_text(&state, 60, 30);
+    assert!(narrow.contains("cache 4m"), "{narrow}");
+    assert!(!narrow.contains("expires in"), "{narrow}");
+
+    let tiny = render_to_text(&state, 40, 30);
+    assert!(!tiny.contains("cache 4m"), "{tiny}");
+    assert!(!tiny.contains("cache warm"), "{tiny}");
 }
 
 #[test]

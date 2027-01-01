@@ -147,6 +147,12 @@ Anthropic Messages protocol, supported Claude models keep the prompt-cache
 `tools` prefix when MCP tools are activated, changed, or removed, and send
 `anthropic-beta: inline-tools-2026-09-15`. Set the flag to `false` to keep the
 previous full `tools` list. Other protocols ignore the flag.
+`[model_profiles."provider/model"] openai_additional_tools` is optional. On the
+OpenAI Responses protocol, GPT-5.4 and later keep the prompt-cache `tools`
+prefix when an MCP tool is added mid-conversation and append an
+`additional_tools` input item. A removal or a schema change of a tool that was
+already in that prefix still sends the full `tools` list. Set the flag to
+`false` to keep the previous full rewrite. Other protocols ignore the flag.
 `[agent] review_changes` defaults on for interactive completion. Headless
 `ca -p` starts that review only when `--check` or `--check-converge` is set.
 `[agent] mutation_sensitivity` defaults on. When a turn changes both source and

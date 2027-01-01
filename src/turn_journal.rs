@@ -1331,6 +1331,9 @@ mod tests {
     }
 
     fn crash_child() -> ! {
+        if let Ok(boundary) = std::env::var("CA_TURN_JOURNAL_CRASH_AT") {
+            crash_child_at_boundary(&boundary);
+        }
         let dir = PathBuf::from(std::env::var("CA_TURN_JOURNAL_DIR").unwrap());
         let session = Uuid::parse_str(&std::env::var("CA_TURN_JOURNAL_SESSION").unwrap()).unwrap();
         let effect = PathBuf::from(std::env::var("CA_TURN_JOURNAL_EFFECT").unwrap());
@@ -1375,6 +1378,400 @@ mod tests {
         file.write_all(b"started").unwrap();
         file.sync_all().unwrap();
         std::process::abort();
+    }
+
+    const CRASH_BOUNDARIES: [&str; 10] = [
+        "after_begin",
+        "after_before_write",
+        "after_write_effect_before_after_tool",
+        "after_after_write",
+        "after_before_read",
+        "after_after_read",
+        "after_before_command",
+        "after_cancel",
+        "after_checkpoint",
+        "before_close",
+    ];
+    const WRITE_ARGS: &str = r#"{"path":"note.txt"}"#;
+    const READ_ARGS: &str = r#"{"path":"note.txt"}"#;
+    const COMMAND_ARGS: &str = r#"{"command":"echo","token":"sk-live-SHOULD-NOT-PERSIST"}"#;
+    const MUTATION_MARKER: &[u8] = b"write-1-mutated\n";
+
+    fn crash_at(boundary: &str, current: &str) {
+        if boundary == current {
+            std::process::abort();
+        }
+    }
+
+    fn write_mutation_marker(effect: &Path) {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(effect)
+            .unwrap();
+        file.write_all(MUTATION_MARKER).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn mutation_marker_count(effect: &Path) -> usize {
+        match fs::read(effect) {
+            Ok(bytes) => bytes
+                .windows(MUTATION_MARKER.len())
+                .filter(|window| *window == MUTATION_MARKER)
+                .count(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("side-effect file could not be read: {error}"),
+        }
+    }
+
+    fn crash_child_at_boundary(boundary: &str) -> ! {
+        let dir = PathBuf::from(std::env::var("CA_TURN_JOURNAL_DIR").unwrap());
+        let session = Uuid::parse_str(&std::env::var("CA_TURN_JOURNAL_SESSION").unwrap()).unwrap();
+        let effect = PathBuf::from(std::env::var("CA_TURN_JOURNAL_EFFECT").unwrap());
+        let session_text = session.to_string();
+        begin(&dir, session, &user_message_id(0, stamp())).unwrap();
+        crash_at(boundary, "after_begin");
+        before_tool(
+            Some(&session_text),
+            "write-1",
+            "write_file",
+            WRITE_ARGS,
+            ApprovalDecision::AllowedByRule,
+        )
+        .unwrap();
+        crash_at(boundary, "after_before_write");
+        write_mutation_marker(&effect);
+        crash_at(boundary, "after_write_effect_before_after_tool");
+        let batch = FileMutationBatchReceipt::single(FileMutationReceipt::new(
+            PathBuf::from("note.txt"),
+            "write_file",
+            FileState::Missing,
+            FileState::utf8("kept".into()).unwrap(),
+        ));
+        after_tool(Some(&session_text), "write-1", Some(&batch)).unwrap();
+        crash_at(boundary, "after_after_write");
+        before_tool(
+            Some(&session_text),
+            "read-1",
+            "read_file",
+            READ_ARGS,
+            ApprovalDecision::ModeAllowed,
+        )
+        .unwrap();
+        crash_at(boundary, "after_before_read");
+        after_tool(Some(&session_text), "read-1", None).unwrap();
+        crash_at(boundary, "after_after_read");
+        before_tool(
+            Some(&session_text),
+            "cmd-1",
+            "run_command",
+            COMMAND_ARGS,
+            ApprovalDecision::UserApproved,
+        )
+        .unwrap();
+        crash_at(boundary, "after_before_command");
+        cancel_unfinished_tools(session, &[]);
+        crash_at(boundary, "after_cancel");
+        crate::checkpoint::arm(
+            Some(&session_text),
+            crate::checkpoint::CheckpointKind::Proceed,
+        )
+        .unwrap();
+        assert!(crate::checkpoint::claim_mutating_stop(
+            Some(&session_text),
+            "cmd-1",
+            "run_command"
+        ));
+        let record = crate::checkpoint::accept_card("cmd-1").unwrap();
+        record_checkpoint(Some(&dir), Some(&session_text), &record).unwrap();
+        crash_at(boundary, "after_checkpoint");
+        crash_at(boundary, "before_close");
+        close(session);
+        std::process::abort();
+    }
+
+    fn assert_journal_hides_secrets(path: &Path) {
+        if !path.exists() {
+            return;
+        }
+        let text = String::from_utf8(fs::read(path).unwrap()).unwrap();
+        assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
+        assert!(!text.contains("provider"));
+        assert!(!text.contains("authorization"));
+    }
+
+    fn assert_skip(session: Uuid, tool_call_id: &str, name: &str, arguments: &str) {
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                tool_call_id,
+                name,
+                arguments,
+                ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            ToolGate::Skip { .. }
+        ));
+    }
+
+    fn assert_hold_until_confirm(session: Uuid, tool_call_id: &str, name: &str, arguments: &str) {
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                tool_call_id,
+                name,
+                arguments,
+                ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            ToolGate::Hold { .. }
+        ));
+        assert_eq!(confirm_repeat(session), ConfirmRepeat::Allowed);
+        assert!(matches!(
+            before_tool(
+                Some(&session.to_string()),
+                tool_call_id,
+                name,
+                arguments,
+                ApprovalDecision::UserApproved,
+            )
+            .unwrap(),
+            ToolGate::Run
+        ));
+    }
+
+    fn wait_for_crash_child(
+        child: &mut std::process::Child,
+        boundary: &str,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("crash child did not exit at {boundary}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn crash_at_every_journal_boundary_never_repeats_a_finished_mutation() {
+        if std::env::var_os("CA_TURN_JOURNAL_CRASH_CHILD").is_some() {
+            crash_child();
+        }
+        for boundary in CRASH_BOUNDARIES {
+            let (dir, session) = scope();
+            let effect = dir.path().join("side-effect.txt");
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .arg("--exact")
+                .arg(
+                    "turn_journal::tests::crash_at_every_journal_boundary_never_repeats_a_finished_mutation",
+                )
+                .env("CA_TURN_JOURNAL_CRASH_CHILD", "1")
+                .env("CA_TURN_JOURNAL_CRASH_AT", boundary)
+                .env("CA_TURN_JOURNAL_DIR", dir.path())
+                .env("CA_TURN_JOURNAL_SESSION", session.to_string())
+                .env("CA_TURN_JOURNAL_EFFECT", &effect)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child = child.spawn().unwrap();
+            let status = wait_for_crash_child(&mut child, boundary);
+            assert!(
+                !status.success(),
+                "child must terminate abnormally at {boundary}"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(
+                    status.signal(),
+                    Some(libc::SIGABRT),
+                    "child must abort at {boundary}"
+                );
+            }
+            let journal = journal_path(dir.path(), session);
+            assert_journal_hides_secrets(&journal);
+            let markers_after_crash = mutation_marker_count(&effect);
+            let mutation_happened = !matches!(boundary, "after_begin" | "after_before_write");
+            if mutation_happened {
+                assert_eq!(
+                    markers_after_crash, 1,
+                    "mutation must happen once before resume at {boundary}"
+                );
+            } else {
+                assert_eq!(
+                    markers_after_crash, 0,
+                    "mutation must not run before {boundary}"
+                );
+            }
+            let plan = resume(dir.path(), session).unwrap();
+            match boundary {
+                "after_begin" => {
+                    assert!(plan.is_none());
+                }
+                "after_before_write" | "after_write_effect_before_after_tool" => {
+                    let plan = plan.expect("unfinished write must resume");
+                    assert!(plan.needs_confirmation());
+                    assert!(plan.reconciled.is_empty());
+                    assert_eq!(plan.ask.len(), 1);
+                    assert_eq!(plan.ask[0].tool_call_id, "write-1");
+                    assert_eq!(plan.ask[0].name, "write_file");
+                    assert!(plan.idempotent_unfinished.is_empty());
+                    assert!(execution_blocked(session, &[("write-1", "write_file")]));
+                    assert!(matches!(
+                        before_tool(
+                            Some(&session.to_string()),
+                            "write-1",
+                            "write_file",
+                            WRITE_ARGS,
+                            ApprovalDecision::AllowedByRule,
+                        )
+                        .unwrap(),
+                        ToolGate::Hold { .. }
+                    ));
+                    assert!(!plan.repeat_confirmed);
+                }
+                "after_after_write" => {
+                    let plan = plan.expect("finished write must resume");
+                    assert!(!plan.needs_confirmation());
+                    assert_eq!(plan.reconciled.len(), 1);
+                    assert_eq!(plan.reconciled[0].tool_call_id, "write-1");
+                    assert!(plan.reconciled[0].mutation.is_some());
+                    assert!(plan.ask.is_empty());
+                    assert!(plan.idempotent_unfinished.is_empty());
+                    assert_skip(session, "write-1", "write_file", WRITE_ARGS);
+                }
+                "after_before_read" => {
+                    let plan = plan.expect("unfinished read must resume");
+                    assert!(!plan.needs_confirmation());
+                    assert_eq!(plan.reconciled.len(), 1);
+                    assert_eq!(plan.reconciled[0].tool_call_id, "write-1");
+                    assert_eq!(plan.idempotent_unfinished.len(), 1);
+                    assert_eq!(plan.idempotent_unfinished[0].tool_call_id, "read-1");
+                    assert_eq!(plan.idempotent_unfinished[0].name, "read_file");
+                    assert!(plan.ask.is_empty());
+                    assert_skip(session, "write-1", "write_file", WRITE_ARGS);
+                    assert!(matches!(
+                        before_tool(
+                            Some(&session.to_string()),
+                            "read-1",
+                            "read_file",
+                            READ_ARGS,
+                            ApprovalDecision::ModeAllowed,
+                        )
+                        .unwrap(),
+                        ToolGate::Run
+                    ));
+                }
+                "after_after_read" => {
+                    let plan = plan.expect("finished read must resume");
+                    assert!(!plan.needs_confirmation());
+                    assert_eq!(plan.reconciled.len(), 2);
+                    assert!(plan
+                        .reconciled
+                        .iter()
+                        .any(|tool| tool.tool_call_id == "write-1"));
+                    assert!(plan
+                        .reconciled
+                        .iter()
+                        .any(|tool| tool.tool_call_id == "read-1"));
+                    assert!(plan.ask.is_empty());
+                    assert!(plan.idempotent_unfinished.is_empty());
+                    assert_skip(session, "write-1", "write_file", WRITE_ARGS);
+                    assert_skip(session, "read-1", "read_file", READ_ARGS);
+                }
+                "after_before_command" | "after_cancel" | "after_checkpoint" | "before_close" => {
+                    let plan = plan.expect("unfinished command must resume");
+                    assert!(plan.needs_confirmation());
+                    assert!(!plan.repeat_confirmed);
+                    assert_eq!(plan.reconciled.len(), 2);
+                    assert!(plan
+                        .reconciled
+                        .iter()
+                        .any(|tool| tool.tool_call_id == "write-1"));
+                    assert!(plan
+                        .reconciled
+                        .iter()
+                        .any(|tool| tool.tool_call_id == "read-1"));
+                    assert_eq!(plan.ask.len(), 1);
+                    assert_eq!(plan.ask[0].tool_call_id, "cmd-1");
+                    assert_eq!(plan.ask[0].name, "run_command");
+                    assert!(plan.idempotent_unfinished.is_empty());
+                    if matches!(
+                        boundary,
+                        "after_cancel" | "after_checkpoint" | "before_close"
+                    ) {
+                        assert!(plan.notice.contains("cancelled by user"));
+                    } else {
+                        assert!(!plan.notice.contains("cancelled by user"));
+                    }
+                    if matches!(boundary, "after_checkpoint" | "before_close") {
+                        let text = String::from_utf8(fs::read(&journal).unwrap()).unwrap();
+                        assert!(text.contains("\"source\":\"card_keypress\""));
+                    }
+                    assert_skip(session, "write-1", "write_file", WRITE_ARGS);
+                    assert_skip(session, "read-1", "read_file", READ_ARGS);
+                    assert!(execution_blocked(session, &[("cmd-1", "run_command")]));
+                    assert_hold_until_confirm(session, "cmd-1", "run_command", COMMAND_ARGS);
+                }
+                other => panic!("unknown crash boundary {other}"),
+            }
+            assert_eq!(
+                mutation_marker_count(&effect),
+                markers_after_crash,
+                "resume must not repeat the finished mutation at {boundary}"
+            );
+            assert_journal_hides_secrets(&journal);
+            close(session);
+        }
+    }
+
+    #[test]
+    fn resume_ignores_a_stray_torn_temp_journal() {
+        let (dir, session) = scope();
+        begin(dir.path(), session, &user_message_id(0, stamp())).unwrap();
+        before_tool(
+            Some(&session.to_string()),
+            "write-1",
+            "write_file",
+            WRITE_ARGS,
+            ApprovalDecision::AllowedByRule,
+        )
+        .unwrap();
+        let batch = FileMutationBatchReceipt::single(FileMutationReceipt::new(
+            PathBuf::from("note.txt"),
+            "write_file",
+            FileState::Missing,
+            FileState::utf8("kept".into()).unwrap(),
+        ));
+        after_tool(Some(&session.to_string()), "write-1", Some(&batch)).unwrap();
+        release_journal_handle(session);
+        let journal = journal_path(dir.path(), session);
+        let torn = journal_dir(dir.path()).join(format!(
+            ".{}.{}.tmp",
+            journal.file_name().and_then(|name| name.to_str()).unwrap(),
+            Uuid::new_v4()
+        ));
+        fs::write(
+            &torn,
+            br#"{"version":1,"session_id":"00000000-0000-0000-0000-000000000000","user_message_id":"torn","open":true,"tools":[{"tool_call_id":"torn-1","name":"run_command","arguments_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","approval":"user_approved","repeat":"ask","phase":"started"}]}"#,
+        )
+        .unwrap();
+        let plan = resume(dir.path(), session).unwrap().unwrap();
+        assert!(!plan.quarantined);
+        assert_eq!(plan.user_message_id, user_message_id(0, stamp()));
+        assert_eq!(plan.reconciled.len(), 1);
+        assert_eq!(plan.reconciled[0].tool_call_id, "write-1");
+        assert!(plan.ask.is_empty());
+        assert!(!plan.needs_confirmation());
+        assert!(torn.is_file());
+        assert_skip(session, "write-1", "write_file", WRITE_ARGS);
+        close(session);
     }
 
     fn release_journal_handle(session: Uuid) {

@@ -8710,11 +8710,96 @@ fn handle_inspect_diff_comment_keys(
             }
             true
         }
+        KeyCode::Char('i') => {
+            state.change_review.open_comment_list();
+            true
+        }
+        KeyCode::Char('D') => {
+            discard_review_comments(state);
+            true
+        }
         KeyCode::Char('S') => {
             send_review_comments(state);
             true
         }
         _ => false,
+    }
+}
+
+fn discard_review_comments(state: &mut crate::app::AppState) {
+    if state.change_review.discard_comments() {
+        state.status_message = Some("Discarded pending review comments".into());
+    } else {
+        state.status_message = Some("No review comments to discard".into());
+    }
+}
+
+fn handle_inspect_review_queue_keys(
+    state: &mut crate::app::AppState,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> bool {
+    if state.change_review.is_commit() || !review_motion_key(modifiers) {
+        return false;
+    }
+    if !matches!(
+        state.change_review.mode,
+        crate::changes::ChangeViewMode::List
+            | crate::changes::ChangeViewMode::Diff
+            | crate::changes::ChangeViewMode::Comments
+    ) {
+        return false;
+    }
+    match code {
+        KeyCode::Char('i')
+            if state.change_review.mode != crate::changes::ChangeViewMode::Comments =>
+        {
+            state.change_review.open_comment_list();
+            true
+        }
+        KeyCode::Char('D') => {
+            discard_review_comments(state);
+            true
+        }
+        KeyCode::Char('S') if state.change_review.mode != crate::changes::ChangeViewMode::Diff => {
+            send_review_comments(state);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_review_comment_list(
+    state: &mut crate::app::AppState,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> bool {
+    if state.change_review.mode != crate::changes::ChangeViewMode::Comments {
+        return false;
+    }
+    if handle_inspect_review_queue_keys(state, code, modifiers) {
+        return true;
+    }
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            state.change_review.close_comment_list();
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.change_review.move_comment_list(-1);
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.change_review.move_comment_list(1);
+            true
+        }
+        KeyCode::Char('x') => {
+            if !state.change_review.delete_comment_at_list_index() {
+                state.status_message = Some("No review comment selected".into());
+            }
+            true
+        }
+        _ => true,
     }
 }
 
@@ -8735,6 +8820,10 @@ fn handle_change_review(
 
     if state.change_review.comment_editor.is_some() {
         return handle_review_comment_editor(state, code, modifiers);
+    }
+
+    if handle_review_comment_list(state, code, modifiers) {
+        return true;
     }
 
     if matches!(
@@ -8762,6 +8851,12 @@ fn handle_change_review(
 
     if state.change_review.mode == ChangeViewMode::Diff
         && handle_inspect_diff_comment_keys(state, code, modifiers)
+    {
+        return true;
+    }
+
+    if state.change_review.mode == ChangeViewMode::List
+        && handle_inspect_review_queue_keys(state, code, modifiers)
     {
         return true;
     }
@@ -8903,6 +8998,7 @@ fn handle_change_review(
             }
             _ => {}
         },
+        ChangeViewMode::Comments => {}
         ChangeViewMode::Subject => match code {
             KeyCode::Esc => {
                 state.change_review.mode = ChangeViewMode::List;

@@ -5,6 +5,16 @@
 Status: Done
 `/links` labels visible safe transcript links so a keyboard user can copy a destination or open an `http`/`https` URL. The plan is [TUI-transcript-link-hints](docs/exec-plans/completed/TUI-transcript-link-hints.md). This is not the queue.
 
+## Compacted-turn subagent results
+
+Status: Done
+Finished subagent results from compacted turns stay visible in the transcript under `Subagent results from compacted turns`. Uncompacted turns and `/model` keep the previous groups. Display only. This is not the queue.
+
+## TUI auto-compact countdown and prompt-cache expiry
+
+Status: Done
+The identity status line shows tokens remaining until automatic compaction, using `auto_compact_threshold`, and `cache warm, expires in N min` or `cache cold` from `src/prompt_cache_warm.rs`. Unknown windows, unknown TTLs, and narrow terminals omit the extra signals. This is not the queue.
+
 ## Multi-run actual cost per accepted draft
 
 Status: Done
@@ -20,10 +30,15 @@ Idle stdio MCP servers stop after a configurable timeout and keep their last adv
 Status: Done
 Supported Anthropic Messages models keep the cached top-level `tools` list when MCP tools are activated, changed, or removed. The change is a mid-conversation `role: "system"` `tool_addition` or `tool_removal`. The plan is [MCP-anthropic-inline-tools](docs/exec-plans/active/MCP-anthropic-inline-tools.md). This is not the queue.
 
+## OpenAI additional MCP tools
+
+Status: Done
+GPT-5.4 and later on OpenAI Responses keep the cached top-level `tools` list when an MCP tool is added mid-conversation. The change is an `additional_tools` input item. Removals, baseline schema changes, and other protocols keep the previous full `tools` rewrite. The plan is [MCP-openai-additional-tools](docs/exec-plans/active/MCP-openai-additional-tools.md). This is not the queue.
+
 ## Inline `/diff` review comments
 
 Status: Done
-`/diff` inspect mode can select a line range, queue comments, and send them as one user message. Commit review keys stay the same. This is not the queue.
+`/diff` inspect mode can select a line range, queue comments, list or discard pending comments, and send them as one user message. `i` opens the pending list, `x` removes the selected comment, and `D` discards the queue. Commit review keys stay the same. This is not the queue.
 
 ## Untrusted `web_fetch` URL approval
 
