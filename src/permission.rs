@@ -699,13 +699,16 @@ pub fn host_authorized_workflow_shape(tool: &str, arguments: &serde_json::Value)
 }
 
 #[cfg(test)]
-pub fn auto_review_safe_command(command: &str) -> bool {
-    parse_closed_read_pipeline(command)
-        .is_some_and(|pipeline| pipeline.iter().all(|stage| auto_review_safe_stage(stage)))
+fn auto_review_safe_command_on_path(command: &str, search_path: Option<&std::ffi::OsStr>) -> bool {
+    parse_closed_read_pipeline(command).is_some_and(|pipeline| {
+        pipeline
+            .iter()
+            .all(|stage| auto_review_safe_stage_on_path(stage, search_path))
+    })
 }
 
 #[cfg(test)]
-fn auto_review_safe_stage(words: &[String]) -> bool {
+fn auto_review_safe_stage_on_path(words: &[String], search_path: Option<&std::ffi::OsStr>) -> bool {
     let Some(program) = words.first() else {
         return false;
     };
@@ -713,7 +716,7 @@ fn auto_review_safe_stage(words: &[String]) -> bool {
     let Some(program) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    if !auto_review_program_is_resolved_safely(path, program) {
+    if !auto_review_program_is_resolved_safely_on_path(path, program, search_path) {
         return false;
     }
     let arguments = &words[1..];
@@ -767,21 +770,52 @@ fn auto_review_sort_writes_stdout_only(arguments: &[String]) -> bool {
 
 #[cfg(test)]
 fn auto_review_program_is_resolved_safely(path: &std::path::Path, program: &str) -> bool {
+    auto_review_program_is_resolved_safely_on_path(
+        path,
+        program,
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+#[cfg(test)]
+fn auto_review_program_is_resolved_safely_on_path(
+    path: &std::path::Path,
+    program: &str,
+    search_path: Option<&std::ffi::OsStr>,
+) -> bool {
     if path.components().count() > 1 {
         return path.is_absolute() && crate::jobs::trusted_executable(path);
     }
     if matches!(program, "echo" | "false" | "printf" | "pwd" | "true") {
         return true;
     }
-    let Some(search_path) = std::env::var_os("PATH") else {
+    let Some(search_path) = search_path else {
         return false;
     };
-    std::env::split_paths(&search_path).find_map(|directory| {
+    std::env::split_paths(search_path).find_map(|directory| {
         let candidate = directory.join(program);
         candidate
             .is_file()
             .then(|| directory.is_absolute() && crate::jobs::trusted_executable(&candidate))
     }) == Some(true)
+}
+
+#[cfg(test)]
+fn trusted_closed_read_search_path() -> std::ffi::OsString {
+    std::env::join_paths(
+        [
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+        .into_iter()
+        .map(std::path::Path::new)
+        .filter(|directory| directory.is_dir()),
+    )
+    .expect("trusted search path")
 }
 
 #[cfg(test)]
@@ -1679,6 +1713,7 @@ mod tests {
 
     #[test]
     fn legacy_closed_read_parser_remains_conservative() {
+        let search_path = trusted_closed_read_search_path();
         for command in [
             "pwd",
             "ls -la",
@@ -1690,7 +1725,10 @@ mod tests {
             "cat Cargo.toml | head -n 20",
             "/usr/bin/wc -l Cargo.toml",
         ] {
-            assert!(auto_review_safe_command(command), "{command}");
+            assert!(
+                auto_review_safe_command_on_path(command, Some(search_path.as_os_str())),
+                "{command}"
+            );
         }
         for command in [
             "ssh bsd true",
@@ -1722,7 +1760,10 @@ mod tests {
             "env rg needle src",
             "unknown-reader file",
         ] {
-            assert!(!auto_review_safe_command(command), "{command}");
+            assert!(
+                !auto_review_safe_command_on_path(command, Some(search_path.as_os_str())),
+                "{command}"
+            );
         }
     }
 

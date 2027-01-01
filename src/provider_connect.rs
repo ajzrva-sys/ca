@@ -580,7 +580,14 @@ pub async fn connect_chatgpt_plan(
     tokens: crate::chatgpt_plan_auth::ChatGptPlanTokens,
     request_store: crate::request::RequestStore,
 ) -> Result<ProviderConnectionOutcome, String> {
-    connect_chatgpt_plan_at(store, tokens, request_store, None).await
+    connect_chatgpt_plan_at(
+        store,
+        tokens,
+        request_store,
+        None,
+        default_chatgpt_plan_dir(),
+    )
+    .await
 }
 
 async fn connect_chatgpt_plan_at(
@@ -588,6 +595,7 @@ async fn connect_chatgpt_plan_at(
     tokens: crate::chatgpt_plan_auth::ChatGptPlanTokens,
     request_store: crate::request::RequestStore,
     probe_url: Option<String>,
+    plan_dir: std::path::PathBuf,
 ) -> Result<ProviderConnectionOutcome, String> {
     let provider = FirstClassProvider::OpenAiChatGpt;
     let probe_config = provider.candidate(tokens.access_token.clone(), probe_url);
@@ -620,8 +628,7 @@ async fn connect_chatgpt_plan_at(
             billing_repair: false,
         });
     }
-    let plan_store =
-        crate::chatgpt_plan_auth::ChatGptPlanStore::from_dir(default_chatgpt_plan_dir());
+    let plan_store = crate::chatgpt_plan_auth::ChatGptPlanStore::from_dir(plan_dir);
     let previous_tokens = plan_store.load().map_err(|error| error.to_string())?;
     plan_store
         .save(&tokens)
@@ -954,12 +961,15 @@ provider = "backup"
 model = "backup-model"
 "#;
         let (_temp, store, secrets) = persisted_store(original);
+        let plan_home = tempfile::tempdir().unwrap();
+        let plan_dir = plan_home.path().join("ca");
         let base_url = one_shot_server("200 OK", responses_complete_stream()).await;
         let outcome = connect_chatgpt_plan_at(
             store.clone(),
             sample_plan_tokens("SIWC_SECRET"),
             crate::request::RequestStore::default(),
             Some(base_url),
+            plan_dir.clone(),
         )
         .await
         .unwrap();
@@ -968,15 +978,10 @@ model = "backup-model"
         assert_eq!(outcome.provider, FirstClassProvider::OpenAiChatGpt);
         assert_eq!(outcome.config.base_url, "https://api.openai.com/v1");
         assert!(secrets.values.lock().unwrap().is_empty());
-        let loaded = crate::chatgpt_plan_auth::ChatGptPlanStore::from_dir(
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from(".").join(".config"))
-                .join("ca"),
-        )
-        .load()
-        .unwrap()
-        .unwrap();
+        let loaded = crate::chatgpt_plan_auth::ChatGptPlanStore::from_dir(&plan_dir)
+            .load()
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.access_token, "SIWC_SECRET");
         assert!(!format!("{outcome:?}").contains("SIWC_SECRET"));
     }

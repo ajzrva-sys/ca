@@ -59958,8 +59958,12 @@ model = "base"
             );
             assert_eq!(
                 snapshot.schemas.len(),
-                63 + usize::from(crate::privilege::capability_available())
+                64 + usize::from(crate::privilege::capability_available())
             );
+            assert!(snapshot
+                .schemas
+                .iter()
+                .any(|schema| schema.name == "execute_code"));
             assert!(snapshot
                 .schemas
                 .iter()
@@ -72796,8 +72800,8 @@ tools = ["read_file", "search_files", "list_dir"]
         );
     }
 
-    #[test]
-    fn completed_local_turn_baselines_writes_before_the_next_message() {
+    #[tokio::test]
+    async fn completed_local_turn_baselines_writes_before_the_next_message() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("notes.txt"), "before").unwrap();
         let mut state = AppState::new(context::ShellHistory::in_memory());
@@ -72805,6 +72809,7 @@ tools = ["read_file", "search_files", "list_dir"]
         state.cwd = canonical.display().to_string();
         state.workspace =
             workspace::WorkspaceContext::from_primary(canonical.clone(), canonical.clone());
+        state.automatic_review.mutation_ready = true;
         let first = local_finish::prepare_local_user_message(
             &state.local_finish,
             true,
@@ -72825,6 +72830,7 @@ tools = ["read_file", "search_files", "list_dir"]
         });
         let mut config = CaConfig::default();
         config.agent.review_changes = false;
+        config.agent.mutation_sensitivity = false;
         let store_root = tempfile::tempdir().unwrap();
         let store = session::SessionStore::new(store_root.path().join("sessions"));
         let (tx, _rx) = mpsc::unbounded_channel();

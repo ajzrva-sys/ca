@@ -1,5 +1,10 @@
 # Next steps
 
+## Host-dependent ca binary tests
+
+Status: Done
+Permission, ChatGPT plan-store, schema-count, local-turn, and skill CLI tests no longer depend on `/exec-daemon/rg`, unset `XDG_CONFIG_HOME`, a missing Tokio runtime, or the `command` shell builtin. The eager Bare schema count is 64 plus privilege capability. This is not the queue.
+
 ## Linux TUI newline-hint snapshots
 
 Status: Done
