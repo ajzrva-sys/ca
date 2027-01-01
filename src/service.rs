@@ -3026,6 +3026,28 @@ async fn execute_service_call(
         }
     }
 
+    let _script_runtime = (call.name == "execute_code").then(|| {
+        crate::execute_code::bind_script_runtime(
+            run.job_owner.run_id,
+            crate::app::ApprovalMode::Allowlist,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    });
+    if call.name == "execute_code" {
+        crate::execute_code::refresh_script_fetch_provenance(
+            run.job_owner.run_id,
+            crate::fetch_provenance::SessionFetchProvenance::from_chat(
+                chat_messages,
+                completed_calls,
+            ),
+        );
+    }
+
     if call.name == "web_fetch" {
         let url = prepared
             .arguments

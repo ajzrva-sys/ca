@@ -1,5 +1,10 @@
 # Next steps
 
+## Untrusted `web_fetch` provenance gaps
+
+Status: Done
+Child dispatch and `execute_code` stubs now re-check `web_fetch` provenance after outside reads. A typed URL matches only as a whole normalized token. The plan is [SEC-web-fetch-provenance-gaps](docs/exec-plans/completed/SEC-web-fetch-provenance-gaps.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
