@@ -479,7 +479,7 @@ Commands:
   list      List safe plugin metadata
   add       Validate and add a local plugin manifest, disabled
   show      Show safe contributions, capabilities, and collisions
-  enable    Enable an unchanged collision-free bundle
+  enable    Preview declared capabilities, then enable with --confirm
   disable   Disable a plugin bundle
   remove    Forget a disabled plugin without deleting its source
   workflow  Resolve an enabled plugin workflow to its exact local file

@@ -6810,6 +6810,37 @@ fn approval_edit_diff_snapshots() {
     );
 }
 
+#[test]
+fn destructive_edit_approval_card_names_removed_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.rs");
+    let before = (1..=40)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let after = (1..=8)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, before).unwrap();
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "write_file",
+        &serde_json::json!({
+            "path": path,
+            "content": after,
+        })
+        .to_string(),
+    )]);
+    let text = render_to_text(&state, 100, 30);
+    assert!(
+        text.contains("removes 32 of 40 lines"),
+        "approval card omitted the destructive-edit reason:\n{text}"
+    );
+}
+
 fn is_achromatic(color: Color) -> bool {
     match color {
         Color::Reset | Color::Black | Color::White | Color::Gray | Color::DarkGray => true,
@@ -10934,6 +10965,8 @@ fn jobs_state() -> AppState {
             stdout_omitted_bytes: 2048,
             stderr_omitted_bytes: 0,
             background: true,
+            quiet_for: None,
+            resumed_after: None,
         },
         crate::jobs::JobInfo {
             log_artifact: None,
@@ -10948,6 +10981,8 @@ fn jobs_state() -> AppState {
             stdout_omitted_bytes: 0,
             stderr_omitted_bytes: 0,
             background: false,
+            quiet_for: None,
+            resumed_after: None,
         },
     ];
     state
@@ -11043,6 +11078,122 @@ fn jobs_list_snapshots() {
             render_to_text(&state, 60, 24)
         )
     );
+}
+
+#[test]
+fn jobs_list_and_detail_show_quiet_and_resume_notes() {
+    let mut state = jobs_state();
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    let list = render_to_text(&state, 100, 30);
+    assert!(list.contains("no output for 42s"), "{list}");
+    state.job_detail_open = true;
+    let detail = render_to_text(&state, 100, 30);
+    assert!(detail.contains("Output: no output for 42s"), "{detail}");
+    state.job_detail_open = false;
+    state.job_list[0].quiet_for = None;
+    state.job_list[0].resumed_after = Some(std::time::Duration::from_secs(42));
+    let resumed = render_to_text(&state, 100, 30);
+    assert!(resumed.contains("resumed after 42s"), "{resumed}");
+    assert!(!resumed.contains("no output for"), "{resumed}");
+}
+
+#[test]
+fn background_job_card_shows_quiet_note_without_stopping_the_job() {
+    let mut state = jobs_state();
+    state.jobs_view_open = false;
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    let screen = render_to_text(&state, 100, 30);
+    assert!(screen.contains("no output for 42s"), "{screen}");
+    assert_eq!(state.job_list[0].status, crate::jobs::JobStatus::Running);
+}
+
+#[test]
+fn running_command_card_shows_quiet_note_from_the_foreground_job() {
+    let mut state = jobs_state();
+    state.jobs_view_open = false;
+    state.job_list[0].background = false;
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    state.foreground_job = Some(state.job_list[0].id);
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "run-quiet".into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"cargo test --workspace"}"#.into(),
+            status: ToolStatus::Running,
+            output: None,
+            started_at: Some(chrono::Utc::now()),
+        }]),
+        thinking: None,
+        timestamp: chrono::Utc::now(),
+        response_items: Vec::new(),
+    });
+    let screen = render_to_text(&state, 100, 30);
+    assert!(screen.contains("no output for 42s"), "{screen}");
+    state.job_list[0].quiet_for = None;
+    let cleared = render_to_text(&state, 100, 30);
+    assert!(!cleared.contains("no output for"), "{cleared}");
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    let stalled_again = render_to_text(&state, 100, 30);
+    assert!(
+        stalled_again.contains("no output for 42s"),
+        "{stalled_again}"
+    );
+    state.job_list[0].quiet_for = None;
+    state.job_list[0].resumed_after = Some(std::time::Duration::from_secs(42));
+    let resumed = render_to_text(&state, 100, 30);
+    assert!(resumed.contains("resumed after 42s"), "{resumed}");
+    assert!(!resumed.contains("no output for"), "{resumed}");
+    assert_eq!(state.job_list[0].status, crate::jobs::JobStatus::Running);
+}
+
+#[test]
+fn grouped_running_commands_show_quiet_note_on_the_activity_card() {
+    let mut state = jobs_state();
+    state.jobs_view_open = false;
+    state.job_list[0].background = false;
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    state.foreground_job = Some(state.job_list[0].id);
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: Some(vec![
+            ToolCall {
+                observation: None,
+                output_source: None,
+                arguments_retrieved_spans: Vec::new(),
+                id: "run-done".into(),
+                name: "run_command".into(),
+                arguments: r#"{"command":"true"}"#.into(),
+                status: ToolStatus::Done,
+                output: Some("exit code: 0".into()),
+                started_at: Some(chrono::Utc::now()),
+            },
+            ToolCall {
+                observation: None,
+                output_source: None,
+                arguments_retrieved_spans: Vec::new(),
+                id: "run-quiet".into(),
+                name: "run_command".into(),
+                arguments: r#"{"command":"cargo test --workspace"}"#.into(),
+                status: ToolStatus::Running,
+                output: None,
+                started_at: Some(chrono::Utc::now()),
+            },
+        ]),
+        thinking: None,
+        timestamp: chrono::Utc::now(),
+        response_items: Vec::new(),
+    });
+    let screen = render_to_text(&state, 100, 30);
+    assert!(screen.contains("no output for 42s"), "{screen}");
+    assert_eq!(state.job_list[0].status, crate::jobs::JobStatus::Running);
 }
 
 #[test]
@@ -15395,6 +15546,15 @@ fn bug292_quiet_await_preview_shows_fresh_elapsed_without_mutating_tool_output()
     let first = render_to_text(&state, 100, 30);
     assert!(first.contains("No output yet"), "{first}");
     assert!(first.contains("running · 12s"), "{first}");
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    let stalled = render_to_text(&state, 100, 30);
+    assert!(stalled.contains("no output for 42s"), "{stalled}");
+    state.job_list[0].quiet_for = None;
+    state.job_list[0].resumed_after = Some(std::time::Duration::from_secs(42));
+    let resumed = render_to_text(&state, 100, 30);
+    assert!(resumed.contains("resumed after 42s"), "{resumed}");
+    assert!(!resumed.contains("no output for"), "{resumed}");
+    state.job_list[0].resumed_after = None;
     state.job_list[0].elapsed = std::time::Duration::from_secs(13);
     let second = render_to_text(&state, 100, 30);
     assert!(second.contains("running · 13s"), "{second}");

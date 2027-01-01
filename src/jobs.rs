@@ -19,6 +19,39 @@ const FINISHED_RETAINED: usize = 64;
 /// Upper bound on waiting for pipe readers after a child exits. A reader that
 /// outlives this window must not pin the terminal transition forever.
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub const QUIET_OUTPUT_THRESHOLD: Duration = Duration::from_secs(10);
+
+pub(crate) trait JobClock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+struct SystemJobClock;
+
+impl JobClock for SystemJobClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+#[derive(Clone)]
+struct SharedJobClock(Arc<dyn JobClock>);
+
+impl fmt::Debug for SharedJobClock {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JobClock")
+    }
+}
+
+impl SharedJobClock {
+    fn system() -> Self {
+        Self(Arc::new(SystemJobClock))
+    }
+
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+}
+
 tokio::task_local! {
     /// Supplied by ca's validated automation coordinator, outside tool grants.
     pub(crate) static AUTOMATION_PRIVATE_PATHS: Vec<std::path::PathBuf>;
@@ -656,11 +689,21 @@ pub struct JobInfo {
     pub stdout_omitted_bytes: usize,
     pub stderr_omitted_bytes: usize,
     pub background: bool,
+    pub quiet_for: Option<Duration>,
+    pub resumed_after: Option<Duration>,
     /// Immutable original output, independent of the bounded display buffers.
     pub log_artifact: Option<crate::inference_artifacts::JobLogArtifact>,
 }
 
 impl JobInfo {
+    pub fn output_activity_note(&self) -> Option<String> {
+        if let Some(quiet) = self.quiet_for {
+            return Some(format!("no output for {}s", quiet.as_secs()));
+        }
+        self.resumed_after
+            .map(|quiet| format!("resumed after {}s", quiet.as_secs()))
+    }
+
     pub fn formatted_output(&self) -> String {
         let mut result = match self.status {
             JobStatus::Completed { exit_code }
@@ -669,6 +712,10 @@ impl JobInfo {
             } => format!("exit code: {exit_code}"),
             _ => format!("status: {}", self.status.label()),
         };
+        if let Some(note) = self.output_activity_note() {
+            result.push('\n');
+            result.push_str(&note);
+        }
         let stdout_present = !self.stdout.is_empty() || self.stdout_omitted_bytes > 0;
         let stderr_present = !self.stderr.is_empty() || self.stderr_omitted_bytes > 0;
         let labels = usize::from(stdout_present) * "\nstdout:\n".len()
@@ -769,6 +816,8 @@ struct JobState {
     finished_at: Option<Instant>,
     stdout: BoundedText,
     stderr: BoundedText,
+    last_output_at: Instant,
+    resumed_after: Option<Duration>,
     background: bool,
     owner: JobOwner,
     origin: JobOrigin,
@@ -794,6 +843,7 @@ struct JobRecord {
     independent_process_group: bool,
     log_capture: Option<crate::inference_artifacts::JobLogCapture>,
     log_capture_error: Option<String>,
+    clock: SharedJobClock,
 }
 
 #[derive(Debug)]
@@ -804,6 +854,7 @@ struct Inner {
     finished_order: Mutex<VecDeque<JobId>>,
     events: broadcast::Sender<JobEvent>,
     buffer_bytes: usize,
+    clock: SharedJobClock,
 }
 
 #[derive(Debug, Clone)]
@@ -908,6 +959,10 @@ impl JobManager {
         LazyLock::get(&PROCESS_JOB_MANAGER).cloned()
     }
     pub fn with_buffer_bytes(buffer_bytes: usize) -> Self {
+        Self::with_buffer_bytes_and_clock(buffer_bytes, SharedJobClock::system())
+    }
+
+    fn with_buffer_bytes_and_clock(buffer_bytes: usize, clock: SharedJobClock) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
             inner: Arc::new(Inner {
@@ -915,8 +970,14 @@ impl JobManager {
                 finished_order: Mutex::new(VecDeque::new()),
                 events,
                 buffer_bytes: buffer_bytes.max(1),
+                clock,
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(clock: Arc<dyn JobClock>) -> Self {
+        Self::with_buffer_bytes_and_clock(DEFAULT_BUFFER_BYTES, SharedJobClock(clock))
     }
     pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
         self.inner.events.subscribe()
@@ -1249,6 +1310,8 @@ impl JobManager {
                 finished_at: None,
                 stdout: BoundedText::new(buffer_bytes),
                 stderr: BoundedText::new(buffer_bytes),
+                last_output_at: self.inner.clock.now(),
+                resumed_after: None,
                 background,
                 owner,
                 origin,
@@ -1270,6 +1333,7 @@ impl JobManager {
             independent_process_group: !WORKER_CONTAINMENT.load(Ordering::Acquire),
             log_capture,
             log_capture_error,
+            clock: self.inner.clock.clone(),
         });
         self.inner.jobs.lock().await.insert(id, record.clone());
         let _ = self.inner.events.send(JobEvent::Started(id));
@@ -1317,6 +1381,7 @@ impl JobManager {
                     JobStream::Stdout => state.stdout.push(&chunk[..count]),
                     JobStream::Stderr => state.stderr.push(&chunk[..count]),
                 }
+                note_job_output(&mut state, record.clock.now());
                 drop(state);
                 let _ = inner.events.send(JobEvent::Output { id, stream, text });
             }
@@ -1899,11 +1964,35 @@ impl Default for JobManager {
     }
 }
 
+fn note_job_output(state: &mut JobState, now: Instant) {
+    let quiet = now.saturating_duration_since(state.last_output_at);
+    if quiet >= QUIET_OUTPUT_THRESHOLD {
+        state.resumed_after = Some(quiet);
+    }
+    state.last_output_at = now;
+}
+
+fn output_activity_snapshot(
+    state: &JobState,
+    now: Instant,
+) -> (Option<Duration>, Option<Duration>) {
+    if state.status.is_terminal() {
+        return (None, None);
+    }
+    let quiet = now.saturating_duration_since(state.last_output_at);
+    if quiet >= QUIET_OUTPUT_THRESHOLD {
+        (Some(quiet), None)
+    } else {
+        (None, state.resumed_after)
+    }
+}
+
 async fn snapshot_record(id: JobId, record: &JobRecord) -> JobInfo {
     let state = record.state.lock().await;
     if let Some(retired) = &state.retired {
         return (**retired).clone();
     }
+    let (quiet_for, resumed_after) = output_activity_snapshot(&state, record.clock.now());
     JobInfo {
         id,
         command: state.command.clone(),
@@ -1919,6 +2008,8 @@ async fn snapshot_record(id: JobId, record: &JobRecord) -> JobInfo {
         stdout_omitted_bytes: state.stdout.omitted_bytes(),
         stderr_omitted_bytes: state.stderr.omitted_bytes(),
         background: state.background,
+        quiet_for,
+        resumed_after,
         log_artifact: match &record.log_capture {
             Some(capture) => capture.receipt().await,
             None => record.log_capture_error.as_ref().map(|error| {
@@ -3598,6 +3689,8 @@ mod tests {
             stdout_omitted_bytes: 0,
             stderr_omitted_bytes: 0,
             background: false,
+            quiet_for: None,
+            resumed_after: None,
             log_artifact: None,
         };
         let output = info.formatted_output();
@@ -3854,5 +3947,144 @@ mod tests {
         assert!(!job.stderr.contains("host-home-only-sentinel"), "{job:?}");
         assert!(!matches!(job.status, JobStatus::Completed { exit_code: 0 }));
         manager.shutdown().await;
+    }
+
+    #[derive(Debug)]
+    struct ManualJobClock {
+        origin: Instant,
+        offset: std::sync::Mutex<Duration>,
+    }
+
+    impl ManualJobClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                origin: Instant::now(),
+                offset: std::sync::Mutex::new(Duration::ZERO),
+            })
+        }
+
+        fn advance(&self, duration: Duration) {
+            let mut offset = self.offset.lock().unwrap();
+            *offset += duration;
+        }
+    }
+
+    impl JobClock for ManualJobClock {
+        fn now(&self) -> Instant {
+            self.origin + *self.offset.lock().unwrap()
+        }
+    }
+
+    async fn wait_for_stdout(manager: &JobManager, id: JobId, needle: &str) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if manager
+                .get(id)
+                .await
+                .is_some_and(|job| job.stdout.contains(needle))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("job output did not contain {needle:?}");
+    }
+
+    #[test]
+    fn model_job_output_includes_quiet_and_resume_notes() {
+        let mut info = JobInfo {
+            id: JobId::new(),
+            command: "sleep 30".into(),
+            cwd: "/tmp".into(),
+            protected_sources: false,
+            status: JobStatus::Running,
+            elapsed: Duration::from_secs(42),
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_omitted_bytes: 0,
+            stderr_omitted_bytes: 0,
+            background: true,
+            quiet_for: Some(Duration::from_secs(42)),
+            resumed_after: None,
+            log_artifact: None,
+        };
+        let stalled = info.formatted_output();
+        assert!(stalled.contains("status: running"), "{stalled}");
+        assert!(stalled.contains("no output for 42s"), "{stalled}");
+        info.quiet_for = None;
+        info.resumed_after = Some(Duration::from_secs(42));
+        let resumed = info.formatted_output();
+        assert!(resumed.contains("resumed after 42s"), "{resumed}");
+        assert!(!resumed.contains("no output for"), "{resumed}");
+    }
+
+    #[tokio::test]
+    async fn quiet_job_status_stays_clear_below_the_threshold() {
+        let job_cwd_dir = isolated_job_cwd();
+        let clock = ManualJobClock::new();
+        let manager = JobManager::with_clock(clock.clone());
+        let id = manager
+            .start(
+                "printf READY; IFS= read -r gate",
+                job_cwd(&job_cwd_dir),
+                true,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        wait_for_stdout(&manager, id, "READY").await;
+        clock.advance(QUIET_OUTPUT_THRESHOLD - Duration::from_secs(1));
+        let job = manager.get(id).await.unwrap();
+        assert_eq!(job.status, JobStatus::Running);
+        assert_eq!(job.quiet_for, None);
+        assert_eq!(job.resumed_after, None);
+        assert!(!job.formatted_output().contains("no output for"));
+        manager.kill(id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quiet_job_status_reports_stall_and_resume_without_stopping() {
+        let job_cwd_dir = isolated_job_cwd();
+        let clock = ManualJobClock::new();
+        let manager = JobManager::with_clock(clock.clone());
+        let id = manager
+            .start(
+                "printf READY; IFS= read -r gate; printf AFTER; sleep 30",
+                job_cwd(&job_cwd_dir),
+                true,
+                Duration::from_secs(40),
+            )
+            .await
+            .unwrap();
+        wait_for_stdout(&manager, id, "READY").await;
+        clock.advance(Duration::from_secs(42));
+        let stalled = manager.get(id).await.unwrap();
+        assert_eq!(stalled.status, JobStatus::Running);
+        assert_eq!(stalled.quiet_for, Some(Duration::from_secs(42)));
+        assert_eq!(stalled.resumed_after, None);
+        assert!(
+            stalled.formatted_output().contains("no output for 42s"),
+            "{}",
+            stalled.formatted_output()
+        );
+        manager.write_stdin(id, "go\n").await.unwrap();
+        wait_for_stdout(&manager, id, "AFTER").await;
+        let resumed = manager.get(id).await.unwrap();
+        assert_eq!(resumed.status, JobStatus::Running);
+        assert_eq!(resumed.quiet_for, None);
+        assert_eq!(resumed.resumed_after, Some(Duration::from_secs(42)));
+        assert!(
+            resumed.formatted_output().contains("resumed after 42s"),
+            "{}",
+            resumed.formatted_output()
+        );
+        manager.kill(id).await.unwrap();
+        let finished = tokio::time::timeout(Duration::from_secs(2), manager.await_job(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(finished.status.is_terminal());
+        assert_eq!(finished.quiet_for, None);
+        assert_eq!(finished.resumed_after, None);
     }
 }

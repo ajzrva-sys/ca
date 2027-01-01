@@ -3001,6 +3001,31 @@ async fn execute_service_call(
         }
     }
 
+    if !manual {
+        if let Some(reason) =
+            crate::precise_edit::approval_reason_in(&run.workspace, &call.name, &prepared.arguments)
+        {
+            match wait_for_approval(
+                call,
+                turn_id,
+                events,
+                controls,
+                &reason,
+                prepared.network_requested,
+            )
+            .await
+            {
+                ApprovalDecision::AllowOnce => {}
+                ApprovalDecision::Deny => {
+                    return ExecuteOutcome::Result(ToolExecutionResult::Denied(
+                        "Denied by client".into(),
+                    ))
+                }
+                ApprovalDecision::Abort => return ExecuteOutcome::Abort,
+            }
+        }
+    }
+
     if call.name == "web_fetch" {
         let url = prepared
             .arguments

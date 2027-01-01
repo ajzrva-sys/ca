@@ -118,16 +118,7 @@ fn wrapper_executable() -> Result<PathBuf, SandboxError> {
                 return Ok(path);
             }
         }
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for relative in ["target/debug/ca", "target/release/ca"] {
-            let path = root.join(relative);
-            if path.is_file() {
-                return Ok(path);
-            }
-        }
-        Err(SandboxError::LinuxPolicy(
-            "linux confinement wrapper is not built".into(),
-        ))
+        crate::test_ca_bin::ensure_ca_bin().map_err(SandboxError::LinuxPolicy)
     }
 }
 

@@ -3,6 +3,216 @@
 //! Order: exact, line-trimmed, whitespace, indentation, escape, trimmed
 //! boundary, Unicode. A strategy that matches more than once fails unless
 //! replace-all was requested. Similarity matching is intentionally absent.
+//!
+//! A proposed write that would delete more than the configured share of a
+//! non-trivial existing file needs a fresh approval, even in auto modes.
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+
+pub const DEFAULT_LOSS_PERCENT: u8 = 50;
+pub const DEFAULT_MIN_LINES: usize = 20;
+pub const MIN_NONEMPTY_BYTES: usize = 512;
+pub const HEADLESS_DESTRUCTIVE_PREFIX: &str = "destructive edit requires approval:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DestructiveEditPolicy {
+    pub loss_percent: u8,
+    pub min_lines: usize,
+}
+
+impl Default for DestructiveEditPolicy {
+    fn default() -> Self {
+        Self {
+            loss_percent: DEFAULT_LOSS_PERCENT,
+            min_lines: DEFAULT_MIN_LINES,
+        }
+    }
+}
+
+fn policy_lock() -> &'static RwLock<DestructiveEditPolicy> {
+    static POLICY: OnceLock<RwLock<DestructiveEditPolicy>> = OnceLock::new();
+    POLICY.get_or_init(|| RwLock::new(DestructiveEditPolicy::default()))
+}
+
+pub fn install(config: &crate::config::CaConfig) {
+    *policy_lock()
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner()) = DestructiveEditPolicy {
+        loss_percent: config.agent.destructive_edit_loss_percent.min(100),
+        min_lines: config.agent.destructive_edit_min_lines,
+    };
+}
+
+fn current_policy() -> DestructiveEditPolicy {
+    *policy_lock()
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+pub fn is_file_edit_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file"
+            | "edit_file"
+            | "search_replace"
+            | "hashline_edit"
+            | "apply_patch"
+            | "delete_file"
+    )
+}
+
+pub fn approval_reason(name: &str, arguments: &Value) -> Option<String> {
+    approval_reason_from(None, name, arguments)
+}
+
+pub fn approval_reason_in(
+    workspace: &crate::workspace::WorkspaceContext,
+    name: &str,
+    arguments: &Value,
+) -> Option<String> {
+    approval_reason_from(Some(workspace.cwd()), name, arguments)
+}
+
+pub fn headless_error(reason: &str) -> String {
+    format!("{HEADLESS_DESTRUCTIVE_PREFIX} {reason}")
+}
+
+fn approval_reason_from(cwd: Option<&Path>, name: &str, arguments: &Value) -> Option<String> {
+    if !is_file_edit_tool(name) {
+        return None;
+    }
+    let path = edit_path(arguments, cwd)?;
+    let before = match crate::undo::read_file_state(&path) {
+        Ok(crate::undo::FileState::Utf8(content)) => content,
+        _ => return None,
+    };
+    let after = proposed_content(name, arguments, &before)?;
+    destructive_loss_reason(&before, &after, current_policy())
+}
+
+fn edit_path(arguments: &Value, cwd: Option<&Path>) -> Option<PathBuf> {
+    let raw = arguments
+        .get("path")
+        .or_else(|| arguments.get("file_path"))
+        .and_then(Value::as_str)?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Some(path)
+    } else if let Some(cwd) = cwd {
+        Some(cwd.join(path))
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+    }
+}
+
+fn proposed_content(name: &str, arguments: &Value, before: &str) -> Option<String> {
+    if let Some(preview) = formatted_preview(arguments) {
+        return Some(preview);
+    }
+    match name {
+        "write_file" => Some(
+            arguments
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+        "edit_file" | "search_replace" => {
+            let old = arguments.get("old_string").and_then(Value::as_str)?;
+            let new = arguments
+                .get("new_string")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let replace_all = arguments
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            apply(before, old, new, replace_all)
+                .ok()
+                .map(|edit| edit.content)
+        }
+        "hashline_edit" => crate::agent::tools::apply_hashline_edit(
+            before,
+            arguments
+                .get("start_anchor")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            arguments
+                .get("end_anchor")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            arguments
+                .get("replacement")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .ok()
+        .map(|edited| edited.content),
+        "apply_patch" => crate::agent::tools::apply_unified_patch(
+            before,
+            arguments.get("patch").and_then(Value::as_str).unwrap_or(""),
+        )
+        .ok(),
+        "delete_file" => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn formatted_preview(arguments: &Value) -> Option<String> {
+    let preview = arguments.get("_ca_edit_preview").and_then(Value::as_str)?;
+    if preview.starts_with("Formatter warning:") {
+        return None;
+    }
+    Some(preview.to_string())
+}
+
+pub fn destructive_loss_reason(
+    before: &str,
+    after: &str,
+    policy: DestructiveEditPolicy,
+) -> Option<String> {
+    let before_lines = before.lines().count();
+    let after_lines = after.lines().count();
+    let before_bytes = before.len();
+    let after_bytes = after.len();
+    if before_bytes == 0 {
+        return None;
+    }
+    if before_lines < policy.min_lines && before_bytes < MIN_NONEMPTY_BYTES {
+        return None;
+    }
+    let line_trip = loss_exceeds(before_lines, after_lines, policy.loss_percent);
+    let byte_trip = loss_exceeds(before_bytes, after_bytes, policy.loss_percent);
+    if line_trip {
+        Some(format!(
+            "removes {} of {} lines",
+            before_lines.saturating_sub(after_lines),
+            before_lines
+        ))
+    } else if byte_trip {
+        Some(format!(
+            "removes {} of {} bytes",
+            before_bytes.saturating_sub(after_bytes),
+            before_bytes
+        ))
+    } else {
+        None
+    }
+}
+
+fn loss_exceeds(before: usize, after: usize, percent: u8) -> bool {
+    if before == 0 || after >= before {
+        return false;
+    }
+    let lost = before - after;
+    lost.saturating_mul(100) > before.saturating_mul(usize::from(percent))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedEdit {
@@ -390,5 +600,104 @@ mod tests {
         assert_eq!(edit.strategy, "already_applied");
         assert_eq!(edit.content, source);
         assert!(apply(source, "nope", "short", false).is_err());
+    }
+
+    fn numbered_lines(count: usize) -> String {
+        (1..=count)
+            .map(|index| format!("line {index:04}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    #[test]
+    fn destructive_edit_threshold_edges_use_strictly_more_than_half() {
+        let policy = DestructiveEditPolicy::default();
+        let before = numbered_lines(20);
+        let half = numbered_lines(10);
+        assert_eq!(destructive_loss_reason(&before, &half, policy), None);
+        let over = numbered_lines(9);
+        assert_eq!(
+            destructive_loss_reason(&before, &over, policy).as_deref(),
+            Some("removes 11 of 20 lines")
+        );
+        let example_before = numbered_lines(530);
+        let example_after = numbered_lines(118);
+        assert_eq!(
+            destructive_loss_reason(&example_before, &example_after, policy).as_deref(),
+            Some("removes 412 of 530 lines")
+        );
+    }
+
+    #[test]
+    fn destructive_edit_small_files_are_exempt() {
+        let policy = DestructiveEditPolicy::default();
+        let before = numbered_lines(8);
+        assert!(before.len() < MIN_NONEMPTY_BYTES);
+        assert_eq!(destructive_loss_reason(&before, "kept\n", policy), None);
+        let grown = numbered_lines(20);
+        assert_eq!(destructive_loss_reason(&before, &grown, policy), None);
+    }
+
+    #[test]
+    fn destructive_edit_byte_loss_trips_when_lines_stay() {
+        let policy = DestructiveEditPolicy::default();
+        let before = "x".repeat(800);
+        let after = "x".repeat(200);
+        assert_eq!(
+            destructive_loss_reason(&before, &after, policy).as_deref(),
+            Some("removes 600 of 800 bytes")
+        );
+        let modest = "x".repeat(400);
+        assert_eq!(destructive_loss_reason(&before, &modest, policy), None);
+    }
+
+    #[test]
+    fn destructive_edit_write_of_existing_file_reports_line_loss() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("notes.rs");
+        std::fs::write(&path, numbered_lines(40)).unwrap();
+        let arguments = serde_json::json!({
+            "path": path,
+            "content": numbered_lines(10),
+        });
+        assert_eq!(
+            approval_reason("write_file", &arguments).as_deref(),
+            Some("removes 30 of 40 lines")
+        );
+        let small = temp.path().join("tiny.rs");
+        std::fs::write(&small, numbered_lines(6)).unwrap();
+        let small_args = serde_json::json!({
+            "path": small,
+            "content": "fn x() {}\n",
+        });
+        assert_eq!(approval_reason("write_file", &small_args), None);
+        let missing = serde_json::json!({
+            "path": temp.path().join("new.rs"),
+            "content": "fn x() {}\n",
+        });
+        assert_eq!(approval_reason("write_file", &missing), None);
+    }
+
+    #[test]
+    fn destructive_edit_loss_percent_defaults_and_parses() {
+        assert_eq!(
+            crate::config::CaConfig::default()
+                .agent
+                .destructive_edit_loss_percent,
+            DEFAULT_LOSS_PERCENT
+        );
+        assert_eq!(
+            crate::config::CaConfig::default()
+                .agent
+                .destructive_edit_min_lines,
+            DEFAULT_MIN_LINES
+        );
+        let parsed: crate::config::CaConfig = toml::from_str(
+            "[agent]\ndestructive_edit_loss_percent = 60\ndestructive_edit_min_lines = 30\n",
+        )
+        .expect("parse destructive edit knobs");
+        assert_eq!(parsed.agent.destructive_edit_loss_percent, 60);
+        assert_eq!(parsed.agent.destructive_edit_min_lines, 30);
     }
 }

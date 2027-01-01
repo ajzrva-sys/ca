@@ -35,6 +35,8 @@ struct Key {
     window_start: usize,
     scrollback_selection: Option<usize>,
     searching: bool,
+    foreground_job: Option<crate::jobs::JobId>,
+    job_output_activity: Vec<(crate::jobs::JobId, Option<u64>, Option<u64>)>,
 }
 
 impl Key {
@@ -111,6 +113,19 @@ impl Key {
             scrollback_selection: (state.composer_focus == crate::app::ComposerFocus::Scrollback)
                 .then_some(state.transcript_selection),
             searching: state.transcript_search.is_some(),
+            foreground_job: state.foreground_job,
+            job_output_activity: state
+                .job_list
+                .iter()
+                .filter(|job| !job.status.is_terminal())
+                .map(|job| {
+                    (
+                        job.id,
+                        job.quiet_for.map(|quiet| quiet.as_secs()),
+                        job.resumed_after.map(|quiet| quiet.as_secs()),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -853,7 +868,9 @@ fn snapshot(
         code_theme,
         keymap,
         cwd,
-        screen_reader
+        screen_reader,
+        job_list,
+        foreground_job
     )
 }
 
