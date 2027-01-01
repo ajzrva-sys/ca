@@ -110,6 +110,11 @@ After a session has read outside content, `web_fetch` of a URL the user never ty
 Status: Done
 When local continuation compaction drops old steps, the fallback summary keeps a host-recorded breadcrumb of changed paths, read paths, and commands from assistant `tool_calls`. Empty assistant content no longer loses those hints. This is not the queue.
 
+## Paired eval-matrix comparison
+
+Status: Done
+`ca eval-matrix compare --input <path>` compares harness variants on one shared sampled task set. The seed is fixed, every variant runs the identical task IDs, and the report is stratified by difficulty from task metadata or historical pass-rate buckets. Each stratum shows pass rates, paired deltas, a paired-bootstrap confidence interval, and a McNemar check. The output says when the difference is not significant. This is measurement only and does not change `evaluate_harness`. This is not the queue.
+
 ## Failed-session offline regression replay
 
 Status: Done
