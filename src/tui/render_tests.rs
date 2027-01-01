@@ -5271,32 +5271,22 @@ fn child_accent_labels_use_the_child_color_and_snapshot() {
 
 #[test]
 fn no_color_child_labels_keep_the_existing_styling() {
-    let previous = std::env::var_os("NO_COLOR");
-    std::env::set_var("NO_COLOR", "1");
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (mut state, first, _) = accent_state();
-        state.ui_theme = crate::ui_settings::UiTheme::Ocean;
-        let theme = super::render::palette(&state);
-        let (_, buffer) = rendered_frame(&state, 120, 36);
-        let row = row_containing(&buffer, "✿ Explorer");
-        let icon = foreground_on_row(&buffer, row, "✿");
-        let role = foreground_on_row(&buffer, row, "Explorer");
-        assert!(
-            theme.categorical.iter().all(|color| *color == theme.accent),
-            "NO_COLOR categorical list must be uniform: {:?}",
-            theme.categorical
-        );
-        assert_eq!(icon, historical_worker_color(first));
-        assert_eq!(role, Color::White);
-        assert_ne!(icon, Color::White);
-    }));
-    match previous {
-        Some(value) => std::env::set_var("NO_COLOR", value),
-        None => std::env::remove_var("NO_COLOR"),
-    }
-    if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic);
-    }
+    let _no_color = crate::tui::render::ForceColorGuard::no_color();
+    let (mut state, first, _) = accent_state();
+    state.ui_theme = crate::ui_settings::UiTheme::Ocean;
+    let theme = super::render::palette(&state);
+    let (_, buffer) = rendered_frame(&state, 120, 36);
+    let row = row_containing(&buffer, "✿ Explorer");
+    let icon = foreground_on_row(&buffer, row, "✿");
+    let role = foreground_on_row(&buffer, row, "Explorer");
+    assert!(
+        theme.categorical.iter().all(|color| *color == theme.accent),
+        "NO_COLOR categorical list must be uniform: {:?}",
+        theme.categorical
+    );
+    assert_eq!(icon, historical_worker_color(first));
+    assert_eq!(role, Color::White);
+    assert_ne!(icon, Color::White);
 }
 
 fn charcoal_reference_state() -> AppState {
@@ -5474,14 +5464,12 @@ fn dashboard_uses_selected_theme_and_reversible_preview() {
     state.theme_manager = None;
     let (_, restored) = rendered_frame(&state, 100, 30);
     assert_eq!(restored[(0, 0)].bg, Color::Black);
-    if std::env::var_os("NO_COLOR").is_none() {
-        state.ui_theme = crate::ui_settings::UiTheme::Terminal;
-        let (_, terminal) = rendered_frame(&state, 100, 30);
-        assert_eq!(terminal[(0, 0)].bg, Color::Reset);
-        state.dashboard.open = false;
-        let (_, conversation) = rendered_frame(&state, 80, 24);
-        assert_eq!(conversation[(0, 0)].bg, Color::Reset);
-    }
+    state.ui_theme = crate::ui_settings::UiTheme::Terminal;
+    let (_, terminal) = rendered_frame(&state, 100, 30);
+    assert_eq!(terminal[(0, 0)].bg, Color::Reset);
+    state.dashboard.open = false;
+    let (_, conversation) = rendered_frame(&state, 80, 24);
+    assert_eq!(conversation[(0, 0)].bg, Color::Reset);
 }
 
 #[test]
@@ -6689,29 +6677,6 @@ fn edit_approval(tool_name: &str, tool_args: &str) -> PendingApproval {
     }
 }
 
-struct NoColorGuard(Option<std::ffi::OsString>);
-
-impl NoColorGuard {
-    fn force(enabled: bool) -> Self {
-        let previous = std::env::var_os("NO_COLOR");
-        if enabled {
-            std::env::set_var("NO_COLOR", "1");
-        } else {
-            std::env::remove_var("NO_COLOR");
-        }
-        Self(previous)
-    }
-}
-
-impl Drop for NoColorGuard {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(value) => std::env::set_var("NO_COLOR", value),
-            None => std::env::remove_var("NO_COLOR"),
-        }
-    }
-}
-
 fn cell_on<'a>(
     text: &str,
     buffer: &'a Buffer,
@@ -6732,7 +6697,7 @@ fn cell_on<'a>(
 
 #[test]
 fn diff_washes_and_word_highlights_follow_the_palette() {
-    let _color = NoColorGuard::force(false);
+    let _color = crate::tui::render::ForceColorGuard::new();
     let mut state = test_state();
     state.ui_theme = crate::ui_settings::UiTheme::Default;
     state.messages.push(diff_tool_message());
@@ -6793,7 +6758,7 @@ fn mono_and_no_color_diffs_use_prefixes_without_backgrounds() {
         "apply_patch",
         "{\n  \"path\": \"src/lib.rs\",\n  \"patch\": \"@@ -1 +1 @@\\n-beta\\n+gamma\"\n}",
     )]);
-    let _mono = NoColorGuard::force(false);
+    let _mono = crate::tui::render::ForceColorGuard::new();
     let mono = render_to_text(&state, 100, 40);
     let (_, mono_buffer) = rendered_frame(&state, 100, 40);
     assert!(mono.contains("-let value = old_name;"), "{mono}");
@@ -6807,7 +6772,7 @@ fn mono_and_no_color_diffs_use_prefixes_without_backgrounds() {
     assert_ne!(old_word.bg, Color::Rgb(40, 0, 0));
 
     drop(_mono);
-    let _no_color = NoColorGuard::force(true);
+    let _no_color = crate::tui::render::ForceColorGuard::no_color();
     state.ui_theme = crate::ui_settings::UiTheme::Default;
     let text = render_to_text(&state, 100, 40);
     let (_, buffer) = rendered_frame(&state, 100, 40);
@@ -6821,7 +6786,7 @@ fn mono_and_no_color_diffs_use_prefixes_without_backgrounds() {
 
 #[test]
 fn approval_edit_diff_snapshots() {
-    let _color = NoColorGuard::force(false);
+    let _color = crate::tui::render::ForceColorGuard::new();
     let mut state = test_state();
     state.messages.push(Message {
         retrieved_spans: Some(Vec::new()),
@@ -6932,9 +6897,8 @@ fn compact_filter_status_uses_theme_severity_without_a_banner_fill() {
 fn no_color_forces_an_achromatic_palette() {
     let mut state = test_state();
     state.ui_theme = crate::ui_settings::UiTheme::Default;
-    // Default is colorful; temporarily set NO_COLOR in this process.
-    let previous = std::env::var_os("NO_COLOR");
-    std::env::set_var("NO_COLOR", "1");
+    // Default is colorful; inject no-color for this thread.
+    let _no_color = crate::tui::render::ForceColorGuard::no_color();
     let (_, buffer) = rendered_frame(&state, 40, 10);
     for cell in buffer.content.iter() {
         let _ = cell;
@@ -6955,10 +6919,6 @@ fn no_color_forces_an_achromatic_palette() {
             .all(|c| is_achromatic(*c) || matches!(c, Color::LightRed)),
         "NO_COLOR approval must be achromatic: {colors:?}"
     );
-    match previous {
-        Some(v) => std::env::set_var("NO_COLOR", v),
-        None => std::env::remove_var("NO_COLOR"),
-    }
 }
 
 /// Collect foreground colors used on rows that belong to tool output cards
@@ -7009,8 +6969,7 @@ fn tool_card_colors_follow_the_active_theme() {
 fn no_color_keeps_tool_cards_achromatic() {
     let mut state = activity_snapshot_state(ToolStatus::Done, true);
     state.ui_theme = crate::ui_settings::UiTheme::Default;
-    let previous = std::env::var_os("NO_COLOR");
-    std::env::set_var("NO_COLOR", "1");
+    let _no_color = crate::tui::render::ForceColorGuard::no_color();
     let colors = tool_card_fg_colors(&state);
     assert!(
         colors
@@ -7018,10 +6977,6 @@ fn no_color_keeps_tool_cards_achromatic() {
             .all(|c| is_achromatic(*c) || matches!(c, Color::LightRed)),
         "NO_COLOR tool card must be achromatic: {colors:?}"
     );
-    match previous {
-        Some(v) => std::env::set_var("NO_COLOR", v),
-        None => std::env::remove_var("NO_COLOR"),
-    }
 }
 
 /// Collect foreground colors on a modal's border/title row and chip rows.
