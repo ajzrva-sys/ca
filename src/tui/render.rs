@@ -7377,9 +7377,18 @@ fn render_exploration_group(
     if expanded {
         for call in &group.calls {
             match call {
-                ExplorationCallRef::Complete(call) => {
-                    render_tool_call(lines, call, width, true, None, theme, clock, screen_reader)
-                }
+                ExplorationCallRef::Complete(call) => render_tool_call(
+                    lines,
+                    call,
+                    ToolCallPaint {
+                        area_width: width,
+                        expanded: true,
+                        semantic: None,
+                        theme,
+                        clock,
+                        screen_reader,
+                    },
+                ),
                 ExplorationCallRef::Partial(call) => render_partial_tool_call(
                     lines,
                     call,
@@ -7905,16 +7914,24 @@ fn tool_elapsed_label(call: &ToolCall, now: chrono::DateTime<chrono::Utc>) -> Op
     Some(format_agent_elapsed(seconds))
 }
 
-fn render_tool_call(
-    lines: &mut Vec<Line<'static>>,
-    call: &ToolCall,
+struct ToolCallPaint<'a> {
     area_width: u16,
     expanded: bool,
-    semantic: Option<&crate::command_output::SemanticPresentation>,
-    theme: &ThemePalette,
+    semantic: Option<&'a crate::command_output::SemanticPresentation>,
+    theme: &'a ThemePalette,
     clock: MotionClock,
     screen_reader: bool,
-) {
+}
+
+fn render_tool_call(lines: &mut Vec<Line<'static>>, call: &ToolCall, paint: ToolCallPaint<'_>) {
+    let ToolCallPaint {
+        area_width,
+        expanded,
+        semantic,
+        theme,
+        clock,
+        screen_reader,
+    } = paint;
     if matches!(
         call.name.as_str(),
         "propose_plan" | "edit_plan" | "configure_agent_graph"
@@ -8616,12 +8633,14 @@ fn conversation_content(
                                 render_tool_call(
                                     &mut lines,
                                     tc,
-                                    width,
-                                    false,
-                                    None,
-                                    &palette(state),
-                                    motion_clock(state),
-                                    state.screen_reader,
+                                    ToolCallPaint {
+                                        area_width: width,
+                                        expanded: false,
+                                        semantic: None,
+                                        theme: &palette(state),
+                                        clock: motion_clock(state),
+                                        screen_reader: state.screen_reader,
+                                    },
                                 );
                                 remember_block(
                                     &mut blocks,
@@ -8637,12 +8656,14 @@ fn conversation_content(
                             render_tool_call(
                                 &mut lines,
                                 tc,
-                                width,
-                                expanded,
-                                state.command_presentations.get(&tc.id),
-                                &palette(state),
-                                motion_clock(state),
-                                state.screen_reader,
+                                ToolCallPaint {
+                                    area_width: width,
+                                    expanded,
+                                    semantic: state.command_presentations.get(&tc.id),
+                                    theme: &palette(state),
+                                    clock: motion_clock(state),
+                                    screen_reader: state.screen_reader,
+                                },
                             );
                             remember_block(
                                 &mut blocks,

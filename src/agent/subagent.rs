@@ -8144,8 +8144,8 @@ async fn wait_cancelled(mut cancelled: watch::Receiver<bool>) {
 pub struct SubagentDef {
     pub name: String,
     pub description: String,
-    pub tools: Vec<String>,    // tool names, empty = all
-    pub model: Option<String>, // model override
+    pub tools: Vec<String>,
+    pub model: Option<String>,
     pub system_prompt: String,
     pub permission_mode: String,
     pub disallowed_tools: Vec<String>,
@@ -8251,7 +8251,7 @@ pub fn builtin_subagents() -> Vec<SubagentDef> {
         SubagentDef {
             name: "general".into(),
             description: "General-purpose agent for complex multi-step tasks requiring exploration and modification.".into(),
-            tools: vec![], // all tools
+            tools: vec![],
             model: None,
             system_prompt: "You are a general-purpose coding agent. Complete the delegated task thoroughly. \
                             You have full tool access. Be concise in your final answer — summarize what \
@@ -8437,7 +8437,6 @@ pub async fn run_subagent(
             })
             .collect();
 
-        // Build assistant message
         let tc_msgs: Vec<crate::agent::client::ToolCallMsg> = tool_calls
             .iter()
             .map(|tc| crate::agent::client::ToolCallMsg {
@@ -8499,7 +8498,6 @@ pub async fn run_subagent(
             return content;
         }
 
-        // Execute tools
         for tc in &tool_calls {
             let args: serde_json::Value = serde_json::from_str(&tc.3).unwrap_or(json!({}));
             let output = crate::agent::tools::execute_tool(&tc.2, &args, cwd, 60).await;

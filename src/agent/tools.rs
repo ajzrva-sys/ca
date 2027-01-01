@@ -399,7 +399,16 @@ pub async fn execute_prepared_tool_in_workspace_policy_owned_with_job_policy(
         job_owner,
         job_execution_policy,
     };
-    execute_tool_with_context(name, prepared_args, &context).await
+    pin_execute_tool_with_context(name, prepared_args, &context).await
+}
+
+#[inline(never)]
+fn pin_execute_tool_with_context<'a>(
+    name: &'a str,
+    args: &'a Value,
+    context: &'a ToolContext,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionResult> + Send + 'a>> {
+    Box::pin(execute_tool_with_context(name, args, context))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -643,12 +652,45 @@ async fn execute_prepared_inner(
     .await
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pin_execute_prepared_tool_in_workspace_policy_owned_with_skills<'a>(
+    name: &'a str,
+    prepared_args: &'a Value,
+    workspace: &'a crate::workspace::WorkspaceContext,
+    timeout_secs: u64,
+    sandbox_mode: crate::sandbox::SandboxMode,
+    network_allowed: bool,
+    job_owner: crate::jobs::JobOwner,
+    skills: &'a std::sync::Arc<std::sync::Mutex<crate::skills::SkillRegistry>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionResult> + Send + 'a>> {
+    Box::pin(execute_prepared_tool_in_workspace_policy_owned_with_skills(
+        name,
+        prepared_args,
+        workspace,
+        timeout_secs,
+        sandbox_mode,
+        network_allowed,
+        job_owner,
+        skills,
+    ))
+}
+
+#[inline(never)]
+fn pin_execute_tool_with_context_inner<'a>(
+    name: &'a str,
+    args: &'a Value,
+    context: &'a ToolContext,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionResult> + Send + 'a>> {
+    Box::pin(execute_tool_with_context_inner(name, args, context))
+}
+
 pub async fn execute_tool_with_context(
     name: &str,
     args: &Value,
     context: &ToolContext,
 ) -> ToolExecutionResult {
-    let result = Box::pin(execute_tool_with_context_inner(name, args, context)).await;
+    let result = pin_execute_tool_with_context_inner(name, args, context).await;
     if let Ok(workspace) =
         crate::workspace::WorkspaceContext::from_roots(&context.cwd, &context.workspace_roots)
     {

@@ -759,10 +759,8 @@ fn close_truncated_json(raw: &str) -> Option<String> {
                     return None;
                 }
             }
-            ']' => {
-                if stack.pop() != Some('[') {
-                    return None;
-                }
+            ']' if stack.pop() != Some('[') => {
+                return None;
             }
             _ => {}
         }
