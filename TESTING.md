@@ -37,6 +37,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+HTTP fallback isolation selectors: `http_fallback_allows_429_but_not_auth_route_or_protocol_failures`, `http_fallback_401_ignores_a_foreign_429_cooldown_on_a_reused_loopback_port`.
+
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
 Auto-compact countdown and prompt-cache statusline selectors: `automatic_threshold_defaults_to_eighty_percent_only_for_known_windows`, `cache_life_counts_remaining_ttl_and_omits_unknown_routes`, `auto_compact_countdown_uses_the_published_threshold`, `prompt_cache_indicator_shows_warm_expiry_and_cold`.
