@@ -31,6 +31,7 @@ struct Key {
     history: Option<crate::app::SessionHistoryState>,
     agent_focus: Option<crate::app::AgentActivityFocusState>,
     agent_clock: Option<i64>,
+    lock_waits: Option<Vec<(String, i64, Option<String>)>>,
     window_start: usize,
     scrollback_selection: Option<usize>,
     searching: bool,
@@ -100,6 +101,12 @@ impl Key {
                         )
                 })
                 .then(|| state.agent_activity_now.timestamp()),
+            lock_waits: {
+                let waits = crate::path_lock::live_waits();
+                (!waits.is_empty()).then(|| {
+                    crate::path_lock::live_wait_stamp(state.agent_activity_now.timestamp_millis())
+                })
+            },
             window_start: window.start,
             scrollback_selection: (state.composer_focus == crate::app::ComposerFocus::Scrollback)
                 .then_some(state.transcript_selection),

@@ -22,6 +22,10 @@ Sentence punctuation after an attachment is accepted: `Inspect @notes.md.` and
 `Check @notes.md#2.` resolve the file and line normally. If a real filename
 includes that trailing punctuation, the exact filename takes precedence.
 
+When a file tool is blocked on a workspace path lock, its card shows the wait
+live, for example `waiting for src/main.rs lock · held by write_file · 12s`.
+After the tool proceeds, the result records the total wait.
+
 Agent work can use authorized tools. Ask and Plan provide narrower workflows;
 `--mode ask` and `--plan` select those launch modes. Plan review supports a durable
 plan and feedback before execution. Changing mode affects the next request's

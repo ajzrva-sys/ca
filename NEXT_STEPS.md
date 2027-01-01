@@ -1,5 +1,10 @@
 # Next steps
 
+## Path-lock wait time
+
+Status: Done
+When a tool call waits on a workspace path lock, the TUI card shows the elapsed wait and the holder when known. The tool result records the total wait after the call proceeds. Locking order is unchanged. This is not the queue.
+
 ## Parallel `ca` binary test flakes
 
 Status: Done

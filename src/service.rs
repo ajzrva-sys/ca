@@ -2683,6 +2683,7 @@ async fn prepare_service_native_read(
     let (prepared, decision) = broker.prepare(&call.name, &raw, ToolOrigin::BuiltIn).ok()?;
     (decision == crate::approval::BrokerDecision::AllowedByRule && !prepared.network_requested)
         .then_some(crate::agent::tools::PreparedNativeRead {
+            id: call.id.clone(),
             name: call.name.clone(),
             args: prepared.arguments,
         })

@@ -16579,3 +16579,138 @@ fn transcript_link_mode_snapshot() {
         )
     );
 }
+
+struct TestLiveWaits;
+
+impl Drop for TestLiveWaits {
+    fn drop(&mut self) {
+        crate::path_lock::set_test_live_waits(None);
+    }
+}
+
+fn running_path_call(id: &str, name: &str, path: &str) -> ToolCall {
+    ToolCall {
+        observation: None,
+        output_source: None,
+        arguments_retrieved_spans: Vec::new(),
+        id: id.into(),
+        name: name.into(),
+        arguments: format!(r#"{{"path":"{path}"}}"#),
+        status: ToolStatus::Running,
+        output: None,
+        started_at: None,
+    }
+}
+
+fn path_lock_wait_state() -> (AppState, TestLiveWaits) {
+    let mut state = test_state();
+    state.agent_activity_now = chrono::DateTime::from_timestamp(1_700_000_012, 0).unwrap();
+    for index in 0..40 {
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: if index % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            content: format!("history line {index} keeps the transcript long"),
+            tool_calls: None,
+            thinking: None,
+            timestamp: fixed_time(),
+            response_items: Vec::new(),
+        });
+    }
+    crate::path_lock::set_test_live_waits(Some(vec![crate::path_lock::LiveWait {
+        path: "/workspace/ca/src/main.rs".into(),
+        holder: Some("write_file".into()),
+        holder_call_id: Some("holder-write".into()),
+        waiter_call_id: Some("waiter-write".into()),
+        waiter_label: Some("write_file".into()),
+        started_ms: 1_700_000_000_000,
+    }]));
+    (state, TestLiveWaits)
+}
+
+#[test]
+fn running_tool_card_shows_live_path_lock_wait() {
+    let (mut state, _waits) = path_lock_wait_state();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: Some(vec![running_path_call(
+            "waiter-write",
+            "write_file",
+            "src/main.rs",
+        )]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let first = render_to_text(&state, 100, 36);
+    assert!(
+        first.contains("waiting for src/main.rs lock · held by write_file · 12s"),
+        "{first}"
+    );
+    assert_eq!(
+        first.matches("waiting for src/main.rs lock").count(),
+        1,
+        "{first}"
+    );
+    let builds = state.transcript_cache.debug_stats().0;
+    state.agent_activity_now += chrono::Duration::seconds(1);
+    let second = render_to_text(&state, 100, 36);
+    assert!(
+        second.contains("waiting for src/main.rs lock · held by write_file · 13s"),
+        "{second}"
+    );
+    assert!(
+        !second.contains("waiting for src/main.rs lock · held by write_file · 12s"),
+        "{second}"
+    );
+    assert_eq!(state.transcript_cache.debug_stats().0, builds + 1);
+}
+
+#[test]
+fn collapsed_activity_group_shows_path_lock_wait() {
+    let (mut state, _waits) = path_lock_wait_state();
+    state.messages.push(assistant_calls(vec![
+        running_path_call("holder-write", "write_file", "src/lib.rs"),
+        running_path_call("waiter-write", "write_file", "src/main.rs"),
+    ]));
+    let text = render_to_text(&state, 100, 36);
+    assert!(
+        text.contains("waiting for src/main.rs lock · held by write_file · 12s"),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("waiting for src/main.rs lock").count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn exploration_group_shows_path_lock_wait_for_the_waiting_read() {
+    let mut state = test_state();
+    state.agent_activity_now = chrono::DateTime::from_timestamp(1_700_000_012, 0).unwrap();
+    crate::path_lock::set_test_live_waits(Some(vec![crate::path_lock::LiveWait {
+        path: "/workspace/ca/src/main.rs".into(),
+        holder: Some("write_file".into()),
+        holder_call_id: Some("holder-write".into()),
+        waiter_call_id: Some("waiter-read".into()),
+        waiter_label: Some("read_file".into()),
+        started_ms: 1_700_000_000_000,
+    }]));
+    let _waits = TestLiveWaits;
+    state.messages.push(assistant_calls(vec![running_path_call(
+        "waiter-read",
+        "read_file",
+        "src/main.rs",
+    )]));
+    let text = render_to_text(&state, 100, 30);
+    assert!(
+        text.contains("waiting for src/main.rs lock · held by write_file · 12s"),
+        "{text}"
+    );
+}

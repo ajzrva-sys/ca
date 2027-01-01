@@ -1393,6 +1393,7 @@ async fn prepare_headless_native_read(
                         &prepared.arguments,
                     ))));
     (allowed && !prepared.network_requested).then_some(crate::agent::tools::PreparedNativeRead {
+        id: call.id.clone(),
         name: call.name.clone(),
         args: prepared.arguments,
     })
