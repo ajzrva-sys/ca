@@ -252,7 +252,14 @@ pub fn worker_executable() -> Result<std::path::PathBuf, String> {
             path.display()
         ));
     }
-    std::env::current_exe().map_err(|error| error.to_string())
+    #[cfg(test)]
+    {
+        crate::test_ca_bin::ensure_ca_bin()
+    }
+    #[cfg(not(test))]
+    {
+        std::env::current_exe().map_err(|error| error.to_string())
+    }
 }
 
 pub fn spec_for_grant(
@@ -309,12 +316,7 @@ pub(crate) fn test_worker_binary() -> std::path::PathBuf {
             return path;
         }
     }
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let release = root.join("target/release/ca");
-    if release.is_file() {
-        return release;
-    }
-    root.join("target/debug/ca")
+    crate::test_ca_bin::ensure_ca_bin().unwrap_or_else(|error| panic!("{error}"))
 }
 
 fn confinement_is_isolated(policy: &crate::sandbox::SandboxPolicy) -> bool {

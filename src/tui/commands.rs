@@ -501,7 +501,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "plugin",
         ["plugins"],
         "Browse and manage verified local plugins and signed catalogs",
-        "[list|search <query>|show <id>|add <manifest>|enable <id>|disable <id>|remove <id>|catalog <action>]",
+        "[list|search <query>|show <id>|add <manifest>|enable <id> [confirm <id>]|disable <id>|remove <id>|catalog <action>]",
         General,
         IdleOnly,
         State,

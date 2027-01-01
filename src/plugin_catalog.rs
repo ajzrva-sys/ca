@@ -578,8 +578,10 @@ fn stage_entry(
         }
         return Err(error);
     }
+    let preview = crate::plugin::registered_capability_preview(paths, profile, plugin_id)
+        .map_err(|error| CatalogError::Plugin(error.to_string()))?;
     Ok(format!(
-        "{} catalog plugin {plugin_id} {} (disabled); use `ca plugin enable {plugin_id} --confirm {plugin_id}` explicitly",
+        "{} catalog plugin {plugin_id} {} (disabled); use `ca plugin enable {plugin_id} --confirm {plugin_id}` explicitly\n{preview}",
         match mode {
             crate::plugin::CatalogRegistration::Install => "Installed",
             crate::plugin::CatalogRegistration::Replace => "Updated",
@@ -637,8 +639,10 @@ fn rollback(
         crate::plugin::CatalogRegistration::Replace,
     )
     .map_err(|error| CatalogError::Plugin(error.to_string()))?;
+    let preview = crate::plugin::registered_capability_preview(paths, profile, plugin)
+        .map_err(|error| CatalogError::Plugin(error.to_string()))?;
     Ok(format!(
-        "Rolled back catalog plugin {plugin} to {version} (disabled)"
+        "Rolled back catalog plugin {plugin} to {version} (disabled)\n{preview}"
     ))
 }
 

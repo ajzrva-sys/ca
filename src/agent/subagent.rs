@@ -1535,18 +1535,25 @@ impl AgentRunner for ProviderAgentRunner {
                         .events
                         .send(RunnerEvent::ToolStarted { name: name.clone() });
                 }
+                let child_decision = child_permission_decision(
+                    self,
+                    frozen_policy.as_deref(),
+                    &workspace,
+                    context.id,
+                    &name,
+                    &parsed,
+                );
                 let policy_prompt = matches!(
-                    child_permission_decision(
-                        self,
-                        frozen_policy.as_deref(),
-                        &workspace,
-                        context.id,
-                        &name,
-                        &parsed
-                    ),
+                    child_decision,
                     Ok(crate::approval::BrokerDecision::ExplicitPrompt)
                         | Ok(crate::approval::BrokerDecision::NetworkPrompt)
-                );
+                ) || (!matches!(
+                    child_decision,
+                    Ok(crate::approval::BrokerDecision::DeniedByRule)
+                ) && crate::precise_edit::approval_reason_in(
+                    &workspace, &name, &parsed
+                )
+                .is_some());
                 let admitted_grant = context.request.admitted.clone();
                 let native_context = ChildToolContext {
                     runner: self,
@@ -1572,10 +1579,11 @@ impl AgentRunner for ProviderAgentRunner {
                         Err(result) => *result,
                         Ok(prepared) => {
                             let mut run = vec![crate::agent::tools::PreparedNativeRead {
+                                id: call_id.clone(),
                                 name: name.clone(),
                                 args: prepared.arguments,
                             }];
-                            for (_, next_name, raw, _) in calls
+                            for (next_id, next_name, raw, _) in calls
                                 .iter()
                                 .skip(call_index + 1)
                                 .take(crate::agent::tools::MAX_NATIVE_READ_CONCURRENCY - 1)
@@ -1606,6 +1614,7 @@ impl AgentRunner for ProviderAgentRunner {
                                     name: next_name.clone(),
                                 });
                                 run.push(crate::agent::tools::PreparedNativeRead {
+                                    id: next_id.clone(),
                                     name: next_name.clone(),
                                     args: prepared.arguments,
                                 });
@@ -1902,7 +1911,9 @@ async fn narrow_host_tool(
         decision,
         crate::approval::BrokerDecision::ExplicitPrompt
             | crate::approval::BrokerDecision::NetworkPrompt
-    );
+    ) || (decision != crate::approval::BrokerDecision::DeniedByRule
+        && crate::precise_edit::approval_reason_in(&context.request.workspace, name, arguments)
+            .is_some());
     if policy_prompt {
         if runner
             .manager_link
@@ -2778,6 +2789,17 @@ fn prepare_child_tool(
         crate::approval::BrokerDecision::ExplicitPrompt
             | crate::approval::BrokerDecision::NetworkPrompt
     ) && !context.policy_approved
+    {
+        return Err(Box::new(
+            crate::agent::registry::ToolExecutionResult::Denied(
+                "Child permission requires parent approval".into(),
+            ),
+        ));
+    }
+    if !context.policy_approved
+        && decision != crate::approval::BrokerDecision::DeniedByRule
+        && crate::precise_edit::approval_reason_in(context.workspace, name, &prepared.arguments)
+            .is_some()
     {
         return Err(Box::new(
             crate::agent::registry::ToolExecutionResult::Denied(

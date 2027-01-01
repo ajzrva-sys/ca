@@ -7,6 +7,9 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 │                                                                                                  │
 │Review Helper (review-helper)                                                                     │
 │State: disabled                                                                                   │
+│declares nothing; treat as full access                                                            │
+│Observed programs: none                                                                           │
+│Hooks: none                                                                                       │
 │Capabilities: metadata-only                                                                       │
 │Skills: 0                                                                                         │
 │MCP:                                                                                              │
@@ -21,10 +24,7 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 │                                                                                                  │
 │Confirm with: /plugin enable review-helper confirm review-helper                                  │
 │                                                                                                  │
-│ j/k ↓↑ · g/G top/bottom · space/f page · q/Esc close | 1/17                                      │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
+│ j/k ↓↑ · g/G top/bottom · space/f page · q/Esc close | 1/20                                      │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
@@ -38,6 +38,9 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 │                                                          │
 │Review Helper (review-helper)                             │
 │State: disabled                                           │
+│declares nothing; treat as full access                    │
+│Observed programs: none                                   │
+│Hooks: none                                               │
 │Capabilities: metadata-only                               │
 │Skills: 0                                                 │
 │MCP:                                                      │
@@ -52,8 +55,5 @@ expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state,
 │                                                          │
 │Confirm with: /plugin enable review-helper confirm        │
 │review-helper                                             │
-│                                                          │
-│ j/k ↓↑ · g/G top/bottom · space/f page · q/Esc close |   │
-│1/17                                                      │
 │                                                          │
 └──────────────────────────────────────────────────────────┘
