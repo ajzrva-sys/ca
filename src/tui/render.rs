@@ -17147,10 +17147,15 @@ fn inspect_diff_title(state: &AppState) -> String {
         format!(" · {}/{}", slot + 1, visible.len())
     };
     let path = review.diff_path.as_deref().unwrap_or("tracked file");
-    let reviewed = if review.selected_is_reviewed() {
-        " · reviewed"
-    } else {
-        ""
+    let reviewed = match review
+        .diff_path
+        .as_deref()
+        .map(|path| review.file_review_mark(path))
+        .unwrap_or(crate::changes::FileReviewMark::None)
+    {
+        crate::changes::FileReviewMark::All => " · reviewed",
+        crate::changes::FileReviewMark::Some => " · partial",
+        crate::changes::FileReviewMark::None => "",
     };
     let integrity = state
         .automatic_review
@@ -17163,10 +17168,12 @@ fn inspect_diff_title(state: &AppState) -> String {
 
 fn inspect_diff_hint(hunk_index: usize, hunk_count: usize) -> String {
     if hunk_count == 0 {
-        "n/p files · m reviewed · ↑↓ cursor · Esc close".to_string()
+        "n/p files · m reviewed · R hunk · ↑↓ cursor · Esc close".to_string()
     } else {
         let current = hunk_index.min(hunk_count - 1) + 1;
-        format!("hunk {current}/{hunk_count} · [ ] hunks · n/p files · m reviewed · Esc close")
+        format!(
+            "hunk {current}/{hunk_count} · [ ] hunks · R hunk · n/p files · m reviewed · Esc close"
+        )
     }
 }
 
@@ -17180,6 +17187,38 @@ fn current_hunk_index(offsets: &[u16], hunk_index: usize) -> usize {
     } else {
         hunk_index.min(offsets.len() - 1)
     }
+}
+
+fn inspect_hunk_header_text(
+    state: &AppState,
+    row: &crate::changes::ReviewDiffRow,
+    current: bool,
+) -> String {
+    let mut shown = if current {
+        format!("▸ {}", row.left)
+    } else {
+        row.left.clone()
+    };
+    if !row.hunk_header {
+        return shown;
+    }
+    let Some(path) = state.change_review.diff_path.as_deref() else {
+        return shown;
+    };
+    let Some(hunk) = row.hunk else {
+        return shown;
+    };
+    let reviewed = if state.change_review.hunk_keys.contains_key(path) {
+        state.change_review.hunk_is_reviewed(path, hunk)
+    } else {
+        crate::changes::review_hunk_keys(&state.change_review.diff_content)
+            .get(hunk)
+            .is_some_and(|key| state.change_review.hunk_key_is_reviewed(path, key))
+    };
+    if reviewed {
+        shown.push_str(" · reviewed");
+    }
+    shown
 }
 
 fn inspect_row_gutter(cursor: bool, commented: bool) -> &'static str {
@@ -17306,11 +17345,7 @@ fn render_inspect_diff(frame: &mut ratatui::Frame, area: Rect, state: &AppState)
                         selected,
                         &theme,
                     );
-                    let shown = if current {
-                        format!("▸ {}", row.left)
-                    } else {
-                        row.left.clone()
-                    };
+                    let shown = inspect_hunk_header_text(state, row, current);
                     Line::from(vec![
                         Span::styled(gutter, gutter_style),
                         Span::styled(shown, style),
@@ -17326,11 +17361,7 @@ fn render_inspect_diff(frame: &mut ratatui::Frame, area: Rect, state: &AppState)
                 let on_cursor = index == cursor;
                 let selected = state.change_review.row_is_selected(index);
                 let commented = state.change_review.row_has_comment(false, index);
-                let shown = if current {
-                    format!("▸ {}", row.left)
-                } else {
-                    row.left.clone()
-                };
+                let shown = inspect_hunk_header_text(state, row, current);
                 let style = inspect_row_style(
                     diff_text_style(&theme, &row.left),
                     on_cursor,
@@ -17569,23 +17600,23 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
                                 _ if file.is_tracked() => "  binary".into(),
                                 _ => String::new(),
                             };
-                            let reviewed = if !state.change_review.is_commit()
-                                && state
-                                    .change_review
-                                    .reviewed_paths
-                                    .contains(&file.display_path())
-                            {
-                                "  reviewed"
+                            let reviewed = if state.change_review.is_commit() {
+                                String::new()
                             } else {
-                                ""
+                                format!(
+                                    "{} ",
+                                    state
+                                        .change_review
+                                        .file_review_mark(&file.display_path())
+                                        .marker()
+                                )
                             };
                             let line = format!(
-                                " {}  {:<17} {}{}{}",
+                                " {reviewed}{}  {:<17} {}{}",
                                 file.marker(),
                                 file.location_label(),
                                 path,
-                                counts,
-                                reviewed
+                                counts
                             );
                             let style = if *index == selected {
                                 Style::default()

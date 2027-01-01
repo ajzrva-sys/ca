@@ -8548,6 +8548,17 @@ fn mark_change_reviewed(state: &mut crate::app::AppState) {
     }
 }
 
+fn mark_hunk_reviewed(state: &mut crate::app::AppState) {
+    let split = inspect_review_split(state);
+    if let Some((path, hunk, marked)) = state.change_review.toggle_hunk_review_mark(split) {
+        state.status_message = Some(if marked {
+            format!("Reviewed hunk {} in {path}", hunk + 1)
+        } else {
+            format!("Review mark cleared for hunk {} in {path}", hunk + 1)
+        });
+    }
+}
+
 fn open_adjacent_review_file(state: &mut crate::app::AppState, later: bool) {
     let Some(index) = state
         .change_review
@@ -8954,6 +8965,11 @@ fn handle_change_review(
                 if !state.change_review.is_commit() && review_motion_key(modifiers) =>
             {
                 mark_change_reviewed(state);
+            }
+            KeyCode::Char('R')
+                if !state.change_review.is_commit() && review_motion_key(modifiers) =>
+            {
+                mark_hunk_reviewed(state);
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 state.change_review.scroll = state.change_review.scroll.saturating_sub(1);

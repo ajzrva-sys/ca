@@ -1,0 +1,59 @@
+---
+source: src/tui/render_tests.rs
+expression: "wide_narrow(wide, narrow)"
+---
+┌ Working tree changes ────────────────────────────────────────────────────────────────────────────┐
+│ [ ] M  staged+unstaged   src/none.rs  +14 -3                                                     │
+│ [~] M  staged            src/some.rs  +2 -1                                                      │
+│ [ ] ?  unstaged          notes/新 規 -untracked.txt                                                │
+│ [x] M  unstaged          src/all.rs  +3 -1                                                       │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│↑↓ · Enter diff · n/p files · m reviewed · Esc close                                              │
+│l lock · t tests · f space · h comments · hidden: 0                                               │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+-- narrow --
+┌ Working tree changes ────────────────────────────────────┐
+│ [ ] M  staged+unstaged   src/none.rs  +14 -3             │
+│ [~] M  staged            src/some.rs  +2 -1              │
+│ [ ] ?  unstaged          notes/新 規 -untracked.txt        │
+│ [x] M  unstaged          src/all.rs  +3 -1               │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│↑↓ · Enter diff · n/p files · m reviewed · Esc close      │
+│l lock · t tests · f space · h comments · hidden: 0       │
+└──────────────────────────────────────────────────────────┘

@@ -10454,6 +10454,52 @@ fn working_tree_change_list_snapshots() {
 }
 
 #[test]
+fn review_list_tri_state_markers_snapshot() {
+    let mut state = populated_change_review_state();
+    state.change_review.files[0].path = "src/none.rs".into();
+    state.change_review.files[1].path = "src/some.rs".into();
+    state.change_review.files[1].old_path = None;
+    state.change_review.files[1].kind = crate::changes::ChangeKind::Modified;
+    state.change_review.files.push(crate::changes::ChangeFile {
+        path: "src/all.rs".into(),
+        old_path: None,
+        kind: crate::changes::ChangeKind::Modified,
+        conflicted: false,
+        staged: false,
+        unstaged: true,
+        additions: Some(3),
+        deletions: Some(1),
+        state_fingerprint: "all-state".into(),
+        noise: crate::changes::DiffNoise::default(),
+    });
+    let none_diff = "@@ -1 +1 @@\n-a\n+b\n";
+    let some_diff = "@@ -1 +1 @@\n-a\n+b\n@@ -8 +8 @@\n-c\n+d\n";
+    let all_diff = "@@ -1 +1 @@\n-x\n+y\n@@ -4 +4 @@\n-p\n+q\n";
+    state.change_review.remember_hunks("src/none.rs", none_diff);
+    state.change_review.remember_hunks("src/some.rs", some_diff);
+    state.change_review.remember_hunks("src/all.rs", all_diff);
+    state.change_review.diff_path = Some("src/some.rs".into());
+    state.change_review.diff_content = some_diff.into();
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.cursor = 0;
+    state.change_review.toggle_hunk_review_mark(false);
+    state.change_review.diff_path = Some("src/all.rs".into());
+    state.change_review.diff_content = all_diff.into();
+    state.change_review.toggle_review_mark();
+    state.change_review.mode = crate::changes::ChangeViewMode::List;
+    state.change_review.selected_index = 0;
+    let wide = render_to_text(&state, 100, 30);
+    let narrow = render_to_text(&state, 60, 24);
+    assert!(wide.contains("[ ]"), "{wide}");
+    assert!(wide.contains("[~]"), "{wide}");
+    assert!(wide.contains("[x]"), "{wide}");
+    assert!(narrow.contains("[ ]"), "{narrow}");
+    assert!(narrow.contains("[~]"), "{narrow}");
+    assert!(narrow.contains("[x]"), "{narrow}");
+    insta::assert_snapshot!("review_list_tri_state_markers", wide_narrow(wide, narrow));
+}
+
+#[test]
 fn review_hide_list_omits_filtered_files() {
     let mut state = populated_change_review_state();
     let mut lock = state.change_review.files[0].clone();

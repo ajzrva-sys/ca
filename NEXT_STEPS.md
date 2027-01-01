@@ -60,6 +60,11 @@ GPT-5.4 and later on OpenAI Responses keep the cached top-level `tools` list whe
 Status: Done
 `/diff` inspect mode can select a line range, queue comments, list or discard pending comments, and send them as one user message. `i` opens the pending list, `x` removes the selected comment, and `D` discards the queue. Commit review keys stay the same. This is not the queue.
 
+## Per-hunk `/diff` review marks
+
+Status: Done
+`/diff` inspect mode can mark the hunk under the cursor reviewed with `R`. `m` still marks the file, and that mark now covers every hunk; unmarking the file clears those hunk marks. The file list shows `[ ]`, `[~]`, or `[x]` from the hunk marks. Marks survive redraws and drop when that hunk's content changes. Commit review keys stay the same. This is not the queue.
+
 ## Untrusted `web_fetch` URL approval
 
 Status: Done
@@ -222,6 +227,8 @@ Status: Done
 `[ui] diff_view` is `auto`, `split`, or `unified`. The plan is [tui-diff-review-overlay](docs/exec-plans/completed/tui-diff-review-overlay.md).
 
 `l`, `t`, `f`, and `h` hide lockfiles, tests, whitespace-only diffs, and comment-only diffs in that overlay. The footer shows `hidden: N`. The filters do not change staging, line counts, or commit. The plan is [tui-diff-review-hide-filters](docs/exec-plans/completed/tui-diff-review-hide-filters.md).
+
+`R` toggles a reviewed mark on the current hunk. `m` marks every hunk in the file, and the file list shows none/some/all from those hunk marks.
 
 ## Syntax theme follows the palette
 
