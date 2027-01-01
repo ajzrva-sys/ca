@@ -33,6 +33,8 @@ On failure: keep the failing output, change the smallest cause, rerun the same s
 
 Run one Cargo stage at a time against the shared `target/`. Two stages waiting on that lock are a failed setup.
 
+`cargo test --locked --offline --bin ca` does not emit `target/debug/ca`. Linux confinement and isolated-worker unit tests build that helper once through `src/test_ca_bin.rs` (`cargo build --locked --offline --profile test --bin ca`, or `--release` for a release test binary). `CA_LINUX_CONFINE_BIN` and `CA_WORKER_TEST_BIN` still override the path when those files exist. Workspace `cargo test` already builds the binary for integration tests; the unit-test helper covers `--bin ca`.
+
 ## Focused change
 
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
@@ -50,6 +52,8 @@ LSP-nudge-shadow selectors: `lsp_nudge_shadow_classifies_identifiers_and_rejects
 Mutation-sensitivity selectors: `mutation_sensitivity_caught_revert_passes`, `mutation_sensitivity_missed_revert_is_unproven_and_holds`, `mutation_sensitivity_skips_without_changed_tests`, `mutation_sensitivity_skips_without_changed_source`, `mutation_sensitivity_skips_when_disabled`, `mutation_sensitivity_skips_without_runnable_command`, `mutation_sensitivity_timeout_is_skipped_and_tree_restored`, `mutation_sensitivity_failed_command_restores_the_working_tree`, `mutation_sensitivity_unproven_holds_done_even_if_review_approved`.
 
 Literal tool-call repair selectors: `literal_json_read_file_repairs_when_schema_matches`, `xml_and_wrong_wrapper_tags_repair_when_unambiguous`, `literal_repair_rejects_missing_required_argument_and_unknown_tool`, `literal_repair_rejects_two_conflicting_tools`, `truncated_object_brace_repairs_and_open_string_does_not`, `fenced_tool_examples_are_not_repaired`, `literal_json_read_file_repairs_when_schema_matches_loopback`, `repaired_write_file_still_requires_headless_approval`, `literal_repair_falls_back_when_required_argument_is_missing`, `repaired_literal_write_file_still_requires_approval`, `invalid_literal_tool_call_does_not_execute`.
+
+Destructive-edit selectors: `destructive_edit_threshold_edges_use_strictly_more_than_half`, `destructive_edit_small_files_are_exempt`, `destructive_edit_byte_loss_trips_when_lines_stay`, `destructive_edit_write_of_existing_file_reports_line_loss`, `destructive_edit_loss_percent_defaults_and_parses`, `destructive_edit_approval_card_names_removed_lines`, `yolo_destructive_write_requires_approval`, `auto_review_destructive_write_requires_approval`, `yolo_small_file_rewrite_stays_auto_allowed`, `deny_rule_still_blocks_destructive_write`, `allow_rule_destructive_write_still_requires_approval`, `yolo_reclassify_keeps_destructive_write_card`, `headless_yolo_destructive_write_fails_instead_of_rewriting`.
 
 ```sh
 python3 scripts/check-change.py --selector <test-name>

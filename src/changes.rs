@@ -119,6 +119,24 @@ pub struct GitRepositoryState {
 pub struct ChangeReviewLoad {
     pub repository: Option<GitRepositoryState>,
     pub changes: ChangeSet,
+    pub hunk_keys: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileReviewMark {
+    None,
+    Some,
+    All,
+}
+
+impl FileReviewMark {
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::None => "[ ]",
+            Self::Some => "[~]",
+            Self::All => "[x]",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +274,8 @@ pub struct ChangeReviewState {
     pub scroll: u16,
     pub hunk_index: usize,
     pub reviewed_paths: BTreeSet<String>,
+    pub hunk_keys: BTreeMap<String, Vec<String>>,
+    pub reviewed_hunks: BTreeMap<String, BTreeSet<String>>,
     pub review_columns: Cell<u16>,
     pub subject: String,
     pub subject_cursor: usize,
@@ -293,6 +313,8 @@ impl Default for ChangeReviewState {
             scroll: 0,
             hunk_index: 0,
             reviewed_paths: BTreeSet::new(),
+            hunk_keys: BTreeMap::new(),
+            reviewed_hunks: BTreeMap::new(),
             review_columns: Cell::new(0),
             subject: String::new(),
             subject_cursor: 0,
@@ -360,19 +382,173 @@ impl ChangeReviewState {
 
     pub fn toggle_review_mark(&mut self) -> Option<(String, bool)> {
         let path = self.review_path()?;
-        let marked = if self.reviewed_paths.contains(&path) {
+        if self.mode == ChangeViewMode::Diff {
+            self.remember_diff_hunks();
+        }
+        let marked = self.file_review_mark(&path) != FileReviewMark::All;
+        if marked {
+            if let Some(keys) = self.hunk_keys.get(&path).cloned() {
+                self.reviewed_hunks
+                    .entry(path.clone())
+                    .or_default()
+                    .extend(keys);
+            }
+            self.reviewed_paths.insert(path.clone());
+        } else {
+            self.reviewed_hunks.remove(&path);
             self.reviewed_paths.remove(&path);
+        }
+        Some((path, marked))
+    }
+
+    pub fn toggle_hunk_review_mark(&mut self, split: bool) -> Option<(String, usize, bool)> {
+        if self.mode != ChangeViewMode::Diff {
+            return None;
+        }
+        self.remember_diff_hunks();
+        let path = self.diff_path.clone()?;
+        let keys = self.hunk_keys.get(&path)?.clone();
+        if keys.is_empty() {
+            return None;
+        }
+        let hunk = review_row_location(&self.diff_content, split, self.cursor)
+            .and_then(|location| location.hunk)
+            .unwrap_or(self.hunk_index)
+            .min(keys.len() - 1);
+        let key = keys[hunk].clone();
+        let marks = self.reviewed_hunks.entry(path.clone()).or_default();
+        let marked = if marks.contains(&key) {
+            marks.remove(&key);
             false
         } else {
-            self.reviewed_paths.insert(path.clone());
+            marks.insert(key);
             true
         };
-        Some((path, marked))
+        self.sync_reviewed_path(&path);
+        Some((path, hunk, marked))
     }
 
     pub fn selected_is_reviewed(&self) -> bool {
         self.review_path()
-            .is_some_and(|path| self.reviewed_paths.contains(&path))
+            .is_some_and(|path| self.file_review_mark(&path) == FileReviewMark::All)
+    }
+
+    pub fn remember_diff_hunks(&mut self) {
+        if let Some(path) = self.diff_path.clone() {
+            let diff = self.diff_content.clone();
+            self.remember_hunks(&path, &diff);
+        }
+    }
+
+    pub fn remember_hunks(&mut self, path: &str, diff: &str) {
+        let keys = review_hunk_keys(diff);
+        let file_marked = self.reviewed_paths.contains(path);
+        let marks_empty = self
+            .reviewed_hunks
+            .get(path)
+            .map(|marks| marks.is_empty())
+            .unwrap_or(true);
+        self.hunk_keys.insert(path.to_string(), keys.clone());
+        let marks = self.reviewed_hunks.entry(path.to_string()).or_default();
+        if file_marked && marks_empty && !keys.is_empty() {
+            marks.extend(keys);
+        } else {
+            marks.retain(|key| keys.iter().any(|current| current == key));
+        }
+        self.sync_reviewed_path(path);
+    }
+
+    pub fn apply_loaded_hunks(&mut self, hunk_keys: BTreeMap<String, Vec<String>>) {
+        self.hunk_keys = hunk_keys;
+        let paths = self
+            .files
+            .iter()
+            .map(ChangeFile::display_path)
+            .collect::<Vec<_>>();
+        for path in &paths {
+            if let Some(keys) = self.hunk_keys.get(path).cloned() {
+                let file_marked = self.reviewed_paths.contains(path);
+                let marks_empty = self
+                    .reviewed_hunks
+                    .get(path)
+                    .map(|marks| marks.is_empty())
+                    .unwrap_or(true);
+                let marks = self.reviewed_hunks.entry(path.clone()).or_default();
+                if file_marked && marks_empty && !keys.is_empty() {
+                    marks.extend(keys);
+                } else {
+                    marks.retain(|key| keys.iter().any(|current| current == key));
+                }
+            }
+            self.sync_reviewed_path(path);
+        }
+        self.reviewed_hunks
+            .retain(|path, _| paths.iter().any(|current| current == path));
+        self.reviewed_paths
+            .retain(|path| paths.iter().any(|current| current == path));
+        self.hunk_keys
+            .retain(|path, _| paths.iter().any(|current| current == path));
+    }
+
+    pub fn file_review_mark(&self, path: &str) -> FileReviewMark {
+        if let Some(keys) = self.hunk_keys.get(path) {
+            if keys.is_empty() {
+                return if self.reviewed_paths.contains(path) {
+                    FileReviewMark::All
+                } else {
+                    FileReviewMark::None
+                };
+            }
+            let reviewed = keys
+                .iter()
+                .filter(|key| self.hunk_key_is_reviewed(path, key))
+                .count();
+            if reviewed == 0 {
+                FileReviewMark::None
+            } else if reviewed == keys.len() {
+                FileReviewMark::All
+            } else {
+                FileReviewMark::Some
+            }
+        } else if self.reviewed_paths.contains(path) {
+            FileReviewMark::All
+        } else {
+            FileReviewMark::None
+        }
+    }
+
+    pub fn hunk_is_reviewed(&self, path: &str, hunk_index: usize) -> bool {
+        self.hunk_keys
+            .get(path)
+            .and_then(|keys| keys.get(hunk_index))
+            .is_some_and(|key| self.hunk_key_is_reviewed(path, key))
+    }
+
+    pub fn hunk_key_is_reviewed(&self, path: &str, key: &str) -> bool {
+        if self
+            .reviewed_hunks
+            .get(path)
+            .is_some_and(|marks| marks.contains(key))
+        {
+            return true;
+        }
+        self.reviewed_paths.contains(path)
+            && self
+                .reviewed_hunks
+                .get(path)
+                .map(|marks| marks.is_empty())
+                .unwrap_or(true)
+    }
+
+    fn sync_reviewed_path(&mut self, path: &str) {
+        match self.file_review_mark(path) {
+            FileReviewMark::All => {
+                self.reviewed_paths.insert(path.to_string());
+            }
+            FileReviewMark::None | FileReviewMark::Some => {
+                self.reviewed_paths.remove(path);
+            }
+        }
     }
 
     fn review_path(&self) -> Option<String> {
@@ -861,6 +1037,51 @@ pub fn review_diff_rows(diff: &str, split: bool) -> Vec<ReviewDiffRow> {
         );
     }
     rows
+}
+
+pub fn review_hunk_keys(diff: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut seen = BTreeMap::<String, usize>::new();
+    for section in review_hunk_sections(diff) {
+        let digest = format!("{:x}", Sha256::digest(section.as_bytes()));
+        let count = seen.entry(digest.clone()).or_insert(0);
+        let key = if *count == 0 {
+            digest
+        } else {
+            format!("{digest}#{count}")
+        };
+        *count += 1;
+        keys.push(key);
+    }
+    keys
+}
+
+fn review_hunk_sections(diff: &str) -> Vec<String> {
+    let mut hunks = Vec::new();
+    let mut current: Option<String> = None;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            if let Some(body) = current.take() {
+                hunks.push(body);
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            if let Some(body) = current.take() {
+                hunks.push(body);
+            }
+            current = Some(format!("{line}\n"));
+            continue;
+        }
+        if let Some(body) = current.as_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if let Some(body) = current {
+        hunks.push(body);
+    }
+    hunks
 }
 
 pub fn hunk_scroll_offsets(diff: &str, split: bool) -> Vec<u16> {
@@ -2056,23 +2277,29 @@ impl GitChangeService {
             .as_ref()
             .map(|repository| repository.root.clone())
             .unwrap_or_else(|| self.root.clone());
-        GitChangeService::new(noise_root)
+        let hunk_keys = GitChangeService::new(noise_root)
             .annotate_review_noise(&mut changes.files, timeout)
             .await;
         Ok(ChangeReviewLoad {
             repository,
             changes,
+            hunk_keys,
         })
     }
 
-    async fn annotate_review_noise(&self, files: &mut [ChangeFile], timeout_secs: Option<u64>) {
+    async fn annotate_review_noise(
+        &self,
+        files: &mut [ChangeFile],
+        timeout_secs: Option<u64>,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut hunk_keys = BTreeMap::new();
         if !files.iter().any(ChangeFile::is_tracked) || crate::git_status::metadata_down(&self.root)
         {
-            return;
+            return hunk_keys;
         }
         let timeout = timeout_secs.unwrap_or(30);
         let mut combined = BTreeMap::new();
-        for cached in [false, true] {
+        for cached in [true, false] {
             let args: &[&str] = if cached {
                 &[
                     "diff",
@@ -2092,8 +2319,13 @@ impl GitChangeService {
             let key = file.path.to_string_lossy();
             if let Some(diff) = combined.get(key.as_ref()) {
                 file.noise = classify_diff_noise(&file.path, diff);
+                hunk_keys.insert(
+                    file.display_path(),
+                    review_hunk_keys(&sanitize_terminal_text(diff)),
+                );
             }
         }
+        hunk_keys
     }
 
     pub async fn stage_file(
@@ -3065,6 +3297,114 @@ mod tests {
     use tempfile::TempDir;
 
     const PAIRED_DIFF: &str = "@@ -1,3 +1,3 @@\n-a\n-b\n+c\n+d\n context\n@@ -20 +20 @@\n+z\n";
+
+    fn review_with_diff(path: &str, diff: &str) -> ChangeReviewState {
+        let mut review = ChangeReviewState::open_for(ChangeReviewPurpose::Inspect);
+        review.loading = false;
+        review.operation = None;
+        review.mode = ChangeViewMode::Diff;
+        review.diff_path = Some(path.into());
+        review.diff_content = diff.into();
+        review.files = vec![ChangeFile {
+            path: path.into(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            conflicted: false,
+            staged: false,
+            unstaged: true,
+            additions: Some(1),
+            deletions: Some(1),
+            state_fingerprint: String::new(),
+            noise: DiffNoise::default(),
+        }];
+        review.remember_diff_hunks();
+        review
+    }
+
+    #[test]
+    fn review_hunk_keys_change_when_hunk_content_changes() {
+        let keys = review_hunk_keys(PAIRED_DIFF);
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
+        let changed = "@@ -1,3 +1,3 @@\n-a\n-b\n+c\n+d\n context\n@@ -20 +20 @@\n+changed\n";
+        let next = review_hunk_keys(changed);
+        assert_eq!(keys[0], next[0]);
+        assert_ne!(keys[1], next[1]);
+        let twins = "@@ -1 +1 @@\n-a\n+b\n@@ -8 +8 @@\n-a\n+b\n";
+        let twin_keys = review_hunk_keys(twins);
+        assert_eq!(twin_keys.len(), 2);
+        assert_ne!(twin_keys[0], twin_keys[1]);
+    }
+
+    #[test]
+    fn hunk_review_mark_toggles_and_derives_file_tri_state() {
+        let mut review = review_with_diff("src/foo.rs", PAIRED_DIFF);
+        assert_eq!(review.file_review_mark("src/foo.rs"), FileReviewMark::None);
+        assert_eq!(review.file_review_mark("src/foo.rs").marker(), "[ ]");
+        review.cursor = 0;
+        assert!(review.toggle_hunk_review_mark(false).is_some());
+        assert!(review.hunk_is_reviewed("src/foo.rs", 0));
+        assert!(!review.hunk_is_reviewed("src/foo.rs", 1));
+        assert_eq!(review.file_review_mark("src/foo.rs"), FileReviewMark::Some);
+        assert_eq!(review.file_review_mark("src/foo.rs").marker(), "[~]");
+        assert!(!review.selected_is_reviewed());
+        review.cursor = 6;
+        review.hunk_index = 1;
+        assert!(review.toggle_hunk_review_mark(false).is_some());
+        assert_eq!(review.file_review_mark("src/foo.rs"), FileReviewMark::All);
+        assert_eq!(review.file_review_mark("src/foo.rs").marker(), "[x]");
+        assert!(review.selected_is_reviewed());
+        review.toggle_hunk_review_mark(false);
+        assert_eq!(review.file_review_mark("src/foo.rs"), FileReviewMark::Some);
+        assert!(!review.reviewed_paths.contains("src/foo.rs"));
+    }
+
+    #[test]
+    fn marking_a_file_reviewed_marks_all_hunks_and_unmarking_clears() {
+        let mut review = review_with_diff("src/foo.rs", PAIRED_DIFF);
+        let marked = review.toggle_review_mark().unwrap();
+        assert_eq!(marked, ("src/foo.rs".into(), true));
+        assert!(review.hunk_is_reviewed("src/foo.rs", 0));
+        assert!(review.hunk_is_reviewed("src/foo.rs", 1));
+        assert_eq!(review.file_review_mark("src/foo.rs"), FileReviewMark::All);
+        assert!(review.reviewed_paths.contains("src/foo.rs"));
+        let cleared = review.toggle_review_mark().unwrap();
+        assert!(!cleared.1);
+        assert!(!review.hunk_is_reviewed("src/foo.rs", 0));
+        assert!(!review.hunk_is_reviewed("src/foo.rs", 1));
+        assert_eq!(review.file_review_mark("src/foo.rs"), FileReviewMark::None);
+        assert!(!review.reviewed_paths.contains("src/foo.rs"));
+    }
+
+    #[test]
+    fn hunk_review_marks_survive_rerender_and_drop_when_hunk_content_changes() {
+        let mut review = review_with_diff("src/foo.rs", PAIRED_DIFF);
+        review.cursor = 0;
+        review.toggle_hunk_review_mark(false);
+        review.cursor = 6;
+        review.hunk_index = 1;
+        review.toggle_hunk_review_mark(false);
+        let first = review_diff_rows(&review.diff_content, false);
+        let second = review_diff_rows(&review.diff_content, false);
+        assert_eq!(first, second);
+        assert!(review.hunk_is_reviewed("src/foo.rs", 0));
+        assert!(review.hunk_is_reviewed("src/foo.rs", 1));
+        assert_eq!(review.file_review_mark("src/foo.rs"), FileReviewMark::All);
+
+        let changed_second = "@@ -1,3 +1,3 @@\n-a\n-b\n+c\n+d\n context\n@@ -20 +20 @@\n+changed\n";
+        review.diff_content = changed_second.into();
+        review.remember_diff_hunks();
+        assert!(review.hunk_is_reviewed("src/foo.rs", 0));
+        assert!(!review.hunk_is_reviewed("src/foo.rs", 1));
+        assert_eq!(review.file_review_mark("src/foo.rs"), FileReviewMark::Some);
+        assert!(!review.reviewed_paths.contains("src/foo.rs"));
+
+        let changed_first = "@@ -1,3 +1,3 @@\n-a\n-b\n+C\n+d\n context\n@@ -20 +20 @@\n+changed\n";
+        review.diff_content = changed_first.into();
+        review.remember_diff_hunks();
+        assert!(!review.hunk_is_reviewed("src/foo.rs", 0));
+        assert_eq!(review.file_review_mark("src/foo.rs"), FileReviewMark::None);
+    }
 
     #[test]
     fn review_diff_pairs_removed_and_added_lines() {
@@ -4171,7 +4511,20 @@ mod tests {
         let test_file = find_change(&loaded.changes, "tests/keep.rs");
         assert!(test_file.noise.comment_only, "{:?}", test_file.noise);
         assert!(is_test_path(&test_file.path));
+        assert_eq!(loaded.hunk_keys.get("src/main.rs").map(Vec::len), Some(1));
         let main = find_change(&loaded.changes, "src/main.rs");
+        let displayed = GitChangeService::new(root.path())
+            .unified_diff(&main)
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded
+                .hunk_keys
+                .get("src/main.rs")
+                .cloned()
+                .unwrap_or_default(),
+            review_hunk_keys(&displayed)
+        );
         assert!(
             !main.noise.whitespace_only && !main.noise.comment_only,
             "{:?}",

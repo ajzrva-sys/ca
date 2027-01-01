@@ -6810,6 +6810,37 @@ fn approval_edit_diff_snapshots() {
     );
 }
 
+#[test]
+fn destructive_edit_approval_card_names_removed_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.rs");
+    let before = (1..=40)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let after = (1..=8)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, before).unwrap();
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "write_file",
+        &serde_json::json!({
+            "path": path,
+            "content": after,
+        })
+        .to_string(),
+    )]);
+    let text = render_to_text(&state, 100, 30);
+    assert!(
+        text.contains("removes 32 of 40 lines"),
+        "approval card omitted the destructive-edit reason:\n{text}"
+    );
+}
+
 fn is_achromatic(color: Color) -> bool {
     match color {
         Color::Reset | Color::Black | Color::White | Color::Gray | Color::DarkGray => true,
@@ -10454,6 +10485,52 @@ fn working_tree_change_list_snapshots() {
 }
 
 #[test]
+fn review_list_tri_state_markers_snapshot() {
+    let mut state = populated_change_review_state();
+    state.change_review.files[0].path = "src/none.rs".into();
+    state.change_review.files[1].path = "src/some.rs".into();
+    state.change_review.files[1].old_path = None;
+    state.change_review.files[1].kind = crate::changes::ChangeKind::Modified;
+    state.change_review.files.push(crate::changes::ChangeFile {
+        path: "src/all.rs".into(),
+        old_path: None,
+        kind: crate::changes::ChangeKind::Modified,
+        conflicted: false,
+        staged: false,
+        unstaged: true,
+        additions: Some(3),
+        deletions: Some(1),
+        state_fingerprint: "all-state".into(),
+        noise: crate::changes::DiffNoise::default(),
+    });
+    let none_diff = "@@ -1 +1 @@\n-a\n+b\n";
+    let some_diff = "@@ -1 +1 @@\n-a\n+b\n@@ -8 +8 @@\n-c\n+d\n";
+    let all_diff = "@@ -1 +1 @@\n-x\n+y\n@@ -4 +4 @@\n-p\n+q\n";
+    state.change_review.remember_hunks("src/none.rs", none_diff);
+    state.change_review.remember_hunks("src/some.rs", some_diff);
+    state.change_review.remember_hunks("src/all.rs", all_diff);
+    state.change_review.diff_path = Some("src/some.rs".into());
+    state.change_review.diff_content = some_diff.into();
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.cursor = 0;
+    state.change_review.toggle_hunk_review_mark(false);
+    state.change_review.diff_path = Some("src/all.rs".into());
+    state.change_review.diff_content = all_diff.into();
+    state.change_review.toggle_review_mark();
+    state.change_review.mode = crate::changes::ChangeViewMode::List;
+    state.change_review.selected_index = 0;
+    let wide = render_to_text(&state, 100, 30);
+    let narrow = render_to_text(&state, 60, 24);
+    assert!(wide.contains("[ ]"), "{wide}");
+    assert!(wide.contains("[~]"), "{wide}");
+    assert!(wide.contains("[x]"), "{wide}");
+    assert!(narrow.contains("[ ]"), "{narrow}");
+    assert!(narrow.contains("[~]"), "{narrow}");
+    assert!(narrow.contains("[x]"), "{narrow}");
+    insta::assert_snapshot!("review_list_tri_state_markers", wide_narrow(wide, narrow));
+}
+
+#[test]
 fn review_hide_list_omits_filtered_files() {
     let mut state = populated_change_review_state();
     let mut lock = state.change_review.files[0].clone();
@@ -10934,6 +11011,8 @@ fn jobs_state() -> AppState {
             stdout_omitted_bytes: 2048,
             stderr_omitted_bytes: 0,
             background: true,
+            quiet_for: None,
+            resumed_after: None,
         },
         crate::jobs::JobInfo {
             log_artifact: None,
@@ -10948,6 +11027,8 @@ fn jobs_state() -> AppState {
             stdout_omitted_bytes: 0,
             stderr_omitted_bytes: 0,
             background: false,
+            quiet_for: None,
+            resumed_after: None,
         },
     ];
     state
@@ -11043,6 +11124,122 @@ fn jobs_list_snapshots() {
             render_to_text(&state, 60, 24)
         )
     );
+}
+
+#[test]
+fn jobs_list_and_detail_show_quiet_and_resume_notes() {
+    let mut state = jobs_state();
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    let list = render_to_text(&state, 100, 30);
+    assert!(list.contains("no output for 42s"), "{list}");
+    state.job_detail_open = true;
+    let detail = render_to_text(&state, 100, 30);
+    assert!(detail.contains("Output: no output for 42s"), "{detail}");
+    state.job_detail_open = false;
+    state.job_list[0].quiet_for = None;
+    state.job_list[0].resumed_after = Some(std::time::Duration::from_secs(42));
+    let resumed = render_to_text(&state, 100, 30);
+    assert!(resumed.contains("resumed after 42s"), "{resumed}");
+    assert!(!resumed.contains("no output for"), "{resumed}");
+}
+
+#[test]
+fn background_job_card_shows_quiet_note_without_stopping_the_job() {
+    let mut state = jobs_state();
+    state.jobs_view_open = false;
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    let screen = render_to_text(&state, 100, 30);
+    assert!(screen.contains("no output for 42s"), "{screen}");
+    assert_eq!(state.job_list[0].status, crate::jobs::JobStatus::Running);
+}
+
+#[test]
+fn running_command_card_shows_quiet_note_from_the_foreground_job() {
+    let mut state = jobs_state();
+    state.jobs_view_open = false;
+    state.job_list[0].background = false;
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    state.foreground_job = Some(state.job_list[0].id);
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "run-quiet".into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"cargo test --workspace"}"#.into(),
+            status: ToolStatus::Running,
+            output: None,
+            started_at: Some(chrono::Utc::now()),
+        }]),
+        thinking: None,
+        timestamp: chrono::Utc::now(),
+        response_items: Vec::new(),
+    });
+    let screen = render_to_text(&state, 100, 30);
+    assert!(screen.contains("no output for 42s"), "{screen}");
+    state.job_list[0].quiet_for = None;
+    let cleared = render_to_text(&state, 100, 30);
+    assert!(!cleared.contains("no output for"), "{cleared}");
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    let stalled_again = render_to_text(&state, 100, 30);
+    assert!(
+        stalled_again.contains("no output for 42s"),
+        "{stalled_again}"
+    );
+    state.job_list[0].quiet_for = None;
+    state.job_list[0].resumed_after = Some(std::time::Duration::from_secs(42));
+    let resumed = render_to_text(&state, 100, 30);
+    assert!(resumed.contains("resumed after 42s"), "{resumed}");
+    assert!(!resumed.contains("no output for"), "{resumed}");
+    assert_eq!(state.job_list[0].status, crate::jobs::JobStatus::Running);
+}
+
+#[test]
+fn grouped_running_commands_show_quiet_note_on_the_activity_card() {
+    let mut state = jobs_state();
+    state.jobs_view_open = false;
+    state.job_list[0].background = false;
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    state.foreground_job = Some(state.job_list[0].id);
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: Some(vec![
+            ToolCall {
+                observation: None,
+                output_source: None,
+                arguments_retrieved_spans: Vec::new(),
+                id: "run-done".into(),
+                name: "run_command".into(),
+                arguments: r#"{"command":"true"}"#.into(),
+                status: ToolStatus::Done,
+                output: Some("exit code: 0".into()),
+                started_at: Some(chrono::Utc::now()),
+            },
+            ToolCall {
+                observation: None,
+                output_source: None,
+                arguments_retrieved_spans: Vec::new(),
+                id: "run-quiet".into(),
+                name: "run_command".into(),
+                arguments: r#"{"command":"cargo test --workspace"}"#.into(),
+                status: ToolStatus::Running,
+                output: None,
+                started_at: Some(chrono::Utc::now()),
+            },
+        ]),
+        thinking: None,
+        timestamp: chrono::Utc::now(),
+        response_items: Vec::new(),
+    });
+    let screen = render_to_text(&state, 100, 30);
+    assert!(screen.contains("no output for 42s"), "{screen}");
+    assert_eq!(state.job_list[0].status, crate::jobs::JobStatus::Running);
 }
 
 #[test]
@@ -15395,6 +15592,15 @@ fn bug292_quiet_await_preview_shows_fresh_elapsed_without_mutating_tool_output()
     let first = render_to_text(&state, 100, 30);
     assert!(first.contains("No output yet"), "{first}");
     assert!(first.contains("running · 12s"), "{first}");
+    state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));
+    let stalled = render_to_text(&state, 100, 30);
+    assert!(stalled.contains("no output for 42s"), "{stalled}");
+    state.job_list[0].quiet_for = None;
+    state.job_list[0].resumed_after = Some(std::time::Duration::from_secs(42));
+    let resumed = render_to_text(&state, 100, 30);
+    assert!(resumed.contains("resumed after 42s"), "{resumed}");
+    assert!(!resumed.contains("no output for"), "{resumed}");
+    state.job_list[0].resumed_after = None;
     state.job_list[0].elapsed = std::time::Duration::from_secs(13);
     let second = render_to_text(&state, 100, 30);
     assert!(second.contains("running · 13s"), "{second}");
@@ -16577,5 +16783,140 @@ fn transcript_link_mode_snapshot() {
             render_to_text(&state, 80, 24),
             render_to_text(&state, 40, 18)
         )
+    );
+}
+
+struct TestLiveWaits;
+
+impl Drop for TestLiveWaits {
+    fn drop(&mut self) {
+        crate::path_lock::set_test_live_waits(None);
+    }
+}
+
+fn running_path_call(id: &str, name: &str, path: &str) -> ToolCall {
+    ToolCall {
+        observation: None,
+        output_source: None,
+        arguments_retrieved_spans: Vec::new(),
+        id: id.into(),
+        name: name.into(),
+        arguments: format!(r#"{{"path":"{path}"}}"#),
+        status: ToolStatus::Running,
+        output: None,
+        started_at: None,
+    }
+}
+
+fn path_lock_wait_state() -> (AppState, TestLiveWaits) {
+    let mut state = test_state();
+    state.agent_activity_now = chrono::DateTime::from_timestamp(1_700_000_012, 0).unwrap();
+    for index in 0..40 {
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: if index % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            content: format!("history line {index} keeps the transcript long"),
+            tool_calls: None,
+            thinking: None,
+            timestamp: fixed_time(),
+            response_items: Vec::new(),
+        });
+    }
+    crate::path_lock::set_test_live_waits(Some(vec![crate::path_lock::LiveWait {
+        path: "/workspace/ca/src/main.rs".into(),
+        holder: Some("write_file".into()),
+        holder_call_id: Some("holder-write".into()),
+        waiter_call_id: Some("waiter-write".into()),
+        waiter_label: Some("write_file".into()),
+        started_ms: 1_700_000_000_000,
+    }]));
+    (state, TestLiveWaits)
+}
+
+#[test]
+fn running_tool_card_shows_live_path_lock_wait() {
+    let (mut state, _waits) = path_lock_wait_state();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: Some(vec![running_path_call(
+            "waiter-write",
+            "write_file",
+            "src/main.rs",
+        )]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let first = render_to_text(&state, 100, 36);
+    assert!(
+        first.contains("waiting for src/main.rs lock · held by write_file · 12s"),
+        "{first}"
+    );
+    assert_eq!(
+        first.matches("waiting for src/main.rs lock").count(),
+        1,
+        "{first}"
+    );
+    let builds = state.transcript_cache.debug_stats().0;
+    state.agent_activity_now += chrono::Duration::seconds(1);
+    let second = render_to_text(&state, 100, 36);
+    assert!(
+        second.contains("waiting for src/main.rs lock · held by write_file · 13s"),
+        "{second}"
+    );
+    assert!(
+        !second.contains("waiting for src/main.rs lock · held by write_file · 12s"),
+        "{second}"
+    );
+    assert_eq!(state.transcript_cache.debug_stats().0, builds + 1);
+}
+
+#[test]
+fn collapsed_activity_group_shows_path_lock_wait() {
+    let (mut state, _waits) = path_lock_wait_state();
+    state.messages.push(assistant_calls(vec![
+        running_path_call("holder-write", "write_file", "src/lib.rs"),
+        running_path_call("waiter-write", "write_file", "src/main.rs"),
+    ]));
+    let text = render_to_text(&state, 100, 36);
+    assert!(
+        text.contains("waiting for src/main.rs lock · held by write_file · 12s"),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("waiting for src/main.rs lock").count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn exploration_group_shows_path_lock_wait_for_the_waiting_read() {
+    let mut state = test_state();
+    state.agent_activity_now = chrono::DateTime::from_timestamp(1_700_000_012, 0).unwrap();
+    crate::path_lock::set_test_live_waits(Some(vec![crate::path_lock::LiveWait {
+        path: "/workspace/ca/src/main.rs".into(),
+        holder: Some("write_file".into()),
+        holder_call_id: Some("holder-write".into()),
+        waiter_call_id: Some("waiter-read".into()),
+        waiter_label: Some("read_file".into()),
+        started_ms: 1_700_000_000_000,
+    }]));
+    let _waits = TestLiveWaits;
+    state.messages.push(assistant_calls(vec![running_path_call(
+        "waiter-read",
+        "read_file",
+        "src/main.rs",
+    )]));
+    let text = render_to_text(&state, 100, 30);
+    assert!(
+        text.contains("waiting for src/main.rs lock · held by write_file · 12s"),
+        "{text}"
     );
 }

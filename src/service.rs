@@ -2683,6 +2683,7 @@ async fn prepare_service_native_read(
     let (prepared, decision) = broker.prepare(&call.name, &raw, ToolOrigin::BuiltIn).ok()?;
     (decision == crate::approval::BrokerDecision::AllowedByRule && !prepared.network_requested)
         .then_some(crate::agent::tools::PreparedNativeRead {
+            id: call.id.clone(),
             name: call.name.clone(),
             args: prepared.arguments,
         })
@@ -2997,6 +2998,31 @@ async fn execute_service_call(
                 ))
             }
             ApprovalDecision::Abort => return ExecuteOutcome::Abort,
+        }
+    }
+
+    if !manual {
+        if let Some(reason) =
+            crate::precise_edit::approval_reason_in(&run.workspace, &call.name, &prepared.arguments)
+        {
+            match wait_for_approval(
+                call,
+                turn_id,
+                events,
+                controls,
+                &reason,
+                prepared.network_requested,
+            )
+            .await
+            {
+                ApprovalDecision::AllowOnce => {}
+                ApprovalDecision::Deny => {
+                    return ExecuteOutcome::Result(ToolExecutionResult::Denied(
+                        "Denied by client".into(),
+                    ))
+                }
+                ApprovalDecision::Abort => return ExecuteOutcome::Abort,
+            }
         }
     }
 

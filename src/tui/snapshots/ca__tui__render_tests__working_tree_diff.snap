@@ -28,7 +28,7 @@ expression: "wide_narrow(unified, narrow)"
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
-│hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close                                         │
+│hunk 1/1 · [ ] hunks · R hunk · n/p files · m reviewed · Esc close                                │
 │c comment · v select · i list · S send 0 comments                                                 │
 │l lock · t tests · f space · h comments · hidden: 0                                               │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -53,7 +53,7 @@ expression: "wide_narrow(unified, narrow)"
 │                                                          │
 │                                                          │
 │                                                          │
-│hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close │
+│hunk 1/1 · [ ] hunks · R hunk · n/p files · m reviewed · E│
 │c comment · v select · i list · S send 0 comments         │
 │l lock · t tests · f space · h comments · hidden: 0       │
 └──────────────────────────────────────────────────────────┘
