@@ -3830,6 +3830,66 @@ fn inspect_diff_send_queues_when_a_turn_is_running() {
 }
 
 #[test]
+fn inspect_diff_lists_removes_and_discards_pending_comments() {
+    let mut state = inspect_diff_comment_state();
+    press(&mut state, KeyCode::Char('j'));
+    press(&mut state, KeyCode::Char('c'));
+    for character in "First note.".chars() {
+        press(&mut state, KeyCode::Char(character));
+    }
+    press(&mut state, KeyCode::Enter);
+    state.change_review.diff_path = Some("src/bar.rs".into());
+    press(&mut state, KeyCode::Char(']'));
+    press(&mut state, KeyCode::Char('c'));
+    for character in "Second note.".chars() {
+        press(&mut state, KeyCode::Char(character));
+    }
+    press(&mut state, KeyCode::Enter);
+    assert_eq!(state.change_review.comments.len(), 2);
+    press(&mut state, KeyCode::Char('i'));
+    assert_eq!(
+        state.change_review.mode,
+        crate::changes::ChangeViewMode::Comments
+    );
+    press(&mut state, KeyCode::Char('j'));
+    assert_eq!(state.change_review.comment_list_index, 1);
+    press(&mut state, KeyCode::Char('x'));
+    assert_eq!(state.change_review.comments.len(), 1);
+    assert_eq!(state.change_review.comments[0].body, "First note.");
+    handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('D'), KeyModifiers::SHIFT),
+        "/tmp/ca-uni004-test",
+    );
+    assert!(state.change_review.comments.is_empty());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Discarded pending review comments")
+    );
+    press(&mut state, KeyCode::Esc);
+    assert_eq!(
+        state.change_review.mode,
+        crate::changes::ChangeViewMode::Diff
+    );
+    assert!(state.change_review.open);
+}
+
+#[test]
+fn inspect_diff_discard_without_comments_stays_open() {
+    let mut state = inspect_diff_comment_state();
+    handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('D'), KeyModifiers::SHIFT),
+        "/tmp/ca-uni004-test",
+    );
+    assert!(state.change_review.open);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("No review comments to discard")
+    );
+}
+
+#[test]
 fn inspect_diff_x_deletes_comment_and_escape_cancels_editor() {
     let mut state = inspect_diff_comment_state();
     press(&mut state, KeyCode::Char('j'));

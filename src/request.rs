@@ -477,6 +477,7 @@ pub struct PreparedModelRequest {
     pub prompt_cache: Option<PromptCacheIntent>,
     pub(crate) omitted_tool_call_ids: std::collections::BTreeSet<String>,
     pub(crate) anthropic_inline_tools: Option<bool>,
+    pub(crate) openai_additional_tools: Option<bool>,
     pub(crate) inline_tool_plan: Option<crate::anthropic_inline_tools::InlineToolPlan>,
 }
 
@@ -560,12 +561,18 @@ impl PreparedModelRequest {
             prompt_cache: None,
             omitted_tool_call_ids: omitted.clone(),
             anthropic_inline_tools: None,
+            openai_additional_tools: None,
             inline_tool_plan: None,
         }
     }
 
     pub fn with_anthropic_inline_tools(mut self, configured: Option<bool>) -> Self {
         self.anthropic_inline_tools = configured;
+        self
+    }
+
+    pub fn with_openai_additional_tools(mut self, configured: Option<bool>) -> Self {
+        self.openai_additional_tools = configured;
         self
     }
 

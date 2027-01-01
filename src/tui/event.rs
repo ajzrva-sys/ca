@@ -481,6 +481,14 @@ async fn scheduled_event(
     }
 }
 
+fn refresh_prompt_cache_life(state: &crate::app::AppState) {
+    let life = state
+        .current_model
+        .as_ref()
+        .and_then(|model| crate::prompt_cache_warm::cache_life(&model.provider, &model.id));
+    state.prompt_cache_life.set(life);
+}
+
 fn publish_filter_banner(state: &crate::app::AppState) {
     if let Ok(mut presentation) = state.filter_presentation.lock() {
         *presentation = crate::provider_filter::current().presentation();
@@ -710,6 +718,7 @@ impl Tui {
         }
         self.pending_draw = false;
         self.last_draw = now;
+        refresh_prompt_cache_life(state);
         publish_filter_banner(state);
         let title_state = state
             .pane_deck
