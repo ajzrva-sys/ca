@@ -1,5 +1,10 @@
 # Next steps
 
+## Memory search rank comparison
+
+Status: Done
+`/memory search <query> --compare` and `ca memory search --compare` show BM25, semantic, and hybrid top-k ranks, scores, and drop-off without changing memories or ranking config. Semantic is unavailable when embeddings are not configured. The plan is [MEM-search-compare](docs/exec-plans/completed/MEM-search-compare.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
