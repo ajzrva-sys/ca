@@ -7,7 +7,10 @@ accepts prompts and `@path` attachments. Two rows sit under the composer. The
 first names the directory, model, context, and approval mode. The second names
 the keys for the current focus. Tab leaves the composer for the transcript.
 Up and Down select a block, Left and Right fold a tool run or thought, Enter
-opens it, and Alt+Q quotes it into the composer. Questions and approvals sit
+opens it, and Alt+Q quotes it into the composer. `/links` labels visible
+transcript links so you can type a hint, press `c` to copy the address, or
+press `o` or Enter to open an `http` or `https` destination. Esc leaves that
+mode and keeps the composer unchanged. Questions and approvals sit
 above the composer. Esc parks a choice there; a second Esc cancels it. On
 macOS, a non-empty draft shows Shift+Enter and Ctrl+J for a newline. Alt+Enter
 still queues the draft. Use the help menu for the rest of the keys.

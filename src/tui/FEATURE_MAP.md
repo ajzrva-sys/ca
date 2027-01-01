@@ -74,6 +74,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /output	Rerun the latest semantic command with full native output	full	IdleOnly
 /scratch	Manage project notes, todos, and saved plan references	[note <text>|todo <text>|edit <id> <text>|toggle <id>|plan|delete <id>]	IdleOnly
 /copy	Choose a prior message part to copy	[last|all]	Always
+/links	Pick a visible transcript link to copy or open		Always
 /diff	Review working-tree diffs unified or side by side, with line comments		IdleOnly
 /walkthrough	Explain one complete bounded Git snapshot	[working|base <branch>|commit <sha>]	IdleOnly
 /review	Run a fresh-context model review or explicit dual-route convergence	[working|base <branch>|commit <sha>|custom <instructions>|converge [--ack-unpriced] [SCOPE]]	IdleOnly

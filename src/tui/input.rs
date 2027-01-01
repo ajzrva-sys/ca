@@ -383,6 +383,9 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
             insert_transcript_search_text(state, pasted);
             return true;
         }
+        if state.transcript_link_mode.is_some() {
+            return true;
+        }
         if state.plan_workflow_graph.is_some() && !state.model_picker_open && !state.pager_open {
             return true;
         }
@@ -500,6 +503,9 @@ fn handle_event_inner(state: &mut crate::app::AppState, event: &Event, cwd: &str
             }
             if state.transcript_search.is_some() {
                 return handle_transcript_search(state, *code, *mods);
+            }
+            if state.transcript_link_mode.is_some() {
+                return crate::tui::link_hints::handle_transcript_link_mode(state, *code, *mods);
             }
             if state.prompt_stash.is_some() {
                 return handle_prompt_stash(state, *code);
@@ -1479,6 +1485,7 @@ fn composer_click_blocked(state: &crate::app::AppState) -> bool {
         || state.provider_manager.is_some()
         || state.permission_manager.is_some()
         || state.plan_workflow_graph.is_some()
+        || state.transcript_link_mode.is_some()
         || !crate::tui::render::composer_has_focus(state)
 }
 

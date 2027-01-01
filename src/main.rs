@@ -23522,6 +23522,13 @@ fn execute_command_action(
             "all" => request_copy_all_transcript(state),
             _ => state.status_message = Some("Usage: /copy [last|all]".into()),
         },
+        CommandId::Links => {
+            if !action.args.trim().is_empty() {
+                state.status_message = Some("Usage: /links".into());
+            } else {
+                tui::link_hints::enter_transcript_link_mode(state);
+            }
+        }
         CommandId::Diff => {
             state.change_review =
                 changes::ChangeReviewState::open_for(changes::ChangeReviewPurpose::Inspect);
@@ -33927,6 +33934,7 @@ pub(crate) fn any_overlay_open_except_queue(state: &AppState) -> bool {
         || state.file_picker_open
         || state.composer_ui.path_completion.open
         || state.loop_guard_interaction.is_some()
+        || state.transcript_link_mode.is_some()
 }
 
 fn maintenance_idle(state: &AppState) -> bool {

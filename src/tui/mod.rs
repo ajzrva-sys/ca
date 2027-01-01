@@ -4,6 +4,7 @@ pub mod dashboard;
 pub mod event;
 pub(crate) mod image_preview;
 pub mod input;
+pub(crate) mod link_hints;
 mod modifiers;
 pub(crate) mod output_layout;
 pub(crate) mod overlay;
