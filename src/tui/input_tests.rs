@@ -6655,3 +6655,105 @@ fn zh_circled_left_follows_ca_grapheme_model() {
         grapheme_display_width(&state.input[..state.input_cursor])
     );
 }
+
+fn assistant_link_state(content: &str) -> AppState {
+    let mut state = AppState::new(ShellHistory::in_memory());
+    state.cwd = "/workspace/ca".into();
+    state.messages.push(crate::app::Message {
+        retrieved_spans: Some(Vec::new()),
+        role: crate::app::Role::Assistant,
+        content: content.into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+        response_items: Vec::new(),
+    });
+    state
+}
+
+#[test]
+fn transcript_link_mode_copy_passes_the_sanitized_destination() {
+    let mut state = assistant_link_state("See [docs](https://example.test/docs).");
+    let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+    crate::tui::link_hints::enter_transcript_link_mode(&mut state);
+    let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+    crate::tui::link_hints::handle_transcript_link_mode_with(
+        &mut state,
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    let mut copied = None;
+    crate::tui::link_hints::handle_transcript_link_mode_with(
+        &mut state,
+        KeyCode::Char('c'),
+        KeyModifiers::NONE,
+        |text| {
+            copied = Some(text.to_string());
+            Ok(())
+        },
+        |_| Ok(()),
+    );
+    assert_eq!(copied.as_deref(), Some("https://example.test/docs"));
+    assert_eq!(state.status_message.as_deref(), Some("Link copied"));
+}
+
+#[test]
+fn transcript_link_mode_escape_leaves_composer_unchanged() {
+    let mut state = assistant_link_state("See [docs](https://example.test/docs).");
+    state.input = "keep draft".into();
+    state.input_cursor = 4;
+    let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+    crate::tui::link_hints::enter_transcript_link_mode(&mut state);
+    handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Esc, KeyModifiers::NONE),
+        "/workspace/ca",
+    );
+    assert!(state.transcript_link_mode.is_none());
+    assert_eq!(state.input, "keep draft");
+    assert_eq!(state.input_cursor, 4);
+}
+
+#[test]
+fn transcript_link_mode_open_refuses_file_and_mailto() {
+    let mut state = assistant_link_state("Mail [me](mailto:dev@example.test).");
+    let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+    crate::tui::link_hints::enter_transcript_link_mode(&mut state);
+    let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+    crate::tui::link_hints::handle_transcript_link_mode_with(
+        &mut state,
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    let mut opened = None;
+    crate::tui::link_hints::handle_transcript_link_mode_with(
+        &mut state,
+        KeyCode::Char('o'),
+        KeyModifiers::NONE,
+        |_| Ok(()),
+        |url| {
+            opened = Some(url.to_string());
+            Ok(())
+        },
+    );
+    assert_eq!(opened, None);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Only http and https links can be opened")
+    );
+}
+
+#[test]
+fn transcript_links_command_parses() {
+    assert_eq!(
+        crate::tui::commands::parse_command_line("/links"),
+        Some(crate::tui::commands::CommandAction {
+            id: crate::tui::commands::CommandId::Links,
+            args: String::new(),
+        })
+    );
+}

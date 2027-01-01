@@ -16526,3 +16526,73 @@ fn zh_edge_odd_wrap_keeps_leading_ascii_and_wide_characters() {
     assert_wide_wrap_render(input, 0, 13, 30);
     assert_wide_wrap_render(input, input.len(), 12, 30);
 }
+
+fn transcript_link_message(content: &str) -> Message {
+    Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: content.into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    }
+}
+
+#[test]
+fn transcript_link_hints_only_cover_visible_rows() {
+    let mut state = test_state();
+    let mut lines = Vec::new();
+    lines.push("[alpha](https://example.test/alpha)".into());
+    for index in 0..40 {
+        lines.push(format!("filler line {index}"));
+    }
+    lines.push("[omega](https://example.test/omega)".into());
+    state
+        .messages
+        .push(transcript_link_message(&lines.join("\n\n")));
+    let _ = render_to_text(&state, 40, 16);
+    let bottom = state.transcript_cache.hinted_links();
+    assert!(
+        bottom
+            .iter()
+            .any(|link| link.destination == "https://example.test/omega"),
+        "{bottom:?}"
+    );
+    assert!(
+        bottom
+            .iter()
+            .all(|link| link.destination != "https://example.test/alpha"),
+        "{bottom:?}"
+    );
+    state.transcript_scroll.request_offset(80);
+    let _ = render_to_text(&state, 40, 16);
+    let top = state.transcript_cache.hinted_links();
+    assert!(
+        top.iter()
+            .any(|link| link.destination == "https://example.test/alpha"),
+        "{top:?}"
+    );
+    assert!(
+        top.iter()
+            .all(|link| link.destination != "https://example.test/omega"),
+        "{top:?}"
+    );
+}
+
+#[test]
+fn transcript_link_mode_snapshot() {
+    let mut state = test_state();
+    state.messages.push(transcript_link_message(
+        "Read [docs](https://example.test/docs) and [guide](https://example.test/guide).",
+    ));
+    let _ = render_to_text(&state, 80, 24);
+    crate::tui::link_hints::enter_transcript_link_mode(&mut state);
+    insta::assert_snapshot!(
+        "transcript_link_mode",
+        wide_narrow(
+            render_to_text(&state, 80, 24),
+            render_to_text(&state, 40, 18)
+        )
+    );
+}

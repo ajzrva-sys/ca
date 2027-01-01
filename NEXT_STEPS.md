@@ -1,5 +1,10 @@
 # Next steps
 
+## Transcript keyboard link hints
+
+Status: Done
+`/links` labels visible safe transcript links so a keyboard user can copy a destination or open an `http`/`https` URL. The plan is [TUI-transcript-link-hints](docs/exec-plans/completed/TUI-transcript-link-hints.md). This is not the queue.
+
 ## Compacted-turn subagent results
 
 Status: Done

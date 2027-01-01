@@ -6760,6 +6760,9 @@ fn key_line(state: &AppState) -> String {
     {
         return "↑↓ select · Tab complete · Enter choose · Esc dismiss".into();
     }
+    if state.transcript_link_mode.is_some() {
+        return "type hint · c copy · o/Enter open · Esc cancel".into();
+    }
     if state.composer_focus == crate::app::ComposerFocus::Scrollback {
         return scrollback_key_line(state);
     }
@@ -9600,46 +9603,15 @@ pub(super) fn apply_hyperlinks(
         else {
             continue;
         };
-        let label = crate::terminal_text::sanitize_terminal_text(&link.label);
-        if label.is_empty() || label.contains('\n') {
-            continue;
-        }
-        let graphemes = unicode_segmentation::UnicodeSegmentation::graphemes(label.as_str(), true)
-            .collect::<Vec<_>>();
-        let Some(candidates) = positions.get(graphemes[0]) else {
+        let Some(matched) =
+            crate::tui::link_hints::match_label_cells(buffer, area, &positions, &link.label)
+        else {
             continue;
         };
-        'positions: for &(column, row) in candidates {
-            let mut cursor = (column, row);
-            let mut matched = Vec::with_capacity(graphemes.len());
-            let mut valid = true;
-            for grapheme in &graphemes {
-                if cursor.1 >= area.bottom() {
-                    valid = false;
-                    break;
-                }
-                let cell = &buffer[cursor];
-                if cell.symbol() != *grapheme || cell.symbol().contains('\u{1b}') {
-                    valid = false;
-                    break;
-                }
-                matched.push(cursor);
-                let width = unicode_width::UnicodeWidthStr::width(*grapheme).max(1) as u16;
-                cursor.0 = cursor.0.saturating_add(width);
-                while cursor.0 >= area.right() {
-                    cursor.0 = area.left().saturating_add(cursor.0 - area.right());
-                    cursor.1 = cursor.1.saturating_add(1);
-                }
-            }
-            if !valid {
-                continue;
-            }
-            for position in matched {
-                let symbol = buffer[position].symbol().to_string();
-                buffer[position]
-                    .set_symbol(&crate::terminal_awareness::osc8_cell(&symbol, &destination));
-            }
-            break 'positions;
+        for position in matched {
+            let symbol = buffer[position].symbol().to_string();
+            buffer[position]
+                .set_symbol(&crate::terminal_awareness::osc8_cell(&symbol, &destination));
         }
     }
 }
@@ -11335,6 +11307,7 @@ fn composer_token_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 
 pub(crate) fn composer_has_focus(state: &AppState) -> bool {
     state.composer_focus == crate::app::ComposerFocus::Composer
+        && state.transcript_link_mode.is_none()
         && !suggestion_overlay_open(state)
         && state.provider_auth.is_none()
         && state.theme_manager.is_none()
@@ -11570,6 +11543,7 @@ fn suggestion_overlay_open(state: &AppState) -> bool {
         || state.setup_import_confirmation.is_some()
         || (state.interaction.is_some() && !state.interaction_parked)
         || state.workspace_trust_prompt
+        || state.transcript_link_mode.is_some()
 }
 
 fn transcript_activity_clicks_blocked(state: &AppState) -> bool {

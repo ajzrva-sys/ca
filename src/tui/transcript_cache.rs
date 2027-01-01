@@ -458,6 +458,7 @@ struct Inner {
     clock: u64,
     builds: u64,
     observed_omitted_earlier: Option<usize>,
+    hinted_links: Vec<crate::tui::link_hints::HintedTranscriptLink>,
 }
 
 #[derive(Debug, Default)]
@@ -507,6 +508,10 @@ impl TranscriptCache {
     #[cfg(test)]
     pub(crate) fn revision(&self) -> u64 {
         self.revision.get()
+    }
+
+    pub(crate) fn hinted_links(&self) -> Vec<crate::tui::link_hints::HintedTranscriptLink> {
+        self.inner.borrow().hinted_links.clone()
     }
 
     pub(crate) fn debug_stats(&self) -> (u64, usize, Option<usize>, bool) {
@@ -663,6 +668,7 @@ impl TranscriptCache {
             None => state.transcript_scroll.bottom_offset(),
         };
         let scroll = paint_maximum.saturating_sub(followed.min(paint_maximum));
+        let mut pending_hints = Vec::new();
         if let Some(layout) = &inner.layout {
             layout.draw(frame, area, scroll, inner.clock);
             let targets = layout
@@ -738,13 +744,30 @@ impl TranscriptCache {
                     super::note_transcript_search(state, &rows, area.height);
                 }
             }
+            pending_hints = crate::tui::link_hints::hinted_visible_links(
+                frame.buffer_mut(),
+                area,
+                &layout.links,
+                &state.workspace,
+            );
             if state.terminal_hyperlinks_supported {
                 apply_hyperlinks(frame.buffer_mut(), area, &layout.links, &state.workspace);
+            }
+            if let Some(mode) = state.transcript_link_mode.as_ref() {
+                let theme = super::palette(state);
+                crate::tui::link_hints::paint_link_hints(
+                    frame.buffer_mut(),
+                    &pending_hints,
+                    mode.selected,
+                    theme.accent,
+                    theme.surface,
+                );
             }
         } else {
             state.transcript_scroll.clear_activity_hit_targets();
             state.transcript_scroll.clear_user_prompt_hit_targets();
         }
+        inner.hinted_links = pending_hints;
         let mut row = u32::from(base_rows);
         for line in &controls {
             let next = row.saturating_add(
