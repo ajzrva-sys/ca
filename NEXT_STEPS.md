@@ -1,5 +1,10 @@
 # Next steps
 
+## TUI activity-row cache and off-tick undo I/O
+
+Status: Done
+The UI tick collects undo watch paths without stating or reading files. Metadata and changed-file reads run on `spawn_blocking`, and a later tick applies the result. Unchanged transcript activity rows are reused from a cache keyed by the live snapshot `Arc` pointer. The plan is [TUI-activity-undo-tick](docs/exec-plans/completed/TUI-activity-undo-tick.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
