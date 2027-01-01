@@ -448,6 +448,9 @@ async fn run_standard(cli: CliArgs) -> i32 {
     };
     provider_trace::install_process_hub(trace_hub.clone());
     let agent_launch = !cli.list_models && !cli.doctor && cli.test_script.is_none();
+    if agent_launch {
+        jobs::sweep_stale_session_temporary_directories();
+    }
     let headless_no_session = agent_launch
         && cli.no_session
         && (cli.one_shot_prompt.is_some()
@@ -4086,6 +4089,10 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
     if let Some(server) = local_server.as_mut() {
         server.shutdown().await;
     }
+    if let Some(manager) = jobs::JobManager::process_started() {
+        manager.shutdown().await;
+    }
+    jobs::close_session_temporary_directory(run_id);
     exit
 }
 
@@ -6397,6 +6404,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     stream_tx = sender.clone();
                                 }
                                 watch_manager.shutdown_owner(closed.job_owner).await;
+                                job_manager.shutdown_owned(closed.job_owner).await;
+                                if let Some(session_id) =
+                                    closed.job_owner.session_id.or_else(|| {
+                                        closed.current_session.as_ref().map(|session| session.id)
+                                    })
+                                {
+                                    jobs::close_session_temporary_directory(session_id);
+                                }
                                 if let Some(manager) = closed.agents.take() {
                                     manager.shutdown().await;
                                 }
@@ -16515,11 +16530,39 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     }
     watch_manager.shutdown_owner(state.job_owner).await;
     job_manager.shutdown().await;
+    close_interactive_session_temporary_directories(&state);
     state.outcome_tracker.persist();
     if let Some(sink) = state.outcome_tracker.sink() {
         sink.flush_async().await;
     }
     Ok(session_exit_handoff(&state))
+}
+
+fn close_interactive_session_temporary_directories(state: &AppState) {
+    let mut session_ids = Vec::new();
+    if let Some(session_id) = state.job_owner.session_id {
+        session_ids.push(session_id);
+    }
+    if let Some(session) = state.current_session.as_ref() {
+        session_ids.push(session.id);
+    }
+    if let Some(deck) = state.pane_deck.as_ref() {
+        for pane_id in deck.ids() {
+            if let Some(pane) = deck.pane(state, pane_id) {
+                if let Some(session_id) = pane.job_owner.session_id {
+                    session_ids.push(session_id);
+                }
+                if let Some(session) = pane.current_session.as_ref() {
+                    session_ids.push(session.id);
+                }
+            }
+        }
+    }
+    session_ids.sort();
+    session_ids.dedup();
+    for session_id in session_ids {
+        jobs::close_session_temporary_directory(session_id);
+    }
 }
 
 fn completion_notifications_enabled(
@@ -31294,6 +31337,11 @@ fn apply_session_state(
     mut loaded: session::SessionV2,
     restore_workspace: bool,
 ) {
+    let previous_session_id = state
+        .current_session
+        .as_ref()
+        .map(|session| session.id)
+        .or(state.job_owner.session_id);
     if let Err(error) = state
         .request_store
         .restore_host_contexts(loaded.id, loaded.host_contexts.clone())
@@ -31388,6 +31436,11 @@ fn apply_session_state(
         .work_state
         .pause_agent_graph_after_restore(chrono::Utc::now());
     state.job_owner.session_id = Some(loaded.id);
+    if previous_session_id.is_some_and(|previous| previous != loaded.id) {
+        if let Some(previous) = previous_session_id {
+            jobs::close_session_temporary_directory(previous);
+        }
+    }
     state.checkpoint_generation = state.checkpoint_generation.wrapping_add(1);
     state.checkpoint_in_flight = false;
     state.messages = loaded.messages.clone();
