@@ -27,6 +27,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
 | `web_fetch` URL provenance | `src/fetch_provenance.rs`. After outside content is read, a URL the user never typed needs a fresh approval even under `/yolo` or an allow rule. Headless fails the call. |
+| Destructive edit approval | `src/precise_edit.rs`. A write or edit that would delete more than the configured share of a non-trivial existing file needs a fresh approval even under `/yolo` or an allow rule. The card names the loss. Headless fails the call. |
 | Literal tool-call repair | `src/prose_recovery.rs`, `src/agent/literal_repair.rs`. Conservative schema-checked recovery of a malformed or textual tool frame before the existing anomaly or retry path. Repaired calls keep the normal approval path. |
 | Host-mediated HTTP, Git, and SSH | `src/mediated_ops.rs`. `ssh_operation` batches related remote commands and reuses a private ControlMaster connection when available. |
 | Child admission | `src/agent/subagent.rs`, `src/execution_grant.rs` |
