@@ -675,6 +675,7 @@ struct ServiceRunConfig {
     job_owner: crate::jobs::JobOwner,
     redaction_secrets: Vec<String>,
     anthropic_inline_tools: Option<bool>,
+    openai_additional_tools: Option<bool>,
 }
 
 impl std::fmt::Debug for ServiceRunConfig {
@@ -2066,7 +2067,8 @@ async fn run_turn(
             tools,
             run.chat_options.clone(),
         )
-        .with_anthropic_inline_tools(run.anthropic_inline_tools);
+        .with_anthropic_inline_tools(run.anthropic_inline_tools)
+        .with_openai_additional_tools(run.openai_additional_tools);
         if let Ok(scope_id) = Uuid::parse_str(&run.session_identity) {
             prepared = prepared.with_prompt_cache(
                 crate::request::PromptCacheScope::conversation(scope_id),
@@ -3419,6 +3421,11 @@ impl ProductionFactory {
                 .effective_model_profile(&provider_id, &model)
                 .as_ref(),
         );
+        let openai_additional_tools = crate::anthropic_inline_tools::openai_configured_flag(
+            config
+                .effective_model_profile(&provider_id, &model)
+                .as_ref(),
+        );
         if model.is_empty() || !provider.models.contains(&model) {
             return Err(format!(
                 "model '{model}' is not configured for provider '{provider_id}'"
@@ -3618,6 +3625,7 @@ impl ProductionFactory {
                 job_owner: crate::jobs::JobOwner::new(None),
                 redaction_secrets,
                 anthropic_inline_tools,
+                openai_additional_tools,
             },
         })
     }
@@ -3865,6 +3873,7 @@ impl LocalAgentSession {
                     job_owner: crate::jobs::JobOwner::new(None),
                     redaction_secrets: Vec::new(),
                     anthropic_inline_tools: None,
+                    openai_additional_tools: None,
                 },
             }),
             mode: LocalAgentMode::Agent,
@@ -4809,6 +4818,7 @@ mod tests {
                     job_owner: crate::jobs::JobOwner::new(None),
                     redaction_secrets: self.redaction_secrets.clone(),
                     anthropic_inline_tools: None,
+                    openai_additional_tools: None,
                 },
             })
         }
@@ -5763,6 +5773,7 @@ mod tests {
             job_owner: crate::jobs::JobOwner::new(None),
             redaction_secrets: vec!["never-debug-this".into()],
             anthropic_inline_tools: None,
+            openai_additional_tools: None,
         };
         assert!(!format!("{run:?}").contains("never-debug-this"));
         let value = safe_tool_arguments(
