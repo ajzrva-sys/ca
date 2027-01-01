@@ -1,5 +1,40 @@
 # Next steps
 
+## TUI transcript multi-click selection
+
+Status: Done
+Double-click selects a word and triple-click selects the wrapped transcript line. Multi-click uses a 500 ms interval and a one-cell same-row tolerance. Copying uses the existing clipboard/OSC 52 path. Wide/CJK cells and OSC 8 labels stay intact. This is not the queue.
+
+## Path-lock wait time
+
+Status: Done
+When a tool call waits on a workspace path lock, the TUI card shows the elapsed wait and the holder when known. The tool result records the total wait after the call proceeds. Locking order is unchanged. This is not the queue.
+
+## Job output stall reporting
+
+Status: Done
+Running shell jobs track time since the last stdout or stderr chunk. After 10 seconds without output, the job card, `/jobs` list, and model-visible `await_job` / `run_command` status show `no output for Ns`. The notice clears when output resumes and can show `resumed after Ns`. The notice never cancels or kills the job. Tests inject a clock and do not sleep for the threshold. This is not the queue.
+
+## Skip cloud-only files in search and listing
+
+Status: Done
+`search_files`, `glob`, and `list_dir` skip cloud-only placeholder files and report `skipped N cloud-only files`. An explicit `read_file` of a named path still reads the file and notes that it is cloud-only. Detection uses macOS `SF_DATALESS` and Windows recall/offline attributes behind `src/cloud_files.rs`; tests inject the detector. Linux production finds nothing to skip. This is not the queue.
+
+## Plugin capability preview before enable
+
+Status: Done
+Before enable, plugin show/enable lists declared programs, write paths, network access, and hooks. A manifest with no `[capabilities]` table says `declares nothing; treat as full access`. Plugins stay off by default and enable still needs exact confirmation after the preview. A catalog update that changes declarations shows the diff and requires re-confirmation. The plan is [PLG-capability-preview](docs/exec-plans/completed/PLG-capability-preview.md). This is not the queue.
+
+## Destructive edit approval
+
+Status: Done
+An edit or write that would delete more than half of a non-trivial existing file asks again even under `/yolo`, auto-review, or an allow rule. The card names the loss. Headless yolo fails the call. The plan is [SEC-destructive-edit-approval](docs/exec-plans/completed/SEC-destructive-edit-approval.md). This is not the queue.
+
+## Linux confinement helper for `--bin ca` tests
+
+Status: Done
+`cargo test --bin ca` now builds `target/debug/ca` once before the Linux confinement and isolated-worker unit tests that spawn it. The four tests that failed because the wrapper was missing can run under a plain `--bin ca` invocation. This is not the queue.
+
 ## Parallel `ca` binary test flakes
 
 Status: Done
@@ -59,6 +94,11 @@ GPT-5.4 and later on OpenAI Responses keep the cached top-level `tools` list whe
 
 Status: Done
 `/diff` inspect mode can select a line range, queue comments, list or discard pending comments, and send them as one user message. `i` opens the pending list, `x` removes the selected comment, and `D` discards the queue. Commit review keys stay the same. This is not the queue.
+
+## Per-hunk `/diff` review marks
+
+Status: Done
+`/diff` inspect mode can mark the hunk under the cursor reviewed with `R`. `m` still marks the file, and that mark now covers every hunk; unmarking the file clears those hunk marks. The file list shows `[ ]`, `[~]`, or `[x]` from the hunk marks. Marks survive redraws and drop when that hunk's content changes. Commit review keys stay the same. This is not the queue.
 
 ## Untrusted `web_fetch` URL approval
 
@@ -227,6 +267,8 @@ Status: Done
 `[ui] diff_view` is `auto`, `split`, or `unified`. The plan is [tui-diff-review-overlay](docs/exec-plans/completed/tui-diff-review-overlay.md).
 
 `l`, `t`, `f`, and `h` hide lockfiles, tests, whitespace-only diffs, and comment-only diffs in that overlay. The footer shows `hidden: N`. The filters do not change staging, line counts, or commit. The plan is [tui-diff-review-hide-filters](docs/exec-plans/completed/tui-diff-review-hide-filters.md).
+
+`R` toggles a reviewed mark on the current hunk. `m` marks every hunk in the file, and the file list shows none/some/all from those hunk marks.
 
 ## Syntax theme follows the palette
 

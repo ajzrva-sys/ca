@@ -12,7 +12,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /load-workspace	Load a named workspace into the current session	<name>	IdleOnly
 /rule	Browse and manage conditional user or workspace rules	[filter|view <id>|activate <id>|deactivate <id>|create …|edit …|delete <id>|confirm <digest>|reload]	IdleOnly
 /command	Browse and manage native custom prompt commands	[filter|view <name>|create …|edit …|delete <name>|confirm <digest>|reload]	IdleOnly
-/plugin	Browse and manage verified local plugins and signed catalogs	[list|search <query>|show <id>|add <manifest>|enable <id>|disable <id>|remove <id>|catalog <action>]	IdleOnly
+/plugin	Browse and manage verified local plugins and signed catalogs	[list|search <query>|show <id>|add <manifest>|enable <id> [confirm <id>]|disable <id>|remove <id>|catalog <action>]	IdleOnly
 /direnv	Preview and approve a process-only workspace environment overlay	[confirm <sha256>]	IdleOnly
 /skills	Search and manage filesystem skills	[query|activate <id>|deactivate <id>|view <id>|unavailable|config <selector> [<key>=<value>] [--workspace]|reload]	IdleOnly
 /bundles	List, inspect, create, delete, or reload task-local skill bundles	[show <name>|create <name> <skill1> <skill2> [...skill5] [--workspace]|delete <name>|reload]	IdleOnly
@@ -75,7 +75,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /scratch	Manage project notes, todos, and saved plan references	[note <text>|todo <text>|edit <id> <text>|toggle <id>|plan|delete <id>]	IdleOnly
 /copy	Choose a prior message part to copy	[last|all]	Always
 /links	Pick a visible transcript link to copy or open		Always
-/diff	Review working-tree diffs unified or side by side, with line comments		IdleOnly
+/diff	Review working-tree diffs unified or side by side, with line comments and hunk review marks		IdleOnly
 /walkthrough	Explain one complete bounded Git snapshot	[working|base <branch>|commit <sha>]	IdleOnly
 /review	Run a fresh-context model review or explicit dual-route convergence	[working|base <branch>|commit <sha>|custom <instructions>|converge [--ack-unpriced] [SCOPE]]	IdleOnly
 /acceptance	Create or inspect immutable convergent-review acceptance packets	create|latest|list|export <FILE>	IdleOnly

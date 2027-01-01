@@ -3694,6 +3694,74 @@ fn review_diff_jumps_hunks_files_and_marks_reviewed() {
     assert_eq!(state.change_review.selected_index, 0);
 }
 
+#[test]
+fn review_diff_toggles_hunk_reviewed_and_file_mark_covers_hunks() {
+    const DIFF: &str = "@@ -1,3 +1,3 @@\n-a\n-b\n+c\n+d\n context\n@@ -20 +20 @@\n+z\n";
+    let mut state = state_with_input("", 0);
+    state.change_review.open = true;
+    state.change_review.mode = crate::changes::ChangeViewMode::Diff;
+    state.change_review.diff_content = DIFF.into();
+    state.change_review.diff_path = Some("src/main.rs".into());
+    state.change_review.files = vec![tracked_change("src/main.rs")];
+    state.change_review.review_columns.set(100);
+    state.diff_view = crate::ui_settings::DiffView::Unified;
+    state.change_review.remember_diff_hunks();
+
+    press(&mut state, KeyCode::Char('R'));
+    assert!(state.change_review.hunk_is_reviewed("src/main.rs", 0));
+    assert!(!state.change_review.hunk_is_reviewed("src/main.rs", 1));
+    assert_eq!(
+        state.change_review.file_review_mark("src/main.rs"),
+        crate::changes::FileReviewMark::Some
+    );
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Reviewed hunk 1 in src/main.rs")
+    );
+
+    press(&mut state, KeyCode::Char(']'));
+    press(&mut state, KeyCode::Char('R'));
+    assert!(state.change_review.hunk_is_reviewed("src/main.rs", 1));
+    assert_eq!(
+        state.change_review.file_review_mark("src/main.rs"),
+        crate::changes::FileReviewMark::All
+    );
+    assert!(state.change_review.reviewed_paths.contains("src/main.rs"));
+
+    press(&mut state, KeyCode::Char('R'));
+    assert!(!state.change_review.hunk_is_reviewed("src/main.rs", 1));
+    assert_eq!(
+        state.change_review.file_review_mark("src/main.rs"),
+        crate::changes::FileReviewMark::Some
+    );
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Review mark cleared for hunk 2 in src/main.rs")
+    );
+
+    press(&mut state, KeyCode::Char('m'));
+    assert!(state.change_review.hunk_is_reviewed("src/main.rs", 0));
+    assert!(state.change_review.hunk_is_reviewed("src/main.rs", 1));
+    assert_eq!(
+        state.change_review.file_review_mark("src/main.rs"),
+        crate::changes::FileReviewMark::All
+    );
+    press(&mut state, KeyCode::Char('m'));
+    assert!(!state.change_review.hunk_is_reviewed("src/main.rs", 0));
+    assert!(!state.change_review.hunk_is_reviewed("src/main.rs", 1));
+    assert_eq!(
+        state.change_review.file_review_mark("src/main.rs"),
+        crate::changes::FileReviewMark::None
+    );
+
+    state.change_review.mode = crate::changes::ChangeViewMode::List;
+    press(&mut state, KeyCode::Char('R'));
+    assert_eq!(
+        state.change_review.file_review_mark("src/main.rs"),
+        crate::changes::FileReviewMark::None
+    );
+}
+
 fn inspect_diff_comment_state() -> AppState {
     let mut state = state_with_input("", 0);
     state.change_review.open = true;
@@ -4310,6 +4378,8 @@ fn running_job() -> crate::jobs::JobInfo {
         stdout_omitted_bytes: 0,
         stderr_omitted_bytes: 0,
         background: true,
+        quiet_for: None,
+        resumed_after: None,
     }
 }
 

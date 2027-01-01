@@ -8,7 +8,9 @@ first names the directory, model, context, tokens remaining until automatic
 compaction, prompt-cache warmth, and approval mode. The second names
 the keys for the current focus. Tab leaves the composer for the transcript.
 Up and Down select a block, Left and Right fold a tool run or thought, Enter
-opens it, and Alt+Q quotes it into the composer. `/links` labels visible
+opens it, and Alt+Q quotes it into the composer. Left-drag selects visible
+transcript text and copies it on release. Double-click selects a word;
+triple-click selects the wrapped line. `/links` labels visible
 transcript links so you can type a hint, press `c` to copy the address, or
 press `o` or Enter to open an `http` or `https` destination. Esc leaves that
 mode and keeps the composer unchanged. Questions and approvals sit
@@ -16,11 +18,17 @@ above the composer. Esc parks a choice there; a second Esc cancels it. On
 macOS, a non-empty draft shows Shift+Enter and Ctrl+J for a newline. Alt+Enter
 still queues the draft. Use the help menu for the rest of the keys.
 
-`/diff` inspects the working tree. In a file diff, `j`/`k` move the row cursor, `v` selects a line range, `c` writes a comment, `x` removes the comment on the cursor row, `i` lists pending comments, `D` discards them, and `S` sends every pending comment as one user message. Each comment includes the file path, line range, quoted diff lines, and the comment text. Commit review keys stay the same.
+`/diff` inspects the working tree. In a file diff, `j`/`k` move the row cursor, `v` selects a line range, `c` writes a comment, `x` removes the comment on the cursor row, `i` lists pending comments, `D` discards them, and `S` sends every pending comment as one user message. Each comment includes the file path, line range, quoted diff lines, and the comment text. `m` marks the current file reviewed and marks every hunk in that file; pressing `m` again clears those marks. `R` toggles the reviewed mark on the hunk under the cursor. The file list shows `[ ]` when no hunk is reviewed, `[~]` when some hunks are reviewed, and `[x]` when every hunk is reviewed. A hunk mark stays until that hunk's content changes. Commit review keys stay the same.
+
+`/jobs` lists foreground and background shell jobs. A running job that has produced no output for 10 seconds shows `no output for 42s` on the job card, the background strip, and the jobs list. The notice is informational: the job keeps running. When output resumes, the stall notice clears and the card can show `resumed after 42s`.
 
 Sentence punctuation after an attachment is accepted: `Inspect @notes.md.` and
 `Check @notes.md#2.` resolve the file and line normally. If a real filename
 includes that trailing punctuation, the exact filename takes precedence.
+
+When a file tool is blocked on a workspace path lock, its card shows the wait
+live, for example `waiting for src/main.rs lock · held by write_file · 12s`.
+After the tool proceeds, the result records the total wait.
 
 Agent work can use authorized tools. Ask and Plan provide narrower workflows;
 `--mode ask` and `--plan` select those launch modes. Plan review supports a durable
@@ -341,6 +349,14 @@ Apply them deliberately: a task requiring a hidden tool cannot execute that tool
 and `--yolo` are mutually exclusive; the latter bypasses interactive approval
 prompts while other boundaries still apply.
 
+A write or edit that would delete more than half of a non-trivial existing file
+still asks, including under `/yolo`, auto-review, or an allow rule. The card
+names the loss, for example `removes 412 of 530 lines`. Approving the card
+applies the rewrite. Files with fewer than 20 lines and fewer than 512 bytes
+keep the previous auto-allow path. Headless runs with no approver fail the call
+instead of rewriting the file. `[agent] destructive_edit_loss_percent` and
+`[agent] destructive_edit_min_lines` change the defaults.
+
 For result validation, `--output-schema FILE` requires a bounded local JSON
 Schema. `--check` requests fresh-context verification after successful headless
 work. `--check-repair` permits proposed repairs through normal tool policy.
@@ -362,11 +378,19 @@ registered worktree; `--worktree-base REF` chooses its base. Repository setup is
 reviewed with its digest, and `--skip-worktree-setup` skips it. Git metadata is
 required for Git/worktree operations.
 
+`search_files`, `glob`, and `list_dir` skip cloud-only placeholder files so a
+broad walk does not download iCloud, OneDrive, or similar online-only content.
+The tool result reports how many were skipped, for example `skipped 37 cloud-only files`.
+An explicit `read_file` of one named path still reads that file and notes when
+it is cloud-only. On Linux the detector usually finds nothing to skip.
+
 Skills, MCP, LSP, hooks, plugins, and managed local runtimes are optional.
 After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin of that canonical tool manifest in the profile config. A later change to tool names, descriptions, or input schemas is reported by `/mcp` and blocks calls until `/mcp trust-manifest <server> <sha256>` confirms the live hash. Key order in a schema does not count as drift.
 `--skill ID` selects an exact filesystem skill; `--plugin-dir DIR` loads a
 validated plugin for this process. Shell integration is available through
 `ca shell-integration zsh` and explicit install/uninstall commands.
+
+Plugins stay disabled after add, catalog install, or update. Before enable, `ca plugin show`, `ca plugin enable`, and `/plugin enable` list the programs, write paths, network access, and hooks the manifest declares. A `pre_tool_use` hook is shown as able to intercept or deny tool and shell commands. If the manifest has no `[capabilities]` table, the preview says `declares nothing; treat as full access`. Enable still needs the exact plugin ID confirmation after that preview. A catalog update that changes the declaration prints the diff, leaves the plugin disabled, and enable shows that diff until you confirm again. `--plugin-dir` prints the same preview to stderr before the process-only load.
 
 Use `/skills` to inspect the catalog explicitly. When available, the agent uses
 `skill_search` for bounded matching metadata and `activate_skill` or `skill_view`

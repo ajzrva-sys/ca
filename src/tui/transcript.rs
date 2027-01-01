@@ -33,6 +33,24 @@ struct VisibleSelection {
     cached_cells: usize,
     bound_exceeded: bool,
     edge: Option<SelectionEdge>,
+    unit: u8,
+    unit_broken: bool,
+    press_x: u16,
+    press_y: u16,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClickTracker {
+    last_at: Option<std::time::Instant>,
+    last_x: u16,
+    last_y: u16,
+    count: u8,
+}
+
+struct FrameRowCells {
+    area: Rect,
+    document_top: u32,
+    cells: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -411,6 +429,8 @@ pub struct TranscriptScrollState {
     applied_search_epoch: std::cell::Cell<u64>,
     search_match_count: std::cell::Cell<usize>,
     search_match_current: std::cell::Cell<usize>,
+    click_now: std::cell::Cell<Option<std::time::Instant>>,
+    click_tracker: RefCell<ClickTracker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +454,11 @@ pub enum SelectableKind {
 }
 
 impl TranscriptScrollState {
+    #[cfg(test)]
+    pub fn set_click_now(&self, now: std::time::Instant) {
+        self.click_now.set(Some(now));
+    }
+
     pub fn following(&self) -> bool {
         self.bottom_offset.get() == 0
     }
@@ -623,7 +648,7 @@ impl TranscriptScrollState {
         for y in area.top()..area.bottom() {
             let mut continuation_cells = 0_usize;
             for x in area.left()..area.right() {
-                let symbol = buffer[(x, y)].symbol();
+                let symbol = crate::tui::selection::visible_cell_symbol(buffer[(x, y)].symbol());
                 if continuation_cells > 0 {
                     cells.push(SelectableCell {
                         symbol: String::new(),
@@ -746,10 +771,173 @@ impl TranscriptScrollState {
             cached_cells: 0,
             bound_exceeded: false,
             edge: edge_for_y(frame.area, y),
+            unit: 0,
+            unit_broken: false,
+            press_x: x,
+            press_y: y,
         };
         cache_frame(&mut selection, &frame);
         *self.selection.get_mut() = Some(selection);
         true
+    }
+
+    pub fn note_click(&self, x: u16, y: u16) -> u8 {
+        let (x, y) = self.normalized_click(x, y);
+        let now = self.click_instant();
+        let mut tracker = self.click_tracker.borrow_mut();
+        let count = match tracker.last_at {
+            Some(last_at)
+                if crate::tui::selection::clicks_are_repeat(
+                    (tracker.last_x, tracker.last_y),
+                    (x, y),
+                    now.saturating_duration_since(last_at),
+                ) =>
+            {
+                let next = tracker.count.saturating_add(1);
+                if next > 3 {
+                    1
+                } else {
+                    next
+                }
+            }
+            _ => 1,
+        };
+        tracker.last_at = Some(now);
+        tracker.last_x = x;
+        tracker.last_y = y;
+        tracker.count = count;
+        count
+    }
+
+    pub fn select_word_at(&mut self, x: u16, y: u16) -> bool {
+        self.select_unit_at(x, y, 2)
+    }
+
+    pub fn select_line_at(&mut self, x: u16, y: u16) -> bool {
+        self.select_unit_at(x, y, 3)
+    }
+
+    pub fn unit_kind(&self) -> u8 {
+        self.selection
+            .borrow()
+            .as_ref()
+            .map(|selection| selection.unit)
+            .unwrap_or(0)
+    }
+
+    pub fn unit_holds_on_drag(&self, x: u16, y: u16) -> bool {
+        let (x, y) = self.normalized_click(x, y);
+        self.selection.borrow().as_ref().is_some_and(|selection| {
+            selection.unit >= 2
+                && !selection.unit_broken
+                && selection.dragging
+                && selection.press_x == x
+                && selection.press_y == y
+        })
+    }
+
+    pub fn break_unit_selection(&mut self) -> Option<(u16, u16)> {
+        let selection = self.selection.get_mut().as_mut()?;
+        if selection.unit < 2 || selection.unit_broken {
+            return None;
+        }
+        selection.unit_broken = true;
+        Some((selection.press_x, selection.press_y))
+    }
+
+    pub fn keeps_unit_on_release(&self) -> bool {
+        self.selection.borrow().as_ref().is_some_and(|selection| {
+            selection.unit >= 2 && selection.dragging && !selection.unit_broken
+        })
+    }
+
+    pub fn finish_unit_selection(&mut self) -> Option<String> {
+        {
+            let selected = self.selection.get_mut();
+            let selection = selected.as_mut().filter(|selection| {
+                selection.unit >= 2 && selection.dragging && !selection.unit_broken
+            })?;
+            selection.dragging = false;
+            selection.edge = None;
+        }
+        self.selected_text()
+    }
+
+    fn click_instant(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(now) = self.click_now.get() {
+            return now;
+        }
+        std::time::Instant::now()
+    }
+
+    fn normalized_click(&self, x: u16, y: u16) -> (u16, u16) {
+        let frame = self.selectable_frame.borrow();
+        if !frame.contains_screen(x, y) {
+            return (x, y);
+        }
+        let point = frame.normalize_screen(Position::new(x, y));
+        (point.x, point.y)
+    }
+
+    fn select_unit_at(&mut self, x: u16, y: u16, unit: u8) -> bool {
+        let Some(row_cells) = self.frame_row_cells(y) else {
+            *self.selection.get_mut() = None;
+            return false;
+        };
+        let area = row_cells.area;
+        let document_top = row_cells.document_top;
+        let glyphs = crate::tui::selection::row_glyphs(&row_cells.cells, area.left());
+        let click_x = self.normalized_click(x, y).0;
+        let range = if unit >= 3 {
+            crate::tui::selection::line_range(&glyphs)
+        } else {
+            crate::tui::selection::word_range_at(&glyphs, click_x)
+        };
+        let Some((start_x, end_x)) = range else {
+            return self.begin_selection(x, y);
+        };
+        let row = document_top.saturating_add(u32::from(y.saturating_sub(area.top())));
+        let frame = self.selectable_frame.borrow();
+        let mut selection = VisibleSelection {
+            anchor: SelectionPoint { x: start_x, row },
+            focus: SelectionPoint { x: end_x, row },
+            moved: true,
+            dragging: true,
+            geometry: area,
+            rows: BTreeMap::new(),
+            cached_cells: 0,
+            bound_exceeded: false,
+            edge: edge_for_y(area, y),
+            unit,
+            unit_broken: false,
+            press_x: click_x,
+            press_y: y,
+        };
+        cache_frame(&mut selection, &frame);
+        drop(frame);
+        *self.selection.get_mut() = Some(selection);
+        true
+    }
+
+    fn frame_row_cells(&self, y: u16) -> Option<FrameRowCells> {
+        let frame = self.selectable_frame.borrow();
+        if !frame.contains_screen(frame.area.left(), y) {
+            return None;
+        }
+        let local_row = usize::from(y.saturating_sub(frame.area.top()));
+        let width = usize::from(frame.area.width);
+        let start = local_row.saturating_mul(width);
+        let end = start.saturating_add(width);
+        let cells = frame.cells.get(start..end)?;
+        Some(FrameRowCells {
+            area: frame.area,
+            document_top: frame.document_top,
+            cells: cells
+                .iter()
+                .map(|cell| (cell.symbol.clone(), cell.continuation))
+                .collect(),
+        })
     }
 
     pub fn update_selection(&mut self, x: u16, y: u16) -> bool {

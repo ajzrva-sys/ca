@@ -159,6 +159,12 @@ already in that prefix still sends the full `tools` list. Set the flag to
 tests, ca reverts the source in an isolated worktree and reruns the changed
 tests. If those tests still pass, Done is held. Set `mutation_sensitivity = false`
 to disable the gate. `mutation_sensitivity_timeout_secs` defaults to 60.
+`[agent] destructive_edit_loss_percent` defaults to 50. A write or edit of an
+existing file that loses more than that percent of lines or bytes asks for
+approval even when the current mode would otherwise auto-allow the edit.
+`[agent] destructive_edit_min_lines` defaults to 20. Files below that line count
+stay exempt unless they are at least 512 bytes. Loss must be strictly greater
+than the percent.
 `mcp.pinned_manifests` stores the last human-accepted SHA-256 of each MCP server's advertised tool names, descriptions, and input schemas. The first successful discovery of a trusted server writes that pin. A later mismatch is drift and is not rewritten until `/mcp trust-manifest <server> <sha256>`. Project `.ca/mcp.toml` trust remains `mcp.trusted_projects`.
 `mcp.idle_timeout_secs` defaults to `0`, which keeps started stdio servers alive. A positive value stops an idle stdio server after that many seconds and keeps its last advertised tools in the prompt catalog. A per-server `idle_timeout_secs` overrides the global value. HTTP, OAuth, and the mechanistic delegation server are not stopped this way. The next tool call restarts the server through the same trust, network, and manifest-pin checks.
 

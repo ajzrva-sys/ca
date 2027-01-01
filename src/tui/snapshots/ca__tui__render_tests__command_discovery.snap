@@ -1,10 +1,7 @@
 ---
 source: src/tui/render_tests.rs
-assertion_line: 8431
 expression: "wide_narrow(render_to_text(&discovery, 100, 30),\nrender_to_text(&discovery, 60, 24))"
 ---
-
-
 
 
 
@@ -21,7 +18,9 @@ expression: "wide_narrow(render_to_text(&discovery, 100, 30),\nrender_to_text(&d
   │  /sessions [session-id]         Browse and continue previous sessions                        │
   │  /dashboard                     Open the agent dashboard                                     │
   │  /permissions [filter|why]      Inspect permission rules and recent decisions                │
-  │  /diff                  Review working-tree diffs unified or side by side, with line comments│
+  │  /diff                                                                                       │
+  │    Review working-tree diffs unified or side by side, with line comments and hunk review     │
+  │marks                                                                                         │
   │  /review [working|base <branch>|commit <sha>|custom <instructions>|converge [--ack-unpriced] │
   │[SCOPE]]                                                                                      │
   │    Run a fresh-context model review or explicit dual-route convergence                       │
@@ -52,7 +51,7 @@ ca · model auto
   │    Inspect permission rules and recent decisions     │
   │  /diff                                               │
   │    Review working-tree diffs unified or side by side,│
-  │with line comments                                    │
+  │with line comments and hunk review marks              │
 ╭─└ ↑↓ select · Tab complete · Enter choose · Esc dismiss┘─╮
 │› /                                                       │
 ╰──────────────────────────────────────────────────────────╯
