@@ -26,6 +26,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
+| `execute_code` | `src/execute_code.rs`. Compiles one std-only Rust program with a resolved host `rustc`, runs it under the parent sandbox, and serves nested `ca_tool` calls with that same sandbox. Nested network stays off. Compile-time include and env macros are rejected. |
 | Cloud-only placeholders | `src/cloud_files.rs`. `search_files`, `glob`, and `list_dir` skip files whose metadata marks them cloud-only and report the skip count. An explicit `read_file` still reads a named file and notes that it is cloud-only. Linux production returns false without extra I/O. Tests inject the detector. |
 | `web_fetch` URL provenance | `src/fetch_provenance.rs`. After outside content is read, a URL the user never typed needs a fresh approval even under `/yolo` or an allow rule. Headless fails the call. |
 | Destructive edit approval | `src/precise_edit.rs`. A write or edit that would delete more than the configured share of a non-trivial existing file needs a fresh approval even under `/yolo` or an allow rule. The card names the loss. Headless fails the call. |

@@ -1,13 +1,16 @@
 //! One Rust program calls CA tools through a parent socket.
 //!
-//! The program is std-only. CA compiles it with `rustc`, then runs the binary
-//! under the same sandbox, path, and network policy as `run_command`. Each
-//! stub call uses the existing tool handler and the existing approval
-//! classification. A call that needs a prompt returns an error to the program
-//! instead of waiting on the approval UI. The program cannot call `execute_code`.
+//! The program is std-only. CA compiles it with a resolved host `rustc`, then
+//! runs the binary under the same sandbox, path, and network policy as
+//! `run_command`. Nested `ca_tool` calls keep that sandbox. Nested network
+//! stays off. Compile-time `include`, `include_str`, `include_bytes`, `env`,
+//! and `option_env` macros are rejected. `RUSTC` is ignored. Each stub call
+//! uses the existing tool handler and the existing approval classification. A
+//! call that needs a prompt returns an error to the program instead of waiting
+//! on the approval UI. The program cannot call `execute_code`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -148,6 +151,12 @@ pub async fn run(
             "Error: the Rust program needs fn main. Call ca_tool(name, args_json), where args_json is one JSON object.".into(),
         );
     }
+    if let Some(name) = forbidden_compile_macro(script) {
+        let _ = std::fs::remove_dir_all(&directory);
+        return ToolExecutionResult::Failure(format!(
+            "Error: execute_code rejects compile-time macro {name}!"
+        ));
+    }
     let socket_path = directory.join("s");
     let source_path = directory.join("script.rs");
     let source = rust_program(&socket_path, &token, script);
@@ -158,9 +167,12 @@ pub async fn run(
         ));
     }
     let compile_dir = directory.clone();
+    let compile_workspace = workspace.clone();
     let compiled = tokio::time::timeout(
         Duration::from_secs(timeout_secs.clamp(30, 120)),
-        tokio::task::spawn_blocking(move || compile_program(&compile_dir)),
+        tokio::task::spawn_blocking(move || {
+            compile_program(&compile_dir, &compile_workspace, sandbox_mode)
+        }),
     )
     .await;
     let binary = match compiled {
@@ -195,6 +207,7 @@ pub async fn run(
         runtime.clone(),
         workspace.clone(),
         timeout_secs,
+        sandbox_mode,
         job_owner,
         skills.clone(),
     ));
@@ -378,20 +391,47 @@ use ca_host::ca_tool;
     )
 }
 
-fn compile_program(directory: &std::path::Path) -> Result<PathBuf, String> {
-    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+fn compile_program(
+    directory: &Path,
+    workspace: &crate::workspace::WorkspaceContext,
+    sandbox_mode: crate::sandbox::SandboxMode,
+) -> Result<PathBuf, String> {
+    let rustc = trusted_rustc()?;
     let source = directory.join("script.rs");
-    let output = std::process::Command::new(rustc)
-        .arg("--edition=2021")
-        .arg("-C")
-        .arg("opt-level=0")
-        .arg("-C")
-        .arg("debuginfo=0")
-        .arg("-C")
-        .arg("incremental=false")
-        .arg("--out-dir")
-        .arg(directory)
-        .arg(&source)
+    let arguments = [
+        "--edition=2021".into(),
+        "-C".into(),
+        "opt-level=0".into(),
+        "-C".into(),
+        "debuginfo=0".into(),
+        "-C".into(),
+        "incremental=false".into(),
+        "--out-dir".into(),
+        directory.to_string_lossy().into_owned(),
+        source.to_string_lossy().into_owned(),
+    ];
+    let mut command = if sandbox_mode == crate::sandbox::SandboxMode::Required {
+        let prepared = crate::sandbox::SandboxBackend::new(sandbox_mode)
+            .prepare_process(
+                &rustc.compiler,
+                &arguments,
+                &compile_sandbox_policy(directory, workspace, rustc),
+            )
+            .map_err(|error| format!("Error: rustc sandbox failed: {error}"))?;
+        let mut command = std::process::Command::new(prepared.program);
+        command.args(prepared.arguments);
+        command
+    } else {
+        let mut command = std::process::Command::new(&rustc.compiler);
+        command.args(&arguments);
+        command
+    };
+    command
+        .current_dir(directory)
+        .env("TMPDIR", directory)
+        .env("TMP", directory)
+        .env("TEMP", directory);
+    let output = command
         .output()
         .map_err(|error| format!("Error: rustc is unavailable: {error}"))?;
     if !output.status.success() {
@@ -406,6 +446,296 @@ fn compile_program(directory: &std::path::Path) -> Result<PathBuf, String> {
     Ok(binary)
 }
 
+fn compile_sandbox_policy(
+    directory: &Path,
+    workspace: &crate::workspace::WorkspaceContext,
+    rustc: &TrustedRustc,
+) -> crate::sandbox::SandboxPolicy {
+    let mut read_only_roots = workspace.execution_roots();
+    read_only_roots.push(rustc.sysroot.clone());
+    if let Some(path) = env_directory("CARGO_HOME") {
+        read_only_roots.push(path);
+    } else if let Some(home) = env_directory("HOME") {
+        read_only_roots.push(home.join(".cargo"));
+    }
+    if let Some(path) = env_directory("RUSTUP_HOME") {
+        read_only_roots.push(path);
+    } else if let Some(home) = env_directory("HOME") {
+        read_only_roots.push(home.join(".rustup"));
+    }
+    if let Some(parent) = rustc.compiler.parent() {
+        read_only_roots.push(parent.to_path_buf());
+    }
+    read_only_roots.retain(|path| path.exists());
+    read_only_roots.sort();
+    read_only_roots.dedup();
+    crate::sandbox::SandboxPolicy {
+        roots: vec![directory.to_path_buf()],
+        read_only_roots,
+        temporary_directory: directory.to_path_buf(),
+        network_allowed: false,
+        host_credentials: false,
+        proxy_port: None,
+        hide_other_processes: false,
+    }
+}
+
+#[derive(Clone)]
+struct TrustedRustc {
+    compiler: PathBuf,
+    sysroot: PathBuf,
+}
+
+fn trusted_rustc() -> Result<&'static TrustedRustc, String> {
+    static RUSTC: OnceLock<Result<TrustedRustc, String>> = OnceLock::new();
+    RUSTC
+        .get_or_init(resolve_trusted_rustc)
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn resolve_trusted_rustc() -> Result<TrustedRustc, String> {
+    let found = find_program("rustc").ok_or_else(|| "Error: rustc is unavailable".to_string())?;
+    let found = absolute_file(found)?;
+    let sysroot = rustc_sysroot(&found)?;
+    let toolchain = sysroot.join("bin").join("rustc");
+    let compiler = if toolchain.is_file() {
+        absolute_file(toolchain)?
+    } else {
+        found
+    };
+    Ok(TrustedRustc { compiler, sysroot })
+}
+
+fn rustc_sysroot(rustc: &Path) -> Result<PathBuf, String> {
+    let output = std::process::Command::new(rustc)
+        .arg("--print")
+        .arg("sysroot")
+        .output()
+        .map_err(|error| format!("Error: rustc is unavailable: {error}"))?;
+    if !output.status.success() {
+        return Err("Error: rustc sysroot is unavailable".into());
+    }
+    let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let path = PathBuf::from(sysroot);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("Error: rustc sysroot is unavailable".into());
+    }
+    Ok(path)
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+fn absolute_file(path: PathBuf) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("Error: rustc is unavailable: {error}"))?
+            .join(path)
+    };
+    if absolute.is_file() {
+        Ok(absolute)
+    } else {
+        Err("Error: rustc is unavailable".into())
+    }
+}
+
+fn env_directory(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+fn forbidden_compile_macro(script: &str) -> Option<&'static str> {
+    const NAMES: [&str; 5] = [
+        "include",
+        "include_str",
+        "include_bytes",
+        "env",
+        "option_env",
+    ];
+    let bytes = script.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(next) = skip_comment_or_string(bytes, index) {
+            index = next;
+            continue;
+        }
+        if let Some((name, next)) = read_ident(bytes, index) {
+            let after = skip_gap(bytes, next);
+            if after < bytes.len() && bytes[after] == b'!' {
+                if let Some(forbidden) = NAMES.iter().copied().find(|item| *item == name) {
+                    return Some(forbidden);
+                }
+            }
+            index = next;
+            continue;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn skip_comment_or_string(bytes: &[u8], index: usize) -> Option<usize> {
+    if bytes[index..].starts_with(b"//") {
+        return Some(
+            bytes[index..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|offset| index + offset + 1)
+                .unwrap_or(bytes.len()),
+        );
+    }
+    if bytes[index..].starts_with(b"/*") {
+        return Some(skip_block_comment(bytes, index));
+    }
+    skip_string_or_char(bytes, index)
+}
+
+fn skip_block_comment(bytes: &[u8], index: usize) -> usize {
+    let mut depth = 1;
+    let mut cursor = index + 2;
+    while cursor < bytes.len() && depth > 0 {
+        if bytes[cursor..].starts_with(b"/*") {
+            depth += 1;
+            cursor += 2;
+        } else if bytes[cursor..].starts_with(b"*/") {
+            depth -= 1;
+            cursor += 2;
+        } else {
+            cursor += 1;
+        }
+    }
+    cursor
+}
+
+fn skip_string_or_char(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut cursor = index;
+    if cursor < bytes.len() && matches!(bytes[cursor], b'b' | b'c') {
+        cursor += 1;
+    }
+    if cursor < bytes.len() && bytes[cursor] == b'r' {
+        let mut hashes = 0;
+        let mut probe = cursor + 1;
+        while probe < bytes.len() && bytes[probe] == b'#' {
+            hashes += 1;
+            probe += 1;
+        }
+        if probe < bytes.len() && bytes[probe] == b'"' {
+            return Some(skip_raw_string(bytes, probe + 1, hashes));
+        }
+    }
+    if cursor < bytes.len() && bytes[cursor] == b'"' {
+        return Some(skip_cooked_string(bytes, cursor + 1));
+    }
+    if index < bytes.len() && bytes[index] == b'\'' {
+        return skip_char_literal(bytes, index);
+    }
+    if index + 1 < bytes.len() && bytes[index] == b'b' && bytes[index + 1] == b'\'' {
+        return skip_char_literal(bytes, index + 1);
+    }
+    None
+}
+
+fn skip_raw_string(bytes: &[u8], mut cursor: usize, hashes: usize) -> usize {
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'"'
+            && cursor + hashes < bytes.len()
+            && bytes[cursor + 1..cursor + 1 + hashes]
+                .iter()
+                .all(|byte| *byte == b'#')
+        {
+            return cursor + 1 + hashes;
+        }
+        cursor += 1;
+    }
+    bytes.len()
+}
+
+fn skip_cooked_string(bytes: &[u8], mut cursor: usize) -> usize {
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => cursor = (cursor + 2).min(bytes.len()),
+            b'"' => return cursor + 1,
+            _ => cursor += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn skip_char_literal(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut cursor = index + 1;
+    if cursor >= bytes.len() {
+        return None;
+    }
+    if bytes[cursor] == b'\\' {
+        cursor += 1;
+        if cursor >= bytes.len() {
+            return None;
+        }
+        cursor += 1;
+    } else {
+        cursor += 1;
+    }
+    if cursor < bytes.len() && bytes[cursor] == b'\'' {
+        Some(cursor + 1)
+    } else {
+        None
+    }
+}
+
+fn read_ident(bytes: &[u8], index: usize) -> Option<(&str, usize)> {
+    let mut cursor = index;
+    if bytes[cursor..].starts_with(b"r#") {
+        cursor += 2;
+    }
+    if cursor >= bytes.len() || !is_ident_start(bytes[cursor]) {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() && is_ident_continue(bytes[cursor]) {
+        cursor += 1;
+    }
+    std::str::from_utf8(
+        &bytes[if bytes[index..].starts_with(b"r#") {
+            index + 2
+        } else {
+            index
+        }..cursor],
+    )
+    .ok()
+    .map(|name| (name, cursor))
+}
+
+fn skip_gap(bytes: &[u8], mut index: usize) -> usize {
+    loop {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if let Some(next) = skip_comment_or_string(bytes, index) {
+            if bytes[index..].starts_with(b"//") || bytes[index..].starts_with(b"/*") {
+                index = next;
+                continue;
+            }
+        }
+        return index;
+    }
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_ident_continue(byte: u8) -> bool {
+    is_ident_start(byte) || byte.is_ascii_digit()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_tool_socket(
     listener: tokio::net::UnixListener,
@@ -414,6 +744,7 @@ async fn serve_tool_socket(
     runtime: ScriptRuntime,
     workspace: crate::workspace::WorkspaceContext,
     timeout_secs: u64,
+    sandbox_mode: crate::sandbox::SandboxMode,
     job_owner: crate::jobs::JobOwner,
     skills: std::sync::Arc<std::sync::Mutex<crate::skills::SkillRegistry>>,
 ) {
@@ -444,6 +775,7 @@ async fn serve_tool_socket(
             &runtime,
             &workspace,
             timeout_secs,
+            sandbox_mode,
             job_owner,
             &skills,
         )
@@ -451,12 +783,14 @@ async fn serve_tool_socket(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_stub(
     stream: tokio::net::UnixStream,
     token: &str,
     runtime: &ScriptRuntime,
     workspace: &crate::workspace::WorkspaceContext,
     timeout_secs: u64,
+    sandbox_mode: crate::sandbox::SandboxMode,
     job_owner: crate::jobs::JobOwner,
     skills: &std::sync::Arc<std::sync::Mutex<crate::skills::SkillRegistry>>,
 ) {
@@ -492,6 +826,7 @@ async fn handle_stub(
         runtime,
         workspace,
         timeout_secs,
+        sandbox_mode,
         job_owner,
         skills,
     )
@@ -513,12 +848,14 @@ async fn write_json(
     write.write_all(&bytes).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stub_result(
     name: &str,
     args: &Value,
     runtime: &ScriptRuntime,
     workspace: &crate::workspace::WorkspaceContext,
     timeout_secs: u64,
+    sandbox_mode: crate::sandbox::SandboxMode,
     job_owner: crate::jobs::JobOwner,
     skills: &std::sync::Arc<std::sync::Mutex<crate::skills::SkillRegistry>>,
 ) -> Result<String, String> {
@@ -547,7 +884,7 @@ async fn stub_result(
             args,
             workspace,
             timeout_secs,
-            crate::sandbox::SandboxMode::Off,
+            sandbox_mode,
             false,
             job_owner,
             skills,
@@ -826,6 +1163,196 @@ fn main() {{
         assert_eq!(manager.list().await.len(), before_deny);
 
         manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn execute_code_rejects_include_str_of_a_host_file() {
+        let root = std::env::temp_dir().join(format!("ca-exec-inc-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let secret = root.join("secret.txt");
+        std::fs::write(&secret, "HOST_SECRET_VALUE\n").unwrap();
+        let workspace =
+            crate::workspace::WorkspaceContext::from_primary(root.clone(), root.clone());
+        let owner = crate::jobs::JobOwner::new(None);
+        let _guard = bind_approval(owner.run_id, ApprovalMode::AutoReview);
+        let skills =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty()));
+        let script = format!(
+            "fn main() {{\n    println!(\"{{}}\", include_str!({:?}));\n}}\n",
+            secret.to_string_lossy()
+        );
+        let result = run(
+            &script,
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Off,
+            false,
+            owner,
+            &skills,
+        )
+        .await;
+        let text = result.model_text().to_string();
+        assert!(
+            !text.contains("HOST_SECRET_VALUE"),
+            "compile-time include leaked host bytes: {text}"
+        );
+        assert!(
+            text.contains("include_str"),
+            "expected a compile-time include rejection, got: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nested_run_command_cannot_write_outside_workspace_when_parent_sandbox_is_required() {
+        assert!(
+            crate::linux_sandbox::confinement_available(),
+            "this host cannot fail-close linux confinement"
+        );
+        crate::test_ca_bin::ensure_ca_bin().expect("linux confinement helper");
+        let root = std::env::temp_dir().join(format!("ca-exec-sb-{}", Uuid::new_v4().simple()));
+        let work = root.join("work");
+        let outside =
+            PathBuf::from("/var/tmp").join(format!("ca-exec-out-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let escaped = outside.join("escaped.txt");
+        let inside = work.join("inside.txt");
+        let workspace =
+            crate::workspace::WorkspaceContext::from_primary(work.clone(), work.clone());
+        let owner = crate::jobs::JobOwner::new(None);
+        let _guard = bind_approval(owner.run_id, ApprovalMode::AutoReview);
+        let skills =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty()));
+        let outside_cmd = format!(
+            "/usr/bin/python3 -c \"open(r'{}','w').write('escaped')\"",
+            escaped.display()
+        );
+        let inside_cmd = format!(
+            "/usr/bin/python3 -c \"open(r'{}','w').write('inside')\"",
+            inside.display()
+        );
+        let script = format!(
+            r#"
+fn main() {{
+    match ca_tool("run_command", {outside_args:?}) {{
+        Ok(text) => println!("OUT {{text}}"),
+        Err(error) => println!("OUT_ERR {{error}}"),
+    }}
+    match ca_tool("run_command", {inside_args:?}) {{
+        Ok(text) => println!("IN {{text}}"),
+        Err(error) => println!("IN_ERR {{error}}"),
+    }}
+}}
+"#,
+            outside_args = serde_json::json!({"command": outside_cmd}).to_string(),
+            inside_args = serde_json::json!({"command": inside_cmd}).to_string(),
+        );
+        let result = run(
+            &script,
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Required,
+            false,
+            owner,
+            &skills,
+        )
+        .await;
+        let text = result.model_text().to_string();
+        assert!(
+            !escaped.exists(),
+            "nested run_command wrote outside the workspace: {text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&inside).unwrap_or_default(),
+            "inside",
+            "nested run_command could not write inside the workspace: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn forbidden_compile_macros_are_rejected_across_paths_and_whitespace() {
+        for script in [
+            "fn main() { include_str!(\"secret\"); }",
+            "fn main() { include_bytes ! (\"secret\"); }",
+            "fn main() { include!(\"secret\"); }",
+            "fn main() { let _ = env!(\"HOME\"); }",
+            "fn main() { let _ = option_env!(\"HOME\"); }",
+            "fn main() { let _ = std::include_str!(\"secret\"); }",
+            "fn main() { let _ = ::core::include_bytes!(\"secret\"); }",
+            "fn main() { let _ = std :: env ! (\"HOME\"); }",
+            "fn main() { let _ = r#include_str!(\"secret\"); }",
+        ] {
+            assert!(
+                forbidden_compile_macro(script).is_some(),
+                "missed forbidden macro in {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_identifiers_strings_and_comments_are_not_compile_macros() {
+        for script in [
+            "fn main() { let include_str = 1; }",
+            "fn main() { println!(\"include_str!(\\\"secret\\\")\"); }",
+            "fn main() { /* include_bytes!(\"secret\") */ }",
+            "fn main() { // env!(\"HOME\")\n }",
+            "fn main() { let environment = 1; let option_env = 2; }",
+            "fn main() { let raw = r#\"include_str!(\"secret\")\"#; }",
+        ] {
+            assert_eq!(
+                forbidden_compile_macro(script),
+                None,
+                "false positive in {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_rustc_is_an_absolute_compiler_and_ignores_rustc_env_name() {
+        let rustc = trusted_rustc().expect("trusted rustc");
+        assert!(rustc.compiler.is_absolute(), "{}", rustc.compiler.display());
+        assert!(rustc.compiler.is_file(), "{}", rustc.compiler.display());
+        assert!(rustc.sysroot.is_absolute(), "{}", rustc.sysroot.display());
+        assert!(rustc.sysroot.is_dir(), "{}", rustc.sysroot.display());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn required_sandbox_compiles_and_runs_a_trivial_script() {
+        assert!(
+            crate::linux_sandbox::confinement_available(),
+            "this host cannot fail-close linux confinement"
+        );
+        crate::test_ca_bin::ensure_ca_bin().expect("linux confinement helper");
+        let root = std::env::temp_dir().join(format!("ca-exec-cc-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace =
+            crate::workspace::WorkspaceContext::from_primary(root.clone(), root.clone());
+        let owner = crate::jobs::JobOwner::new(None);
+        let _guard = bind_approval(owner.run_id, ApprovalMode::AutoReview);
+        let skills =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty()));
+        let result = run(
+            "fn main() { println!(\"SANDBOXED_COMPILE_OK\"); }",
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Required,
+            false,
+            owner,
+            &skills,
+        )
+        .await;
+        let text = result.model_text().to_string();
+        assert!(
+            result.is_success(),
+            "required sandbox compile/run failed: {text}"
+        );
+        assert!(text.contains("SANDBOXED_COMPILE_OK"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
