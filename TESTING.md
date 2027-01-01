@@ -33,6 +33,8 @@ On failure: keep the failing output, change the smallest cause, rerun the same s
 
 Run one Cargo stage at a time against the shared `target/`. Two stages waiting on that lock are a failed setup.
 
+`cargo test --locked --offline --bin ca` does not emit `target/debug/ca`. Linux confinement and isolated-worker unit tests build that helper once through `src/test_ca_bin.rs` (`cargo build --locked --offline --profile test --bin ca`, or `--release` for a release test binary). `CA_LINUX_CONFINE_BIN` and `CA_WORKER_TEST_BIN` still override the path when those files exist. Workspace `cargo test` already builds the binary for integration tests; the unit-test helper covers `--bin ca`.
+
 ## Focused change
 
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
