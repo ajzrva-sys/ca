@@ -1,5 +1,10 @@
 # Next steps
 
+## Formatter stdin close race
+
+Status: Done
+`formatting::run` classifies formatter stdout even when the child closes stdin before the parent write. A broken pipe on stdin is ignored, and `tokio::join!` keeps UTF-8 and size-bound errors instead of `formatter stdin failed`. `orc290_formatter_classifies_stdout_after_child_closes_stdin` delays the stdin write so `/usr/bin/printf` exits first. This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
