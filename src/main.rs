@@ -3048,6 +3048,11 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         );
     }
     let sandbox_mode = effective_sandbox_mode(&cli, &config);
+    if !cli.plugin_dirs.is_empty() {
+        if let Ok(preview) = plugin::preview_plugin_dirs(&cli.plugin_dirs) {
+            eprintln!("{preview}");
+        }
+    }
     if let Err(error) = plugin::compose_enabled_with_ephemeral(
         &runtime_paths,
         &cli.active_profile,
@@ -5057,6 +5062,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     )
     .await
     .map_err(anyhow::Error::msg)?;
+    if !cli.plugin_dirs.is_empty() {
+        if let Ok(preview) = plugin::preview_plugin_dirs(&cli.plugin_dirs) {
+            eprintln!("{preview}");
+        }
+    }
     let _plugin_catalog = plugin::compose_enabled_with_ephemeral(
         &runtime_paths,
         &cli.active_profile,
@@ -15006,6 +15016,13 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     let mut next = config_store
                                                         .load()
                                                         .map_err(|error| error.to_string())?;
+                                                    if !cli.plugin_dirs.is_empty() {
+                                                        if let Ok(preview) =
+                                                            plugin::preview_plugin_dirs(&cli.plugin_dirs)
+                                                        {
+                                                            eprintln!("{preview}");
+                                                        }
+                                                    }
                                                     plugin::compose_enabled_with_ephemeral(
                                                         &runtime_paths,
                                                         &cli.active_profile,

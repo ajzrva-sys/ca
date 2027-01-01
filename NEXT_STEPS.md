@@ -1,5 +1,10 @@
 # Next steps
 
+## Plugin capability preview before enable
+
+Status: Done
+Before enable, plugin show/enable lists declared programs, write paths, network access, and hooks. A manifest with no `[capabilities]` table says `declares nothing; treat as full access`. Plugins stay off by default and enable still needs exact confirmation after the preview. A catalog update that changes declarations shows the diff and requires re-confirmation. The plan is [PLG-capability-preview](docs/exec-plans/completed/PLG-capability-preview.md). This is not the queue.
+
 ## Destructive edit approval
 
 Status: Done
