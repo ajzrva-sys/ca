@@ -13,6 +13,8 @@ above the composer. Esc parks a choice there; a second Esc cancels it. On
 macOS, a non-empty draft shows Shift+Enter and Ctrl+J for a newline. Alt+Enter
 still queues the draft. Use the help menu for the rest of the keys.
 
+`/diff` inspects the working tree. In a file diff, `j`/`k` move the row cursor, `v` selects a line range, `c` writes a comment, `x` removes the comment on the cursor row, `i` lists pending comments, `D` discards them, and `S` sends every pending comment as one user message. Each comment includes the file path, line range, quoted diff lines, and the comment text. Commit review keys stay the same.
+
 Sentence punctuation after an attachment is accepted: `Inspect @notes.md.` and
 `Check @notes.md#2.` resolve the file and line normally. If a real filename
 includes that trailing punctuation, the exact filename takes precedence.

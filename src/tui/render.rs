@@ -17037,7 +17037,7 @@ fn inspect_diff_hint(hunk_index: usize, hunk_count: usize) -> String {
 }
 
 fn inspect_comment_hint(comment_count: usize) -> String {
-    format!("c comment · v select · S send {comment_count} comments")
+    format!("c comment · v select · i list · S send {comment_count} comments")
 }
 
 fn current_hunk_index(offsets: &[u16], hunk_index: usize) -> usize {
@@ -17068,6 +17068,43 @@ fn inspect_row_style(style: Style, cursor: bool, selected: bool, theme: &ThemePa
     } else {
         style
     }
+}
+
+fn render_review_comment_list(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
+    let theme = palette(state);
+    if state.change_review.comments.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No pending review comments").style(Style::default().fg(theme.muted)),
+            area,
+        );
+        return;
+    }
+    let available = area.height as usize;
+    let selected = state
+        .change_review
+        .comment_list_index
+        .min(state.change_review.comments.len() - 1);
+    let first = selected.saturating_sub(available.saturating_sub(1));
+    let items = state
+        .change_review
+        .comments
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(available)
+        .map(|(index, comment)| {
+            let line = crate::changes::review_comment_list_line(comment);
+            let style = if index == selected {
+                Style::default()
+                    .fg(theme.accent_foreground)
+                    .bg(theme.accent)
+            } else {
+                Style::default().fg(theme.text)
+            };
+            ListItem::new(Line::from(Span::styled(line, style)))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(List::new(items), area);
 }
 
 fn render_inspect_diff(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
@@ -17246,6 +17283,10 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
         .unwrap_or_default();
     let title = match state.change_review.mode {
         ChangeViewMode::List => format!(" {title_prefix}{integrity} "),
+        ChangeViewMode::Comments => format!(
+            " Pending review comments · {} ",
+            state.change_review.comments.len()
+        ),
         ChangeViewMode::Diff if !state.change_review.is_commit() => inspect_diff_title(state),
         ChangeViewMode::Diff => format!(
             " {title_prefix} · {} ",
@@ -17281,6 +17322,7 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
     }
     let footer_height = match state.change_review.mode {
         ChangeViewMode::Diff if !state.change_review.is_commit() => 3,
+        ChangeViewMode::Comments => 2,
         ChangeViewMode::Confirm | ChangeViewMode::List | ChangeViewMode::Diff => 2,
         ChangeViewMode::Subject => 1,
     };
@@ -17424,6 +17466,9 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
                     frame.render_widget(List::new(items), chunks[1]);
                 }
             }
+            ChangeViewMode::Comments => {
+                render_review_comment_list(frame, chunks[1], state);
+            }
             ChangeViewMode::Diff if !state.change_review.is_commit() => {
                 render_inspect_diff(frame, chunks[1], state);
             }
@@ -17565,6 +17610,7 @@ fn render_change_review(frame: &mut ratatui::Frame, area: Rect, state: &AppState
             "↑↓ select · Enter diff · s stage · u unstage · c commit · r refresh · Esc close"
         }
         ChangeViewMode::List => "↑↓ · Enter diff · n/p files · m reviewed · Esc close",
+        ChangeViewMode::Comments => "↑↓ select · x remove · D discard · S send · Esc back",
         ChangeViewMode::Diff if state.change_review.is_commit() => {
             "↑↓/Pg scroll · s stage · u unstage · c commit · Esc list"
         }

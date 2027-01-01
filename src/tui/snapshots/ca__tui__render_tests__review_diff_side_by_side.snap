@@ -29,7 +29,7 @@ expression: "format!(\"{split}\\n-- marked reviewed --\\n{marked_text}\")"
 │                                                                                                            │
 │                                                                                                            │
 │hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close                                                   │
-│c comment · v select · S send 0 comments                                                                    │
+│c comment · v select · i list · S send 0 comments                                                           │
 │l lock · t tests · f space · h comments · hidden: 0                                                         │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 -- marked reviewed --
@@ -46,6 +46,6 @@ expression: "format!(\"{split}\\n-- marked reviewed --\\n{marked_text}\")"
 │                                                                                                            │
 │                                                                                                            │
 │hunk 1/1 · [ ] hunks · n/p files · m reviewed · Esc close                                                   │
-│c comment · v select · S send 0 comments                                                                    │
+│c comment · v select · i list · S send 0 comments                                                           │
 │l lock · t tests · f space · h comments · hidden: 0                                                         │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
