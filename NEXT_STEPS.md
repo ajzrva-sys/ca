@@ -1,5 +1,10 @@
 # Next steps
 
+## check-change Clippy without `--no-deps`
+
+Status: Done
+`python3 scripts/check-change.py` lints `ca` without `--no-deps`, so pre-existing `crates/ca-automation` Clippy findings failed the lint stage. Those findings are fixed in the crate. `evaluate_harness` is unchanged. This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
