@@ -9930,11 +9930,17 @@ fn approval_reason_and_scope(pa: &crate::app::PendingApproval) -> (String, &'sta
         pa.tool_name.as_str(),
         "write_file"
             | "edit_file"
+            | "search_replace"
             | "hashline_edit"
             | "apply_patch"
             | "delete_file"
             | "create_directory"
     ) {
+        if let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&pa.tool_args) {
+            if let Some(reason) = crate::precise_edit::approval_reason(&pa.tool_name, &arguments) {
+                return (reason, "this file for this run");
+            }
+        }
         return ("workspace write".into(), "this file for this run");
     }
     if pa.tool_name == "activate_skill" {

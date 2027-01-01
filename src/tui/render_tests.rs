@@ -6810,6 +6810,37 @@ fn approval_edit_diff_snapshots() {
     );
 }
 
+#[test]
+fn destructive_edit_approval_card_names_removed_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.rs");
+    let before = (1..=40)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let after = (1..=8)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, before).unwrap();
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "write_file",
+        &serde_json::json!({
+            "path": path,
+            "content": after,
+        })
+        .to_string(),
+    )]);
+    let text = render_to_text(&state, 100, 30);
+    assert!(
+        text.contains("removes 32 of 40 lines"),
+        "approval card omitted the destructive-edit reason:\n{text}"
+    );
+}
+
 fn is_achromatic(color: Color) -> bool {
     match color {
         Color::Reset | Color::Black | Color::White | Color::Gray | Color::DarkGray => true,

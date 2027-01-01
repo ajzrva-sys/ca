@@ -35,6 +35,7 @@ mod chatgpt_shim_query;
 mod checkpoint;
 mod child_mediation;
 mod child_resume;
+mod cloud_files;
 mod codex_auth;
 mod codex_learning;
 mod command_mutations;
@@ -269,6 +270,8 @@ mod terminal_awareness;
 mod terminal_sessions;
 mod terminal_text;
 mod test;
+#[cfg(test)]
+mod test_ca_bin;
 mod test_integrity;
 mod tool_discovery;
 mod tool_noise;
@@ -3046,6 +3049,11 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         );
     }
     let sandbox_mode = effective_sandbox_mode(&cli, &config);
+    if !cli.plugin_dirs.is_empty() {
+        if let Ok(preview) = plugin::preview_plugin_dirs(&cli.plugin_dirs) {
+            eprintln!("{preview}");
+        }
+    }
     if let Err(error) = plugin::compose_enabled_with_ephemeral(
         &runtime_paths,
         &cli.active_profile,
@@ -5055,6 +5063,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     )
     .await
     .map_err(anyhow::Error::msg)?;
+    if !cli.plugin_dirs.is_empty() {
+        if let Ok(preview) = plugin::preview_plugin_dirs(&cli.plugin_dirs) {
+            eprintln!("{preview}");
+        }
+    }
     let _plugin_catalog = plugin::compose_enabled_with_ephemeral(
         &runtime_paths,
         &cli.active_profile,
@@ -15004,6 +15017,13 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     let mut next = config_store
                                                         .load()
                                                         .map_err(|error| error.to_string())?;
+                                                    if !cli.plugin_dirs.is_empty() {
+                                                        if let Ok(preview) =
+                                                            plugin::preview_plugin_dirs(&cli.plugin_dirs)
+                                                        {
+                                                            eprintln!("{preview}");
+                                                        }
+                                                    }
                                                     plugin::compose_enabled_with_ephemeral(
                                                         &runtime_paths,
                                                         &cli.active_profile,
@@ -41734,7 +41754,15 @@ async fn execute_pending_tools_in_privacy_context(
                                         &prepared.arguments,
                                         approval,
                                     ));
-                        if !permitted || checkpoint::would_stop_mutating(session_id, &call.name) {
+                        if !permitted
+                            || checkpoint::would_stop_mutating(session_id, &call.name)
+                            || crate::precise_edit::approval_reason_in(
+                                workspace,
+                                &call.name,
+                                &prepared.arguments,
+                            )
+                            .is_some()
+                        {
                             eligible = false;
                             break;
                         }
@@ -42461,6 +42489,8 @@ async fn execute_pending_tools_in_privacy_context(
         let provenance_view = crate::fetch_provenance::with_resolved_batch(messages, tcs, &results);
         let provenance_hold = tc.name == "web_fetch"
             && crate::fetch_provenance::fetch_needs_provenance_prompt(&provenance_view, fetch_url);
+        let destructive_hold =
+            crate::precise_edit::approval_reason_in(workspace, &tc.name, &args).is_some();
 
         // Outbound email always takes the typed exact-communication path.
         // Generic policy, Yolo, AutoReview, network approval, and session
@@ -42541,7 +42571,7 @@ async fn execute_pending_tools_in_privacy_context(
         // applies in every approval mode, including run-everything.
         match broker_decision {
             crate::approval::BrokerDecision::AllowedByRule => {
-                if provenance_hold {
+                if provenance_hold || destructive_hold {
                     pending.push(PendingManualResolution::Approval(PendingApproval {
                         tool_name: tc.name.clone(),
                         tool_args: prepared_args.clone(),
@@ -42672,7 +42702,11 @@ async fn execute_pending_tools_in_privacy_context(
         }
 
         let checkpoint_stop = checkpoint::claim_mutating_stop(session_id, &tc.id, &tc.name);
-        if tool_needs_approval(&tc.name, &args, approval) || checkpoint_stop || provenance_hold {
+        if tool_needs_approval(&tc.name, &args, approval)
+            || checkpoint_stop
+            || provenance_hold
+            || destructive_hold
+        {
             pending.push(PendingManualResolution::Approval(PendingApproval {
                 tool_name: tc.name.clone(),
                 tool_args: prepared_args.clone(),
@@ -43997,7 +44031,13 @@ fn reclassify_pending_approval(
             approval.tool_name.as_str(),
             "write_file" | "edit_file" | "search_replace" | "apply_patch"
         )
-        && !matches!(decision, crate::approval::BrokerDecision::DeniedByRule);
+        && !matches!(decision, crate::approval::BrokerDecision::DeniedByRule)
+        && crate::precise_edit::approval_reason_in(
+            &state.workspace,
+            &approval.tool_name,
+            &arguments,
+        )
+        .is_none();
     let inside_rm = yolo
         && !explicit_ask_blocks_yolo(config, &arguments)
         && yolo_workspace_rm(&approval.tool_name, &arguments, workspace_root);
@@ -44022,6 +44062,15 @@ fn reclassify_pending_approval(
             Some(crate::agent::registry::ToolExecutionResult::Denied(
                 "Denied by current permission rule".into(),
             ))
+        }
+        _ if crate::precise_edit::approval_reason_in(
+            &state.workspace,
+            &approval.tool_name,
+            &arguments,
+        )
+        .is_some() =>
+        {
+            return None;
         }
         crate::approval::BrokerDecision::AllowedByRule if hold_auto_review_command => {
             return None;
@@ -66475,6 +66524,221 @@ tools = ["read_file", "search_files", "list_dir"]
         .await;
         assert!(outcome.results.is_empty());
         assert_eq!(provenance_card_url(&outcome).as_deref(), Some(url));
+    }
+
+    fn destructive_numbered_lines(count: usize) -> String {
+        (1..=count)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    fn destructive_write_call(path: &std::path::Path, content: &str) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "write-destructive".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": path,
+                "content": content,
+            })
+            .to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }
+    }
+
+    async fn destructive_write_outcome(
+        approval: &ApprovalMode,
+        permission_rules: &[crate::permission::PermissionRule],
+        approval_rules: &[config::ApprovalRule],
+        path: &std::path::Path,
+        content: &str,
+        workspace: &workspace::WorkspaceContext,
+    ) -> crate::interaction::ToolBatchOutcome {
+        execute_pending_tools_async_with_email(
+            &[destructive_write_call(path, content)],
+            approval,
+            workspace,
+            5,
+            config::CommandOutputPolicy::Bounded,
+            approval_rules,
+            permission_rules,
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            &provenance_stop_hook(),
+            None,
+            None,
+            &[],
+        )
+        .await
+    }
+
+    fn destructive_card_path(outcome: &crate::interaction::ToolBatchOutcome) -> Option<String> {
+        match outcome.pending.as_slice() {
+            [crate::interaction::PendingManualResolution::Approval(approval)]
+                if approval.tool_name == "write_file" =>
+            {
+                serde_json::from_str::<serde_json::Value>(&approval.tool_args)
+                    .ok()
+                    .and_then(|arguments| arguments["path"].as_str().map(str::to_string))
+            }
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn yolo_destructive_write_requires_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        std::fs::write(&path, destructive_numbered_lines(40)).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = destructive_write_outcome(
+            &ApprovalMode::RunEverything,
+            &[],
+            &[],
+            &path,
+            &destructive_numbered_lines(8),
+            &workspace,
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(
+            destructive_card_path(&outcome).as_deref(),
+            Some(path.to_str().unwrap())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            destructive_numbered_lines(40)
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_review_destructive_write_requires_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        std::fs::write(&path, destructive_numbered_lines(40)).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = destructive_write_outcome(
+            &ApprovalMode::AutoReview,
+            &[],
+            &[],
+            &path,
+            &destructive_numbered_lines(8),
+            &workspace,
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(outcome.pending.len(), 1);
+        assert_eq!(
+            destructive_card_path(&outcome).as_deref(),
+            Some(path.to_str().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn yolo_small_file_rewrite_stays_auto_allowed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("tiny.rs");
+        std::fs::write(&path, destructive_numbered_lines(6)).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = destructive_write_outcome(
+            &ApprovalMode::RunEverything,
+            &[],
+            &[],
+            &path,
+            "fn x() {}\n",
+            &workspace,
+        )
+        .await;
+        assert!(outcome.pending.is_empty());
+        assert_eq!(outcome.results.len(), 1);
+        assert!(outcome.results[0]
+            .output
+            .contains("execution stopped by test"));
+    }
+
+    #[tokio::test]
+    async fn deny_rule_still_blocks_destructive_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        std::fs::write(&path, destructive_numbered_lines(40)).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = destructive_write_outcome(
+            &ApprovalMode::RunEverything,
+            &[crate::permission::PermissionRule {
+                decision: crate::permission::PermissionDecision::Deny,
+                matcher: crate::permission::PermissionMatcher::Tool {
+                    tool: "write_file".into(),
+                },
+            }],
+            &[],
+            &path,
+            &destructive_numbered_lines(8),
+            &workspace,
+        )
+        .await;
+        assert!(outcome.pending.is_empty());
+        assert_eq!(outcome.results.len(), 1);
+        assert_eq!(outcome.results[0].status, ResolvedToolStatus::Error);
+        assert!(outcome.results[0].output.contains("Denied"));
+    }
+
+    #[tokio::test]
+    async fn allow_rule_destructive_write_still_requires_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        std::fs::write(&path, destructive_numbered_lines(40)).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = destructive_write_outcome(
+            &ApprovalMode::AutoReview,
+            &[],
+            &[config::ApprovalRule::AllowTool("write_file".into())],
+            &path,
+            &destructive_numbered_lines(8),
+            &workspace,
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(
+            destructive_card_path(&outcome).as_deref(),
+            Some(path.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn yolo_reclassify_keeps_destructive_write_card() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        std::fs::write(&path, destructive_numbered_lines(40)).unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        state.approval = ApprovalMode::RunEverything;
+        let approval = PendingApproval {
+            tool_name: "write_file".into(),
+            tool_args: serde_json::json!({
+                "path": path,
+                "content": destructive_numbered_lines(8),
+            })
+            .to_string(),
+            tool_id: "write-destructive".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        };
+        assert!(reclassify_pending_approval(&state, &CaConfig::default(), &approval).is_none());
     }
 
     #[tokio::test]

@@ -531,6 +531,17 @@ midnight = "ocean"
     assert!(String::from_utf8_lossy(&list.stdout).contains("daily-tools\tdisabled"));
     assert!(!String::from_utf8_lossy(&list.stdout).contains("PLUGIN-BODY-SENTINEL"));
 
+    let preview = ca_command(home.path())
+        .args(["plugin", "enable", "daily-tools"])
+        .output()
+        .unwrap();
+    assert_eq!(preview.status.code(), Some(2));
+    let preview_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&preview.stdout),
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert!(preview_text.contains("declares nothing; treat as full access"));
     let refused = ca_command(home.path())
         .args(["plugin", "enable", "daily-tools", "--confirm", "wrong"])
         .output()
