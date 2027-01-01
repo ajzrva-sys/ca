@@ -269,6 +269,8 @@ mod terminal_awareness;
 mod terminal_sessions;
 mod terminal_text;
 mod test;
+#[cfg(test)]
+mod test_ca_bin;
 mod test_integrity;
 mod tool_discovery;
 mod tool_noise;
