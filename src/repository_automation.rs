@@ -319,6 +319,7 @@ async fn run_inner(
             role_run_workspace_identity: None,
             output_redactions: crate::headless::HeadlessOutputRedactions::default(),
             anthropic_inline_tools: None,
+            openai_additional_tools: None,
         },
         &mut output,
         &mut errors,
