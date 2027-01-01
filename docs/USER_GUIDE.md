@@ -341,6 +341,14 @@ Apply them deliberately: a task requiring a hidden tool cannot execute that tool
 and `--yolo` are mutually exclusive; the latter bypasses interactive approval
 prompts while other boundaries still apply.
 
+A write or edit that would delete more than half of a non-trivial existing file
+still asks, including under `/yolo`, auto-review, or an allow rule. The card
+names the loss, for example `removes 412 of 530 lines`. Approving the card
+applies the rewrite. Files with fewer than 20 lines and fewer than 512 bytes
+keep the previous auto-allow path. Headless runs with no approver fail the call
+instead of rewriting the file. `[agent] destructive_edit_loss_percent` and
+`[agent] destructive_edit_min_lines` change the defaults.
+
 For result validation, `--output-schema FILE` requires a bounded local JSON
 Schema. `--check` requests fresh-context verification after successful headless
 work. `--check-repair` permits proposed repairs through normal tool policy.
@@ -373,6 +381,8 @@ After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin o
 `--skill ID` selects an exact filesystem skill; `--plugin-dir DIR` loads a
 validated plugin for this process. Shell integration is available through
 `ca shell-integration zsh` and explicit install/uninstall commands.
+
+Plugins stay disabled after add, catalog install, or update. Before enable, `ca plugin show`, `ca plugin enable`, and `/plugin enable` list the programs, write paths, network access, and hooks the manifest declares. A `pre_tool_use` hook is shown as able to intercept or deny tool and shell commands. If the manifest has no `[capabilities]` table, the preview says `declares nothing; treat as full access`. Enable still needs the exact plugin ID confirmation after that preview. A catalog update that changes the declaration prints the diff, leaves the plugin disabled, and enable shows that diff until you confirm again. `--plugin-dir` prints the same preview to stderr before the process-only load.
 
 Use `/skills` to inspect the catalog explicitly. When available, the agent uses
 `skill_search` for bounded matching metadata and `activate_skill` or `skill_view`

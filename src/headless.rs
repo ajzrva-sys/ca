@@ -1733,6 +1733,14 @@ async fn execute_call_with_discovery(
         }
     }
 
+    if let Some(reason) =
+        crate::precise_edit::approval_reason_in(&workspace, &call.name, &arguments)
+    {
+        return Err(CallDecisionError::Approval(
+            crate::precise_edit::headless_error(&reason),
+        ));
+    }
+
     if filename_context.is_none()
         && config.native_mechanistic
         && !is_role_run(config)
@@ -8157,6 +8165,54 @@ mod tests {
         assert!(
             stderr.contains(crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR)
                 || stdout.contains(crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR),
+            "stdout={stdout}\nstderr={stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_yolo_destructive_write_fails_instead_of_rewriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = (1..=40)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let after = (1..=8)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &before).unwrap();
+        let backend = FakeBackend::new(vec![
+            tool_turn(
+                "write-1",
+                "write_file",
+                serde_json::json!({"path":"large.rs","content": after}),
+            ),
+            text_turn("should not finish"),
+        ]);
+        let mut run_config = config(temp.path(), OutputFormat::Jsonl);
+        run_config.approval_mode = HeadlessApprovalMode::Yolo;
+        run_config.max_turns = 4;
+        run_config.tool_policy = run_config
+            .tool_policy
+            .with_discovery_mode(crate::config::ToolDiscoveryMode::Eager);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit =
+            run_with_backend(&backend, messages(), run_config, &mut stdout, &mut stderr).await;
+        assert_eq!(exit.code, 4);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let stderr = String::from_utf8(stderr).unwrap();
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert!(
+            stderr.contains(crate::precise_edit::HEADLESS_DESTRUCTIVE_PREFIX)
+                || stdout.contains(crate::precise_edit::HEADLESS_DESTRUCTIVE_PREFIX),
+            "stdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stderr.contains("removes 32 of 40 lines") || stdout.contains("removes 32 of 40 lines"),
             "stdout={stdout}\nstderr={stderr}"
         );
     }

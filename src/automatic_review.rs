@@ -789,9 +789,10 @@ pub(crate) fn authorize_invocation(
     )
     .prepare(name, arguments, crate::agent::registry::ToolOrigin::BuiltIn)?;
     match decision {
+        crate::approval::BrokerDecision::DeniedByRule => Err(format!("automatic candidate {name} was denied by the active permission rules")),
+        _ if crate::precise_edit::approval_reason_in(workspace, name, arguments).is_some() => Err(format!("automatic candidate {name} requires interactive approval; permit the exact invocation through /permissions and retry")),
         crate::approval::BrokerDecision::AllowedByRule => Ok(()),
         crate::approval::BrokerDecision::Prompt if authority.approval == crate::app::ApprovalMode::RunEverything || (authority.approval == crate::app::ApprovalMode::AutoReview && crate::permission::auto_review_safe_invocation(name, arguments)) => Ok(()),
-        crate::approval::BrokerDecision::DeniedByRule => Err(format!("automatic candidate {name} was denied by the active permission rules")),
         _ => Err(format!("automatic candidate {name} requires interactive approval; permit the exact invocation through /permissions and retry")),
     }
 }

@@ -1969,6 +1969,12 @@ pub struct AgentConfig {
     pub mutation_sensitivity: bool,
     #[serde(default = "default_mutation_sensitivity_timeout")]
     pub mutation_sensitivity_timeout_secs: u64,
+    /// Percent of lines or bytes a non-trivial file may lose before an edit asks.
+    #[serde(default = "default_destructive_edit_loss_percent")]
+    pub destructive_edit_loss_percent: u8,
+    /// Files with fewer lines than this stay exempt unless they are large in bytes.
+    #[serde(default = "default_destructive_edit_min_lines")]
+    pub destructive_edit_min_lines: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2063,6 +2069,12 @@ fn default_command_timeout() -> u64 {
 fn default_mutation_sensitivity_timeout() -> u64 {
     60
 }
+fn default_destructive_edit_loss_percent() -> u8 {
+    crate::precise_edit::DEFAULT_LOSS_PERCENT
+}
+fn default_destructive_edit_min_lines() -> usize {
+    crate::precise_edit::DEFAULT_MIN_LINES
+}
 fn default_sandbox_mode() -> String {
     "required".into()
 }
@@ -2119,6 +2131,8 @@ impl Default for AgentConfig {
             local_cache_type: None,
             mutation_sensitivity: true,
             mutation_sensitivity_timeout_secs: default_mutation_sensitivity_timeout(),
+            destructive_edit_loss_percent: default_destructive_edit_loss_percent(),
+            destructive_edit_min_lines: default_destructive_edit_min_lines(),
         }
     }
 }
@@ -3040,6 +3054,7 @@ impl ConfigStore {
         config.provider_filter.validate()?;
         crate::provider_filter::install(&config.provider_filter)?;
         crate::formatting::install(&config).map_err(anyhow::Error::msg)?;
+        crate::precise_edit::install(&config);
         crate::context_pruning::install(&config);
         crate::prompt_cache_warm::install(&config);
         Ok(config)
