@@ -32,7 +32,16 @@ fn composer_snapshot_cursor(state: &AppState, width: u16, height: u16) -> Option
 }
 
 pub(crate) fn try_render_to_text(state: &AppState, width: u16, height: u16) -> Result<String> {
-    try_render_to_text_with_version(state, width, height, crate::tui::VERSION_LABEL)
+    try_render_to_text_with_version(state, width, height, crate::tui::VERSION_LABEL, true)
+}
+
+pub(crate) fn render_to_text_live_newline_hint(
+    state: &AppState,
+    width: u16,
+    height: u16,
+) -> String {
+    try_render_to_text_with_version(state, width, height, "ca v0.0.0", false)
+        .expect("test terminal should render")
 }
 
 fn try_render_to_text_with_version(
@@ -40,7 +49,10 @@ fn try_render_to_text_with_version(
     width: u16,
     height: u16,
     version_label: &str,
+    pin_shift_enter_newline_hint: bool,
 ) -> Result<String> {
+    let _hint = pin_shift_enter_newline_hint
+        .then(|| crate::tui::render::ShiftEnterNewlineHintGuard::pin(true));
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend)?;
     terminal
@@ -146,6 +158,6 @@ fn try_render_to_text_with_version(
 /// rendering changes the row width when a release gains another version digit.
 /// Checks of the real version continue to use `try_render_to_text`.
 pub(crate) fn render_to_text(state: &AppState, width: u16, height: u16) -> String {
-    try_render_to_text_with_version(state, width, height, "ca v0.0.0")
+    try_render_to_text_with_version(state, width, height, "ca v0.0.0", true)
         .expect("test terminal should render")
 }
