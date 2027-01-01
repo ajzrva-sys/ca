@@ -66611,6 +66611,132 @@ tools = ["read_file", "search_files", "list_dir"]
         }
     }
 
+    fn destructive_preview_write_call(
+        path: &std::path::Path,
+        content: &str,
+        preview: &str,
+    ) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "write-destructive-preview".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": path,
+                "content": content,
+                "_ca_edit_preview": preview,
+            })
+            .to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }
+    }
+
+    fn destructive_preview_delete_call(path: &std::path::Path, preview: &str) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "delete-destructive-preview".into(),
+            name: "delete_file".into(),
+            arguments: serde_json::json!({
+                "path": path,
+                "_ca_edit_preview": preview,
+            })
+            .to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn yolo_model_preview_cannot_hide_a_destructive_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = destructive_numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = execute_pending_tools_async_with_email(
+            &[destructive_preview_write_call(
+                &path,
+                &destructive_numbered_lines(8),
+                &before,
+            )],
+            &ApprovalMode::RunEverything,
+            &workspace,
+            5,
+            config::CommandOutputPolicy::Bounded,
+            &[],
+            &[],
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            &provenance_stop_hook(),
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(
+            destructive_card_path(&outcome).as_deref(),
+            Some(path.to_str().unwrap())
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn yolo_model_preview_cannot_hide_a_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = destructive_numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = execute_pending_tools_async_with_email(
+            &[destructive_preview_delete_call(&path, &before)],
+            &ApprovalMode::RunEverything,
+            &workspace,
+            5,
+            config::CommandOutputPolicy::Bounded,
+            &[],
+            &[],
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            &provenance_stop_hook(),
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(outcome.pending.len(), 1);
+        match outcome.pending.as_slice() {
+            [crate::interaction::PendingManualResolution::Approval(approval)] => {
+                assert_eq!(approval.tool_name, "delete_file");
+            }
+            other => panic!("expected a delete approval card, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
     #[tokio::test]
     async fn yolo_destructive_write_requires_approval() {
         let temp = tempfile::tempdir().unwrap();

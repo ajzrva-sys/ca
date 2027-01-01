@@ -9184,11 +9184,7 @@ fn run_command_preview_row_count(
     let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&pa.tool_args) else {
         return 0;
     };
-    if arguments
-        .get("_ca_edit_preview")
-        .and_then(serde_json::Value::as_str)
-        .is_some()
-    {
+    if crate::formatting::trusted_preview(&pa.tool_name, &arguments).is_some() {
         return 0;
     }
     if arguments
@@ -10015,22 +10011,8 @@ fn approval_argument_lines(
         return Vec::new();
     }
     let arguments = serde_json::from_str::<serde_json::Value>(&pa.tool_args).ok();
-    if let Some(preview) = arguments
-        .as_ref()
-        .and_then(|a| a.get("_ca_edit_preview"))
-        .and_then(serde_json::Value::as_str)
-    {
-        let path = arguments
-            .as_ref()
-            .and_then(|a| a["path"].as_str())
-            .unwrap_or("file");
-        return crate::terminal_text::sanitize_terminal_text(&format!(
-            "{path} — final edit contents:\n{preview}"
-        ))
-        .lines()
-        .take(budget.min(2))
-        .map(|line| Line::from(fit_approval_row("    ", line, width)))
-        .collect();
+    if let Some(preview) = file_edit_card_preview(&pa.tool_name, arguments.as_ref()) {
+        return approval_diff_lines(&preview, theme, width, budget);
     }
     if pa.tool_name == "run_command" {
         let command = arguments
@@ -10088,6 +10070,29 @@ fn approval_argument_lines(
             ))
         })
         .collect()
+}
+
+fn file_edit_card_preview(
+    tool_name: &str,
+    arguments: Option<&serde_json::Value>,
+) -> Option<Vec<String>> {
+    let arguments = arguments?;
+    if !crate::precise_edit::is_file_edit_tool(tool_name) {
+        return None;
+    }
+    if crate::formatting::trusted_preview(tool_name, arguments).is_none() {
+        if let Some(preview) = approval_diff_preview(tool_name, Some(arguments)) {
+            return Some(preview);
+        }
+    }
+    let (path, before, after) = crate::precise_edit::card_contents(tool_name, arguments)?;
+    let mut lines = vec![format!(
+        "@@ {} @@",
+        crate::terminal_text::sanitize_terminal_text(&path)
+    )];
+    push_diff_side(&mut lines, '-', &before);
+    push_diff_side(&mut lines, '+', &after);
+    Some(lines)
 }
 
 fn approval_diff_preview(
@@ -19552,8 +19557,9 @@ mod orc290_render_tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(lines.contains("final edit contents"));
-        assert!(lines.contains("FORMATTED"));
+        assert!(!lines.contains("final edit contents"));
+        assert!(lines.contains("raw"));
+        assert!(!lines.contains("FORMATTED"));
         assert!(!lines.contains("private-ticket"));
         assert!(!lines.contains("_ca_edit"));
     }

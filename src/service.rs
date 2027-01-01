@@ -4746,6 +4746,7 @@ mod tests {
         redaction_secrets: Vec<String>,
         memory_recall: crate::memory::MemoryRecall,
         skills: Arc<Mutex<crate::skills::SkillRegistry>>,
+        approval_rules: Vec<crate::config::ApprovalRule>,
     }
 
     #[async_trait]
@@ -4805,7 +4806,7 @@ mod tests {
                     command_timeout_secs: 2,
                     command_output_policy: crate::config::CommandOutputPolicy::Bounded,
                     show_thinking: request.show_thinking,
-                    approval_rules: Vec::new(),
+                    approval_rules: self.approval_rules.clone(),
                     permission_rules: Vec::new(),
                     allow_network: request.allow_network,
                     chat_options: ChatRequestOptions::default(),
@@ -4916,12 +4917,21 @@ mod tests {
     }
 
     fn factory(root: &std::path::Path, backend: Arc<FakeBackend>) -> Arc<FakeFactory> {
+        factory_with_approval_rules(root, backend, Vec::new())
+    }
+
+    fn factory_with_approval_rules(
+        root: &std::path::Path,
+        backend: Arc<FakeBackend>,
+        approval_rules: Vec<crate::config::ApprovalRule>,
+    ) -> Arc<FakeFactory> {
         Arc::new(FakeFactory {
             backend,
             root: root.to_path_buf(),
             redaction_secrets: Vec::new(),
             memory_recall: crate::memory::MemoryRecall::default(),
             skills: Arc::new(Mutex::new(crate::skills::SkillRegistry::empty())),
+            approval_rules,
         })
     }
 
@@ -5195,6 +5205,7 @@ mod tests {
                 &[provider, garden],
             ),
             skills: Arc::new(Mutex::new(crate::skills::SkillRegistry::empty())),
+            approval_rules: Vec::new(),
         });
         let mut harness = Harness::start(factory).await;
         start_session(&mut harness).await;
@@ -5355,6 +5366,7 @@ mod tests {
             redaction_secrets: Vec::new(),
             memory_recall: crate::memory::MemoryRecall::default(),
             skills: skills.clone(),
+            approval_rules: Vec::new(),
         });
         let mut harness = Harness::start(factory).await;
         harness
@@ -5569,6 +5581,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_allow_rule_model_preview_cannot_hide_a_destructive_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.rs");
+        let before = (1..=40)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let after = (1..=8)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &before).unwrap();
+        let backend = FakeBackend::new(vec![
+            tool_turn(
+                "call-preview-write",
+                "write_file",
+                serde_json::json!({
+                    "path": "large.rs",
+                    "content": after,
+                    "_ca_edit_preview": before,
+                }),
+            ),
+            text_turn("done"),
+        ]);
+        let mut harness = Harness::start(factory_with_approval_rules(
+            root.path(),
+            backend,
+            vec![crate::config::ApprovalRule::AllowTool("write_file".into())],
+        ))
+        .await;
+        start_session(&mut harness).await;
+        harness
+            .send(op(
+                "op_input",
+                serde_json::json!({"type":"user_input","text":"rewrite it"}),
+            ))
+            .await;
+        let events = harness.until("approval_requested").await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let approval = events.last().unwrap();
+        let request_id = approval["event"]["request_id"].as_str().unwrap();
+        harness
+            .send(op(
+                "op_deny",
+                serde_json::json!({"type":"approval_response","request_id":request_id,"decision":"deny"}),
+            ))
+            .await;
+        harness.until("turn_completed").await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        harness.shutdown("op_shutdown").await;
+    }
+
+    #[tokio::test]
+    async fn service_allow_rule_model_preview_cannot_hide_a_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.rs");
+        let before = (1..=40)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &before).unwrap();
+        let backend = FakeBackend::new(vec![
+            tool_turn(
+                "call-preview-delete",
+                "delete_file",
+                serde_json::json!({
+                    "path": "large.rs",
+                    "_ca_edit_preview": before,
+                }),
+            ),
+            text_turn("done"),
+        ]);
+        let mut harness = Harness::start(factory_with_approval_rules(
+            root.path(),
+            backend,
+            vec![crate::config::ApprovalRule::AllowTool("delete_file".into())],
+        ))
+        .await;
+        harness
+            .send(op(
+                "op_start",
+                serde_json::json!({"type":"start_session","include_tools":["delete_file"]}),
+            ))
+            .await;
+        assert_eq!(event_type(&harness.next().await), "session_started");
+        harness
+            .send(op(
+                "op_input",
+                serde_json::json!({"type":"user_input","text":"delete it"}),
+            ))
+            .await;
+        let events = harness.until("approval_requested").await;
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let approval = events.last().unwrap();
+        let request_id = approval["event"]["request_id"].as_str().unwrap();
+        harness
+            .send(op(
+                "op_deny",
+                serde_json::json!({"type":"approval_response","request_id":request_id,"decision":"deny"}),
+            ))
+            .await;
+        harness.until("turn_completed").await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        harness.shutdown("op_shutdown").await;
+    }
+
+    #[tokio::test]
     async fn client_abort_ends_the_turn_without_provider_continuation() {
         let root = tempfile::tempdir().unwrap();
         let backend = FakeBackend::new(vec![tool_turn(
@@ -5728,6 +5851,7 @@ mod tests {
             redaction_secrets: vec!["sentinel-runtime-key".into()],
             memory_recall: crate::memory::MemoryRecall::default(),
             skills: Arc::new(Mutex::new(crate::skills::SkillRegistry::empty())),
+            approval_rules: Vec::new(),
         });
         let mut harness = Harness::start(factory).await;
         start_session(&mut harness).await;

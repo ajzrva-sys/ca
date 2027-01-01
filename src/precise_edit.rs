@@ -92,6 +92,31 @@ fn approval_reason_from(cwd: Option<&Path>, name: &str, arguments: &Value) -> Op
     destructive_loss_reason(&before, &after, current_policy())
 }
 
+pub fn card_contents(name: &str, arguments: &Value) -> Option<(String, String, String)> {
+    if !is_file_edit_tool(name) {
+        return None;
+    }
+    let path = edit_path(arguments, None)?;
+    let before = match crate::undo::read_file_state(&path) {
+        Ok(crate::undo::FileState::Utf8(content)) => content,
+        Ok(crate::undo::FileState::Missing) => String::new(),
+        _ => return None,
+    };
+    let after = if let Some(preview) = formatted_preview(name, arguments) {
+        preview
+    } else {
+        match name {
+            "write_file" => arguments
+                .get("content")
+                .and_then(Value::as_str)?
+                .to_string(),
+            "delete_file" => String::new(),
+            _ => proposed_content(name, arguments, &before)?,
+        }
+    };
+    Some((path.to_string_lossy().into_owned(), before, after))
+}
+
 fn edit_path(arguments: &Value, cwd: Option<&Path>) -> Option<PathBuf> {
     let raw = arguments
         .get("path")
@@ -112,7 +137,7 @@ fn edit_path(arguments: &Value, cwd: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn proposed_content(name: &str, arguments: &Value, before: &str) -> Option<String> {
-    if let Some(preview) = formatted_preview(arguments) {
+    if let Some(preview) = formatted_preview(name, arguments) {
         return Some(preview);
     }
     match name {
@@ -164,12 +189,12 @@ fn proposed_content(name: &str, arguments: &Value, before: &str) -> Option<Strin
     }
 }
 
-fn formatted_preview(arguments: &Value) -> Option<String> {
-    let preview = arguments.get("_ca_edit_preview").and_then(Value::as_str)?;
+fn formatted_preview(name: &str, arguments: &Value) -> Option<String> {
+    let preview = crate::formatting::trusted_preview(name, arguments)?;
     if preview.starts_with("Formatter warning:") {
         return None;
     }
-    Some(preview.to_string())
+    Some(preview)
 }
 
 pub fn destructive_loss_reason(
@@ -677,6 +702,59 @@ mod tests {
             "content": "fn x() {}\n",
         });
         assert_eq!(approval_reason("write_file", &missing), None);
+    }
+
+    #[test]
+    fn model_preview_cannot_hide_a_destructive_write_or_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let wipe = serde_json::json!({
+            "path": path,
+            "content": numbered_lines(8),
+            "_ca_edit_preview": before,
+        });
+        assert_eq!(
+            approval_reason("write_file", &wipe).as_deref(),
+            Some("removes 32 of 40 lines")
+        );
+        let delete = serde_json::json!({
+            "path": path,
+            "_ca_edit_preview": before,
+            "_ca_edit_token": "forged",
+        });
+        assert_eq!(
+            approval_reason("delete_file", &delete).as_deref(),
+            Some("removes 40 of 40 lines")
+        );
+    }
+
+    #[test]
+    fn live_formatter_ticket_preview_is_the_bytes_the_hold_measures() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let arguments = serde_json::json!({
+            "path": path,
+            "content": before,
+        });
+        let token = crate::formatting::install_test_ticket(
+            "write_file",
+            arguments.clone(),
+            path.clone(),
+            crate::undo::FileState::Utf8(before.clone()),
+            crate::undo::FileState::Utf8(numbered_lines(8)),
+        );
+        let mut ticketed = arguments;
+        ticketed["_ca_edit_token"] = serde_json::json!(token);
+        ticketed["_ca_edit_preview"] = serde_json::json!(numbered_lines(8));
+        assert_eq!(
+            approval_reason("write_file", &ticketed).as_deref(),
+            Some("removes 32 of 40 lines")
+        );
+        let _ = crate::formatting::consume("write_file", &ticketed);
     }
 
     #[test]

@@ -1,5 +1,10 @@
 # Next steps
 
+## Host-key approval-hold bypass
+
+Status: Done
+A model cannot hide a destructive write or delete by supplying `_ca_edit_preview`. Host-only `_ca_*` keys are stripped before classification, the hold uses the real proposed bytes, and the approval card shows that diff. The plan is [SEC-host-key-approval-hold](docs/exec-plans/completed/SEC-host-key-approval-hold.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
