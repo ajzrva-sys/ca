@@ -15418,6 +15418,84 @@ fn context_percent_statusline_omits_an_unknown_window_and_shifts_color() {
 }
 
 #[test]
+fn auto_compact_countdown_uses_the_published_threshold() {
+    let mut state = test_state();
+    state.current_context_tokens = 53_000;
+    state.current_auto_compact_threshold = Some(85_000);
+    let wide = render_to_text(&state, 100, 30);
+    assert!(wide.contains("compact in 32K"), "{wide}");
+
+    state.current_context_tokens = 85_000;
+    let due = render_to_text(&state, 100, 30);
+    assert!(due.contains("compact due"), "{due}");
+
+    state.current_auto_compact_threshold = None;
+    let hidden = render_to_text(&state, 100, 30);
+    assert!(!hidden.contains("compact in"), "{hidden}");
+    assert!(!hidden.contains("compact due"), "{hidden}");
+
+    state.current_auto_compact_threshold = Some(85_000);
+    state.current_context_tokens = 53_000;
+    let narrow = render_to_text(&state, 60, 30);
+    assert!(narrow.contains("32K left"), "{narrow}");
+    assert!(!narrow.contains("compact in"), "{narrow}");
+
+    let tiny = render_to_text(&state, 32, 30);
+    assert!(!tiny.contains("32K left"), "{tiny}");
+    assert!(!tiny.contains("compact in"), "{tiny}");
+}
+
+#[test]
+fn prompt_cache_indicator_shows_warm_expiry_and_cold() {
+    let state = test_state();
+    let hidden = render_to_text(&state, 100, 30);
+    assert!(!hidden.contains("cache warm"), "{hidden}");
+    assert!(!hidden.contains("cache cold"), "{hidden}");
+
+    state
+        .prompt_cache_life
+        .set(Some(crate::prompt_cache_warm::CacheLife {
+            temperature: crate::prompt_cache_warm::Temperature::Warm,
+            remaining: std::time::Duration::from_secs(240),
+        }));
+    let warm = render_to_text(&state, 100, 30);
+    assert!(warm.contains("cache warm, expires in 4 min"), "{warm}");
+
+    state
+        .prompt_cache_life
+        .set(Some(crate::prompt_cache_warm::CacheLife {
+            temperature: crate::prompt_cache_warm::Temperature::Warm,
+            remaining: std::time::Duration::from_secs(20),
+        }));
+    let soon = render_to_text(&state, 100, 30);
+    assert!(soon.contains("cache warm, expires in <1 min"), "{soon}");
+
+    state
+        .prompt_cache_life
+        .set(Some(crate::prompt_cache_warm::CacheLife {
+            temperature: crate::prompt_cache_warm::Temperature::Cold,
+            remaining: std::time::Duration::ZERO,
+        }));
+    let cold = render_to_text(&state, 100, 30);
+    assert!(cold.contains("cache cold"), "{cold}");
+    assert!(!cold.contains("expires in"), "{cold}");
+
+    state
+        .prompt_cache_life
+        .set(Some(crate::prompt_cache_warm::CacheLife {
+            temperature: crate::prompt_cache_warm::Temperature::Warm,
+            remaining: std::time::Duration::from_secs(240),
+        }));
+    let narrow = render_to_text(&state, 60, 30);
+    assert!(narrow.contains("cache 4m"), "{narrow}");
+    assert!(!narrow.contains("expires in"), "{narrow}");
+
+    let tiny = render_to_text(&state, 40, 30);
+    assert!(!tiny.contains("cache 4m"), "{tiny}");
+    assert!(!tiny.contains("cache warm"), "{tiny}");
+}
+
+#[test]
 fn statusline_tokens_format_thousands_and_millions() {
     let mut state = test_state();
     state.statusline_fields = vec![crate::ui_settings::StatusField::Tokens];

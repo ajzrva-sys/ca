@@ -1,5 +1,10 @@
 # Next steps
 
+## TUI auto-compact countdown and prompt-cache expiry
+
+Status: Done
+The identity status line shows tokens remaining until automatic compaction, using `auto_compact_threshold`, and `cache warm, expires in N min` or `cache cold` from `src/prompt_cache_warm.rs`. Unknown windows, unknown TTLs, and narrow terminals omit the extra signals. This is not the queue.
+
 ## Multi-run actual cost per accepted draft
 
 Status: Done

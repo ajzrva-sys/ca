@@ -3061,6 +3061,8 @@ pub struct AppState {
     pub context_breakdown: Option<crate::context::ContextBreakdown>,
     pub current_context_tokens: u64,
     pub current_context_window_tokens: Option<u64>,
+    pub current_auto_compact_threshold: Option<u64>,
+    pub prompt_cache_life: std::cell::Cell<Option<crate::prompt_cache_warm::CacheLife>>,
     pub checkpoint_in_flight: bool,
     /// A tool continuation is waiting for the compaction model's summary.
     pub hold_continuation_for_summary: bool,
@@ -3923,6 +3925,8 @@ impl AppState {
             context_breakdown: None,
             current_context_tokens: 0,
             current_context_window_tokens: None,
+            current_auto_compact_threshold: None,
+            prompt_cache_life: std::cell::Cell::new(None),
             checkpoint_in_flight: false,
             hold_continuation_for_summary: false,
             checkpoint_abort: None,
