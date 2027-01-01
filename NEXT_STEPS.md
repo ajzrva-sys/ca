@@ -1,5 +1,10 @@
 # Next steps
 
+## Partial search results on timeout
+
+Status: Done
+When `search_files` or `glob` hits its time or size budget, the tool returns the matches found so far plus `partial: searched N of M files; K skipped (timeout)`, the top skipped directories, and a path-filter retry hint. A timeout is not a bare error. Existing query limits stay the same. This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
