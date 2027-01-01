@@ -1822,7 +1822,15 @@ fn metadata_at(parent: &File, name: &OsStr) -> Result<AtMetadata, Materializatio
                 .st_size
                 .try_into()
                 .map_err(|_| MaterializationError::TooManyBytes)?,
-            mode: u32::from(stat.st_mode & 0o777),
+            mode: {
+                #[allow(
+                    clippy::useless_conversion,
+                    reason = "libc st_mode is u16 on macOS and u32 on Linux"
+                )]
+                {
+                    u32::from(stat.st_mode & 0o777)
+                }
+            },
             device: nonnegative_u64(stat.st_dev)?,
             inode: stat.st_ino,
             links: nonnegative_u64(stat.st_nlink)?,
