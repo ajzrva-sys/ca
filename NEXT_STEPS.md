@@ -1,5 +1,10 @@
 # Next steps
 
+## TUI transcript multi-click selection
+
+Status: Done
+Double-click selects a word and triple-click selects the wrapped transcript line. Multi-click uses a 500 ms interval and a one-cell same-row tolerance. Copying uses the existing clipboard/OSC 52 path. Wide/CJK cells and OSC 8 labels stay intact. This is not the queue.
+
 ## Path-lock wait time
 
 Status: Done
