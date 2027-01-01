@@ -37,6 +37,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+Incomplete streamed tool-call selectors: `incomplete_tool_call`, `shared_scripted_incomplete_tool_call`, `headless_incomplete_tool_call`, `repeated_unavailable_tool_call_fails_closed`, `provider_failure_preserves_partial_text_without_unresolved_tools`.
+
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
 Auto-compact countdown and prompt-cache statusline selectors: `automatic_threshold_defaults_to_eighty_percent_only_for_known_windows`, `cache_life_counts_remaining_ttl_and_omits_unknown_routes`, `auto_compact_countdown_uses_the_published_threshold`, `prompt_cache_indicator_shows_warm_expiry_and_cold`.

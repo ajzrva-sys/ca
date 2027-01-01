@@ -2144,7 +2144,7 @@ async fn run_turn(
                     &events,
                     turn_id,
                     kind,
-                    bounded_safe_text(&error.to_string(), &run.redaction_refs()),
+                    bounded_safe_text(&error.turn_failure_message(), &run.redaction_refs()),
                     code,
                 )
                 .await;
