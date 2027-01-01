@@ -1,5 +1,10 @@
 # Next steps
 
+## Raw config API key warning and migration
+
+Status: Done
+`ca --doctor` warns when a provider `api_key` is stored as a raw string and names the provider and config file without printing the key. TUI and headless launches print the same warning once to stderr. `ca config migrate-secrets` moves those keys into the provider secret store after `--yes` or an interactive confirm, keeps a `0600` backup, and `--dry-run` changes nothing. The plan is [SEC-raw-api-key-migration](docs/exec-plans/completed/SEC-raw-api-key-migration.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done

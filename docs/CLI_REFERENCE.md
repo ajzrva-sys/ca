@@ -148,6 +148,7 @@ Commands:
   session export-review               Export sessions and recovery state for review
   support-bundle                      Create a private metadata-only support archive
   config explain [SELECTOR]           Explain setting origins without showing values
+  config migrate-secrets              Move raw provider API keys into the secret store
   import setup claude                 Preview/apply inert Claude setup assets
   plugin <COMMAND>                    Manage explicit local plugin bundles
   pricing <COMMAND>                   Inspect or refresh official route pricing
@@ -453,6 +454,20 @@ Options:
       --json
       --profile <NAME>
   -h, --help            Print help
+```
+
+### `ca config migrate-secrets`
+
+```text
+Move raw provider API keys from config into the secret store
+
+Usage: ca config migrate-secrets [OPTIONS]
+
+Options:
+      --dry-run           Report the providers that would change and write nothing
+      --yes               Apply the migration without an interactive confirm
+      --profile <NAME>
+  -h, --help              Print help
 ```
 
 ### `ca import setup claude`

@@ -209,6 +209,14 @@ across providers even when one provider's refresh is already running.
 Live/cached/fallback status describes the catalog source, rather than whether
 an inference request has succeeded. Relaunch CA after an executable update.
 
+Store provider credentials in an environment variable such as
+`${CA_PROVIDER_API_KEY}` or in the provider secret store. A raw `api_key` in
+`config.toml` still works, but `ca --doctor` and the first interactive or
+headless launch warn with the provider name and config path. The warning never
+prints the key. Run `ca config migrate-secrets --dry-run` to preview a move
+into the secret store, then `ca config migrate-secrets --yes` to apply it.
+The migrate command keeps a mode `0600` backup and prints how to restore it.
+
 ## Personality and continuous behavior learning
 
 Open `/personality` inside CA, or run `ca personality` from a terminal. Choose
