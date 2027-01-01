@@ -7671,7 +7671,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                     &pa.tool_name,
                                                                     &args,
                                                                     turn_journal::ApprovalDecision::UserApproved,
-                                                                    execute_approved_email_dispatch(
+                                                                    pin_execute_approved_email_dispatch(
                                                                         email_manager.as_ref(),
                                                                         &pa.tool_name,
                                                                         draft_ref,
@@ -7690,7 +7690,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                     &pa.tool_name,
                                                                     &args,
                                                                     turn_journal::ApprovalDecision::UserApproved,
-                                                                    execute_tool_dispatch_with_email(&pa.tool_name, &args, source_call.as_ref(), &workspace, timeout, sandbox_mode, network_allowed, job_owner, &skills, &work_state, agents.as_ref(), mcp_manager.as_ref(), lsp_manager.as_ref(), email_manager.as_ref(), &hook_runner, Some(&session_id), incoming_goal),
+                                                                    pin_execute_tool_dispatch_with_email(&pa.tool_name, &args, source_call.as_ref(), &workspace, timeout, sandbox_mode, network_allowed, job_owner, &skills, &work_state, agents.as_ref(), mcp_manager.as_ref(), lsp_manager.as_ref(), email_manager.as_ref(), &hook_runner, Some(&session_id), incoming_goal),
                                                                 )
                                                                 .await
                                                             };
@@ -7792,7 +7792,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                         &pa.tool_name,
                                                                         &args,
                                                                         turn_journal::ApprovalDecision::UserApproved,
-                                                                        execute_tool_dispatch_with_email(
+                                                                        pin_execute_tool_dispatch_with_email(
                                                                             &pa.tool_name,
                                                                             &args,
                                                                             source_call.as_ref(),
@@ -7860,7 +7860,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
                                                             let args: serde_json::Value = serde_json::from_str(&pa.tool_args)
                                                                 .unwrap_or(serde_json::json!({}));
-                                                            let output = journaled_tool(session_id.as_deref(), &pa.tool_id, &pa.tool_name, &args, turn_journal::ApprovalDecision::UserApproved, execute_tool_dispatch_with_email(&pa.tool_name, &args, source_call.as_ref(), &workspace, timeout, sandbox_mode, network_allowed, job_owner, &skills, &work_state, agents.as_ref(), mcp_manager.as_ref(), lsp_manager.as_ref(), email_manager.as_ref(), &hook_runner, session_id.as_deref(), incoming_goal)).await;
+                                                            let output = journaled_tool(session_id.as_deref(), &pa.tool_id, &pa.tool_name, &args, turn_journal::ApprovalDecision::UserApproved, pin_execute_tool_dispatch_with_email(&pa.tool_name, &args, source_call.as_ref(), &workspace, timeout, sandbox_mode, network_allowed, job_owner, &skills, &work_state, agents.as_ref(), mcp_manager.as_ref(), lsp_manager.as_ref(), email_manager.as_ref(), &hook_runner, session_id.as_deref(), incoming_goal)).await;
                                                             let _ = tx.send(StreamMsg::ToolApproved(pa.tool_id, output, gen));
                                                         }));
                                                     }
@@ -13598,7 +13598,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 &execution.tool_name,
                                                 &arguments,
                                                 turn_journal::ApprovalDecision::UserApproved,
-                                                execute_tool_dispatch_with_email(
+                                                pin_execute_tool_dispatch_with_email(
                                                     &execution.tool_name,
                                                     &arguments,
                                                     source_call.as_ref(),
@@ -39313,7 +39313,7 @@ fn start_completed_tool_batch(
             let _entered = runtime.enter();
             let outcome = owned_tools::run_owned(owned_tools, async move {
                 let run = async move {
-                    execute_pending_tools_async_with_email(
+                    pin_execute_pending_tools_async_with_email(
                         &tool_calls,
                         &approval,
                         &workspace,
@@ -39433,7 +39433,7 @@ fn start_permission_rule_save(
                         &pa.tool_name,
                         &args,
                         turn_journal::ApprovalDecision::UserApproved,
-                        execute_tool_dispatch_with_email(
+                        pin_execute_tool_dispatch_with_email(
                             &pa.tool_name,
                             &args,
                             source_call.as_ref(),
@@ -41244,6 +41244,226 @@ async fn journal_after(
     .map_err(|_| "In-flight turn journal worker stopped".to_string())?
 }
 
+type BoxedToolResultFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = crate::agent::registry::ToolExecutionResult> + Send + 'a>,
+>;
+
+type BoxedToolBatchFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = crate::interaction::ToolBatchOutcome> + Send + 'a>,
+>;
+
+#[inline(never)]
+fn pin_tool_execution<F>(run: F) -> std::pin::Pin<Box<F>>
+where
+    F: std::future::Future<Output = crate::agent::registry::ToolExecutionResult>,
+{
+    Box::pin(run)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pin_execute_tool_dispatch_with_email<'a>(
+    name: &'a str,
+    arguments: &'a serde_json::Value,
+    source_call: Option<&'a ToolCall>,
+    workspace: &'a workspace::WorkspaceContext,
+    timeout_secs: u64,
+    sandbox_mode: sandbox::SandboxMode,
+    network_allowed: bool,
+    job_owner: jobs::JobOwner,
+    skills: &'a std::sync::Arc<std::sync::Mutex<skills::SkillRegistry>>,
+    work_state: &'a std::sync::Arc<std::sync::Mutex<work::WorkState>>,
+    agents: Option<&'a std::sync::Arc<agent::subagent::AgentManager>>,
+    mcp_manager: Option<&'a std::sync::Arc<mcp::McpManager>>,
+    lsp_manager: Option<&'a std::sync::Arc<lsp::LspManager>>,
+    email_manager: Option<&'a std::sync::Arc<email::EmailManager>>,
+    hook_runner: &'a hooks::HookRunner,
+    session_id: Option<&'a str>,
+    incoming_goal: Option<crate::goal::GoalState>,
+) -> BoxedToolResultFuture<'a> {
+    Box::pin(execute_tool_dispatch_with_email(
+        name,
+        arguments,
+        source_call,
+        workspace,
+        timeout_secs,
+        sandbox_mode,
+        network_allowed,
+        job_owner,
+        skills,
+        work_state,
+        agents,
+        mcp_manager,
+        lsp_manager,
+        email_manager,
+        hook_runner,
+        session_id,
+        incoming_goal,
+    ))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pin_execute_tool_dispatch_unhooked<'a>(
+    name: &'a str,
+    arguments: &'a serde_json::Value,
+    source_call: Option<&'a ToolCall>,
+    workspace: &'a workspace::WorkspaceContext,
+    timeout_secs: u64,
+    sandbox_mode: sandbox::SandboxMode,
+    network_allowed: bool,
+    job_owner: jobs::JobOwner,
+    skills: &'a std::sync::Arc<std::sync::Mutex<skills::SkillRegistry>>,
+    work_state: &'a std::sync::Arc<std::sync::Mutex<work::WorkState>>,
+    agents: Option<&'a std::sync::Arc<agent::subagent::AgentManager>>,
+    mcp_manager: Option<&'a std::sync::Arc<mcp::McpManager>>,
+    lsp_manager: Option<&'a std::sync::Arc<lsp::LspManager>>,
+    email_manager: Option<&'a std::sync::Arc<email::EmailManager>>,
+    incoming_goal: Option<crate::goal::GoalState>,
+) -> BoxedToolResultFuture<'a> {
+    Box::pin(execute_tool_dispatch_unhooked(
+        name,
+        arguments,
+        source_call,
+        workspace,
+        timeout_secs,
+        sandbox_mode,
+        network_allowed,
+        job_owner,
+        skills,
+        work_state,
+        agents,
+        mcp_manager,
+        lsp_manager,
+        email_manager,
+        incoming_goal,
+    ))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pin_execute_approved_email_dispatch<'a>(
+    email_manager: Option<&'a std::sync::Arc<email::EmailManager>>,
+    tool_name: &'a str,
+    draft_ref: &'a str,
+    preview: Option<&'a email::types::ExternalCommunicationPreview>,
+    tool_call_id: &'a str,
+    session_id: &'a str,
+    workspace: &'a workspace::WorkspaceContext,
+    hook_runner: &'a hooks::HookRunner,
+) -> BoxedToolResultFuture<'a> {
+    Box::pin(execute_approved_email_dispatch(
+        email_manager,
+        tool_name,
+        draft_ref,
+        preview,
+        tool_call_id,
+        session_id,
+        workspace,
+        hook_runner,
+    ))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pin_execute_pending_tools_in_privacy_context<'a>(
+    tcs: &'a [ToolCall],
+    approval: &'a ApprovalMode,
+    workspace: &'a workspace::WorkspaceContext,
+    timeout_secs: u64,
+    command_output_policy: config::CommandOutputPolicy,
+    approval_rules: &'a [crate::config::ApprovalRule],
+    permission_rules: &'a [crate::permission::PermissionRule],
+    session_grants: &'a [crate::permission::PermissionMatcher],
+    sandbox_mode: sandbox::SandboxMode,
+    job_owner: jobs::JobOwner,
+    skills: &'a std::sync::Arc<std::sync::Mutex<skills::SkillRegistry>>,
+    work_state: &'a std::sync::Arc<std::sync::Mutex<work::WorkState>>,
+    agents: Option<&'a std::sync::Arc<agent::subagent::AgentManager>>,
+    mcp_manager: Option<&'a std::sync::Arc<mcp::McpManager>>,
+    lsp_manager: Option<&'a std::sync::Arc<lsp::LspManager>>,
+    email_manager: Option<&'a std::sync::Arc<email::EmailManager>>,
+    privilege_enabled: bool,
+    hook_runner: &'a hooks::HookRunner,
+    session_id: Option<&'a str>,
+    exact_invocations: Option<&'a [crate::permission::PermissionMatcher]>,
+    messages: &'a [Message],
+) -> BoxedToolBatchFuture<'a> {
+    Box::pin(execute_pending_tools_in_privacy_context(
+        tcs,
+        approval,
+        workspace,
+        timeout_secs,
+        command_output_policy,
+        approval_rules,
+        permission_rules,
+        session_grants,
+        sandbox_mode,
+        job_owner,
+        skills,
+        work_state,
+        agents,
+        mcp_manager,
+        lsp_manager,
+        email_manager,
+        privilege_enabled,
+        hook_runner,
+        session_id,
+        exact_invocations,
+        messages,
+    ))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pin_execute_pending_tools_async_with_email<'a>(
+    tcs: &'a [ToolCall],
+    approval: &'a ApprovalMode,
+    workspace: &'a workspace::WorkspaceContext,
+    timeout_secs: u64,
+    command_output_policy: config::CommandOutputPolicy,
+    approval_rules: &'a [crate::config::ApprovalRule],
+    permission_rules: &'a [crate::permission::PermissionRule],
+    session_grants: &'a [crate::permission::PermissionMatcher],
+    sandbox_mode: sandbox::SandboxMode,
+    job_owner: jobs::JobOwner,
+    skills: &'a std::sync::Arc<std::sync::Mutex<skills::SkillRegistry>>,
+    work_state: &'a std::sync::Arc<std::sync::Mutex<work::WorkState>>,
+    agents: Option<&'a std::sync::Arc<agent::subagent::AgentManager>>,
+    mcp_manager: Option<&'a std::sync::Arc<mcp::McpManager>>,
+    lsp_manager: Option<&'a std::sync::Arc<lsp::LspManager>>,
+    email_manager: Option<&'a std::sync::Arc<email::EmailManager>>,
+    privilege_enabled: bool,
+    hook_runner: &'a hooks::HookRunner,
+    session_id: Option<&'a str>,
+    exact_invocations: Option<&'a [crate::permission::PermissionMatcher]>,
+    messages: &'a [Message],
+) -> BoxedToolBatchFuture<'a> {
+    Box::pin(execute_pending_tools_async_with_email(
+        tcs,
+        approval,
+        workspace,
+        timeout_secs,
+        command_output_policy,
+        approval_rules,
+        permission_rules,
+        session_grants,
+        sandbox_mode,
+        job_owner,
+        skills,
+        work_state,
+        agents,
+        mcp_manager,
+        lsp_manager,
+        email_manager,
+        privilege_enabled,
+        hook_runner,
+        session_id,
+        exact_invocations,
+        messages,
+    ))
+}
+
 async fn journaled_tool<F>(
     session_id: Option<&str>,
     tool_call_id: &str,
@@ -41255,6 +41475,7 @@ async fn journaled_tool<F>(
 where
     F: std::future::Future<Output = crate::agent::registry::ToolExecutionResult>,
 {
+    let run = pin_tool_execution(run);
     match journal_before(session_id, tool_call_id, name, arguments, approval).await {
         Ok(turn_journal::ToolGate::Run) => {}
         Ok(turn_journal::ToolGate::Skip { output }) => {
@@ -41301,7 +41522,7 @@ async fn execute_pending_tools_async_with_email(
     // execution sequence so approval, restoration and formatting share it.
     crate::privacy::scope(
         crate::privacy::for_owner(job_owner),
-        execute_pending_tools_in_privacy_context(
+        pin_execute_pending_tools_in_privacy_context(
             tcs,
             approval,
             workspace,
@@ -42387,7 +42608,7 @@ async fn execute_pending_tools_in_privacy_context(
                     &tc.name,
                     &args,
                     turn_journal::ApprovalDecision::AllowedByRule,
-                    execute_tool_dispatch_with_email(
+                    pin_execute_tool_dispatch_with_email(
                         &tc.name,
                         &args,
                         Some(tc),
@@ -42508,7 +42729,7 @@ async fn execute_pending_tools_in_privacy_context(
             &tc.name,
             &args,
             turn_journal::ApprovalDecision::ModeAllowed,
-            execute_tool_dispatch_with_email(
+            pin_execute_tool_dispatch_with_email(
                 &tc.name,
                 &args,
                 Some(tc),
@@ -42573,7 +42794,7 @@ async fn execute_pending_tools_async(
     hook_runner: &hooks::HookRunner,
     session_id: Option<&str>,
 ) -> crate::interaction::ToolBatchOutcome {
-    execute_pending_tools_async_with_email(
+    pin_execute_pending_tools_async_with_email(
         tcs,
         approval,
         workspace,
@@ -42844,7 +43065,7 @@ async fn execute_tool_dispatch(
     session_id: Option<&str>,
     incoming_goal: Option<crate::goal::GoalState>,
 ) -> crate::agent::registry::ToolExecutionResult {
-    execute_tool_dispatch_with_email(
+    pin_execute_tool_dispatch_with_email(
         name,
         arguments,
         None,
@@ -42957,7 +43178,7 @@ async fn execute_tool_dispatch_with_email(
     let mut execution = if let Some(body) = loop_refine::reuse_indexed(name, arguments, &cwd) {
         crate::agent::registry::ToolExecutionResult::Success(body)
     } else {
-        let execution = execute_tool_dispatch_unhooked(
+        let execution = pin_execute_tool_dispatch_unhooked(
             name,
             arguments,
             source_call,
@@ -43340,7 +43561,7 @@ async fn execute_tool_dispatch_unhooked(
     let mut result = session_tools::WORK
         .scope(
             work_state.clone(),
-            agent::tools::execute_prepared_tool_in_workspace_policy_owned_with_skills(
+            agent::tools::pin_execute_prepared_tool_in_workspace_policy_owned_with_skills(
                 name,
                 arguments,
                 workspace,
