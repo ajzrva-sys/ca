@@ -1,7 +1,7 @@
 //! After a read, list, or edit, name one instruction file that was not in the
 //! startup prompt. The reminder names the file and does not include its body.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -122,30 +122,29 @@ fn ignored(root: &Path, file: &Path) -> bool {
     false
 }
 
-struct LiveProximity {
-    roots: Vec<PathBuf>,
-    proximity: InstructionProximity,
-}
+static PROCESS: OnceLock<Mutex<HashMap<Vec<PathBuf>, InstructionProximity>>> = OnceLock::new();
 
-static PROCESS: OnceLock<Mutex<Option<LiveProximity>>> = OnceLock::new();
-
-fn lock() -> std::sync::MutexGuard<'static, Option<LiveProximity>> {
+fn lock() -> std::sync::MutexGuard<'static, HashMap<Vec<PathBuf>, InstructionProximity>> {
     PROCESS
-        .get_or_init(|| Mutex::new(None))
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
+fn normalized_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<_> = roots.iter().map(|path| normalize(path)).collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 pub fn note_loaded(roots: &[PathBuf], files: &[PathBuf]) {
-    let roots: Vec<_> = roots.iter().map(|path| normalize(path)).collect();
+    let roots = normalized_roots(roots);
     let mut guard = lock();
-    match guard.as_mut() {
-        Some(live) if live.roots == roots => live.proximity.remember(files),
-        _ => {
-            *guard = Some(LiveProximity {
-                roots: roots.clone(),
-                proximity: InstructionProximity::new(&roots, files),
-            });
+    match guard.get_mut(&roots) {
+        Some(proximity) => proximity.remember(files),
+        None => {
+            guard.insert(roots.clone(), InstructionProximity::new(&roots, files));
         }
     }
 }
@@ -163,7 +162,21 @@ pub fn remind_for_tool(tool: &str, path: &Path) -> Option<String> {
     ) {
         return None;
     }
-    lock().as_mut()?.proximity.after_touch(path)
+    let touched = normalize(path);
+    let mut guard = lock();
+    let key = guard
+        .keys()
+        .filter(|roots| roots.iter().any(|root| touched.starts_with(root)))
+        .max_by_key(|roots| {
+            roots
+                .iter()
+                .filter(|root| touched.starts_with(root))
+                .map(|root| root.as_os_str().len())
+                .max()
+                .unwrap_or(0)
+        })
+        .cloned()?;
+    guard.get_mut(&key)?.after_touch(path)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Names background commands and subagents that finished since the last tool
 //! result. Each id is reported once. A user kill includes "do not restart it."
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
 const REMINDER_HEADER: &str =
@@ -74,13 +74,19 @@ struct ProcessReminder {
     pending: Vec<FinishedJob>,
 }
 
-fn process_reminder() -> &'static Mutex<ProcessReminder> {
-    static PROCESS: OnceLock<Mutex<ProcessReminder>> = OnceLock::new();
-    PROCESS.get_or_init(|| {
-        Mutex::new(ProcessReminder {
-            seen: BTreeSet::new(),
-            pending: Vec::new(),
-        })
+fn process_reminders() -> &'static Mutex<HashMap<crate::jobs::JobOwner, ProcessReminder>> {
+    static PROCESS: OnceLock<Mutex<HashMap<crate::jobs::JobOwner, ProcessReminder>>> =
+        OnceLock::new();
+    PROCESS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn reminder_for(
+    guard: &mut HashMap<crate::jobs::JobOwner, ProcessReminder>,
+    owner: crate::jobs::JobOwner,
+) -> &mut ProcessReminder {
+    guard.entry(owner).or_insert_with(|| ProcessReminder {
+        seen: BTreeSet::new(),
+        pending: Vec::new(),
     })
 }
 
@@ -93,24 +99,33 @@ fn job_is_reportable(job: &FinishedJob) -> bool {
 
 /// Remember a finished command or subagent until the next tool result.
 pub fn record_finished(job: FinishedJob) {
+    record_finished_for(crate::jobs::JobOwner::process(), job);
+}
+
+pub fn record_finished_for(owner: crate::jobs::JobOwner, job: FinishedJob) {
     if !job_is_reportable(&job) {
         return;
     }
-    let mut guard = process_reminder()
+    let mut guard = process_reminders()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    guard.pending.push(job);
+    reminder_for(&mut guard, owner).pending.push(job);
 }
 
 /// Text for jobs finished since the previous successful tool result.
 /// Each id is named once.
 pub fn take_process_reminder() -> Option<String> {
-    let mut guard = process_reminder()
+    take_reminder_for(crate::jobs::JobOwner::process())
+}
+
+pub fn take_reminder_for(owner: crate::jobs::JobOwner) -> Option<String> {
+    let mut guard = process_reminders()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let pending = std::mem::take(&mut guard.pending);
+    let reminder = reminder_for(&mut guard, owner);
+    let pending = std::mem::take(&mut reminder.pending);
     let pending: Vec<FinishedJob> = pending.into_iter().filter(job_is_reportable).collect();
-    next_tool_reminder(&mut guard.seen, &pending).unwrap_or(None)
+    next_tool_reminder(&mut reminder.seen, &pending).unwrap_or(None)
 }
 
 fn format_job(job: &FinishedJob) -> String {

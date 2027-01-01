@@ -2,7 +2,7 @@
 //! was not in the startup set. The reminder names that directory and does not
 //! include the skill body.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -95,37 +95,39 @@ impl SkillProximity {
     }
 }
 
-struct LiveProximity {
-    root: PathBuf,
-    proximity: SkillProximity,
+static PROCESS: OnceLock<Mutex<HashMap<PathBuf, SkillProximity>>> = OnceLock::new();
+
+fn live_proximity() -> std::sync::MutexGuard<'static, HashMap<PathBuf, SkillProximity>> {
+    PROCESS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
 }
 
-static PROCESS: OnceLock<Mutex<Option<LiveProximity>>> = OnceLock::new();
+fn proximity_for_root<'a>(
+    guard: &'a mut HashMap<PathBuf, SkillProximity>,
+    root: &Path,
+) -> Option<&'a mut SkillProximity> {
+    if !guard.contains_key(root) {
+        let proximity = SkillProximity::new(root, std::iter::empty()).ok()?;
+        guard.insert(root.to_path_buf(), proximity);
+        if guard.len() > 1024 {
+            guard.retain(|path, _| path.is_dir());
+        }
+    }
+    guard.get_mut(root)
+}
 
 /// One reminder for a read, list, or edit under `root`. A later workspace root
 /// rebuilds the startup set so a previous directory does not stay sticky.
 pub fn remind_for_tool(root: &Path, tool: &str, path: &Path) -> Option<String> {
     let canonical = fs::canonicalize(root).ok()?;
-    let mut guard = PROCESS
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let rebuild = match guard.as_ref() {
-        Some(live) => live.root != canonical,
-        None => true,
-    };
-    if rebuild {
-        let proximity = SkillProximity::new(&canonical, std::iter::empty()).ok()?;
-        *guard = Some(LiveProximity {
-            root: canonical,
-            proximity,
-        });
-    }
-    let live = guard.as_mut()?;
+    let mut guard = live_proximity();
+    let proximity = proximity_for_root(&mut guard, &canonical)?;
     let reminded = match tool {
-        "read_file" | "read" => live.proximity.after_read(path),
-        "list_dir" => live.proximity.after_list(path),
-        "edit_file" | "write_file" | "hashline_edit" => live.proximity.after_edit(path),
+        "read_file" | "read" => proximity.after_read(path),
+        "list_dir" => proximity.after_list(path),
+        "edit_file" | "write_file" | "hashline_edit" => proximity.after_edit(path),
         _ => return None,
     };
     reminded.ok().flatten()
@@ -136,25 +138,9 @@ pub fn note_prompted_skills(root: &Path, skills: &[PathBuf]) {
     let Some(canonical) = fs::canonicalize(root).ok() else {
         return;
     };
-    let mut guard = PROCESS
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let rebuild = match guard.as_ref() {
-        Some(live) => live.root != canonical,
-        None => true,
-    };
-    if rebuild {
-        let Some(proximity) = SkillProximity::new(&canonical, std::iter::empty()).ok() else {
-            return;
-        };
-        *guard = Some(LiveProximity {
-            root: canonical,
-            proximity,
-        });
-    }
-    if let Some(live) = guard.as_mut() {
-        live.proximity.remember_prompted(skills);
+    let mut guard = live_proximity();
+    if let Some(proximity) = proximity_for_root(&mut guard, &canonical) {
+        proximity.remember_prompted(skills);
     }
 }
 

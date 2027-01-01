@@ -1956,6 +1956,13 @@ mod tests {
     async fn response_server(
         responses: Vec<TestResponse>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        response_server_with_delay_signal(responses, None).await
+    }
+
+    async fn response_server_with_delay_signal(
+        responses: Vec<TestResponse>,
+        delay_started: Option<std::sync::Arc<tokio::sync::Notify>>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1965,14 +1972,21 @@ mod tests {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0_u8; 2048];
+                let mut headers_complete = false;
                 loop {
                     let read = stream.read(&mut buffer).await.unwrap();
-                    assert!(read > 0, "request ended before headers");
+                    if read == 0 {
+                        break;
+                    }
                     request.extend_from_slice(&buffer[..read]);
                     if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        headers_complete = true;
                         break;
                     }
                     assert!(request.len() < 64 * 1024);
+                }
+                if !headers_complete {
+                    continue;
                 }
                 requests.push(
                     String::from_utf8_lossy(&request)
@@ -1991,6 +2005,9 @@ mod tests {
                 }
                 headers.push_str("\r\n");
                 if response.delay_ms > 0 {
+                    if let Some(signal) = &delay_started {
+                        signal.notify_one();
+                    }
                     tokio::time::sleep(Duration::from_millis(response.delay_ms)).await;
                 }
                 if stream.write_all(headers.as_bytes()).await.is_err() {
@@ -2341,15 +2358,19 @@ mod tests {
         let key = key_pair();
         let body = b"eventual-artifact".to_vec();
         let signed = signed_catalog(&key, 1, vec![entry("1.0.0", "artifacts/fake", &body)]);
-        let (source, requests) = response_server(vec![
-            ok(signed),
-            TestResponse {
-                status: "200 OK",
-                headers: Vec::new(),
-                body,
-                delay_ms: 500,
-            },
-        ])
+        let delay_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (source, requests) = response_server_with_delay_signal(
+            vec![
+                ok(signed),
+                TestResponse {
+                    status: "200 OK",
+                    headers: Vec::new(),
+                    body,
+                    delay_ms: 500,
+                },
+            ],
+            Some(delay_started.clone()),
+        )
         .await;
         trust_catalog(
             &store,
@@ -2362,20 +2383,34 @@ mod tests {
         sync_catalog(&store, "official").await.unwrap();
 
         let store_root = store.root.clone();
+        let download_started = delay_started.notified();
+        tokio::pin!(download_started);
         let task = tokio::spawn(async move {
             let store = RuntimeStore::new(store_root);
             install_or_update(&store, "official/fake", "fake", false).await
         });
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::timeout(Duration::from_secs(2), download_started)
+            .await
+            .expect("artifact download request did not start");
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let staging = store.root.join("staging");
+        let cleanup = std::time::Instant::now();
+        while cleanup.elapsed() < Duration::from_secs(2) {
+            let empty = !staging.exists()
+                || std::fs::read_dir(&staging)
+                    .ok()
+                    .is_some_and(|mut entries| entries.next().is_none());
+            if empty {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         let store =
             RuntimeStore::new(paths.external_runtimes_dir(&crate::runtime::ActiveProfile::Default));
         assert!(store.load().unwrap().installed.is_empty());
         assert!(!store.installs_root().join("fake").exists());
-        let staging = store.root.join("staging");
         assert!(
             !staging.exists() || std::fs::read_dir(staging).unwrap().next().is_none(),
             "cancelled download left staging content"

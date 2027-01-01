@@ -1,0 +1,136 @@
+# TEST-parallel-bin-ca-flakes — Isolate parallel `ca` binary tests
+
+Status: COMPLETE
+Owner/session: cursor/parallel-test-flakes-4df1
+Last updated: 2027-01-01
+
+## Goal
+
+`cargo test --locked --offline --bin ca` with default threads no longer fails the jobs, recovery, sidecar, skill-directory reminder, identity-probe mtime, or background-job reminder tests that pass in isolation or with `--test-threads=1`.
+
+## Non-Goals
+
+- Linux Shift+Enter snapshots, `NO_COLOR` snapshots, and host-env failures (`rg` via `/exec-daemon`, `XDG_CONFIG_HOME`, schema count, Tokio reactor baselines, `skill_cli` command builtin).
+- Pyramid comment ceilings and Clippy findings in untouched files.
+- Approvals, `src/permission.rs`, sandbox policy, and `evaluate_harness`.
+- Merging the pull request.
+
+## Evidence and Current Behavior
+
+Baseline on `5e6749d`, `cargo test --locked --offline --bin ca -- --nocapture`: 4901 passed, 34 failed, 44 ignored. Known parallel flakes reproduced in a jobs/recovery/sidecar/tools/session group (`--test-threads=8`, 5 runs):
+
+- Jobs tests start commands with cwd `/tmp`. `JobManager` leases `activity_roots` including cwd (`src/jobs.rs` around the workspace activity lease). `roots_overlap` treats `/tmp` as overlapping every tempfile under `/tmp` (`src/recovery.rs` `roots_overlap`). Exclusive restore then fails with `workspace has active local CA work`. Observed: `workspace_restore_blocks_native_command_before_process_spawn`, `native_command_retains_workspace_activity_until_terminal_status`, many `recovery::tests::*`, `bare_typed_file_mutation_obeys_global_workspace_restore_exclusion`, and job starts refused with the same ownership error.
+- `capture_handles_close_when_a_job_finishes` and `finished_jobs_release_their_capture_descriptors` count process-wide `/dev/fd`. Parallel tests open unrelated descriptors (`baseline 44, after 96`).
+- `read_file_names_a_nearby_skill_directory_once` uses process-global `OnceLock<Mutex<Option<LiveProximity>>>`. A different cwd rebuilds that slot and clears the reminded set, so the second read names the skill again.
+- `finished_background_command_is_named_on_the_next_tool_result` records into a process-global pending queue. A parallel successful tool takes that reminder, so the asserting `read_file` sees only `hello`.
+- `identity_probe_cache_rejects_same_length_rewrite_even_with_restored_mtime` fails in isolation on this host (10/10 earlier, and `--exact` now). Same-length rewrite plus restored mtime can land in one timestamp tick, so device/inode/len/mtime/ctime still match and the cache returns the old ids. This is a production cache correctness bug, not only a parallel flake.
+- Sidecar tests passed in the 5 group runs and the full baseline. They still share the global workspace registry, so they stay in the retest set after jobs stop leasing `/tmp`.
+- `external_runtime::tests::cancelled_download_drops_staging_and_never_registers_the_runtime` failed once in the full parallel baseline (`request ended before headers`) and passed 15/15 isolated. The mock server panics on client EOF; the test waits with fixed sleeps.
+
+`Inferred`: instruction proximity uses the same single-slot global pattern as skill proximity.
+
+## Scope
+
+Allowed files:
+- `src/jobs.rs` (tests: per-test cwd, owner-scoped capture fds, polling)
+- `src/session.rs` (identity probe cache content hash)
+- `src/skill_proximity.rs`, `src/instruction_proximity.rs`
+- `src/background_reminder.rs`, `src/agent/tools.rs`
+- `src/external_runtime.rs` (cancelled-download mock and wait)
+- `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`, this plan
+
+Forbidden files/areas:
+- `src/permission.rs`, sandbox implementation, `crates/ca-automation/src/self_improvement/harness.rs`
+- Oracle and `reference/` trees
+
+Runtime state affected: none. Tests use tempfile directories. Do not mutate user config or sessions.
+
+## Design and Invariants
+
+- Job tests use a unique tempfile cwd and matching roots. Policy assertions that `/tmp` is a sandbox writable root stay.
+- Capture-fd tests count `/dev/fd` targets under that owner's `ca-inference-tests-*` artifact directory.
+- Identity cache stores SHA-256 of the probed bytes. A stamp-matching hit re-reads and verifies the hash when `max_uncached_bytes > 0`. When the uncached byte budget is 0, stamp-only hits remain so the warmed inventory test can skip re-reads. Verification reads do not consume `max_uncached_bytes`.
+- Skill and instruction proximity keep one live state per canonical root (or roots list).
+- Background reminders are keyed by `JobOwner`. `attach_live_notices` takes only that owner's queue.
+- Waits poll with a deadline. No `#[ignore]`.
+- Workspace overlap rules stay unchanged.
+
+## Milestones
+
+### M1 — Characterize
+- Reproduce parallel group failures. Done.
+
+### M2 — Isolate shared state
+- Jobs tempfile cwd, owner-scoped fd counts, per-root proximity, owner-keyed reminders, identity hash verify. Done.
+
+### M3 — Timing
+- Replace jobs and cancelled-download fixed sleeps with deadline polls. Mock server accepts client EOF. Done.
+
+### M4 — Validate
+- Focused parallel group at least 5 times. Done.
+- Full `cargo test --locked --offline --bin ca` three times with `RUST_MIN_STACK=16777216`. Done.
+- `cargo fmt --all -- --check`. Done.
+
+## Acceptance Criteria
+
+- Named flake tests pass in isolation and in default-thread `cargo test --bin ca`.
+- Identity mtime rewrite is rejected after cache warmup.
+- Warmed inventory with `max_uncached_bytes = 0` still saves.
+- Skill reminder is named once per workspace even when other tests use other roots.
+- Background reminder stays on the next result for the same owner.
+- Recovery exclusive restore of a tempfile workspace succeeds while unrelated jobs run.
+
+## Validation
+
+Focused:
+- Isolation retries of the named flakes: 5/5 each after the corresponding fix.
+- Flake group (`jobs:: recovery:: schedule_compat_runtime::` plus the named tools/session tests) at default-related parallel threads: 8/8 runs, 101 passed.
+- Related modules default-thread parallel: 259 passed, 0 failed, 1 ignored.
+- `cargo fmt --all -- --check`: passed.
+
+Completion:
+- Three full parallel `--bin ca` runs of `target/debug/deps/ca-ec6a30e6515f9e4b` with `RUST_MIN_STACK=16777216` and default threads:
+  - Run 1: 4908 passed, 27 failed, 44 ignored, 153.20s
+  - Run 2: 4908 passed, 27 failed, 44 ignored, 152.75s
+  - Run 3: 4908 passed, 27 failed, 44 ignored, 152.30s
+- The 27 remaining failures are identical across the three runs and are the out-of-scope host-env, snapshot, and `NO_COLOR` cases. None of the known parallel flakes failed.
+- Baseline remaining after this change: 34 failed → 27 failed. The seven tests that left the failure list are `read_file_names_a_nearby_skill_directory_once`, `cancelled_download_drops_staging_and_never_registers_the_runtime`, `capture_handles_close_when_a_job_finishes`, `finished_jobs_release_their_capture_descriptors`, `native_command_retains_workspace_activity_until_terminal_status`, `workspace_restore_blocks_native_command_before_process_spawn`, and `identity_probe_cache_rejects_same_length_rewrite_even_with_restored_mtime`.
+- Recovery (52), sidecar-named tests (5), `finished_background_command_is_named_on_the_next_tool_result`, and `bare_typed_file_mutation_obeys_global_workspace_restore_exclusion` passed in all three full runs. Recovery and the background reminder failed in the parallel group on baseline and passed after the jobs cwd and owner-keyed reminder fixes.
+
+Blocked checks:
+- Post-task install: this host has no `codesign` and no installed `ca`.
+- Pyramid/Clippy: pre-existing, out of scope. `python3 scripts/check-pyramid.py` still fails on `src/agent/subagent.rs` (64, ceiling 61) and `src/main.rs` (230, ceiling 228). `python3 scripts/check-change.py` receipt `scratch/check-change/runs/20270101T043823Z-131064/report.json` failed at that pyramid stage.
+
+## Progress
+
+- [x] Reproduced baseline and group flakes.
+- [x] Implementation.
+- [x] Validation.
+
+## Decisions
+
+- Decision: Keep stamp-only cache hits only when `max_uncached_bytes == 0`.
+  Evidence: `warmed_identity_inventory_skips_unrelated_legacy_history_and_preserves_its_bytes` sets that budget to 0 after warmup.
+  Consequence: Default saves re-read cached files and compare SHA-256, so a restored mtime cannot hide a rewrite.
+- Decision: Do not serialize the whole suite.
+  Evidence: The collisions are shared cwd `/tmp`, process-wide fd counts, and process-global reminder maps.
+  Consequence: Tests keep default threads.
+
+## Surprises and Discoveries
+
+- Identity mtime test fails in isolation on this ext4 host because rewrite and mtime restore share a timestamp tick.
+- Full baseline recovery tests passed once; the jobs+recovery group failed recovery restore almost every run.
+- Sidecar tests did not fail in the group runs or the full baseline. They passed again after jobs stopped leasing `/tmp`.
+- `cancelled_download_drops_staging_and_never_registers_the_runtime` failed in the full parallel baseline and is included with the timing fixes.
+
+## Recovery and Rollback
+
+Revert the branch commits. No runtime state is written.
+
+## Completion Record
+
+Changed files: `src/jobs.rs`, `src/session.rs`, `src/skill_proximity.rs`, `src/instruction_proximity.rs`, `src/background_reminder.rs`, `src/agent/tools.rs`, `src/external_runtime.rs`, `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`, this plan.
+Commands and results: three full parallel `--bin ca` runs, each 4908 passed / 27 failed / 44 ignored; `cargo fmt --all -- --check` passed.
+Artifacts: `/tmp/ca-full-parallel-baseline.log`, `/tmp/ca-full-parallel-after-{1,2,3}.log`.
+Remaining risks: out-of-scope host-env and snapshot failures remain. Default identity saves now re-read cached files to verify SHA-256.
+Harness updates: `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`.

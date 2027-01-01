@@ -1,5 +1,10 @@
 # Next steps
 
+## Parallel `ca` binary test flakes
+
+Status: Done
+Default-thread `cargo test --bin ca` no longer fails the jobs, recovery, sidecar, skill-directory reminder, identity-probe mtime, or background-job reminder tests that passed in isolation. The plan is [TEST-parallel-bin-ca-flakes](docs/exec-plans/completed/TEST-parallel-bin-ca-flakes.md). This is not the queue.
+
 ## Hermetic TUI color tests
 
 Status: Done

@@ -2361,6 +2361,7 @@ struct IdentityProbeFailure {
 #[derive(Clone)]
 struct CachedIdentityProbe {
     stamp: IdentityFileStamp,
+    content_sha256: [u8; 32],
     result: Result<IdentityObservation, IdentityProbeFailure>,
 }
 
@@ -2423,6 +2424,51 @@ fn identity_uuid(value: Option<&serde_json::Value>) -> Option<Uuid> {
         .and_then(|id| Uuid::parse_str(id).ok())
 }
 
+fn read_identity_probe_bytes(
+    file: &mut File,
+    len: u64,
+    deadline: std::time::Instant,
+) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    IdentityDeadlineReader {
+        inner: file.take(len),
+        deadline,
+    }
+    .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn parse_identity_probe_bytes(
+    bytes: &[u8],
+) -> Result<Result<IdentityObservation, IdentityProbeFailure>, io::Error> {
+    let parsed: Result<SessionIdentityProbe, io::Error> =
+        serde_json::from_slice(bytes).map_err(|error| {
+            io::Error::new(
+                error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
+                error,
+            )
+        });
+    if parsed
+        .as_ref()
+        .is_err_and(|error| error.kind() != io::ErrorKind::InvalidData)
+    {
+        return Err(parsed.err().expect("error checked"));
+    }
+    Ok(parsed
+        .map(|probe| IdentityObservation {
+            outer_id: identity_uuid(probe.id.as_ref()),
+            inner_id: probe
+                .session
+                .as_ref()
+                .and_then(|session| identity_uuid(session.get("id"))),
+            version: probe.version.as_ref().and_then(serde_json::Value::as_u64),
+        })
+        .map_err(|error| IdentityProbeFailure {
+            message: error.to_string().chars().take(256).collect(),
+        }))
+}
+
 /// Stream past unrelated legacy histories once on a worker. A cached compact
 /// probe remains usable only while the opened file and path retain their exact
 /// device/inode/length/mtime/ctime. Target validation is never cached here.
@@ -2467,35 +2513,37 @@ fn read_session_identity_probe(
         }
         budget.check()
     };
+    let mut verified_bytes = None;
     if let Some(cached) = cached_identity_probe(path, &stamp) {
         stable(&file)?;
-        return cached
-            .result
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message));
+        if budget.limits.max_uncached_bytes == 0 {
+            return cached
+                .result
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message));
+        }
+        let bytes = read_identity_probe_bytes(&mut file, metadata.len(), budget.deadline)?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if digest == cached.content_sha256 {
+            stable(&file)?;
+            return cached
+                .result
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message));
+        }
+        verified_bytes = Some(bytes);
     }
     if metadata.len() > MAX_SESSION_HISTORY_BYTES + MAX_SESSION_METADATA_BYTES {
         return Err(identity_inventory_incomplete(
             "file exceeds the legacy probe bound",
         ));
     }
-    budget.reserve_probe(metadata.len())?;
-    let parsed: Result<SessionIdentityProbe, io::Error> =
-        serde_json::from_reader(std::io::BufReader::new(IdentityDeadlineReader {
-            inner: (&mut file).take(metadata.len()),
-            deadline: budget.deadline,
-        }))
-        .map_err(|error| {
-            io::Error::new(
-                error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
-                error,
-            )
-        });
-    if parsed
-        .as_ref()
-        .is_err_and(|error| error.kind() != io::ErrorKind::InvalidData)
-    {
-        return Err(parsed.err().expect("error checked"));
+    if verified_bytes.is_none() {
+        budget.reserve_probe(metadata.len())?;
     }
+    let bytes = match verified_bytes {
+        Some(bytes) => bytes,
+        None => read_identity_probe_bytes(&mut file, metadata.len(), budget.deadline)?,
+    };
+    let parsed = parse_identity_probe_bytes(&bytes)?;
     // Recheck both descriptors after the read, including malformed JSON. A
     // rename, same-length rewrite or restored mtime must invalidate its cache.
     let current = std::fs::symlink_metadata(path)?;
@@ -2509,26 +2557,16 @@ fn read_session_identity_probe(
         ));
     }
     budget.check()?;
-    let result = parsed
-        .map(|probe| IdentityObservation {
-            outer_id: identity_uuid(probe.id.as_ref()),
-            inner_id: probe
-                .session
-                .as_ref()
-                .and_then(|session| identity_uuid(session.get("id"))),
-            version: probe.version.as_ref().and_then(serde_json::Value::as_u64),
-        })
-        .map_err(|error| IdentityProbeFailure {
-            message: error.to_string().chars().take(256).collect(),
-        });
+    let content_sha256 = Sha256::digest(&bytes).into();
     cache_identity_probe(
         path,
         CachedIdentityProbe {
             stamp,
-            result: result.clone(),
+            content_sha256,
+            result: parsed.clone(),
         },
     );
-    result.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message))
+    parsed.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message))
 }
 
 fn read_family_root(root: &Path, archived: bool) -> io::Result<Vec<SessionFamilyMetadata>> {
