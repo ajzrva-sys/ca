@@ -105,7 +105,7 @@ Blocked checks: record host install if `codesign` or an installed `ca` is absent
 - [x] M2 pure move
 - [x] M3 pyramid and harness
 - [x] M4 verification
-- [ ] PR opened, not merged
+- [x] PR opened, not merged: https://github.com/ajzrva-sys/ca/pull/101
 
 M1: `--list | wc -l` was 5046 (5044 tests). Incremental `cargo build --locked --offline --bin ca` after a one-line `fn main` probe took 90.435s. Cold `cargo build --locked --offline --bin ca` took 308.207s.
 M2: `src/main.rs` is 50,723 lines. `src/main_tests.rs` is 25,508 lines. After-split `--list` is identical: 5046 lines, 5044 tests, 477 `tests::` names.
