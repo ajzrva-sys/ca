@@ -8284,6 +8284,9 @@ fn conversation_content(
             last_turn_message.insert(annotation.turn_id, index);
         }
     }
+    let compacted_turn_ids = compacted_subagent_turn_ids(state, &last_turn_message);
+    let compaction_summary_index = compaction_summary_message_index(state, &annotations);
+    let mut compacted_results_drawn = compacted_turn_ids.is_empty();
 
     let history_start = state
         .session_history
@@ -8325,6 +8328,18 @@ fn conversation_content(
             )));
         }
         lines.push(Line::from(""));
+    }
+
+    if !compacted_results_drawn
+        && !compaction_summary_index.is_some_and(|index| {
+            message_window
+                .as_ref()
+                .map(|window| window.contains(&index))
+                .unwrap_or(true)
+        })
+    {
+        render_compacted_subagent_results(&mut lines, state, &compacted_turn_ids, width);
+        compacted_results_drawn = true;
     }
 
     let window = message_window.clone().unwrap_or(0..state.messages.len());
@@ -8556,6 +8571,15 @@ fn conversation_content(
                     }
                 }
                 lines.push(Line::from(""));
+                if !compacted_results_drawn && compaction_summary_index == Some(local_idx) {
+                    render_compacted_subagent_results(
+                        &mut lines,
+                        state,
+                        &compacted_turn_ids,
+                        width,
+                    );
+                    compacted_results_drawn = true;
+                }
             }
             _ => {}
         }
@@ -9968,6 +9992,58 @@ struct ActivityDisplayRow {
     events: Vec<crate::agent::subagent::AgentEvent>,
     recent_output: String,
     live: bool,
+}
+
+fn compacted_subagent_turn_ids(
+    state: &AppState,
+    last_turn_message: &std::collections::HashMap<uuid::Uuid, usize>,
+) -> Vec<uuid::Uuid> {
+    let mut seen = std::collections::HashSet::new();
+    let mut turn_ids = Vec::new();
+    for summary in &state.transcript_agent_summaries {
+        if last_turn_message.contains_key(&summary.turn_id) {
+            continue;
+        }
+        if state.streaming.is_some() && state.active_agent_turn_id == Some(summary.turn_id) {
+            continue;
+        }
+        if seen.insert(summary.turn_id) {
+            turn_ids.push(summary.turn_id);
+        }
+    }
+    turn_ids
+}
+
+fn compaction_summary_message_index(
+    state: &AppState,
+    annotations: &std::collections::HashMap<
+        chrono::DateTime<chrono::Utc>,
+        &crate::app::TranscriptMessageAnnotation,
+    >,
+) -> Option<usize> {
+    let message = state.messages.first()?;
+    (message.role == Role::Assistant && !annotations.contains_key(&message.timestamp)).then_some(0)
+}
+
+fn render_compacted_subagent_results(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    turn_ids: &[uuid::Uuid],
+    width: u16,
+) {
+    if turn_ids.is_empty() {
+        return;
+    }
+    let theme = palette(state);
+    lines.push(Line::from(Span::styled(
+        "  Subagent results from compacted turns",
+        Style::default()
+            .fg(theme.muted)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for turn_id in turn_ids {
+        render_agent_activity_group(lines, state, *turn_id, width);
+    }
 }
 
 fn agent_activity_rows(state: &AppState, turn_id: uuid::Uuid) -> Vec<ActivityDisplayRow> {

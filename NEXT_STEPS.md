@@ -1,5 +1,10 @@
 # Next steps
 
+## Compacted-turn subagent results
+
+Status: Done
+Finished subagent results from compacted turns stay visible in the transcript under `Subagent results from compacted turns`. Uncompacted turns and `/model` keep the previous groups. Display only. This is not the queue.
+
 ## Multi-run actual cost per accepted draft
 
 Status: Done
