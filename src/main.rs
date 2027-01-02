@@ -258,6 +258,7 @@ mod skill_curator;
 #[allow(dead_code)]
 mod skill_proximity;
 mod skills;
+mod startup_timing;
 #[allow(dead_code)]
 mod steer;
 mod stuck_shadow;
@@ -314,6 +315,7 @@ use std::io::Read;
 use tokio::sync::mpsc;
 
 fn main() {
+    startup_timing::begin();
     #[cfg(target_os = "linux")]
     if linux_sandbox::claims_confine_launch(std::env::args_os()) {
         std::process::exit(linux_sandbox::run_confine_wrapper());
@@ -1216,6 +1218,10 @@ struct RawCliArgs {
     #[arg(long)]
     doctor: bool,
 
+    /// Print a cold-start phase breakdown and exit
+    #[arg(long, requires = "doctor")]
+    startup: bool,
+
     /// Include one isolated provider request per configured provider
     #[arg(long, requires = "doctor")]
     connect: bool,
@@ -1555,6 +1561,24 @@ where
         .map(Into::into)
         .collect::<Vec<std::ffi::OsString>>();
     let command = args.get(1).and_then(|arg| arg.to_str()).map(str::to_owned);
+    if command.as_deref() == Some("doctor")
+        && args
+            .iter()
+            .skip(2)
+            .any(|arg| arg.to_str() == Some("--startup"))
+    {
+        let mut rewritten = Vec::with_capacity(args.len() + 1);
+        rewritten.push(
+            args.first()
+                .cloned()
+                .unwrap_or_else(|| std::ffi::OsString::from("ca")),
+        );
+        rewritten.push(std::ffi::OsString::from("--doctor"));
+        rewritten.extend(args.into_iter().skip(2));
+        return parse_cli_args(rewritten)
+            .map(Box::new)
+            .map(LaunchArgs::Standard);
+    }
     if command.as_deref() == Some("automation-engine") {
         let engine_args = std::iter::once(std::ffi::OsString::from("ca automation-engine"))
             .chain(args.into_iter().skip(2));
@@ -1910,6 +1934,7 @@ struct CliArgs {
     tool_policy: tool_selection::ToolSelectionPolicy,
     list_models: bool,
     doctor: bool,
+    startup: bool,
     connect: bool,
     provider_contracts: Vec<provider_contract_verifier::ProviderContractTarget>,
     no_session: bool,
@@ -2240,9 +2265,7 @@ where
             || raw.prompt.is_some()
             || !positional_prompt.is_empty()
             || !file_mentions.is_empty()
-            || raw.continue_last
             || raw.browse_sessions
-            || raw.resume_session.is_some()
             || raw.workspace.is_some()
             || !raw.add_dirs.is_empty()
             || !raw.plugin_dirs.is_empty()
@@ -2250,11 +2273,18 @@ where
             || raw.check_repair
             || raw.check_converge
             || raw.check_converge_unpriced
-            || raw.output_schema.is_some())
+            || raw.output_schema.is_some()
+            || (!raw.startup && (raw.continue_last || raw.resume_session.is_some())))
     {
         return Err(RawCliArgs::command().error(
             clap::error::ErrorKind::ArgumentConflict,
             "--doctor cannot be combined with a prompt, session, test, attachment, or --list-models",
+        ));
+    }
+    if raw.startup && raw.connect {
+        return Err(RawCliArgs::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--doctor --startup cannot be combined with --connect",
         ));
     }
     if raw.doctor && raw.output_format == headless::OutputFormat::Jsonl {
@@ -2313,6 +2343,7 @@ where
         tool_policy,
         list_models: raw.list_models,
         doctor: raw.doctor,
+        startup: raw.startup,
         connect: raw.connect,
         provider_contracts: raw.provider_contracts,
         no_session: raw.no_session || raw.conversation_history_file.is_some(),
@@ -2695,6 +2726,41 @@ async fn run_doctor(cli: &CliArgs) -> i32 {
             return 1;
         }
     };
+    if cli.startup {
+        return match startup_timing::measure_doctor_startup(
+            &paths,
+            &cli.active_profile,
+            cli.resume_session.as_deref(),
+            cli.continue_last,
+            cli.exclude_workspace_context,
+        ) {
+            Ok(report) => {
+                let mut stdout = std::io::stdout().lock();
+                let write = if cli.output_format == headless::OutputFormat::Json {
+                    serde_json::to_writer_pretty(&mut stdout, &report)
+                        .map_err(std::io::Error::other)
+                        .and_then(|_| std::io::Write::write_all(&mut stdout, b"\n"))
+                } else {
+                    std::io::Write::write_all(
+                        &mut stdout,
+                        startup_timing::render_text(&report).as_bytes(),
+                    )
+                };
+                match write {
+                    Ok(()) => 0,
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => 0,
+                    Err(_) => {
+                        eprintln!("ca doctor: could not write the startup report");
+                        1
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("ca doctor: {error}");
+                1
+            }
+        };
+    }
     let store = ConfigStore::for_profile(paths.config_file.clone(), cli.active_profile.clone());
     if !cli.provider_contracts.is_empty() {
         let config = match store.load() {
@@ -2866,28 +2932,31 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
     let launch_cwd = cli.cwd_override.clone().unwrap_or_else(|| {
         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
     });
-    let history = if !cli.initial_history.is_empty() {
-        EphemeralHistory {
-            messages: cli.initial_history.clone(),
-            native: None,
-        }
-    } else {
-        match cli.conversation_history_file.as_deref() {
-            Some(path) => match read_ephemeral_history(path, &launch_cwd) {
-                Ok(messages) => messages,
-                Err(error) => {
-                    return headless::emit_standalone_failure_for_contract(
-                        cli.output_format,
-                        run_id,
-                        contract_v2,
-                        headless::HeadlessFailureKind::Input,
-                        error,
-                        2,
-                        (&mut stdout, &mut stderr),
-                    );
-                }
-            },
-            None => EphemeralHistory::default(),
+    let history = {
+        let _span = startup_timing::span("session_load");
+        if !cli.initial_history.is_empty() {
+            EphemeralHistory {
+                messages: cli.initial_history.clone(),
+                native: None,
+            }
+        } else {
+            match cli.conversation_history_file.as_deref() {
+                Some(path) => match read_ephemeral_history(path, &launch_cwd) {
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        return headless::emit_standalone_failure_for_contract(
+                            cli.output_format,
+                            run_id,
+                            contract_v2,
+                            headless::HeadlessFailureKind::Input,
+                            error,
+                            2,
+                            (&mut stdout, &mut stderr),
+                        );
+                    }
+                },
+                None => EphemeralHistory::default(),
+            }
         }
     };
     let history_messages = history.messages;
@@ -2939,18 +3008,21 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         )
     };
     let _ = cli.filter;
-    let mut config = match config_store.load() {
-        Ok(config) => config,
-        Err(error) => {
-            return headless::emit_standalone_failure_for_contract(
-                cli.output_format,
-                run_id,
-                contract_v2,
-                headless::HeadlessFailureKind::Setup,
-                error.to_string(),
-                3,
-                (&mut stdout, &mut stderr),
-            );
+    let mut config = {
+        let _span = startup_timing::span("config_load");
+        match config_store.load() {
+            Ok(config) => config,
+            Err(error) => {
+                return headless::emit_standalone_failure_for_contract(
+                    cli.output_format,
+                    run_id,
+                    contract_v2,
+                    headless::HeadlessFailureKind::Setup,
+                    error.to_string(),
+                    3,
+                    (&mut stdout, &mut stderr),
+                );
+            }
         }
     };
     cache_memory::configure(config.memory.cache_budget_mib);
@@ -2958,18 +3030,21 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         let _ = std::io::Write::write_all(&mut stderr, format!("{notice}\n").as_bytes());
     }
     let keep_awake_availability = configure_keep_awake_for_launch(&cli, &config);
-    let workspace = match resolve_launch_workspace(&cli, &base_runtime_paths, &launch_cwd) {
-        Ok(workspace) => workspace,
-        Err(error) => {
-            return headless::emit_standalone_failure_for_contract(
-                cli.output_format,
-                run_id,
-                contract_v2,
-                headless::HeadlessFailureKind::Input,
-                error,
-                2,
-                (&mut stdout, &mut stderr),
-            );
+    let workspace = {
+        let _span = startup_timing::span("workspace_scan");
+        match resolve_launch_workspace(&cli, &base_runtime_paths, &launch_cwd) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                return headless::emit_standalone_failure_for_contract(
+                    cli.output_format,
+                    run_id,
+                    contract_v2,
+                    headless::HeadlessFailureKind::Input,
+                    error,
+                    2,
+                    (&mut stdout, &mut stderr),
+                );
+            }
         }
     };
     let launch_worktree = match create_launch_worktree(&cli, &runtime_paths, workspace).await {
@@ -3054,12 +3129,15 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
             eprintln!("{preview}");
         }
     }
-    if let Err(error) = plugin::compose_enabled_with_ephemeral(
-        &runtime_paths,
-        &cli.active_profile,
-        &mut config,
-        &cli.plugin_dirs,
-    ) {
+    if let Err(error) = {
+        let _span = startup_timing::span("plugin_mcp_discovery");
+        plugin::compose_enabled_with_ephemeral(
+            &runtime_paths,
+            &cli.active_profile,
+            &mut config,
+            &cli.plugin_dirs,
+        )
+    } {
         return headless::emit_standalone_failure_for_contract(
             cli.output_format,
             run_id,
@@ -3421,16 +3499,19 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         && cli.skills.is_empty()
         && skills::explicit_skill_selectors(&input).is_empty()
         && !input.trim_start().starts_with('/');
-    let mut skill_registry = if capabilities.skills {
-        skill_registry_for_context(
-            &runtime_paths,
-            &workspace,
-            &config,
-            !cli.exclude_workspace_context,
-            !defer_skill_discovery,
-        )
-    } else {
-        skills::SkillRegistry::empty()
+    let mut skill_registry = {
+        let _span = startup_timing::span("skill_agents_scan");
+        if capabilities.skills {
+            skill_registry_for_context(
+                &runtime_paths,
+                &workspace,
+                &config,
+                !cli.exclude_workspace_context,
+                !defer_skill_discovery,
+            )
+        } else {
+            skills::SkillRegistry::empty()
+        }
     };
     let mut headless_bundle_invocation = None::<(String, String)>;
     let mut headless_bundle_recoveries = Vec::new();
@@ -3542,12 +3623,15 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
             }
         }
     }
-    memory::configure_search_process(
-        runtime_paths.clone(),
-        cli.active_profile.clone(),
-        config.memory.user.recall && !cli.scheduled,
-        config.memory.workspace.recall && !cli.scheduled && !cli.exclude_workspace_context,
-    );
+    {
+        let _span = startup_timing::span("memory_index_load");
+        memory::configure_search_process(
+            runtime_paths.clone(),
+            cli.active_profile.clone(),
+            config.memory.user.recall && !cli.scheduled,
+            config.memory.workspace.recall && !cli.scheduled && !cli.exclude_workspace_context,
+        );
+    }
     let recalled_memory = String::new();
     let explicit_rule_input = cli
         .file_mentions
@@ -3575,22 +3659,28 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         explicit_rule_paths.sort();
         explicit_rule_paths.dedup();
     }
-    let rule_registry = if cli.exclude_workspace_context {
-        rules::RuleRegistry::discover_user_only(&base_runtime_paths.home)
-    } else {
-        rules::RuleRegistry::discover(&base_runtime_paths, &workspace)
+    let rule_registry = {
+        let _span = startup_timing::span("skill_agents_scan");
+        if cli.exclude_workspace_context {
+            rules::RuleRegistry::discover_user_only(&base_runtime_paths.home)
+        } else {
+            rules::RuleRegistry::discover(&base_runtime_paths, &workspace)
+        }
     };
     let active_rules =
         rule_registry.render_active(&Default::default(), &explicit_rule_paths, &workspace);
-    let mut system_parts = build_system_prompt_parts_with_context_policy(
-        &cwd,
-        Some(&workspace),
-        cli.launch_mode == Some(LaunchMode::Plan),
-        Some(&skill_registry),
-        &recalled_memory,
-        Some(&active_rules),
-        !cli.exclude_workspace_context,
-    );
+    let mut system_parts = {
+        let _span = startup_timing::span("skill_agents_scan");
+        build_system_prompt_parts_with_context_policy(
+            &cwd,
+            Some(&workspace),
+            cli.launch_mode == Some(LaunchMode::Plan),
+            Some(&skill_registry),
+            &recalled_memory,
+            Some(&active_rules),
+            !cli.exclude_workspace_context,
+        )
+    };
     if cli.launch_mode == Some(LaunchMode::Ask) {
         system_parts.suffix.push_str(ASK_MODE_GUIDANCE);
     }
@@ -3783,32 +3873,35 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         .effective_model_profile(&selected_provider, &model_id)
         .and_then(|profile| profile.image_input_support())
         .unwrap_or(false);
-    let mcp_manager = if capabilities.mcp {
-        match mcp::McpManager::load_with_oauth_store(
-            &config,
-            workspace.clone(),
-            sandbox_mode,
-            cli.allow_network,
-            cli.active_profile.clone(),
-            mcp_oauth::secret_store_for_profile(&cli.active_profile),
-        ) {
-            Ok(manager) => Some(std::sync::Arc::new(
-                manager.with_profile_config_path(config_store.path().to_path_buf()),
-            )),
-            Err(error) => {
-                return headless::emit_standalone_failure_for_contract(
-                    cli.output_format,
-                    run_id,
-                    contract_v2,
-                    headless::HeadlessFailureKind::Setup,
-                    error.to_string(),
-                    3,
-                    (&mut stdout, &mut stderr),
-                )
+    let mcp_manager = {
+        let _span = startup_timing::span("plugin_mcp_discovery");
+        if capabilities.mcp {
+            match mcp::McpManager::load_with_oauth_store(
+                &config,
+                workspace.clone(),
+                sandbox_mode,
+                cli.allow_network,
+                cli.active_profile.clone(),
+                mcp_oauth::secret_store_for_profile(&cli.active_profile),
+            ) {
+                Ok(manager) => Some(std::sync::Arc::new(
+                    manager.with_profile_config_path(config_store.path().to_path_buf()),
+                )),
+                Err(error) => {
+                    return headless::emit_standalone_failure_for_contract(
+                        cli.output_format,
+                        run_id,
+                        contract_v2,
+                        headless::HeadlessFailureKind::Setup,
+                        error.to_string(),
+                        3,
+                        (&mut stdout, &mut stderr),
+                    )
+                }
             }
+        } else {
+            None
         }
-    } else {
-        None
     };
     let lsp_manager = if capabilities.lsp {
         match lsp::LspManager::load(&config.lsp, workspace.clone(), sandbox_mode) {
@@ -4431,7 +4524,7 @@ fn discover_skill_registry_for_context(
     skill_registry_for_context(runtime_paths, workspace, config, include_workspace, true)
 }
 
-fn skill_registry_for_context(
+pub(crate) fn skill_registry_for_context(
     runtime_paths: &runtime::RuntimePaths,
     workspace: &workspace::WorkspaceContext,
     config: &CaConfig,
@@ -4593,7 +4686,7 @@ pub fn load_project_instructions(cwd: &str) -> String {
     }
 }
 
-fn load_global_instruction_parts() -> Vec<String> {
+pub(crate) fn load_global_instruction_parts() -> Vec<String> {
     let mut parts = Vec::new();
 
     let globals = runtime::RuntimePaths::discover()
@@ -4611,7 +4704,9 @@ fn load_global_instruction_parts() -> Vec<String> {
     parts
 }
 
-fn load_project_instructions_for_workspace(workspace: &workspace::WorkspaceContext) -> String {
+pub(crate) fn load_project_instructions_for_workspace(
+    workspace: &workspace::WorkspaceContext,
+) -> String {
     let mut instructions = load_instruction_files_for_workspace(workspace);
     let active = rules::RuleRegistry::discover_workspace_only(workspace).render_active(
         &Default::default(),
@@ -5012,12 +5107,18 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         )
     };
     let _ = cli.filter;
-    let mut config = config_store.load()?;
+    let mut config = {
+        let _span = startup_timing::span("config_load");
+        config_store.load()?
+    };
     cache_memory::configure(config.memory.cache_budget_mib);
     let filter_notice = provider_filter::take_process_notice();
     let keep_awake_availability = configure_keep_awake_for_launch(&cli, &config);
-    let launch_workspace = resolve_launch_workspace(&cli, &base_runtime_paths, &launch_cwd)
-        .map_err(|error| anyhow::anyhow!("workspace setup failed: {error}"))?;
+    let launch_workspace = {
+        let _span = startup_timing::span("workspace_scan");
+        resolve_launch_workspace(&cli, &base_runtime_paths, &launch_cwd)
+            .map_err(|error| anyhow::anyhow!("workspace setup failed: {error}"))?
+    };
     let launch_worktree = create_launch_worktree(&cli, &runtime_paths, launch_workspace)
         .await
         .map_err(|error| anyhow::anyhow!("worktree launch failed: {error}"))?;
@@ -5068,12 +5169,15 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
             eprintln!("{preview}");
         }
     }
-    let _plugin_catalog = plugin::compose_enabled_with_ephemeral(
-        &runtime_paths,
-        &cli.active_profile,
-        &mut config,
-        &cli.plugin_dirs,
-    )?;
+    let _plugin_catalog = {
+        let _span = startup_timing::span("plugin_mcp_discovery");
+        plugin::compose_enabled_with_ephemeral(
+            &runtime_paths,
+            &cli.active_profile,
+            &mut config,
+            &cli.plugin_dirs,
+        )?
+    };
     let mut local_server = activate_local_run(
         &base_runtime_paths,
         &cli.active_profile,
@@ -5097,16 +5201,22 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         // Startup preparation stays off the input loop. A failed warm-up leaves
         // history readable; each subsequent owned write still proves uniqueness
         // with the short, fail-closed inventory guard.
-        let _ =
-            tokio::task::spawn_blocking(move || inventory_store.prepare_identity_inventory()).await;
+        startup_timing::record("identity_inventory", 0, true);
+        tokio::task::spawn_blocking(move || {
+            let _ = inventory_store.prepare_identity_inventory();
+        });
         // Drop lock files left by sessions that are gone. Held locks survive.
-        let _ = session_store.access_coordinator().sweep_unheld_locks();
+        let sweep_store = session_store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = sweep_store.access_coordinator().sweep_unheld_locks();
+        });
     }
     // Resource lease roots collect one empty flock target per distinct key ever
     // used. Trim the ones nothing is holding; live claims keep their inode.
-    let _ = ca_automation::runtime::sweep_unheld_resource_locks(
-        &crate::automation_runtime::lease_root(&runtime_paths),
-    );
+    let lease_root = crate::automation_runtime::lease_root(&runtime_paths);
+    tokio::task::spawn_blocking(move || {
+        let _ = ca_automation::runtime::sweep_unheld_resource_locks(&lease_root);
+    });
     if let Some(requested) = cli.new_session_id {
         if session_id_exists(&session_store, requested)? {
             anyhow::bail!("--new-session-id collides with an active or archived session");
@@ -5286,10 +5396,13 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     state.attached_worktree = launch_worktree.record.clone();
     state.worktree_setup_confirmation = launch_setup_confirmation;
     state.rules_home = Some(base_runtime_paths.home.clone());
-    state.rules = if cli.exclude_workspace_context {
-        rules::RuleRegistry::discover_user_only(&base_runtime_paths.home)
-    } else {
-        rules::RuleRegistry::discover(&base_runtime_paths, &state.workspace)
+    state.rules = {
+        let _span = startup_timing::span("skill_agents_scan");
+        if cli.exclude_workspace_context {
+            rules::RuleRegistry::discover_user_only(&base_runtime_paths.home)
+        } else {
+            rules::RuleRegistry::discover(&base_runtime_paths, &state.workspace)
+        }
     };
     refresh_prompt_commands(&mut state);
     let scratch_workspace = state
@@ -5368,6 +5481,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
             }
         }
     }
+    let _memory_span = startup_timing::span("memory_index_load");
     state.user_memory_records = user_memory_store.load()?;
     state.workspace_memory_records = if cli.exclude_workspace_context {
         Vec::new()
@@ -5403,6 +5517,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         config.memory.user.recall,
         config.memory.workspace.recall && !cli.exclude_workspace_context,
     );
+    drop(_memory_span);
     state.user_memory_store = Some(user_memory_store);
     state.workspace_memory_store = Some(workspace_memory_store);
     let launch_source_trusted = launch_worktree.record.as_ref().is_some_and(|record| {
@@ -5428,6 +5543,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         state.status_message = launch_notice;
     }
     if capabilities.skills {
+        let _span = startup_timing::span("skill_agents_scan");
         state.skills =
             std::sync::Arc::new(std::sync::Mutex::new(discover_skill_registry_for_context(
                 &runtime_paths,
@@ -5438,6 +5554,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         refresh_prompt_commands(&mut state);
     }
     if capabilities.mcp {
+        let _span = startup_timing::span("plugin_mcp_discovery");
         state.mcp = Some(std::sync::Arc::new(
             mcp::McpManager::load_with_oauth_store(
                 &config,
@@ -5534,6 +5651,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         _ => ApprovalMode::Allowlist,
     };
 
+    let _session_span = startup_timing::span("session_load");
     if let Some(ref sid) = cli.resume_session {
         match session_store.load_recent(sid, session::SESSION_HISTORY_PAGE_SIZE) {
             Ok(session) => apply_recent_session(&mut state, session),
@@ -5561,6 +5679,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
             state.status_message = Some("No saved sessions to continue".into());
         }
     }
+    drop(_session_span);
 
     // An explicit CLI name is authoritative even when a session was resumed.
     if let Some(name) = cli.session_name {
@@ -5654,17 +5773,20 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     let privacy_session_id = privacy_session.id;
     let privacy_reference = privacy_session.privacy.clone();
     state.request_store.set_privacy_pending(true);
-    let privacy_context = tokio::task::spawn_blocking(move || {
-        crate::privacy::Context::open(
-            privacy_scope,
-            privacy_workspace,
-            privacy_session_id,
-            privacy_reference,
-        )
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("Privacy startup worker stopped"))?
-    .map_err(anyhow::Error::msg)?;
+    let privacy_context = {
+        let _span = startup_timing::span("privacy");
+        tokio::task::spawn_blocking(move || {
+            crate::privacy::Context::open(
+                privacy_scope,
+                privacy_workspace,
+                privacy_session_id,
+                privacy_reference,
+            )
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Privacy startup worker stopped"))?
+        .map_err(anyhow::Error::msg)?
+    };
     if !state.run_capabilities.session_persistence {
         privacy_context.allow_ephemeral();
     }
@@ -5713,7 +5835,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         }
     }
 
-    let mut tui = tui::event::Tui::new(state.mouse_mode)?;
+    let mut tui = {
+        let _span = startup_timing::span("terminal_setup");
+        tui::event::Tui::new(state.mouse_mode)?
+    };
     if let Some(picker) = tui.take_image_picker() {
         state.image_preview.borrow_mut().install(picker);
     }
@@ -5733,9 +5858,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         let theme_palette = crate::tui::render::theme_accent_rgb(&state);
         tui::event::set_cursor_color(theme_palette.0, theme_palette.1, theme_palette.2);
     }
-    let used = current_context_breakdown(&state, &config).total;
+    let used = {
+        let _span = startup_timing::span("skill_agents_scan");
+        current_context_breakdown(&state, &config).total
+    };
     publish_context_occupancy(&mut state, &config, used);
     tui.draw(&state)?;
+    startup_timing::record("first_frame", startup_timing::elapsed_us(), false);
+    startup_timing::publish("tui");
 
     let (pane_stream_tx, mut stream_rx) = mpsc::unbounded_channel::<PaneStreamMessage>();
     let (mut stream_tx, first_stream_forwarder) =
@@ -49446,6 +49576,40 @@ fn parse_walkthrough_target(arguments: &str) -> Result<changes::ReviewTarget, St
             .ok_or_else(|| "Usage: /walkthrough commit <sha>".into());
     }
     Err("Usage: /walkthrough [working|base <branch>|commit <sha>]".into())
+}
+
+#[cfg(test)]
+mod startup_cli_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_startup_flag_parses_and_ca_doctor_stays_a_prompt() {
+        let doctor = parse_cli_args(["ca", "--doctor", "--startup"]).expect("startup doctor");
+        assert!(doctor.doctor);
+        assert!(doctor.startup);
+        let rewritten =
+            parse_launch_args(["ca", "doctor", "--startup"]).expect("ca doctor --startup");
+        match rewritten {
+            LaunchArgs::Standard(cli) => {
+                assert!(cli.doctor);
+                assert!(cli.startup);
+            }
+            _ => panic!("expected standard doctor launch"),
+        }
+        let prompt = parse_cli_args(["ca", "doctor"]).expect("positional prompt remains valid");
+        assert!(!prompt.doctor);
+        assert_eq!(prompt.one_shot_prompt.as_deref(), Some("doctor"));
+        assert!(parse_cli_args(["ca", "--startup"]).is_err());
+        assert!(parse_cli_args(["ca", "--doctor", "--startup", "--connect"]).is_err());
+        let resume = parse_cli_args(["ca", "--doctor", "--startup", "--session", "abc"])
+            .expect("startup may name a session to time");
+        assert_eq!(resume.resume_session.as_deref(), Some("abc"));
+        let continued = parse_cli_args(["ca", "--doctor", "--startup", "--continue"])
+            .expect("startup may continue the latest session to time");
+        assert!(continued.continue_last);
+        assert!(parse_cli_args(["ca", "--doctor", "--session", "abc"]).is_err());
+        assert!(parse_cli_args(["ca", "--doctor", "--continue"]).is_err());
+    }
 }
 
 #[cfg(test)]

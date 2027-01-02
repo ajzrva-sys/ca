@@ -1,5 +1,10 @@
 # Next steps
 
+## Cold-start latency
+
+Status: Done
+TUI first frame no longer waits on identity-inventory warmup or unheld lock sweeps. Headless `ping` sends the first provider request before the native repository revision and git baseline finish, then joins that work before tools. `ca --doctor --startup` prints the phase breakdown. MCP catalogs are still resolved before tools are offered. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged. This is not the queue.
+
 ## check-change Clippy without `--no-deps`
 
 Status: Done

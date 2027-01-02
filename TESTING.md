@@ -55,6 +55,8 @@ Literal tool-call repair selectors: `literal_json_read_file_repairs_when_schema_
 
 Paired eval-matrix comparison selectors: `eval_matrix_paired_sample_is_identical_across_variants_for_a_fixed_seed`, `eval_matrix_paired_difficulty_uses_metadata_then_historical_buckets`, `eval_matrix_paired_report_includes_stratum_rates_deltas_and_ci`, `eval_matrix_paired_nonsignificant_difference_is_reported`, `eval_matrix_paired_clear_gain_is_significant`, `eval_matrix_paired_rejects_unmatched_task_ids`, `eval_matrix_paired_cli_compare_writes_report_without_touching_config`.
 
+Cold-start selectors: `startup_timing_records_required_phases_in_order`, `startup_timing_marks_deferred_work`, `doctor_startup_flag_parses_and_ca_doctor_stays_a_prompt`. Integration: `cargo test --locked --offline --test cli doctor_startup_reports_phase_breakdown_without_rewriting_config -- --exact` and `cargo test --locked --offline --test cli headless_ping_records_deferred_repo_probe_before_first_request -- --exact`.
+
 Destructive-edit selectors: `destructive_edit_threshold_edges_use_strictly_more_than_half`, `destructive_edit_small_files_are_exempt`, `destructive_edit_byte_loss_trips_when_lines_stay`, `destructive_edit_write_of_existing_file_reports_line_loss`, `destructive_edit_loss_percent_defaults_and_parses`, `destructive_edit_approval_card_names_removed_lines`, `yolo_destructive_write_requires_approval`, `auto_review_destructive_write_requires_approval`, `yolo_small_file_rewrite_stays_auto_allowed`, `deny_rule_still_blocks_destructive_write`, `allow_rule_destructive_write_still_requires_approval`, `yolo_reclassify_keeps_destructive_write_card`, `headless_yolo_destructive_write_fails_instead_of_rewriting`.
 
 ```sh
