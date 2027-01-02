@@ -281,7 +281,10 @@ unpainted and keeps ANSI accents. `NO_COLOR` still selects Mono.
 `[ui] screen_reader = true` or `CA_SCREEN_READER=1` turns off syntax color,
 writes approval and tool state as pending, accepted, denied, or failed, wraps a
 color-only selection in `⟦ ⟧`, and draws spinners as static text. The session
-still uses the alternate screen; leaving that screen is a follow-up.
+stays on the terminal's main screen instead of the alternate screen, so a
+screen reader and the terminal scrollback can keep the transcript. After exit,
+suspend, or an external editor handoff, the last frame remains on that main
+screen. Default mode still uses the alternate screen.
 
 Fenced code and diff fences use a syntax theme chosen for the active palette.
 The automatic light palette uses a light syntax theme. Mono and `NO_COLOR`
