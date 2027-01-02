@@ -16,7 +16,9 @@ press `o` or Enter to open an `http` or `https` destination. Esc leaves that
 mode and keeps the composer unchanged. Questions and approvals sit
 above the composer. Esc parks a choice there; a second Esc cancels it. On
 macOS, a non-empty draft shows Shift+Enter and Ctrl+J for a newline. Alt+Enter
-still queues the draft. Use the help menu for the rest of the keys.
+still queues the draft. Ctrl+Z suspends ca on Unix and restores the terminal;
+`fg` continues the same session. Windows shows a status hint instead. Use the
+help menu for the rest of the keys.
 
 TUI sessions default to auto-review. Auto-review auto-runs local tools, including
 file writes and shell commands, inside the sandbox. It still asks for network,
