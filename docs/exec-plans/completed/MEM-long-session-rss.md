@@ -113,7 +113,7 @@ Revert the branch commits. Session files stay readable because the on-disk forma
 ## Completion Record
 
 Changed files: `src/main.rs`, `src/session.rs`, `src/automatic_tasks.rs`, `src/plan.rs`, `src/long_session_memory_tests.rs`, `CONTINUITY.md`, `NEXT_STEPS.md`, `ARCHITECTURE.md`, `TESTING.md`, this plan.
-Commands and results: baseline and after measurements in `long_session_memory`; `cargo build --locked --offline --bin ca` passed; `cargo fmt --all -- --check` passed; `python3 scripts/check-pyramid.py` passed; `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed; `cargo test --locked --offline --bin ca` finished 5004 passed, 0 failed, 44 ignored.
+Commands and results: baseline and after measurements in `long_session_memory`; `cargo build --locked --offline --bin ca` passed; `cargo fmt --all -- --check` passed; `python3 scripts/check-pyramid.py` passed; `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed; `cargo test --locked --offline --bin ca` finished 5200 passed, 0 failed, 44 ignored after merging `main` at `aa5a4f9`.
 Artifacts: pinned request SHA-256 `869f90add26dab4ae00d246ba3e51b9af822c1253eb6829c5f397dd9e3c537de`; pinned screen SHA-256 `fb10e957567d11ac2a8d462b8dd0061097fe811cf60ed197f5aeadf5a4c098ef`.
 Remaining risks: `current_session.messages` now holds empty stubs, so any new reader of that field's content must snapshot from `state.messages`. Process RSS includes the test harness.
 Harness updates: `CONTINUITY.md`, `NEXT_STEPS.md`, `ARCHITECTURE.md`, `TESTING.md`.
