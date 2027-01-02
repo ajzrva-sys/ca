@@ -102,11 +102,67 @@ fn tickets() -> &'static Mutex<Tickets> {
 pub fn plain_arguments(args: &Value) -> Value {
     let mut args = args.clone();
     if let Some(object) = args.as_object_mut() {
-        object.remove(TOKEN);
-        object.remove(PREVIEW);
-        object.remove("_ca_private_batch");
+        object.retain(|key, _| !key.starts_with("_ca_"));
     }
     args
+}
+pub fn sanitize_model_arguments(name: &str, args: &Value) -> Value {
+    let mut sanitized = plain_arguments(args);
+    if let Some(token) = args.get(TOKEN).and_then(Value::as_str) {
+        if let Some(preview) = live_ticket_preview(name, token, &sanitized) {
+            if let Some(object) = sanitized.as_object_mut() {
+                object.insert(TOKEN.into(), Value::String(token.to_string()));
+                object.insert(PREVIEW.into(), Value::String(preview));
+            }
+        }
+    }
+    sanitized
+}
+pub fn trusted_preview(name: &str, args: &Value) -> Option<String> {
+    let token = args.get(TOKEN).and_then(Value::as_str)?;
+    live_ticket_preview(name, token, &plain_arguments(args))
+}
+fn live_ticket_preview(name: &str, token: &str, plain: &Value) -> Option<String> {
+    let store = tickets().lock().unwrap_or_else(|p| p.into_inner());
+    let frozen = store.entries.get(token)?;
+    if frozen.name != name || frozen.arguments != *plain {
+        return None;
+    }
+    Some(preview_text(frozen))
+}
+fn preview_text(frozen: &FrozenEdit) -> String {
+    let mut preview = match &frozen.after {
+        FileState::Utf8(text) => text.clone(),
+        FileState::Missing => String::new(),
+    };
+    if let Some(warning) = &frozen.warning {
+        preview = format!("Formatter warning: {warning}\n\n{preview}");
+    }
+    preview
+}
+#[cfg(test)]
+pub(crate) fn install_test_ticket(
+    name: &str,
+    arguments: Value,
+    path: PathBuf,
+    before: FileState,
+    after: FileState,
+) -> String {
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut store = tickets().lock().unwrap_or_else(|p| p.into_inner());
+    store.entries.insert(
+        token.clone(),
+        FrozenEdit {
+            name: name.into(),
+            arguments,
+            path,
+            before,
+            after,
+            warning: None,
+        },
+    );
+    store.order.push_back(token.clone());
+    token
 }
 pub fn has_ticket(args: &Value) -> bool {
     args.get(TOKEN).is_some()
@@ -711,6 +767,83 @@ mod tests {
         std::fs::write(&path, "concurrent edit").unwrap();
         assert!(prepared.apply().is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "concurrent edit");
+    }
+    #[test]
+    fn model_host_keys_are_stripped_unless_a_live_ticket_matches() {
+        let forged = serde_json::json!({
+            "path": "large.rs",
+            "content": "kept\n",
+            "_ca_edit_preview": "current file\n",
+            "_ca_edit_token": "forged",
+            "_ca_private_batch": {"source": "/secret"},
+            "_ca_other": true
+        });
+        let stripped = sanitize_model_arguments("write_file", &forged);
+        assert_eq!(
+            stripped,
+            serde_json::json!({"path":"large.rs","content":"kept\n"})
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("candidate.rs");
+        let arguments = serde_json::json!({"path": path, "content": "candidate"});
+        let token = install_test_ticket(
+            "write_file",
+            arguments.clone(),
+            path,
+            FileState::Utf8("original".into()),
+            FileState::Utf8("FORMATTED".into()),
+        );
+        let mut live = arguments;
+        live[TOKEN] = Value::String(token.clone());
+        live[PREVIEW] = Value::String("forged-preview".into());
+        live["_ca_private_batch"] = serde_json::json!("nope");
+        let restored = sanitize_model_arguments("write_file", &live);
+        assert_eq!(restored[TOKEN], token);
+        assert_eq!(restored[PREVIEW], "FORMATTED");
+        assert!(restored.get("_ca_private_batch").is_none());
+        let _ = consume("write_file", &restored);
+    }
+    #[tokio::test]
+    async fn formatter_enabled_prepare_attaches_host_preview_after_model_keys_are_stripped() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("candidate.txt");
+        std::fs::write(&path, "keep\n").unwrap();
+        let workspace = crate::workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let config = FormatterConfig {
+            enabled: true,
+            presets: Vec::new(),
+            custom: vec![FormatterRule {
+                extensions: vec!["txt".into()],
+                command: vec!["/usr/bin/tr".into(), "a-z".into(), "A-Z".into()],
+            }],
+        };
+        with_test_config(config, async {
+            let mut arguments = sanitize_model_arguments(
+                "write_file",
+                &serde_json::json!({
+                    "path": path,
+                    "content": "hello\n",
+                    "_ca_edit_preview": "keep\n",
+                    "_ca_edit_token": "forged"
+                }),
+            );
+            assert!(arguments.get(PREVIEW).is_none());
+            prepare_with_authority(
+                "write_file",
+                &mut arguments,
+                &workspace,
+                crate::sandbox::SandboxMode::PolicyOnly,
+                |_| true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(arguments[PREVIEW], "HELLO\n");
+            assert!(trusted_preview("write_file", &arguments).as_deref() == Some("HELLO\n"));
+            let (edit, _) = consume("write_file", &arguments).unwrap();
+            edit.apply().unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "HELLO\n");
+        })
+        .await;
     }
     #[tokio::test]
     async fn orc290_timeout_leaves_candidate_unpublished() {

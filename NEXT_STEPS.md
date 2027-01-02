@@ -5,6 +5,16 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## Prefix-grant approval fast path
+
+Status: Done
+A stored command-prefix grant no longer executes a `run_command` before deny rules and later residual checks. The live card still does not own `A`. The plan is [SEC-prefix-granted-fast-path](docs/exec-plans/completed/SEC-prefix-granted-fast-path.md). This is not the queue.
+
+## Host-key approval-hold bypass
+
+Status: Done
+A model cannot hide a destructive write or delete by supplying `_ca_edit_preview`. Host-only `_ca_*` keys are stripped before classification, the hold uses the real proposed bytes, and the approval card shows that diff. The plan is [SEC-host-key-approval-hold](docs/exec-plans/completed/SEC-host-key-approval-hold.md). This is not the queue.
+
 ## execute_code nested sandbox and compile-time includes
 
 Status: Done
