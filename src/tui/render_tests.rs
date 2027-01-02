@@ -17136,3 +17136,157 @@ fn exploration_group_shows_path_lock_wait_for_the_waiting_read() {
         "{text}"
     );
 }
+
+#[test]
+fn frame_build_with_200_activity_rows_timing() {
+    let mut state = test_state();
+    let turn_id = uuid::Uuid::from_u128(42);
+    let now = fixed_time();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "launched helpers".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: now,
+        response_items: Vec::new(),
+    });
+    state.transcript_annotations = vec![crate::app::TranscriptMessageAnnotation {
+        message_timestamp: now,
+        turn_id,
+        reasoning_duration_ms: None,
+        provider: None,
+        model: None,
+        total_turn_duration_ms: None,
+        terminal_outcome: None,
+    }];
+    state.live_agent_activity = (0..200)
+        .map(|index| {
+            std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+                id: crate::agent::subagent::AgentId(uuid::Uuid::from_u128(index as u128 + 1)),
+                parent_turn: turn_id,
+                parent: None,
+                origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+                purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+                status: crate::agent::subagent::AgentStatus::Running,
+                task: format!("inspect helper {index}"),
+                role: Some("Explorer".into()),
+                model: Some("fixture-model".into()),
+                provider: Some("fixture".into()),
+                phase: crate::agent::subagent::AgentExecutionPhase::Tool,
+                current_action: Some("read_file".into()),
+                created_at: now,
+                updated_at: now,
+                result_summary: None,
+                recent_output: "read_file: inspected src/main.rs\n".repeat(8),
+                events: vec![crate::agent::subagent::AgentEvent {
+                    sequence: 1,
+                    at: now,
+                    message: format!("started helper {index}"),
+                }],
+            })
+        })
+        .collect();
+    crate::tui::render::clear_activity_row_cache();
+    let first_rows = crate::tui::render::time_agent_activity_rows(&state, turn_id);
+    let second_rows = crate::tui::render::time_agent_activity_rows(&state, turn_id);
+    let started = std::time::Instant::now();
+    let first = render_to_text(&state, 120, 40);
+    let first_elapsed = started.elapsed();
+    state.agent_activity_now = now + chrono::Duration::seconds(1);
+    let started = std::time::Instant::now();
+    let second = render_to_text(&state, 120, 40);
+    let second_elapsed = started.elapsed();
+    assert!(first.contains("inspect helper 0"), "{first}");
+    assert!(second.contains("inspect helper 0"), "{second}");
+    eprintln!(
+        "frame_build_after rows=200 first_us={} second_after_clock_us={} row_build_first_us={} row_build_reuse_us={}",
+        first_elapsed.as_micros(),
+        second_elapsed.as_micros(),
+        first_rows.as_micros(),
+        second_rows.as_micros()
+    );
+}
+
+#[test]
+fn activity_rows_rebuild_only_when_inputs_change() {
+    let mut state = test_state();
+    let turn_id = uuid::Uuid::from_u128(7);
+    let now = fixed_time();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "helpers".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: now,
+        response_items: Vec::new(),
+    });
+    state.transcript_annotations = vec![crate::app::TranscriptMessageAnnotation {
+        message_timestamp: now,
+        turn_id,
+        reasoning_duration_ms: None,
+        provider: None,
+        model: None,
+        total_turn_duration_ms: None,
+        terminal_outcome: None,
+    }];
+    let first_id = crate::agent::subagent::AgentId(uuid::Uuid::from_u128(1));
+    let second_id = crate::agent::subagent::AgentId(uuid::Uuid::from_u128(2));
+    state.live_agent_activity = vec![
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+            id: first_id,
+            parent_turn: turn_id,
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status: crate::agent::subagent::AgentStatus::Running,
+            task: "keep this row".into(),
+            role: Some("Explorer".into()),
+            model: Some("fixture-model".into()),
+            provider: Some("fixture".into()),
+            phase: crate::agent::subagent::AgentExecutionPhase::Tool,
+            current_action: Some("read_file".into()),
+            created_at: now,
+            updated_at: now,
+            result_summary: None,
+            recent_output: "kept output".into(),
+            events: Vec::new(),
+        }),
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+            id: second_id,
+            parent_turn: turn_id,
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status: crate::agent::subagent::AgentStatus::Running,
+            task: "change this row".into(),
+            role: Some("Explorer".into()),
+            model: Some("fixture-model".into()),
+            provider: Some("fixture".into()),
+            phase: crate::agent::subagent::AgentExecutionPhase::Tool,
+            current_action: Some("read_file".into()),
+            created_at: now,
+            updated_at: now,
+            result_summary: None,
+            recent_output: "old output".into(),
+            events: Vec::new(),
+        }),
+    ];
+    crate::tui::render::clear_activity_row_cache();
+    let first = render_to_text(&state, 120, 24);
+    assert!(first.contains("keep this row"), "{first}");
+    assert!(first.contains("change this row"), "{first}");
+    assert_eq!(crate::tui::render::activity_row_builds(), 2);
+    crate::tui::render::reset_activity_row_builds();
+    state.agent_activity_now = now + chrono::Duration::seconds(1);
+    let second = render_to_text(&state, 120, 24);
+    assert!(second.contains("keep this row"), "{second}");
+    assert_eq!(crate::tui::render::activity_row_builds(), 0);
+    std::sync::Arc::make_mut(&mut state.live_agent_activity[1]).recent_output = "new output".into();
+    state.transcript_cache.invalidate();
+    crate::tui::render::reset_activity_row_builds();
+    let third = render_to_text(&state, 120, 24);
+    assert!(third.contains("keep this row"), "{third}");
+    assert_eq!(crate::tui::render::activity_row_builds(), 1);
+}

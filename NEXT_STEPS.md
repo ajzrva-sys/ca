@@ -7,6 +7,11 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## TUI activity-row cache and off-tick undo I/O
+
+Status: Done
+The UI tick collects undo watch paths without stating or reading files. Metadata and changed-file reads run on `spawn_blocking`, and a later tick applies the result. Unchanged transcript activity rows are reused from a cache keyed by the live snapshot `Arc` pointer. The plan is [TUI-activity-undo-tick](docs/exec-plans/completed/TUI-activity-undo-tick.md). This is not the queue.
+
 ## Diagnostic location jump
 
 Status: Done
