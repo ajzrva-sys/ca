@@ -7,6 +7,11 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## Auto-review honesty and card yolo confirm
+
+Status: Done
+`--auto-review` help, CLI_REFERENCE, USER_GUIDE, GETTING_STARTED, doctor, and TUI labels describe auto-review as auto-running local tools, including file writes and shell commands, inside the sandbox, while named gates still ask. TUI sessions default to auto-review; headless runs default to require-approval unless `--auto-review` or `--yolo` is set. Approval-card `a` asks for a second `a` within 3 seconds before switching the session to yolo. `auto_review_safe_invocation` is unchanged. The plan is [SEC-auto-review-honesty](docs/exec-plans/completed/SEC-auto-review-honesty.md). This is not the queue.
+
 ## Incomplete streamed tool-call finalize
 
 Status: Done

@@ -1161,7 +1161,7 @@ struct RawCliArgs {
     #[arg(long)]
     show_thinking: bool,
 
-    /// Automatically execute read-only tools in headless mode using CA-local safe-tool evaluation (not a remote classifier)
+    /// Auto-run local tools, including file writes and shell commands, inside the sandbox. Still asks for network, privilege, external communication, destructive edits, provenance-held fetches, checkpoints, and deny/ask rules. Headless defaults to require-approval unless this flag or --yolo is set. CA-local evaluation, not a remote classifier
     #[arg(long, conflicts_with = "yolo")]
     auto_review: bool,
 
@@ -7655,6 +7655,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 other
                                             }
                                         };
+                                        if !matches!(resolved, KeyCode::Char('a')) {
+                                            state.approval_queue.clear_yolo_confirm();
+                                        }
                                         if hold_allow_when_hidden_command(
                                             &mut state,
                                             resolved,
@@ -7994,10 +7997,19 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }
                                             }
                                             KeyCode::Char('a') => {
-                                                state.approval = ApprovalMode::RunEverything;
+                                                if !apply_approval_yolo_press(
+                                                    &mut state,
+                                                    std::time::Instant::now(),
+                                                ) {
+                                                    tui.draw(&state)?;
+                                                    continue;
+                                                }
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     if state.approval_queue.mark_in_flight() {
-                                                        state.status_message = Some(format!("Executing {} (YOLO)…", pa.tool_name));
+                                                        state.status_message = Some(format!(
+                                                            "Yolo on for this session · executing {}…",
+                                                            pa.tool_name
+                                                        ));
                                                         let tx = stream_tx.clone();
                                                         let gen = state.stream_generation;
                                                         let workspace = state.workspace.clone();
@@ -19747,6 +19759,23 @@ struct ApprovalAmendmentResult {
     prepared: Result<workspace::PreparedToolInvocation, String>,
 }
 
+fn apply_approval_yolo_press(state: &mut AppState, now: std::time::Instant) -> bool {
+    if state.approval == ApprovalMode::RunEverything {
+        return true;
+    }
+    match state.approval_queue.press_yolo_card_key(now) {
+        crate::app::YoloCardPress::Armed => {
+            state.status_message = Some(crate::app::YOLO_CONFIRM_PROMPT.into());
+            false
+        }
+        crate::app::YoloCardPress::Confirmed => {
+            state.approval = ApprovalMode::RunEverything;
+            state.status_message = Some("Yolo on for this session".into());
+            true
+        }
+    }
+}
+
 fn hold_allow_when_hidden_command(
     state: &mut AppState,
     resolved: KeyCode,
@@ -20878,7 +20907,7 @@ fn open_config_hub(
                 ),
                 setting_choice(
                     "Auto-review",
-                    "Allow the local safe-tool check",
+                    "Auto-run local tools inside the sandbox",
                     crate::app::ConfigHubAction::ApprovalSave(true),
                     None,
                 ),
@@ -23586,7 +23615,7 @@ fn execute_command_action(
                 (
                     ApprovalMode::AutoReview,
                     "auto-review",
-                    "Auto-review on · CA-local safe-tool/command evaluation (not a remote classifier)",
+                    "Auto-review on · local tools including writes and commands run inside the sandbox; network, privilege, and other gates still ask (not a remote classifier)",
                 )
             };
             if !state.run_capabilities.config_writes {
@@ -75581,10 +75610,159 @@ tools = ["read_file", "search_files", "list_dir"]
     #[test]
     fn interactive_auto_review_label_is_local_not_remote_classifier() {
         // Characterization of CA-owned status copy for /auto-review enable path.
-        let on = "Auto-review on · CA-local safe-tool/command evaluation (not a remote classifier)";
+        let on = "Auto-review on · local tools including writes and commands run inside the sandbox; network, privilege, and other gates still ask (not a remote classifier)";
         let off = "Auto-review off · CA-local ask for unmatched tools";
-        assert!(on.contains("CA-local") && on.contains("not a remote classifier"));
+        let source = include_str!("main.rs");
+        assert!(source.contains(on), "live /auto-review enable copy drifted");
+        assert!(
+            source.contains(off),
+            "live /auto-review disable copy drifted"
+        );
+        assert!(on.contains("writes and commands") && on.contains("not a remote classifier"));
+        assert!(!on.to_ascii_lowercase().contains("read-only"));
         assert!(off.contains("CA-local"));
+    }
+
+    fn auto_review_flag_help(text: &str) -> &str {
+        let after = text
+            .split("--auto-review")
+            .nth(1)
+            .expect("help lists --auto-review");
+        after
+            .split("\n      --yolo")
+            .next()
+            .expect("help lists --yolo after --auto-review")
+    }
+
+    fn assert_honest_auto_review_help(label: &str, auto: &str) {
+        let auto_lower = auto.to_ascii_lowercase();
+        assert!(
+            !auto_lower.contains("read-only"),
+            "{label} auto-review help still says read-only:\n{auto}"
+        );
+        assert!(
+            auto_lower.contains("file writes") && auto_lower.contains("shell commands"),
+            "{label} auto-review help must name local writes and commands:\n{auto}"
+        );
+        assert!(
+            auto_lower.contains("sandbox") && auto_lower.contains("network"),
+            "{label} auto-review help must name the sandbox and remaining asks:\n{auto}"
+        );
+        assert!(
+            auto_lower.contains("destructive") && auto_lower.contains("checkpoint"),
+            "{label} auto-review help must name remaining approval gates:\n{auto}"
+        );
+    }
+
+    fn repo_doc(name: &str) -> Option<String> {
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+        if !docs.is_dir() {
+            return None;
+        }
+        Some(
+            std::fs::read_to_string(docs.join(name))
+                .unwrap_or_else(|error| panic!("read docs/{name}: {error}")),
+        )
+    }
+
+    #[test]
+    fn auto_review_help_does_not_claim_read_only() {
+        use clap::CommandFactory;
+        let help = RawCliArgs::command().render_long_help().to_string();
+        assert_honest_auto_review_help("clap", auto_review_flag_help(&help));
+        if let Some(reference) = repo_doc("CLI_REFERENCE.md") {
+            assert_honest_auto_review_help("CLI_REFERENCE", auto_review_flag_help(&reference));
+        }
+        if let Some(guide) = repo_doc("USER_GUIDE.md") {
+            assert!(
+                guide.contains("TUI sessions default to auto-review"),
+                "USER_GUIDE must document the TUI auto-review default"
+            );
+            assert!(
+                guide.contains("Headless runs default to require-approval"),
+                "USER_GUIDE must document the headless require-approval default"
+            );
+            assert!(
+                guide.contains("press `a` again to confirm"),
+                "USER_GUIDE must document the card a confirm"
+            );
+        }
+        if let Some(started) = repo_doc("GETTING_STARTED.md") {
+            assert!(
+                started.contains("ca --mode ask"),
+                "GETTING_STARTED must keep the read-only example on --mode ask"
+            );
+            let started_auto = started
+                .split("--auto-review")
+                .nth(1)
+                .expect("GETTING_STARTED mentions --auto-review");
+            assert!(
+                !started_auto.to_ascii_lowercase().contains("read-only"),
+                "GETTING_STARTED auto-review copy still says read-only:\n{started_auto}"
+            );
+        }
+    }
+
+    fn yolo_card_state() -> AppState {
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.approval = ApprovalMode::AutoReview;
+        state.approval_queue.begin_batch(vec![PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: r#"{"command":"true"}"#.into(),
+            tool_id: "call-yolo-card".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }]);
+        state
+    }
+
+    #[test]
+    fn yolo_card_first_a_does_not_switch_or_run() {
+        let mut state = yolo_card_state();
+        let pending = state.approval_queue.current().cloned();
+        assert!(!apply_approval_yolo_press(
+            &mut state,
+            std::time::Instant::now()
+        ));
+        assert_eq!(state.approval, ApprovalMode::AutoReview);
+        assert_eq!(state.approval_queue.current().cloned(), pending);
+        assert!(!state.approval_queue.is_in_flight());
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some(crate::app::YOLO_CONFIRM_PROMPT)
+        );
+    }
+
+    #[test]
+    fn yolo_card_second_a_switches_to_yolo_for_this_session() {
+        let mut state = yolo_card_state();
+        let now = std::time::Instant::now();
+        assert!(!apply_approval_yolo_press(&mut state, now));
+        assert!(apply_approval_yolo_press(
+            &mut state,
+            now + std::time::Duration::from_secs(1)
+        ));
+        assert_eq!(state.approval, ApprovalMode::RunEverything);
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Yolo on for this session")
+        );
+        assert!(state.approval_queue.is_active());
+        assert!(!state.approval_queue.is_in_flight());
+    }
+
+    #[test]
+    fn yolo_card_expired_confirm_requires_another_first_press() {
+        let mut state = yolo_card_state();
+        let now = std::time::Instant::now();
+        assert!(!apply_approval_yolo_press(&mut state, now));
+        assert!(!apply_approval_yolo_press(
+            &mut state,
+            now + crate::app::YOLO_CONFIRM_WINDOW
+        ));
+        assert_eq!(state.approval, ApprovalMode::AutoReview);
+        assert!(state.approval_queue.is_active());
     }
 
     #[test]

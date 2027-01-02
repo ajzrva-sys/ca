@@ -875,7 +875,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         AutoReview,
         "auto-review",
         ["ar"],
-        "Toggle safe-tool auto-review",
+        "Toggle local-tool auto-review",
         "",
         Mode,
         Always,
