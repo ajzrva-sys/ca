@@ -1,5 +1,10 @@
 # Next steps
 
+## MCP concurrent start serialization
+
+Status: Done
+Concurrent `ensure_started` and tool calls for the same MCP server share one start. A per-server lifecycle lock serializes start, refresh, idle park, close, and reconnect for that server; different servers still start in parallel. If `start_server` finds an existing running entry, it closes and kills the extra child through the discovery-failure path. Trust, network approval, and manifest pinning are unchanged. This is not the queue.
+
 ## Isolated worker handshake publication
 
 Status: Done
