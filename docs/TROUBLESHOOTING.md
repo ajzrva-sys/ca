@@ -22,6 +22,9 @@ Run `ca --doctor` for local readiness and `ca --list-models` for configured
 routes. Resolve referenced environment variables without printing their values.
 Confirm the exact endpoint, protocol, and model ID. `ca --doctor --connect`
 makes isolated provider requests; use it only when that provider usage is intended.
+`ca --doctor --startup` prints a cold-start phase breakdown for config load,
+plugin/MCP discovery, skill and AGENTS.md scan, memory index load, workspace
+scan, session load, and terminal setup.
 A stale live catalog is distinct from configured model availability. An
 unavailable tool can indicate a mode/catalog mismatch; inspect the selected
 mode and use `/errors` for bounded diagnostics.

@@ -1,5 +1,10 @@
 # Next steps
 
+## Cold-start latency
+
+Status: Done
+TUI first frame no longer waits on identity-inventory warmup or unheld lock sweeps. Headless `ping` sends the first provider request before the native repository revision and git baseline finish, then joins that work before tools. `ca --doctor --startup` prints the phase breakdown. MCP catalogs are still resolved before tools are offered. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged. This is not the queue.
+
 ## TUI transcript markdown memo
 
 Status: Done
@@ -25,30 +30,36 @@ Warm frames reuse a cached pinned-prompt index instead of rebuilding conversatio
 Status: Done
 `ca memory trial <memory-id> --task <fixture>` reruns one task with and without one saved memory. The with lane injects that record; the without lane does not. The report uses the existing paired bootstrap interval and McNemar check, then classifies the note as helps, no effect, ignored, or hurts. It also reports whether the with-memory replies referenced the record. The command never edits or deletes memories. This is not the queue.
 
+
 ## Memory search rank comparison
 
 Status: Done
 `/memory search <query> --compare` and `ca memory search --compare` show BM25, semantic, and hybrid top-k ranks, scores, and drop-off without changing memories or ranking config. Semantic is unavailable when embeddings are not configured. The plan is [MEM-search-compare](docs/exec-plans/completed/MEM-search-compare.md). This is not the queue.
+
 
 ## Raw config API key warning and migration
 
 Status: Done
 `ca --doctor` warns when a provider `api_key` is stored as a raw string and names the provider and config file without printing the key. TUI and headless launches print the same warning once to stderr. `ca config migrate-secrets` moves those keys into the provider secret store after `--yes` or an interactive confirm, keeps a `0600` backup, and `--dry-run` changes nothing. The plan is [SEC-raw-api-key-migration](docs/exec-plans/completed/SEC-raw-api-key-migration.md). This is not the queue.
 
+
 ## TUI activity-row cache and off-tick undo I/O
 
 Status: Done
 The UI tick collects undo watch paths without stating or reading files. Metadata and changed-file reads run on `spawn_blocking`, and a later tick applies the result. Unchanged transcript activity rows are reused from a cache keyed by the live snapshot `Arc` pointer. The plan is [TUI-activity-undo-tick](docs/exec-plans/completed/TUI-activity-undo-tick.md). This is not the queue.
+
 
 ## Diagnostic location jump
 
 Status: Done
 Compiler and linter locations in the transcript (`path:line:col`, rustc `-->`, tsc, Go, ESLint, Python traces) are `/links` targets when the path stays in the workspace. `o` or Enter opens the file in the pager at that line. `read_file` accepts `around_line` with optional `context`. This is not the queue.
 
+
 ## TUI Ctrl+Z job control
 
 Status: Done
 Ctrl+Z in the interactive TUI restores the terminal on Unix, raises `SIGTSTP` for the process group, and re-enters with a full redraw after continue. Pending approvals, running jobs, and the agent turn stay untouched. Windows shows a status hint. The plan is [TUI-ctrl-z-job-control](docs/exec-plans/completed/TUI-ctrl-z-job-control.md). This is not the queue.
+
 
 ## Opt-in job timing history
 

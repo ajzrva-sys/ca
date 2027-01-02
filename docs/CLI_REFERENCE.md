@@ -70,6 +70,8 @@ Options:
           List configured models and exit
       --doctor
           Check local ca readiness and exit without contacting providers. The report includes configured MCP servers, schema-token estimates when a catalog is already discovered, and a redacted MCP config secret audit.
+      --startup
+          With `--doctor`, print a cold-start phase breakdown and exit. `ca doctor --startup` is the same report. `--session` or `--continue` may name history to time. The report does not contact providers, start MCP servers, or rewrite config.
       --connect
           Include one isolated provider request per configured provider
       --provider-contract <PROVIDER_CONTRACTS>
