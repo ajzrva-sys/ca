@@ -50,6 +50,7 @@ Hermetic `ca-automation` lib selectors: `local_sync`, `isolated_cargo_keeps_prox
 
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
+Pinned-prompt frame-cost selectors: `pinned_prompt_reuses_cached_conversation_content`, `pinned_prompt_rebuilds_after_transcript_invalidate`, `frame_build_with_long_transcript_timing`, `renderer_folds_a_tool_run_and_pins_the_user_prompt`.
 Transcript paint-cost selectors: `transcript_theme_fallback_colors_empty_and_plain_cells`, `transcript_theme_fallback_holds_for_light_mono_and_no_color`, `empty_session_guidance_keeps_theme_fallback_colors`, `transcript_paint_timing_at_three_terminal_sizes`.
 
 Auto-compact countdown and prompt-cache statusline selectors: `automatic_threshold_defaults_to_eighty_percent_only_for_known_windows`, `cache_life_counts_remaining_ttl_and_omits_unknown_routes`, `auto_compact_countdown_uses_the_published_threshold`, `prompt_cache_indicator_shows_warm_expiry_and_cold`.

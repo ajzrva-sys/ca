@@ -1,5 +1,10 @@
 # Next steps
 
+## TUI pinned-prompt frame cost
+
+Status: Done
+Warm frames reuse a cached pinned-prompt index instead of rebuilding conversation content on every paint. The plan is [TUI-pinned-prompt-frame-cost](docs/exec-plans/completed/TUI-pinned-prompt-frame-cost.md). This is not the queue.
+
 ## Memory ablation trial
 
 Status: Done
