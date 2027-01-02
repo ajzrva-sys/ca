@@ -102,6 +102,13 @@ impl FileMutationReceipt {
 pub struct ExternalHunkRead {
     pub path: PathBuf,
     pub disk: Option<String>,
+    pub mtime: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternalHunkWatch {
+    pub path: PathBuf,
+    pub seen_mtime: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -439,10 +446,7 @@ impl UndoStack {
         })
     }
 
-    /// Note agent paths whose mtime moved. A missing path clears the disk side.
-    /// A file larger than 256 KiB is noted and not returned. This does not read
-    /// file contents.
-    pub fn schedule_external_hunk_reads(&mut self) -> Vec<PathBuf> {
+    fn agent_receipt_paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         for batch in self.undo.iter().rev().take(32) {
             for receipt in batch.receipts() {
@@ -453,8 +457,25 @@ impl UndoStack {
         }
         paths.sort();
         paths.dedup();
+        paths
+    }
+
+    pub fn external_hunk_watches(&self) -> Vec<ExternalHunkWatch> {
+        self.agent_receipt_paths()
+            .into_iter()
+            .map(|path| ExternalHunkWatch {
+                seen_mtime: self.seen_mtime.get(&path).copied(),
+                path,
+            })
+            .collect()
+    }
+
+    /// Note agent paths whose mtime moved. A missing path clears the disk side.
+    /// A file larger than 256 KiB is noted and not returned. This does not read
+    /// file contents.
+    pub fn schedule_external_hunk_reads(&mut self) -> Vec<PathBuf> {
         let mut pending = Vec::new();
-        for path in paths {
+        for path in self.agent_receipt_paths() {
             match fs::metadata(&path) {
                 Ok(meta) => {
                     if let Ok(modified) = meta.modified() {
@@ -487,6 +508,17 @@ impl UndoStack {
         }
     }
 
+    pub fn apply_external_hunk_read(&mut self, read: ExternalHunkRead) {
+        if let Some(mtime) = read.mtime {
+            self.seen_mtime.insert(read.path.clone(), mtime);
+        } else {
+            self.seen_mtime.remove(&read.path);
+        }
+        if let Some(disk) = read.disk {
+            self.apply_external_hunk(&read.path, &disk);
+        }
+    }
+
     /// Re-read recent agent receipts and mark one external when the bytes differ.
     pub fn refresh_external_hunks(&mut self) {
         for path in self.schedule_external_hunk_reads() {
@@ -497,6 +529,36 @@ impl UndoStack {
             };
             self.apply_external_hunk(&path, &disk);
         }
+    }
+
+    pub fn read_external_hunks(watches: Vec<ExternalHunkWatch>) -> Vec<ExternalHunkRead> {
+        let mut reads = Vec::new();
+        for watch in watches {
+            match fs::metadata(&watch.path) {
+                Ok(meta) => {
+                    let mtime = meta.modified().ok();
+                    if mtime.is_some() && watch.seen_mtime == mtime {
+                        continue;
+                    }
+                    let disk = if meta.len() > 256 * 1024 {
+                        None
+                    } else {
+                        Some(fs::read_to_string(&watch.path).unwrap_or_default())
+                    };
+                    reads.push(ExternalHunkRead {
+                        path: watch.path,
+                        disk,
+                        mtime,
+                    });
+                }
+                Err(_) => reads.push(ExternalHunkRead {
+                    path: watch.path,
+                    disk: Some(String::new()),
+                    mtime: None,
+                }),
+            }
+        }
+        reads
     }
 
     pub fn note_agent_edit(&mut self, path: &Path, before: &str, after: &str) {
@@ -1497,19 +1559,92 @@ mod tests {
             FileState::Utf8("agent\n".into()),
         ));
         fs::write(&path, "external\n").unwrap();
-        let pending = stack.schedule_external_hunk_reads();
-        assert_eq!(pending, vec![path.clone()]);
+        let watches = stack.external_hunk_watches();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].path, path);
         assert_eq!(
             stack.persisted_batches().0[0].receipts()[0].author,
             HunkAuthor::Agent
         );
-        assert!(stack.schedule_external_hunk_reads().is_empty());
-        let disk = fs::read_to_string(&path).unwrap();
-        stack.apply_external_hunk(&path, &disk);
-        assert_eq!(disk, "external\n");
+        let reads = UndoStack::read_external_hunks(watches);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].disk.as_deref(), Some("external\n"));
+        assert_eq!(
+            stack.persisted_batches().0[0].receipts()[0].author,
+            HunkAuthor::Agent
+        );
+        stack.apply_external_hunk_read(reads.into_iter().next().unwrap());
         assert_eq!(
             stack.persisted_batches().0[0].receipts()[0].author,
             HunkAuthor::External
+        );
+        assert!(UndoStack::read_external_hunks(stack.external_hunk_watches()).is_empty());
+    }
+
+    #[test]
+    fn external_hunk_watch_list_does_not_stat_or_apply_a_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file.txt");
+        fs::write(&path, "agent\n").unwrap();
+        let mut stack = UndoStack::new();
+        stack.record(FileMutationReceipt::new(
+            path.clone(),
+            "write",
+            FileState::Missing,
+            FileState::Utf8("agent\n".into()),
+        ));
+        fs::remove_file(&path).unwrap();
+        let watches = stack.external_hunk_watches();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(
+            stack.persisted_batches().0[0].receipts()[0].author,
+            HunkAuthor::Agent
+        );
+        let reads = UndoStack::read_external_hunks(watches);
+        assert_eq!(reads[0].disk.as_deref(), Some(""));
+        stack.apply_external_hunk_read(reads.into_iter().next().unwrap());
+        assert_eq!(
+            stack.persisted_batches().0[0].receipts()[0].author,
+            HunkAuthor::External
+        );
+    }
+
+    #[test]
+    fn tick_side_undo_work_for_fifty_changed_files_timing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut receipts = Vec::new();
+        for index in 0..50 {
+            let path = root.path().join(format!("file-{index}.txt"));
+            let body = format!("agent-{index}\n{}", "line\n".repeat(64));
+            fs::write(&path, &body).unwrap();
+            receipts.push(FileMutationReceipt::new(
+                path,
+                "write",
+                FileState::Missing,
+                FileState::Utf8(body),
+            ));
+        }
+        let mut stack = UndoStack::new();
+        stack.record_batch(FileMutationBatchReceipt::new(receipts).unwrap());
+        for index in 0..50 {
+            fs::write(
+                root.path().join(format!("file-{index}.txt")),
+                format!("external-{index}\n{}", "changed\n".repeat(64)),
+            )
+            .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let watches = stack.external_hunk_watches();
+        let watch_elapsed = started.elapsed();
+        assert_eq!(watches.len(), 50);
+        let started = std::time::Instant::now();
+        let reads = UndoStack::read_external_hunks(watches);
+        let read_elapsed = started.elapsed();
+        assert_eq!(reads.len(), 50);
+        eprintln!(
+            "undo_tick_after files=50 watch_us={} background_read_us={}",
+            watch_elapsed.as_micros(),
+            read_elapsed.as_micros()
         );
     }
 
