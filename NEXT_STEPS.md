@@ -5,6 +5,16 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## Untrusted `web_fetch` provenance gaps
+
+Status: Done
+Child dispatch and `execute_code` stubs now re-check `web_fetch` provenance after outside reads. A typed URL matches only as a whole normalized token. The plan is [SEC-web-fetch-provenance-gaps](docs/exec-plans/completed/SEC-web-fetch-provenance-gaps.md). This is not the queue.
+
+## MCP and formatter host-credential writes
+
+Status: Done
+Networked stdio MCP servers read host Git, SSH, and GitHub credential files and cannot write them unless user config sets `host_credentials = "read-write"`. Project `.ca/mcp.toml` still needs the existing trust gate before that write grant applies. The formatter receives no host-credential grant. Ordinary `run_command` credential writes are unchanged. The plan is [SEC-mcp-credential-readonly](docs/exec-plans/completed/SEC-mcp-credential-readonly.md). This is not the queue.
+
 ## MCP concurrent start serialization
 
 Status: Done

@@ -27,6 +27,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs`. `search_files` and `glob` keep existing walk limits. A time or size budget returns matches found so far plus a partial trailer, skipped directories, and a path-filter retry hint. |
 | Cloud-only placeholders | `src/cloud_files.rs`. `search_files`, `glob`, and `list_dir` skip files whose metadata marks them cloud-only and report the skip count. An explicit `read_file` still reads a named file and notes that it is cloud-only. Linux production returns false without extra I/O. Tests inject the detector. |
+| `web_fetch` URL provenance | `src/fetch_provenance.rs`. After outside content is read, a URL the user never typed needs a fresh approval even under `/yolo` or an allow rule. Matching uses extracted URL tokens and normalized equality. Child dispatch and `execute_code` stubs apply the same hold. Headless fails the call. |
 | `web_fetch` URL provenance | `src/fetch_provenance.rs`. After outside content is read, a URL the user never typed needs a fresh approval even under `/yolo` or an allow rule. Headless fails the call. |
 | `web_fetch` SSRF | `src/web_fetch.rs`. Production refuses loopback, private, CGNAT, link-local, unspecified, and metadata addresses on every hop. Each hop resolves once, pins the checked addresses, and verifies the connected peer when it is available. |
 | Destructive edit approval | `src/precise_edit.rs`. A write or edit that would delete more than the configured share of a non-trivial existing file needs a fresh approval even under `/yolo` or an allow rule. The card names the loss. Headless fails the call. |
@@ -34,7 +35,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Host-mediated HTTP, Git, and SSH | `src/mediated_ops.rs`. `ssh_operation` batches related remote commands and reuses a private ControlMaster connection when available. |
 | Child admission | `src/agent/subagent.rs`, `src/execution_grant.rs` |
 | Jobs and environment | `src/jobs.rs` |
-| OS sandbox | `src/sandbox.rs`, `crates/ca-automation/src/freebsd_sandbox.rs` |
+| OS sandbox | `src/sandbox.rs`, `src/linux_sandbox.rs`, `crates/ca-automation/src/freebsd_sandbox.rs`. Networked jobs may read host VCS credentials. Ordinary commands keep credential writes. MCP defaults those paths to read-only unless user config opts in. |
 | Destinations | `src/network_broker.rs` |
 | Worker launch | `src/isolated_worker.rs` |
 | Skills and learning | `src/skills.rs`, `src/skill_cli.rs`, `src/learning.rs`, `src/learning_journey.rs` |
@@ -66,6 +67,7 @@ Function names below were read from this tree. Line numbers drift. Search the na
 | One model turn | `forward_turn_attempt` (`src/main.rs` line 35274) |
 | Filter stop during a turn | `enforce_provider_filter_stop` (`src/main.rs` line 35746) |
 | Tool batch and dispatch | `execute_pending_tools_async` (39660), `execute_tool_dispatch` (39917) |
+| Untrusted `web_fetch` URL | `fetch_needs_provenance_prompt` in `src/fetch_provenance.rs`, then the interactive tool gate in `execute_pending_tools_in_privacy_context`, child dispatch in `src/agent/subagent.rs`, and `execute_code` stubs |
 | Untrusted `web_fetch` URL | `fetch_needs_provenance_prompt` in `src/fetch_provenance.rs`, then the interactive tool gate in `execute_pending_tools_in_privacy_context` |
 | `web_fetch` SSRF | `open_checked` and `send_pinned` in `src/web_fetch.rs` |
 | Headless entry | `run_headless` (`src/main.rs` line 2906), then `src/headless.rs` |

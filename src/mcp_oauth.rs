@@ -1215,6 +1215,7 @@ mod tests {
                 ..Default::default()
             },
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         authorize_browser(
             &config,
@@ -1381,6 +1382,7 @@ mod tests {
                 ..Default::default()
             },
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         authorize_device(
             &config,
@@ -1469,6 +1471,7 @@ mod tests {
                 ..Default::default()
             },
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         let (manager, initialized) = initialized_authorization_manager(
             &config,
@@ -1524,6 +1527,7 @@ mod tests {
                 ..Default::default()
             },
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         let error = match initialized_authorization_manager(
             &config,
@@ -1564,6 +1568,7 @@ mod tests {
                 ..Default::default()
             },
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         let task_store = store.clone();
         let task = tokio::spawn(async move {
@@ -1652,6 +1657,7 @@ mod tests {
                 ..Default::default()
             },
             idle_timeout_secs: None,
+            host_credentials: Default::default(),
         };
         assert!(initialized_authorization_manager(
             &config,
