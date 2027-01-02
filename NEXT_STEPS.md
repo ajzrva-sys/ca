@@ -5,6 +5,11 @@
 Status: Done
 Resuming a long saved session keeps conversation payloads on `AppState.messages` and length stubs on `current_session`. Bundle load attaches log records without a JSON round-trip of message bodies. Save metadata serializes session fields without history. Provider request bytes and the pinned TUI screen stayed the same on the 1,100-turn fixture. The plan is [MEM-long-session-rss](docs/exec-plans/completed/MEM-long-session-rss.md). This is not the queue.
 
+## Memory search rank comparison
+
+Status: Done
+`/memory search <query> --compare` and `ca memory search --compare` show BM25, semantic, and hybrid top-k ranks, scores, and drop-off without changing memories or ranking config. Semantic is unavailable when embeddings are not configured. The plan is [MEM-search-compare](docs/exec-plans/completed/MEM-search-compare.md). This is not the queue.
+
 ## Raw config API key warning and migration
 
 Status: Done
