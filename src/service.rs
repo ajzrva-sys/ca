@@ -3449,6 +3449,10 @@ impl ProductionFactory {
         .map_err(|error| bounded_safe_text(&error.to_string(), &[]))?;
         crate::plugin::compose_enabled(&paths, &self.active_profile, &mut config)
             .map_err(|error| bounded_safe_text(&error.to_string(), &[]))?;
+        crate::jobs::arm_timing_history(
+            config.jobs.timing_history,
+            paths.profile_data_dir(&self.active_profile).join("jobs"),
+        );
         crate::memory::configure_search_process(
             paths.clone(),
             self.active_profile.clone(),

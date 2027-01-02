@@ -145,6 +145,7 @@ Commands:
   skill <COMMAND>                     Inspect and manage portable Agent Skills
   learn <COMMAND>                     Operate continuous local Dream/Distill learning
   audit                               Audit the local agent harness without execution
+  jobs history [--clear]              Inspect or clear opt-in job timing history
   session export-review               Export sessions and recovery state for review
   support-bundle                      Create a private metadata-only support archive
   config explain [SELECTOR]           Explain setting origins without showing values
@@ -406,6 +407,22 @@ Options:
   -h, --help            Print help
 ```
 
+### `ca jobs history`
+
+```text
+Inspect or clear opt-in job timing history
+
+Usage: ca jobs history [OPTIONS]
+
+Options:
+      --clear           Delete the stored timing records
+      --profile <NAME>  Select the profile whose timing history is read or cleared
+  -h, --help            Print help
+```
+
+History is written only when `[jobs] timing_history` is `true`. Records keep
+duration, exit code, and parsed test counts. They do not keep command
+arguments, environment, or output.
 The default output is human-readable text. Errors, including high or critical security findings, exit non-zero. Warnings exit 0 unless `--strict` is set.
 
 ### `ca session export-review`

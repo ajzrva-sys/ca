@@ -5,6 +5,11 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## Opt-in job timing history
+
+Status: Done
+`[jobs] timing_history` defaults off. When on, repeated recognized test and build jobs store timing-only records keyed by a hash of the normalized command and working directory. Finished repeated runs show a one-line median comparison in the job result and TUI. `ca jobs history --clear` deletes the store. Arguments, environment, and output are not stored. This is not the queue.
+
 ## Steer a running command into the background
 
 Status: Done
