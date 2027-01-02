@@ -362,6 +362,27 @@ model cannot edit that line. It is not part of the cached system prefix.
 Compaction may summarize older lines with the rest of the history. The newest
 line is appended again after the next finished reply.
 
+## Job timing history
+
+`[jobs] timing_history` defaults to `false`. When `true`, ca stores timing-only
+records for repeated recognized test and build jobs under the active profile
+data directory in `jobs/timing-history.json`. Each record keeps a SHA-256 of
+the normalized command and working directory, a kind label such as `cargo test`,
+duration, exit code, and parsed pass/fail counts when the existing output parser
+knows them. It does not store command arguments, environment, or output.
+
+The file keeps at most 32 records per command hash and 512 records in total,
+dropping the oldest first. After a repeated job finishes, the job result and
+TUI show one comparison line, for example
+`cargo test: 3m12s (median 2m40s over 5 runs, +20%)`. The first run of a
+command stores a record and shows no comparison. `ca jobs history` lists the
+stored kinds and counts. `ca jobs history --clear` deletes the file.
+
+```toml
+[jobs]
+timing_history = true
+```
+
 ## Terminal progress
 
 While a turn is running, ca can mark the terminal tab with OSC 9;4 so an

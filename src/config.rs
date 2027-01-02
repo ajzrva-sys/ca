@@ -102,6 +102,21 @@ pub struct CaConfig {
         skip_serializing_if = "crate::outbound_redaction::PrivacyConfig::is_default"
     )]
     pub privacy: crate::outbound_redaction::PrivacyConfig,
+    #[serde(default, skip_serializing_if = "JobsConfig::is_default")]
+    pub jobs: JobsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct JobsConfig {
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pub timing_history: bool,
+}
+
+impl JobsConfig {
+    pub fn is_default(&self) -> bool {
+        !self.timing_history
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2223,6 +2238,7 @@ impl Default for CaConfig {
             goals: crate::goal::GoalConfig::default(),
             ui: crate::ui_settings::UiConfig::default(),
             privacy: crate::outbound_redaction::PrivacyConfig::default(),
+            jobs: JobsConfig::default(),
         }
     }
 }
