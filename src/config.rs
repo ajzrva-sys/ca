@@ -1040,6 +1040,20 @@ fn default_lsp_timeout() -> u64 {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpHostCredentialAccess {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+impl McpHostCredentialAccess {
+    pub const fn is_read_write(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTransport {
     #[default]
@@ -1117,6 +1131,8 @@ pub struct McpServerConfig {
     pub oauth: McpOAuthConfig,
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub host_credentials: McpHostCredentialAccess,
 }
 
 impl std::fmt::Debug for McpServerConfig {
@@ -1134,6 +1150,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("network", &self.network)
             .field("oauth", &self.oauth)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("host_credentials", &self.host_credentials)
             .finish()
     }
 }
@@ -1990,6 +2007,30 @@ pub struct AgentConfig {
     /// Files with fewer lines than this stay exempt unless they are large in bytes.
     #[serde(default = "default_destructive_edit_min_lines")]
     pub destructive_edit_min_lines: usize,
+    #[serde(
+        default = "default_steer_running_command",
+        skip_serializing_if = "SteerRunningCommand::is_cancel"
+    )]
+    pub steer_running_command: SteerRunningCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SteerRunningCommand {
+    Background,
+    Wait,
+    #[default]
+    Cancel,
+}
+
+impl SteerRunningCommand {
+    pub const fn is_cancel(&self) -> bool {
+        matches!(self, Self::Cancel)
+    }
+}
+
+fn default_steer_running_command() -> SteerRunningCommand {
+    SteerRunningCommand::Cancel
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2148,6 +2189,7 @@ impl Default for AgentConfig {
             mutation_sensitivity_timeout_secs: default_mutation_sensitivity_timeout(),
             destructive_edit_loss_percent: default_destructive_edit_loss_percent(),
             destructive_edit_min_lines: default_destructive_edit_min_lines(),
+            steer_running_command: default_steer_running_command(),
         }
     }
 }
@@ -7949,6 +7991,34 @@ command = "/usr/bin/true"
         assert_eq!(parsed.mcp.servers["local"].idle_timeout_secs, Some(5));
         assert_eq!(parsed.mcp.servers["other"].idle_timeout_secs, None);
 
+        let credentials: CaConfig = toml::from_str(
+            r#"
+[mcp.servers.reader]
+command = "/usr/bin/true"
+
+[mcp.servers.writer]
+command = "/usr/bin/true"
+host_credentials = "read-write"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            credentials.mcp.servers["reader"].host_credentials,
+            McpHostCredentialAccess::ReadOnly
+        );
+        assert_eq!(
+            credentials.mcp.servers["writer"].host_credentials,
+            McpHostCredentialAccess::ReadWrite
+        );
+        let unknown_credentials = toml::from_str::<CaConfig>(
+            r#"
+[mcp.servers.local]
+command = "/usr/bin/env"
+host_credentials = "write"
+"#,
+        );
+        assert!(unknown_credentials.is_err());
+
         let unknown = toml::from_str::<CaConfig>(
             r#"
 [mcp.servers.local]
@@ -9250,6 +9320,34 @@ open_editor = "ctrl+k"
     }
 
     #[test]
+    fn steer_running_command_defaults_to_cancel_and_parses_modes() {
+        let default: CaConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            default.agent.steer_running_command,
+            SteerRunningCommand::Cancel
+        );
+        assert_eq!(
+            AgentConfig::default().steer_running_command,
+            SteerRunningCommand::Cancel
+        );
+        let background: CaConfig =
+            toml::from_str("[agent]\nsteer_running_command = 'background'\n").unwrap();
+        assert_eq!(
+            background.agent.steer_running_command,
+            SteerRunningCommand::Background
+        );
+        let wait: CaConfig = toml::from_str("[agent]\nsteer_running_command = 'wait'\n").unwrap();
+        assert_eq!(wait.agent.steer_running_command, SteerRunningCommand::Wait);
+        let cancel: CaConfig =
+            toml::from_str("[agent]\nsteer_running_command = 'cancel'\n").unwrap();
+        assert_eq!(
+            cancel.agent.steer_running_command,
+            SteerRunningCommand::Cancel
+        );
+        assert!(toml::from_str::<CaConfig>("[agent]\nsteer_running_command = 'detach'\n").is_err());
+    }
+
+    #[test]
     fn discovery_and_local_recall_defaults_are_explicit_opt_ins() {
         let default: CaConfig = toml::from_str("").unwrap();
         assert_eq!(default.agent.tool_discovery, ToolDiscoveryMode::Thin);
@@ -9798,6 +9896,7 @@ open_editor = "ctrl+k"
                 network: false,
                 oauth: McpOAuthConfig::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let mechanistic = MechanisticMcpConfig {

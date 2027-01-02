@@ -444,7 +444,7 @@ fn unlock_line(actions: &[crate::app::ApprovalAction]) -> String {
             crate::app::ApprovalAction::ToolAlways => "s allows this tool always",
             crate::app::ApprovalAction::PathAlways => "p allows this path always",
             crate::app::ApprovalAction::EditCommand => "e edits the command",
-            crate::app::ApprovalAction::Yolo => "a yolo, stop asking",
+            crate::app::ApprovalAction::Yolo => "a yolo, a again confirms",
             crate::app::ApprovalAction::AlwaysDeny => "x always denies",
             crate::app::ApprovalAction::Deny => "n denies",
         })
@@ -2515,7 +2515,7 @@ mod tests {
             row.attention_detail
         );
         assert!(
-            row.attention_detail.contains("a yolo, stop asking")
+            row.attention_detail.contains("a yolo, a again confirms")
                 || row.attention_detail.contains("[a]"),
             "{}",
             row.attention_detail
