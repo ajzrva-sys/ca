@@ -30,6 +30,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
+| Diagnostic locations | `src/diagnostic_location.rs`. Transcript `path:line` spans become `/links` targets when the path stays in the workspace. `read_file` `around_line` opens that window. |
 | `execute_code` | `src/execute_code.rs`. Compiles one std-only Rust program with a resolved host `rustc`, runs it under the parent sandbox, and serves nested `ca_tool` calls with that same sandbox. Nested network stays off. Compile-time include and env macros are rejected. |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs`. `search_files` and `glob` keep existing walk limits. A time or size budget returns matches found so far plus a partial trailer, skipped directories, and a path-filter retry hint. |
 | Cloud-only placeholders | `src/cloud_files.rs`. `search_files`, `glob`, and `list_dir` skip files whose metadata marks them cloud-only and report the skip count. An explicit `read_file` still reads a named file and notes that it is cloud-only. Linux production returns false without extra I/O. Tests inject the detector. |
