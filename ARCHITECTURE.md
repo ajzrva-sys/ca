@@ -46,6 +46,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Hint edits | `src/harness_hints.rs` |
 | Security records | `src/security_journal.rs` |
 | External effects | `crates/ca-automation/src/runtime.rs` (`RunStore`) |
+| Local archive sync | `crates/ca-automation/src/local_sync.rs`. Local controller profiles copy without host `rsync`. Remote controllers still use fixed SSH and `rsync`. |
 
 `codex-team` re-exports the evaluator. It does not own a second one.
 
