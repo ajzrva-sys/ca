@@ -38,6 +38,7 @@ Module ownership for the current tree. The previous long map is archived at
 | `web_fetch` SSRF | `src/web_fetch.rs`. Production refuses loopback, private, CGNAT, link-local, unspecified, and metadata addresses on every hop. Each hop resolves once, pins the checked addresses, and verifies the connected peer when it is available. |
 | Destructive edit approval | `src/precise_edit.rs`. A write or edit that would delete more than the configured share of a non-trivial existing file needs a fresh approval even under `/yolo` or an allow rule. The card names the loss. Headless fails the call. |
 | Literal tool-call repair | `src/prose_recovery.rs`, `src/agent/literal_repair.rs`. Conservative schema-checked recovery of a malformed or textual tool frame before the existing anomaly or retry path. Repaired calls keep the normal approval path. |
+| Incomplete streamed tool calls | `finalize_streamed_tool_calls` in `src/main.rs` and `AssistantTurnAssembler::finish` in `src/agent/stream.rs`. A missing id, name, or arguments, or a Finish finalize mismatch, ends the turn with `provider sent an incomplete tool call` and runs no tool. |
 | Host-mediated HTTP, Git, and SSH | `src/mediated_ops.rs`. `ssh_operation` batches related remote commands and reuses a private ControlMaster connection when available. |
 | Child admission | `src/agent/subagent.rs`, `src/execution_grant.rs` |
 | Jobs and environment | `src/jobs.rs` |
@@ -71,6 +72,7 @@ Function names below were read from this tree. Line numbers drift. Search the na
 | Process entry and CLI parse | `main` (`src/main.rs` line 274), `parse_launch_args` (1488), `parse_cli_args` (1879) |
 | TUI session | `run_tui` (`src/main.rs` line 4913) |
 | One model turn | `forward_turn_attempt` (`src/main.rs` line 35274) |
+| Streamed tool finalize | `finalize_streamed_tool_calls` and `StreamMsg::Finish` in `src/main.rs` |
 | Filter stop during a turn | `enforce_provider_filter_stop` (`src/main.rs` line 35746) |
 | Tool batch and dispatch | `execute_pending_tools_async` (39660), `execute_tool_dispatch` (39917) |
 | Untrusted `web_fetch` URL | `fetch_needs_provenance_prompt` in `src/fetch_provenance.rs`, then the interactive tool gate in `execute_pending_tools_in_privacy_context`, child dispatch in `src/agent/subagent.rs`, and `execute_code` stubs |

@@ -1278,7 +1278,7 @@ impl AgentRunner for ProviderAgentRunner {
                         }
                         _ => {}
                     }
-                }) => result.map_err(|error| error.to_string()),
+                }) => result.map_err(|error| error.turn_failure_message()),
             };
             let assembled = match assembled_result {
                 Ok(mut assembled) => {
@@ -8544,7 +8544,7 @@ pub async fn run_subagent(
 
         let turn = match crate::agent::stream::consume_stream(&mut stream, |_| {}).await {
             Ok(turn) => turn,
-            Err(error) => return format!("Subagent error: {error}"),
+            Err(error) => return format!("Subagent error: {}", error.turn_failure_message()),
         };
         let content = turn.content;
         let response_items = turn.response_items;

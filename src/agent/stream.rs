@@ -548,7 +548,21 @@ pub enum ProviderError {
     PrivacyBlocked { detail: String },
 }
 
+pub(crate) const INCOMPLETE_PROVIDER_TOOL_CALL: &str = "provider sent an incomplete tool call";
+
 impl ProviderError {
+    pub(crate) fn is_incomplete_tool_call(&self) -> bool {
+        matches!(self, Self::UnresolvedToolCall { .. })
+    }
+
+    pub(crate) fn turn_failure_message(&self) -> String {
+        if self.is_incomplete_tool_call() {
+            INCOMPLETE_PROVIDER_TOOL_CALL.to_string()
+        } else {
+            self.to_string()
+        }
+    }
+
     pub(crate) fn http(status: u16) -> Self {
         Self::Http {
             status,

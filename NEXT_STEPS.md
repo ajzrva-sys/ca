@@ -7,6 +7,11 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## Incomplete streamed tool-call finalize
+
+Status: Done
+Interactive streamed tool finalize fails closed with `provider sent an incomplete tool call` when a call is missing id, name, or arguments, or when Finish sees a finalize mismatch. The plan is [BUG-incomplete-streamed-tool-call](docs/exec-plans/completed/BUG-incomplete-streamed-tool-call.md). This is not the queue.
+
 ## Durable turn-journal lock and persist errors
 
 Status: Done
