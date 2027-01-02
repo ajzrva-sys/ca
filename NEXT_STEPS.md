@@ -1,5 +1,10 @@
 # Next steps
 
+## Incomplete streamed tool-call finalize
+
+Status: Done
+Interactive streamed tool finalize fails closed with `provider sent an incomplete tool call` when a call is missing id, name, or arguments, or when Finish sees a finalize mismatch. The plan is [BUG-incomplete-streamed-tool-call](docs/exec-plans/completed/BUG-incomplete-streamed-tool-call.md). This is not the queue.
+
 ## Durable turn-journal lock and persist errors
 
 Status: Done

@@ -37,6 +37,7 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+Incomplete streamed tool-call selectors: `incomplete_tool_call`, `shared_scripted_incomplete_tool_call`, `headless_incomplete_tool_call`, `repeated_unavailable_tool_call_fails_closed`, `provider_failure_preserves_partial_text_without_unresolved_tools`.
 Turn-journal lock and persist selectors: `cancel_persist_failure_is_reported`, `close_persist_failure_is_reported_and_keeps_the_journal`, `portable_exclusive_file_lock_fails_closed_when_held`, `interrupt_reports_turn_journal_cancel_persist_failure`, `close_persist_warning_is_appended_to_status`, `resume_waits_out_a_brief_foreign_lock_holder`, `turn_journal`.
 Isolated-worker handshake selectors: `release_worker_runs_one_command_only_after_confinement_and_acceptance`, `empty_ready_file_is_not_a_complete_handshake`, `published_handshake_file_is_complete_when_visible`, `mismatched_ready_identity_runs_no_command`.
 Hermetic `ca-automation` lib selectors: `local_sync`, `isolated_cargo_keeps_proxy_argv0_and_host_rustup_home`, `isolated_grants_omit_cargo_credentials_and_sibling_toolchains`, `trusted_proxy_rejects_symlink_to_non_executable_outside_trusted_dirs`, `automation_workflow`, `changed_file_selection_is_focused_except_for_cross_cutting_inputs`, `private_body_keeps_rmeta_while_public_signature_changes_it`, `private_batch_actual_cross_filesystem_metadata_and_faults`. Run `cargo test --locked --offline -p ca-automation --lib` with `< /dev/null`.
