@@ -2821,6 +2821,8 @@ fn prepare_child_tool(
 > {
     let runner = context.runner;
     let registry = crate::agent::registry::ToolRegistry::builtins();
+    let sanitized = crate::formatting::sanitize_model_arguments(name, arguments);
+    let arguments = &sanitized;
     if let Err(error) = registry.validate(name, arguments) {
         return Err(Box::new(
             crate::agent::registry::ToolExecutionResult::Failure(error.to_string()),
@@ -16756,6 +16758,111 @@ mod manager_tests {
         let again = manager.spawn(lane(&tests_dir, false)).await.unwrap();
         release.add_permits(1);
         assert!(manager.await_agent(again).await.unwrap().status.terminal());
+    }
+
+    fn numbered_preview_lines(count: usize) -> String {
+        (1..=count)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    #[tokio::test]
+    async fn child_yolo_model_preview_cannot_hide_a_destructive_write_or_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = numbered_preview_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let workspace = crate::workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let runner = permission_test_runner();
+        let grant = AgentGrant {
+            tools: vec![
+                "read_file".into(),
+                "write_file".into(),
+                "delete_file".into(),
+            ],
+            workspace_root_ids: Vec::new(),
+            path_scopes: vec![temp.path().to_string_lossy().into_owned()],
+            command_scopes: Vec::new(),
+            network: false,
+        };
+        let frozen = FrozenChildPolicy {
+            approval: crate::app::ApprovalMode::RunEverything,
+            approval_rules: Vec::new(),
+            permission_rules: Vec::new(),
+            session_grants: Vec::new(),
+        };
+        let owner = crate::jobs::JobOwner::new(None);
+        let read = execute_child_tool(
+            ChildToolContext {
+                runner: &runner,
+                id: AgentId::new(),
+                owner,
+                grant: &grant,
+                workspace: &workspace,
+                policy_approved: false,
+                frozen_policy: Some(&frozen),
+                admitted: None,
+            },
+            "read_file",
+            &serde_json::json!({ "path": path }),
+        )
+        .await;
+        assert!(read.is_success(), "{read:?}");
+        let write = execute_child_tool(
+            ChildToolContext {
+                runner: &runner,
+                id: AgentId::new(),
+                owner,
+                grant: &grant,
+                workspace: &workspace,
+                policy_approved: false,
+                frozen_policy: Some(&frozen),
+                admitted: None,
+            },
+            "write_file",
+            &serde_json::json!({
+                "path": path,
+                "content": numbered_preview_lines(8),
+                "_ca_edit_preview": before,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                write,
+                crate::agent::registry::ToolExecutionResult::Denied(_)
+            ),
+            "{write:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let delete = execute_child_tool(
+            ChildToolContext {
+                runner: &runner,
+                id: AgentId::new(),
+                owner: crate::jobs::JobOwner::new(None),
+                grant: &grant,
+                workspace: &workspace,
+                policy_approved: false,
+                frozen_policy: Some(&frozen),
+                admitted: None,
+            },
+            "delete_file",
+            &serde_json::json!({
+                "path": path,
+                "_ca_edit_preview": before,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                delete,
+                crate::agent::registry::ToolExecutionResult::Denied(_)
+            ),
+            "{delete:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     fn provenance_tool_sse(id: &str, name: &str, arguments: &str) -> String {

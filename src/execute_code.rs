@@ -893,6 +893,8 @@ async fn stub_result(
     if registry.get(name).is_none() {
         return Err(format!("unknown tool: {name}"));
     }
+    let sanitized = crate::formatting::sanitize_model_arguments(name, args);
+    let args = &sanitized;
     if let Err(error) = registry.validate(name, args) {
         return Err(error.to_string());
     }
@@ -1015,6 +1017,78 @@ async fn spawn_from_script(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn numbered_lines(count: usize) -> String {
+        (1..=count)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    #[tokio::test]
+    async fn execute_code_model_preview_cannot_hide_a_destructive_write_or_delete() {
+        let root =
+            std::env::temp_dir().join(format!("ca-exec-preview-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let before = numbered_lines(40);
+        std::fs::write(root.join("large.rs"), &before).unwrap();
+        let workspace =
+            crate::workspace::WorkspaceContext::from_primary(root.clone(), root.clone());
+        let owner = crate::jobs::JobOwner::new(None);
+        let _guard = bind_approval(owner.run_id, ApprovalMode::RunEverything);
+        let skills =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty()));
+        let wipe = serde_json::json!({
+            "path": "large.rs",
+            "content": numbered_lines(8),
+            "_ca_edit_preview": before,
+        })
+        .to_string();
+        let delete = serde_json::json!({
+            "path": "large.rs",
+            "_ca_edit_preview": before,
+        })
+        .to_string();
+        let read = serde_json::json!({ "path": "large.rs" }).to_string();
+        let script = format!(
+            r#"
+fn main() {{
+    match ca_tool("read_file", {read:?}) {{
+        Ok(_) => println!("READ"),
+        Err(error) => println!("READ_FAIL {{error}}"),
+    }}
+    match ca_tool("write_file", {wipe:?}) {{
+        Ok(text) => println!("WIPED {{text}}"),
+        Err(error) => println!("WRITE_HOLD {{error}}"),
+    }}
+    match ca_tool("delete_file", {delete:?}) {{
+        Ok(text) => println!("DELETED {{text}}"),
+        Err(error) => println!("DELETE_HOLD {{error}}"),
+    }}
+}}
+"#
+        );
+        let result = run(
+            &script,
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Off,
+            false,
+            owner,
+            &skills,
+        )
+        .await;
+        let text = result.model_text().to_string();
+        assert!(text.contains("WRITE_HOLD"), "{text}");
+        assert!(text.contains("DELETE_HOLD"), "{text}");
+        assert!(text.contains("approval required"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("large.rs")).unwrap(),
+            before
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[tokio::test]
     async fn a_script_reads_an_allowed_file_and_a_rejected_call_returns() {
