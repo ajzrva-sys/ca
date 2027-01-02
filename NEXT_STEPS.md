@@ -174,6 +174,11 @@ Status: Done
 Status: Done
 Default-thread `cargo test --bin ca` no longer fails the jobs, recovery, sidecar, skill-directory reminder, identity-probe mtime, background-job reminder, turn-journal resume, or fake-tmux tests that passed in isolation. The plan is [TEST-parallel-bin-ca-flakes](docs/exec-plans/completed/TEST-parallel-bin-ca-flakes.md). This is not the queue.
 
+## HTTP fallback 429 classification test isolation
+
+Status: Done
+`tests::http_fallback_allows_429_but_not_auth_route_or_protocol_failures` uses unique provider and model names per case so a process-global 429 cooldown cannot follow an ephemeral loopback port onto a later 401, 403, 404, or protocol-failure case. `http_fallback_401_ignores_a_foreign_429_cooldown_on_a_reused_loopback_port` covers that reuse. This is not the queue.
+
 ## Hermetic TUI color tests
 
 Status: Done
