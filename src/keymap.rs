@@ -249,7 +249,7 @@ impl KeyStroke {
     }
 
     fn validate(self) -> anyhow::Result<()> {
-        if self.is_ctrl_char('c') || self.is_ctrl_char('d') {
+        if self.is_ctrl_char('c') || self.is_ctrl_char('d') || self.is_ctrl_char('z') {
             anyhow::bail!("{} is reserved for emergency control", self);
         }
         if self.modifiers == KeyModifiers::CONTROL
@@ -706,6 +706,7 @@ mod tests {
         assert!("down ctrl+x".parse::<KeyChord>().is_err());
         assert!("s".parse::<KeyChord>().is_err());
         assert!("ctrl+c".parse::<KeyChord>().is_err());
+        assert!("ctrl+z".parse::<KeyChord>().is_err());
         assert!("enter".parse::<KeyChord>().is_err());
         assert!("esc".parse::<KeyChord>().is_err());
         assert_eq!(
@@ -836,6 +837,7 @@ mod tests {
             "x",
             "ctrl+c",
             "ctrl+d",
+            "ctrl+z",
             "ctrl+r",
             "ctrl+j",
             "ctrl+v",

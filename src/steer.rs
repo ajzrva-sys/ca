@@ -46,6 +46,34 @@ pub fn wrap_steer(text: &str) -> String {
     steer_envelope(text, false)
 }
 
+#[must_use]
+pub fn moved_to_job_result(id: crate::jobs::JobId) -> String {
+    format!(
+        "Moved running command to job {id}\nThe command kept its output, sandbox, owner, and path locks. Call await_job with job_id \"{id}\" to wait for it."
+    )
+}
+
+pub async fn hold_running_command_for_steer(
+    manager: &crate::jobs::JobManager,
+    mode: crate::config::SteerRunningCommand,
+    owner: crate::jobs::JobOwner,
+) -> bool {
+    let running = manager.running_run_commands_owned(owner).await;
+    if running.is_empty() {
+        return false;
+    }
+    match mode {
+        crate::config::SteerRunningCommand::Cancel => false,
+        crate::config::SteerRunningCommand::Wait => true,
+        crate::config::SteerRunningCommand::Background => {
+            for id in running {
+                let _ = manager.promote_for_steer_owned(id, owner).await;
+            }
+            true
+        }
+    }
+}
+
 /// Same envelope as [`wrap_steer`], plus the interrupt note.
 #[must_use]
 pub fn wrap_cancel(text: &str) -> String {
@@ -55,8 +83,8 @@ pub fn wrap_cancel(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        truncate_chars, wrap_cancel, wrap_steer, CLOSING_NOTE, INTERRUPT_NOTE, STEER_CHAR_LIMIT,
-        WORKING_NOTE,
+        hold_running_command_for_steer, moved_to_job_result, truncate_chars, wrap_cancel,
+        wrap_steer, CLOSING_NOTE, INTERRUPT_NOTE, STEER_CHAR_LIMIT, WORKING_NOTE,
     };
 
     #[test]
@@ -107,5 +135,146 @@ mod tests {
         assert!(text.contains("stop and listen"));
         assert!(text.contains(CLOSING_NOTE));
         assert!(text.contains("interrupt"));
+    }
+
+    async fn start_marked_command(
+        manager: &crate::jobs::JobManager,
+        owner: crate::jobs::JobOwner,
+        command: &str,
+        cwd: &tempfile::TempDir,
+    ) -> crate::jobs::JobId {
+        let id = manager
+            .start_sandboxed_owned_with_origin(
+                command,
+                cwd.path().to_string_lossy().into_owned(),
+                false,
+                std::time::Duration::from_secs(8),
+                vec![std::fs::canonicalize(cwd.path()).unwrap()],
+                false,
+                crate::sandbox::SandboxMode::PolicyOnly,
+                owner,
+                crate::jobs::JobOrigin::ModelTool,
+            )
+            .await
+            .unwrap();
+        manager.mark_run_command_owned(id, owner).await.unwrap();
+        id
+    }
+
+    async fn wait_for_stdout(
+        manager: &crate::jobs::JobManager,
+        id: crate::jobs::JobId,
+        owner: crate::jobs::JobOwner,
+        needle: &str,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let job = manager.get_owned(id, owner).await.unwrap();
+            if job.stdout.contains(needle) {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("job {id} did not print {needle:?}: {job:?}");
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_background_moves_a_running_command_and_keeps_output() {
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = crate::jobs::JobManager::new();
+        let owner = crate::jobs::JobOwner::new(None);
+        let id = start_marked_command(
+            &manager,
+            owner,
+            "printf before; sleep 0.4; printf after",
+            &cwd,
+        )
+        .await;
+        wait_for_stdout(&manager, id, owner, "before").await;
+        let waiter = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.await_foreground_job_owned(id, owner).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            hold_running_command_for_steer(
+                &manager,
+                crate::config::SteerRunningCommand::Background,
+                owner,
+            )
+            .await
+        );
+        let outcome = waiter.await.unwrap().unwrap();
+        let crate::jobs::ForegroundJobOutcome::Promoted(job) = outcome else {
+            panic!("expected promotion, got {outcome:?}");
+        };
+        assert!(job.background);
+        assert!(manager.steer_detached_owned(id, owner).await);
+        let result = moved_to_job_result(id);
+        assert!(result.contains(&format!("Moved running command to job {id}")));
+        assert!(result.contains("await_job"));
+        wait_for_stdout(&manager, id, owner, "beforeafter").await;
+        let finished = manager.await_job_owned(id, owner).await.unwrap();
+        assert_eq!(
+            finished.status,
+            crate::jobs::JobStatus::Completed { exit_code: 0 }
+        );
+        assert_eq!(finished.stdout, "beforeafter");
+        assert!(finished.background);
+    }
+
+    #[tokio::test]
+    async fn steer_wait_leaves_the_running_command_in_the_foreground() {
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = crate::jobs::JobManager::new();
+        let owner = crate::jobs::JobOwner::new(None);
+        let id = start_marked_command(&manager, owner, "sleep 2", &cwd).await;
+        assert!(
+            hold_running_command_for_steer(
+                &manager,
+                crate::config::SteerRunningCommand::Wait,
+                owner,
+            )
+            .await
+        );
+        let job = manager.get_owned(id, owner).await.unwrap();
+        assert_eq!(job.status, crate::jobs::JobStatus::Running);
+        assert!(!job.background);
+        manager.kill_owned(id, owner).await.unwrap();
+        manager.await_job_owned(id, owner).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn steer_cancel_still_kills_the_foreground_command() {
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = crate::jobs::JobManager::new();
+        let owner = crate::jobs::JobOwner::new(None);
+        let id = start_marked_command(&manager, owner, "sleep 30", &cwd).await;
+        let waiter = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.await_foreground_job_owned(id, owner).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            !hold_running_command_for_steer(
+                &manager,
+                crate::config::SteerRunningCommand::Cancel,
+                owner,
+            )
+            .await
+        );
+        waiter.abort();
+        let _ = waiter.await;
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.await_job_owned(id, owner),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(stopped.status, crate::jobs::JobStatus::Cancelled);
+        assert!(!stopped.background);
     }
 }

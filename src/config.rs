@@ -97,6 +97,21 @@ pub struct CaConfig {
         skip_serializing_if = "crate::ui_settings::UiConfig::is_default"
     )]
     pub ui: crate::ui_settings::UiConfig,
+    #[serde(default, skip_serializing_if = "JobsConfig::is_default")]
+    pub jobs: JobsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct JobsConfig {
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pub timing_history: bool,
+}
+
+impl JobsConfig {
+    pub fn is_default(&self) -> bool {
+        !self.timing_history
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1025,6 +1040,20 @@ fn default_lsp_timeout() -> u64 {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpHostCredentialAccess {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+impl McpHostCredentialAccess {
+    pub const fn is_read_write(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTransport {
     #[default]
@@ -1102,6 +1131,8 @@ pub struct McpServerConfig {
     pub oauth: McpOAuthConfig,
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub host_credentials: McpHostCredentialAccess,
 }
 
 impl std::fmt::Debug for McpServerConfig {
@@ -1119,6 +1150,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("network", &self.network)
             .field("oauth", &self.oauth)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("host_credentials", &self.host_credentials)
             .finish()
     }
 }
@@ -1476,6 +1508,27 @@ pub struct ProviderConfig {
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "ProviderTimeoutConfig::is_default")]
     pub timeout: ProviderTimeoutConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawApiKeyFinding {
+    pub provider: String,
+    pub config_path: PathBuf,
+    pub migratable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrateRawApiKeysReport {
+    pub config_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub migrated_providers: Vec<String>,
+    pub skipped_providers: Vec<String>,
+}
+
+struct RawApiKeyRecord {
+    provider: String,
+    value: String,
+    migratable: bool,
 }
 
 /// Secret-free model metadata read directly from one named profile.
@@ -1975,6 +2028,30 @@ pub struct AgentConfig {
     /// Files with fewer lines than this stay exempt unless they are large in bytes.
     #[serde(default = "default_destructive_edit_min_lines")]
     pub destructive_edit_min_lines: usize,
+    #[serde(
+        default = "default_steer_running_command",
+        skip_serializing_if = "SteerRunningCommand::is_cancel"
+    )]
+    pub steer_running_command: SteerRunningCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SteerRunningCommand {
+    Background,
+    Wait,
+    #[default]
+    Cancel,
+}
+
+impl SteerRunningCommand {
+    pub const fn is_cancel(&self) -> bool {
+        matches!(self, Self::Cancel)
+    }
+}
+
+fn default_steer_running_command() -> SteerRunningCommand {
+    SteerRunningCommand::Cancel
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2133,6 +2210,7 @@ impl Default for AgentConfig {
             mutation_sensitivity_timeout_secs: default_mutation_sensitivity_timeout(),
             destructive_edit_loss_percent: default_destructive_edit_loss_percent(),
             destructive_edit_min_lines: default_destructive_edit_min_lines(),
+            steer_running_command: default_steer_running_command(),
         }
     }
 }
@@ -2175,6 +2253,7 @@ impl Default for CaConfig {
             email: EmailConfig::default(),
             goals: crate::goal::GoalConfig::default(),
             ui: crate::ui_settings::UiConfig::default(),
+            jobs: JobsConfig::default(),
         }
     }
 }
@@ -2809,6 +2888,132 @@ impl ConfigStore {
 
     pub fn creates_on_load(&self) -> bool {
         self.create_on_load
+    }
+
+    pub fn raw_api_key_findings(&self) -> anyhow::Result<Vec<RawApiKeyFinding>> {
+        Ok(self
+            .raw_api_key_records()?
+            .into_iter()
+            .map(|record| RawApiKeyFinding {
+                provider: record.provider,
+                config_path: self.path.clone(),
+                migratable: record.migratable,
+            })
+            .collect())
+    }
+
+    pub fn migrate_raw_api_keys(&self) -> anyhow::Result<MigrateRawApiKeysReport> {
+        if !self.writes_enabled {
+            anyhow::bail!(
+                "Persistent configuration changes are unavailable in bare mode; rerun without --profile bare"
+            );
+        }
+        let records = self.raw_api_key_records()?;
+        let skipped_providers = records
+            .iter()
+            .filter(|record| !record.migratable)
+            .map(|record| record.provider.clone())
+            .collect::<Vec<_>>();
+        let migratable = records
+            .into_iter()
+            .filter(|record| record.migratable)
+            .collect::<Vec<_>>();
+        if migratable.is_empty() {
+            return Ok(MigrateRawApiKeysReport {
+                config_path: self.path.clone(),
+                backup_path: None,
+                migrated_providers: Vec::new(),
+                skipped_providers,
+            });
+        }
+        if !self.path.is_file() {
+            anyhow::bail!("config.toml is missing");
+        }
+        let original = std::fs::read(&self.path)?;
+        let original_text = String::from_utf8(original.clone())
+            .map_err(|_| anyhow::anyhow!("config.toml is not valid UTF-8"))?;
+        let mut pending_stores = Vec::new();
+        for record in &migratable {
+            let account = self.secret_account(&record.provider);
+            match self.provider_secrets.load(&account)? {
+                Some(mut existing) => {
+                    let same = existing == record.value.as_bytes();
+                    existing.fill(0);
+                    if !same {
+                        anyhow::bail!(
+                            "saved credential for provider {} already exists and differs from the config value",
+                            record.provider
+                        );
+                    }
+                }
+                None => pending_stores.push((account, record.value.as_bytes().to_vec())),
+            }
+        }
+        let backup_path = write_private_config_backup(&self.path, &original)?;
+        let mut stored_accounts = Vec::new();
+        for (account, secret) in &pending_stores {
+            if let Err(error) = self.provider_secrets.store(account, secret) {
+                rollback_migrated_secrets(self, &stored_accounts);
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(error);
+            }
+            stored_accounts.push(account.clone());
+        }
+        let rewritten = match rewrite_raw_api_keys(&original_text, self, &migratable) {
+            Ok(rewritten) => rewritten,
+            Err(error) => {
+                rollback_migrated_secrets(self, &stored_accounts);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.atomic_write(&rewritten) {
+            let _ = self.atomic_write(&original_text);
+            rollback_migrated_secrets(self, &stored_accounts);
+            return Err(error);
+        }
+        if let Err(error) = verify_migrated_config(&rewritten, self, &migratable) {
+            let _ = self.atomic_write(&original_text);
+            rollback_migrated_secrets(self, &stored_accounts);
+            return Err(error);
+        }
+        Ok(MigrateRawApiKeysReport {
+            config_path: self.path.clone(),
+            backup_path: Some(backup_path),
+            migrated_providers: migratable
+                .into_iter()
+                .map(|record| record.provider)
+                .collect(),
+            skipped_providers,
+        })
+    }
+
+    fn raw_api_key_records(&self) -> anyhow::Result<Vec<RawApiKeyRecord>> {
+        if !self.path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&self.path)?;
+        let config: CaConfig = toml::from_str(&raw)?;
+        let mut records = Vec::new();
+        for (provider, settings) in config.providers {
+            if crate::google_auth::is_vertex(&settings) {
+                continue;
+            }
+            let value = settings.api_key.trim();
+            if value.is_empty()
+                || exact_environment_reference(value).is_some()
+                || self.keychain_reference_provider(value) == Some(provider.as_str())
+                || crate::provider_secrets::resembles_saved_reference(value)
+            {
+                continue;
+            }
+            records.push(RawApiKeyRecord {
+                provider,
+                value: value.to_string(),
+                migratable: !value.contains("${"),
+            });
+        }
+        records.sort_by(|left, right| left.provider.cmp(&right.provider));
+        Ok(records)
     }
 
     /// Read the bounded, secret-free shape of one strict named profile.
@@ -5548,6 +5753,88 @@ fn validate_api_key_update(api_key: &ProviderApiKeyUpdate) -> anyhow::Result<()>
     Ok(())
 }
 
+fn write_private_config_backup(config_path: &Path, contents: &[u8]) -> anyhow::Result<PathBuf> {
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("config path has no parent"))?;
+    let backup_path = parent.join(format!(
+        "{}.migrate-secrets.{}.bak",
+        config_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.toml"),
+        Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&backup_path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(backup_path)
+}
+
+fn rewrite_raw_api_keys(
+    raw: &str,
+    store: &ConfigStore,
+    records: &[RawApiKeyRecord],
+) -> anyhow::Result<String> {
+    let mut document = raw.parse::<toml_edit::DocumentMut>()?;
+    let providers = document
+        .get_mut("providers")
+        .and_then(toml_edit::Item::as_table_mut)
+        .ok_or_else(|| anyhow::anyhow!("providers table is missing"))?;
+    for record in records {
+        let table = providers
+            .get_mut(&record.provider)
+            .and_then(toml_edit::Item::as_table_mut)
+            .ok_or_else(|| {
+                anyhow::anyhow!("provider {} is no longer configured", record.provider)
+            })?;
+        table["api_key"] = toml_edit::value(store.keychain_reference(&record.provider));
+    }
+    let updated = document.to_string();
+    let _: CaConfig = toml::from_str(&updated)?;
+    Ok(updated)
+}
+
+fn verify_migrated_config(
+    raw: &str,
+    store: &ConfigStore,
+    records: &[RawApiKeyRecord],
+) -> anyhow::Result<()> {
+    let config: CaConfig = toml::from_str(raw)?;
+    for record in records {
+        let Some(provider) = config.providers.get(&record.provider) else {
+            anyhow::bail!("provider {} is no longer configured", record.provider);
+        };
+        if provider.api_key.trim() != store.keychain_reference(&record.provider) {
+            anyhow::bail!(
+                "provider {} config was not rewritten to a credential reference",
+                record.provider
+            );
+        }
+    }
+    Ok(())
+}
+
+fn rollback_migrated_secrets(store: &ConfigStore, accounts: &[String]) {
+    for account in accounts {
+        let _ = store.provider_secrets.delete(account);
+    }
+}
+
 fn exact_environment_reference(value: &str) -> Option<&str> {
     let environment = value.strip_prefix("${")?.strip_suffix('}')?;
     let mut characters = environment.chars();
@@ -7933,6 +8220,34 @@ command = "/usr/bin/true"
         assert_eq!(parsed.mcp.servers["local"].idle_timeout_secs, Some(5));
         assert_eq!(parsed.mcp.servers["other"].idle_timeout_secs, None);
 
+        let credentials: CaConfig = toml::from_str(
+            r#"
+[mcp.servers.reader]
+command = "/usr/bin/true"
+
+[mcp.servers.writer]
+command = "/usr/bin/true"
+host_credentials = "read-write"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            credentials.mcp.servers["reader"].host_credentials,
+            McpHostCredentialAccess::ReadOnly
+        );
+        assert_eq!(
+            credentials.mcp.servers["writer"].host_credentials,
+            McpHostCredentialAccess::ReadWrite
+        );
+        let unknown_credentials = toml::from_str::<CaConfig>(
+            r#"
+[mcp.servers.local]
+command = "/usr/bin/env"
+host_credentials = "write"
+"#,
+        );
+        assert!(unknown_credentials.is_err());
+
         let unknown = toml::from_str::<CaConfig>(
             r#"
 [mcp.servers.local]
@@ -9234,6 +9549,34 @@ open_editor = "ctrl+k"
     }
 
     #[test]
+    fn steer_running_command_defaults_to_cancel_and_parses_modes() {
+        let default: CaConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            default.agent.steer_running_command,
+            SteerRunningCommand::Cancel
+        );
+        assert_eq!(
+            AgentConfig::default().steer_running_command,
+            SteerRunningCommand::Cancel
+        );
+        let background: CaConfig =
+            toml::from_str("[agent]\nsteer_running_command = 'background'\n").unwrap();
+        assert_eq!(
+            background.agent.steer_running_command,
+            SteerRunningCommand::Background
+        );
+        let wait: CaConfig = toml::from_str("[agent]\nsteer_running_command = 'wait'\n").unwrap();
+        assert_eq!(wait.agent.steer_running_command, SteerRunningCommand::Wait);
+        let cancel: CaConfig =
+            toml::from_str("[agent]\nsteer_running_command = 'cancel'\n").unwrap();
+        assert_eq!(
+            cancel.agent.steer_running_command,
+            SteerRunningCommand::Cancel
+        );
+        assert!(toml::from_str::<CaConfig>("[agent]\nsteer_running_command = 'detach'\n").is_err());
+    }
+
+    #[test]
     fn discovery_and_local_recall_defaults_are_explicit_opt_ins() {
         let default: CaConfig = toml::from_str("").unwrap();
         assert_eq!(default.agent.tool_discovery, ToolDiscoveryMode::Thin);
@@ -9782,6 +10125,7 @@ open_editor = "ctrl+k"
                 network: false,
                 oauth: McpOAuthConfig::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let mechanistic = MechanisticMcpConfig {

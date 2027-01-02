@@ -1,5 +1,140 @@
 # Next steps
 
+## Memory ablation trial
+
+Status: Done
+`ca memory trial <memory-id> --task <fixture>` reruns one task with and without one saved memory. The with lane injects that record; the without lane does not. The report uses the existing paired bootstrap interval and McNemar check, then classifies the note as helps, no effect, ignored, or hurts. It also reports whether the with-memory replies referenced the record. The command never edits or deletes memories. This is not the queue.
+
+## Memory search rank comparison
+
+Status: Done
+`/memory search <query> --compare` and `ca memory search --compare` show BM25, semantic, and hybrid top-k ranks, scores, and drop-off without changing memories or ranking config. Semantic is unavailable when embeddings are not configured. The plan is [MEM-search-compare](docs/exec-plans/completed/MEM-search-compare.md). This is not the queue.
+
+## Raw config API key warning and migration
+
+Status: Done
+`ca --doctor` warns when a provider `api_key` is stored as a raw string and names the provider and config file without printing the key. TUI and headless launches print the same warning once to stderr. `ca config migrate-secrets` moves those keys into the provider secret store after `--yes` or an interactive confirm, keeps a `0600` backup, and `--dry-run` changes nothing. The plan is [SEC-raw-api-key-migration](docs/exec-plans/completed/SEC-raw-api-key-migration.md). This is not the queue.
+
+## TUI activity-row cache and off-tick undo I/O
+
+Status: Done
+The UI tick collects undo watch paths without stating or reading files. Metadata and changed-file reads run on `spawn_blocking`, and a later tick applies the result. Unchanged transcript activity rows are reused from a cache keyed by the live snapshot `Arc` pointer. The plan is [TUI-activity-undo-tick](docs/exec-plans/completed/TUI-activity-undo-tick.md). This is not the queue.
+
+## Diagnostic location jump
+
+Status: Done
+Compiler and linter locations in the transcript (`path:line:col`, rustc `-->`, tsc, Go, ESLint, Python traces) are `/links` targets when the path stays in the workspace. `o` or Enter opens the file in the pager at that line. `read_file` accepts `around_line` with optional `context`. This is not the queue.
+
+## TUI Ctrl+Z job control
+
+Status: Done
+Ctrl+Z in the interactive TUI restores the terminal on Unix, raises `SIGTSTP` for the process group, and re-enters with a full redraw after continue. Pending approvals, running jobs, and the agent turn stay untouched. Windows shows a status hint. The plan is [TUI-ctrl-z-job-control](docs/exec-plans/completed/TUI-ctrl-z-job-control.md). This is not the queue.
+
+## Opt-in job timing history
+
+Status: Done
+`[jobs] timing_history` defaults off. When on, repeated recognized test and build jobs store timing-only records keyed by a hash of the normalized command and working directory. Finished repeated runs show a one-line median comparison in the job result and TUI. `ca jobs history --clear` deletes the store. Arguments, environment, and output are not stored. This is not the queue.
+
+## Steer a running command into the background
+
+Status: Done
+When the user steers during a foreground `run_command`, `[agent] steer_running_command` can wait, cancel, or move that process into a managed job. Default `cancel` keeps the current interrupt. The plan is [STEER-running-command-background](docs/exec-plans/completed/STEER-running-command-background.md). This is not the queue.
+
+## TUI tool-batch loop freeze
+
+Status: Done
+The interactive loop no longer joins the tool-batch worker, so ticks, redraws, and Esc stay live while tools run. The batch still uses the 32 MiB `ca-tool-batch` stack and boxed futures. `StreamMsg::ToolBatch` resumes the turn, stale generations after cancel are ignored, and one batch runs at a time. The plan is [TUI-tool-batch-unjoin](docs/exec-plans/completed/TUI-tool-batch-unjoin.md). This is not the queue.
+
+## Auto-review honesty and card yolo confirm
+
+Status: Done
+`--auto-review` help, CLI_REFERENCE, USER_GUIDE, GETTING_STARTED, doctor, and TUI labels describe auto-review as auto-running local tools, including file writes and shell commands, inside the sandbox, while named gates still ask. TUI sessions default to auto-review; headless runs default to require-approval unless `--auto-review` or `--yolo` is set. Approval-card `a` asks for a second `a` within 3 seconds before switching the session to yolo. `auto_review_safe_invocation` is unchanged. The plan is [SEC-auto-review-honesty](docs/exec-plans/completed/SEC-auto-review-honesty.md). This is not the queue.
+
+## Incomplete streamed tool-call finalize
+
+Status: Done
+Interactive streamed tool finalize fails closed with `provider sent an incomplete tool call` when a call is missing id, name, or arguments, or when Finish sees a finalize mismatch. The plan is [BUG-incomplete-streamed-tool-call](docs/exec-plans/completed/BUG-incomplete-streamed-tool-call.md). This is not the queue.
+
+## Durable turn-journal lock and persist errors
+
+Status: Done
+Non-Unix targets take a real exclusive journal lock through `File::try_lock`. Cancel and close return persist errors, and interrupt or turn completion shows the failure on TUI status and stderr. Resume still retries a brief busy lock for 1s. The plan is [SES-turn-journal-durable-lock](docs/exec-plans/completed/SES-turn-journal-durable-lock.md). This is not the queue.
+
+## Session temporary directory cleanup
+
+Status: Done
+Session commands still share `$TMPDIR/ca-session-{session_id}`. Closing a TUI, headless, or service session removes that directory after its jobs stop. Startup sweeps stale `ca-session-{uuid}` directories owned by the current user when the session is not live, without following symlinks. This is not the queue.
+
+## Prefix-grant approval fast path
+
+Status: Done
+A stored command-prefix grant no longer executes a `run_command` before deny rules and later residual checks. The live card still does not own `A`. The plan is [SEC-prefix-granted-fast-path](docs/exec-plans/completed/SEC-prefix-granted-fast-path.md). This is not the queue.
+
+## Host-key approval-hold bypass
+
+Status: Done
+A model cannot hide a destructive write or delete by supplying `_ca_edit_preview`. Host-only `_ca_*` keys are stripped before classification, the hold uses the real proposed bytes, and the approval card shows that diff. The plan is [SEC-host-key-approval-hold](docs/exec-plans/completed/SEC-host-key-approval-hold.md). This is not the queue.
+
+## execute_code nested sandbox and compile-time includes
+
+Status: Done
+Nested `execute_code` `ca_tool` calls keep the parent sandbox. Nested network stays off. Compile-time include and env macros are rejected. `rustc` is a resolved absolute compiler, not `RUSTC`. Required-mode compile uses the same sandbox. The plan is [SEC-execute-code-sandbox](docs/exec-plans/completed/SEC-execute-code-sandbox.md). This is not the queue.
+
+## Untrusted `web_fetch` provenance gaps
+
+Status: Done
+Child dispatch and `execute_code` stubs now re-check `web_fetch` provenance after outside reads. A typed URL matches only as a whole normalized token. The plan is [SEC-web-fetch-provenance-gaps](docs/exec-plans/completed/SEC-web-fetch-provenance-gaps.md). This is not the queue.
+
+## MCP and formatter host-credential writes
+
+Status: Done
+Networked stdio MCP servers read host Git, SSH, and GitHub credential files and cannot write them unless user config sets `host_credentials = "read-write"`. Project `.ca/mcp.toml` still needs the existing trust gate before that write grant applies. The formatter receives no host-credential grant. Ordinary `run_command` credential writes are unchanged. The plan is [SEC-mcp-credential-readonly](docs/exec-plans/completed/SEC-mcp-credential-readonly.md). This is not the queue.
+
+## MCP concurrent start serialization
+
+Status: Done
+Concurrent `ensure_started` and tool calls for the same MCP server share one start. A per-server lifecycle lock serializes start, refresh, idle park, close, and reconnect for that server; different servers still start in parallel. If `start_server` finds an existing running entry, it closes and kills the extra child through the discovery-failure path. Trust, network approval, and manifest pinning are unchanged. This is not the queue.
+
+## Isolated worker handshake publication
+
+Status: Done
+The isolated worker publishes `ready.json`, `dispatch.json`, and `result.json` by writing a sibling temp file and renaming it into place. Host and worker wait for a complete JSON handshake instead of treating a newly created empty file as ready. `release_worker_runs_one_command_only_after_confinement_and_acceptance` still requires `process-protection` before the command and still refuses a mismatched grant or a missing capability. The plan is [TEST-isolated-worker-handshake-race](docs/exec-plans/completed/TEST-isolated-worker-handshake-race.md). This is not the queue.
+
+## TUI transcript paint cost
+
+Status: Done
+Transcript paint no longer walks every conversation cell to apply the theme fallback. Fallback colors are applied when transcript lines, empty-session guidance, and control lines are built, and unused fallback-buffer cells are prefilled with the theme surface. Cursor blink scans only rows painted this frame. Link matching skips an empty link list. Rendered snapshots stay byte-identical. This is not the queue.
+
+## Partial search results on timeout
+
+Status: Done
+When `search_files` or `glob` hits its time or size budget, the tool returns the matches found so far plus `partial: searched N of M files; K skipped (timeout)`, the top skipped directories, and a path-filter retry hint. A timeout is not a bare error. Existing query limits stay the same. This is not the queue.
+
+## web_fetch SSRF hardening
+
+Status: Done
+Production `web_fetch` refuses loopback on every hop, including the first. Each hop resolves once, checks every address, pins the HTTP client to those checked addresses, and verifies the connected peer when it is available. Mixed public and private answers are refused. CGNAT, IPv4-mapped IPv6, unspecified, and metadata ranges stay blocked. Local fetch tests still reach a temporary loopback server through the `cfg(test)` policy. This is not the queue.
+
+## Formatter stdin close race
+
+Status: Done
+`formatting::run` classifies formatter stdout even when the child closes stdin before the parent write. A broken pipe on stdin is ignored, and `tokio::join!` keeps UTF-8 and size-bound errors instead of `formatter stdin failed`. `orc290_formatter_classifies_stdout_after_child_closes_stdin` delays the stdin write so `/usr/bin/printf` exits first. This is not the queue.
+
+## Cold identity inventory delivery flake
+
+Status: Done
+A warmed identity scan no longer spends the 25 ms owned-write budget on cache SHA-256 verification or probe-cache lock wait. Recorded automation delivery can finish after preparing a cold inventory that includes a large unrelated legacy history. SHA-256 verification stays on when `max_uncached_bytes > 0`. Budget 0 stays stamp-only. This is not the queue.
+
+## Hermetic ca-automation lib tests
+
+Status: Done
+`cargo test --locked --offline -p ca-automation --lib` no longer needs host `rsync` or a networked Cargo registry. Local controller sync copies with `crates/ca-automation/src/local_sync.rs` and keeps archive semantics for permissions, symlinks, delete, keep-both backups, and file lists. Isolated cargo and rustc keep the rustup proxy name. Isolated rustup reads are limited to `settings.toml` and the active toolchain, and isolated Cargo still sees only the sanitized registry. Cross-filesystem private-move fixtures use `/dev/shm` when `/tmp` shares the build device. This is not the queue.
+
+## check-change Clippy without `--no-deps`
+
+Status: Done
+`python3 scripts/check-change.py` lints `ca` without `--no-deps`, so pre-existing `crates/ca-automation` Clippy findings failed the lint stage. Those findings are fixed in the crate. `evaluate_harness` is unchanged. This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
@@ -30,6 +165,11 @@ Before enable, plugin show/enable lists declared programs, write paths, network 
 Status: Done
 An edit or write that would delete more than half of a non-trivial existing file asks again even under `/yolo`, auto-review, or an allow rule. The card names the loss. Headless yolo fails the call. The plan is [SEC-destructive-edit-approval](docs/exec-plans/completed/SEC-destructive-edit-approval.md). This is not the queue.
 
+## Destructive edit hold gaps
+
+Status: Done
+A generic service approval no longer satisfies the destructive-edit hold. The dedicated service approval event includes the loss summary and a bounded preview of the real proposed change. An existing file that cannot be measured also requires approval. The plan is [SEC-destructive-edit-hold-gaps](docs/exec-plans/completed/SEC-destructive-edit-hold-gaps.md). This is not the queue.
+
 ## Linux confinement helper for `--bin ca` tests
 
 Status: Done
@@ -39,6 +179,11 @@ Status: Done
 
 Status: Done
 Default-thread `cargo test --bin ca` no longer fails the jobs, recovery, sidecar, skill-directory reminder, identity-probe mtime, background-job reminder, turn-journal resume, or fake-tmux tests that passed in isolation. The plan is [TEST-parallel-bin-ca-flakes](docs/exec-plans/completed/TEST-parallel-bin-ca-flakes.md). This is not the queue.
+
+## HTTP fallback 429 classification test isolation
+
+Status: Done
+`tests::http_fallback_allows_429_but_not_auth_route_or_protocol_failures` uses unique provider and model names per case so a process-global 429 cooldown cannot follow an ephemeral loopback port onto a later 401, 403, 404, or protocol-failure case. `http_fallback_401_ignores_a_foreign_429_cooldown_on_a_reused_loopback_port` covers that reuse. This is not the queue.
 
 ## Hermetic TUI color tests
 
@@ -114,6 +259,11 @@ When local continuation compaction drops old steps, the fallback summary keeps a
 
 Status: Done
 `ca eval-matrix compare --input <path>` compares harness variants on one shared sampled task set. The seed is fixed, every variant runs the identical task IDs, and the report is stratified by difficulty from task metadata or historical pass-rate buckets. Each stratum shows pass rates, paired deltas, a paired-bootstrap confidence interval, and a McNemar check. The output says when the difference is not significant. This is measurement only and does not change `evaluate_harness`. This is not the queue.
+
+## Reviewed-session regression fixtures
+
+Status: Done
+`ca eval-matrix capture --session <id> --reviewed` writes a redacted regression fixture from any reviewed session, plus an editable expectations file for the tool sequence, forbidden tools, tool results, and final-file assertions. `ca eval-matrix replay --fixture <path> --mutate` requires drop, reorder, alter-args, and swap-results mutants to fail that fixture and reports a surviving mutant as weak. Failed-session export without `--reviewed` is unchanged. The plan is [EVAL-reviewed-session-regression](docs/exec-plans/completed/EVAL-reviewed-session-regression.md). This is not the queue.
 
 ## Failed-session offline regression replay
 
@@ -248,12 +398,17 @@ The agent dashboard puts approvals, then questions, then failed runs first. `Ctr
 ## OBS-339: Finished-turn receipt
 
 Status: Done
-The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, and `ca audit` lint for AGENTS.md and skill bundles. The harness-config eval matrix is the offline `eval-matrix` proposal on the ca-automation CLI. It does not promote, activate, or write config.
+The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison and a new one-command worktree implementer/reviewer. `ca audit` lint for AGENTS.md and skill bundles is [OBS-339-audit-agents-skills-lint](docs/exec-plans/completed/OBS-339-audit-agents-skills-lint.md). The harness-config eval matrix is the offline `eval-matrix` proposal on the ca-automation CLI. It does not promote, activate, or write config.
 
 ## TUI-AX8: Screen-reader mode
 
 Status: Done
-The plan is [TUI-AX8-screen-reader-mode.md](docs/exec-plans/completed/TUI-AX8-screen-reader-mode.md). Focused `screen_reader` tests passed (5). Leaving the alternate screen is the follow-up and is not this task.
+The plan is [TUI-AX8-screen-reader-mode.md](docs/exec-plans/completed/TUI-AX8-screen-reader-mode.md). Focused `screen_reader` tests passed (5).
+
+## TUI-AX8: Leave the alternate screen
+
+Status: Done
+When screen-reader mode is on, the TUI stays on the terminal's main screen. Enter, exit, resize, suspend/resume, panic restore, and external editor handoff skip `EnterAlternateScreen` and `LeaveAlternateScreen`. Default mode still uses the alternate screen. The plan is [TUI-AX8-leave-alternate-screen.md](docs/exec-plans/completed/TUI-AX8-leave-alternate-screen.md).
 
 ## TUI-14: Reduced motion
 
@@ -284,7 +439,7 @@ The plan is [SES-292-inflight-turn-journal.md](docs/exec-plans/active/SES-292-in
 ## Stale approval rejection after interrupt
 
 Status: ACTIVE
-The plan is [SES-stale-approval-cancellation.md](docs/exec-plans/active/SES-stale-approval-cancellation.md). Interrupt rejects a late approval from the cancelled batch and pairs unfinished tool calls with cancellation markers in the journal and conversation.
+The plan is [SES-stale-approval-cancellation.md](docs/exec-plans/active/SES-stale-approval-cancellation.md). Interrupt, steer, and workflow pause reject a late approval from the cancelled batch and pair unfinished tool calls with cancellation markers in the journal and conversation. A live card is bound to the current stream generation. Focused tests passed. Remaining: PR review.
 
 Linux and FreeBSD confinement is [ISO-338](docs/exec-plans/completed/ISO-338-linux-freebsd-confinement.md). Absent `child_execution` stays in-process. The full `./scripts/verify.sh` gate was not run for that change.
 
@@ -295,8 +450,8 @@ The plan is [BUG-mid-turn-auto-compaction](docs/exec-plans/active/BUG-mid-turn-a
 
 ## MCP advertised tool-manifest pinning
 
-Status: Active
-The plan is [MCP-manifest-pinning](docs/exec-plans/active/MCP-manifest-pinning.md). This pins each trusted MCP server's advertised tool names, descriptions, and input schemas. Drift requires `/mcp trust-manifest`. It does not replace SES-292.
+Status: Done
+Trusted MCP servers pin a canonical SHA-256 of advertised tool names, descriptions, and input schemas. A later drift, including after restart or `tools/list_changed`, hides those tools and refuses tool and resource calls until `/mcp trust-manifest <server> <sha256>`. `/mcp trust-manifest <server>` without the hash reprints the live drift and leaves the pin unchanged. Headless runs stay fail-closed. The plan is [MCP-manifest-pinning](docs/exec-plans/completed/MCP-manifest-pinning.md). This is not the queue.
 
 ## Hold allow while a command preview is hidden
 

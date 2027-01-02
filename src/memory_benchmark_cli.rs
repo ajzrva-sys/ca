@@ -1,11 +1,11 @@
-//! Offline recall fixture evaluation; never opens the user's memory stores.
+//! Memory CLI: offline recall fixtures, a read-only live search inspector, and paired memory trials.
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ca memory",
-    about = "Evaluate memory recall against an explicit offline fixture"
+    about = "Evaluate memory recall fixtures, inspect live memory search rankings, or run a paired memory trial"
 )]
 pub struct MemoryCli {
     #[arg(long, global = true, default_value = "default")]
@@ -16,6 +16,17 @@ pub struct MemoryCli {
 
 #[derive(Debug, Subcommand)]
 pub enum MemoryCommand {
+    Search {
+        query: Vec<String>,
+        #[arg(long)]
+        compare: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = crate::memory::DEFAULT_MEMORY_SEARCH_COMPARE_K)]
+        k: usize,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     Benchmark {
         fixture: PathBuf,
         #[arg(long, default_value_t = 5)]
@@ -33,57 +44,163 @@ pub enum MemoryCommand {
         #[arg(long, default_value_t = 70, value_parser = clap::value_parser!(u8).range(0..=100))]
         minimum_similarity_percent: u8,
     },
+    Trial {
+        memory_id: String,
+        #[arg(long, value_name = "PATH")]
+        task: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        workspace: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        memory_file: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        json_out: Option<PathBuf>,
+    },
 }
 
 pub async fn run(cli: MemoryCli) -> i32 {
-    let MemoryCommand::Benchmark {
-        fixture,
-        k,
-        semantic_scores,
-        minimum_similarity,
-        embedding_runtime,
-        embedding_model,
-        minimum_similarity_percent,
-    } = cli.command;
-    let result = if let (Some(runtime_id), Some(model_id)) = (embedding_runtime, embedding_model) {
-        match (
-            read_fixture(&fixture),
-            crate::runtime::RuntimePaths::discover(),
-            crate::runtime::ActiveProfile::parse(Some(&cli.profile)),
+    match cli.command {
+        MemoryCommand::Trial {
+            memory_id,
+            task,
+            workspace,
+            memory_file,
+            json_out,
+        } => match crate::memory_trial::run_memory_trial_cli(
+            &memory_id,
+            &task,
+            &cli.profile,
+            workspace.as_deref(),
+            memory_file.as_deref(),
+            json_out.as_deref(),
         ) {
-            (Ok(dataset), Ok(paths), Ok(profile)) => {
-                crate::memory::evaluate_local_recall_benchmark(
-                    &dataset,
-                    k,
-                    &paths,
-                    &profile,
-                    &crate::config::LocalHybridMemoryConfig {
-                        runtime_id,
-                        model_id,
-                        context_size: 2048,
-                        startup_timeout_secs: 30,
-                        minimum_similarity_percent,
-                    },
-                )
-                .await
-                .and_then(|report| {
-                    serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
-                })
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("ca memory trial: {error}");
+                2
             }
-            (Err(error), _, _) => Err(error),
-            (_, Err(error), _) => Err(error.to_string()),
-            (_, _, Err(error)) => Err(error.to_string()),
+        },
+        MemoryCommand::Search {
+            query,
+            compare,
+            json,
+            k,
+            workspace,
+        } => run_search(&cli.profile, query, compare, json, k, workspace).await,
+        MemoryCommand::Benchmark {
+            fixture,
+            k,
+            semantic_scores,
+            minimum_similarity,
+            embedding_runtime,
+            embedding_model,
+            minimum_similarity_percent,
+        } => {
+            let result = if let (Some(runtime_id), Some(model_id)) =
+                (embedding_runtime, embedding_model)
+            {
+                match (
+                    read_fixture(&fixture),
+                    crate::runtime::RuntimePaths::discover(),
+                    crate::runtime::ActiveProfile::parse(Some(&cli.profile)),
+                ) {
+                    (Ok(dataset), Ok(paths), Ok(profile)) => {
+                        crate::memory::evaluate_local_recall_benchmark(
+                            &dataset,
+                            k,
+                            &paths,
+                            &profile,
+                            &crate::config::LocalHybridMemoryConfig {
+                                runtime_id,
+                                model_id,
+                                context_size: 2048,
+                                startup_timeout_secs: 30,
+                                minimum_similarity_percent,
+                            },
+                        )
+                        .await
+                        .and_then(|report| {
+                            serde_json::to_string_pretty(&report).map_err(|error| error.to_string())
+                        })
+                    }
+                    (Err(error), _, _) => Err(error),
+                    (_, Err(error), _) => Err(error.to_string()),
+                    (_, _, Err(error)) => Err(error.to_string()),
+                }
+            } else {
+                evaluate(&fixture, k, semantic_scores.as_deref(), minimum_similarity)
+            };
+            match result {
+                Ok(report) => {
+                    println!("{report}");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("ca memory benchmark: {error}");
+                    2
+                }
+            }
         }
-    } else {
-        evaluate(&fixture, k, semantic_scores.as_deref(), minimum_similarity)
-    };
+    }
+}
+
+async fn run_search(
+    profile_name: &str,
+    query: Vec<String>,
+    compare: bool,
+    json: bool,
+    k: usize,
+    workspace: Option<PathBuf>,
+) -> i32 {
+    if !compare {
+        eprintln!("ca memory search: --compare is required");
+        return 2;
+    }
+    let query = query.join(" ");
+    let result = async {
+        let profile = crate::runtime::ActiveProfile::parse(Some(profile_name))
+            .map_err(|error| error.to_string())?;
+        let paths = crate::runtime::RuntimePaths::discover()
+            .map_err(|error| error.to_string())?
+            .for_profile(&profile);
+        let config =
+            crate::config::ConfigStore::for_process_only_load(&paths.config_file, profile.clone())
+                .load()
+                .map_err(|error| error.to_string())?;
+        let workspace = match workspace {
+            Some(path) => path,
+            None => std::env::current_dir().map_err(|error| error.to_string())?,
+        };
+        crate::memory::inspect_live_memory_search(
+            &paths,
+            &profile,
+            &config.memory,
+            &workspace,
+            &query,
+            k,
+        )
+        .await
+    }
+    .await;
     match result {
         Ok(report) => {
-            println!("{report}");
-            0
+            if json {
+                match crate::memory::render_memory_search_compare_json(&report) {
+                    Ok(body) => {
+                        println!("{body}");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("ca memory search: {error}");
+                        2
+                    }
+                }
+            } else {
+                print!("{}", crate::memory::render_memory_search_compare(&report));
+                0
+            }
         }
         Err(error) => {
-            eprintln!("ca memory benchmark: {error}");
+            eprintln!("ca memory search: {error}");
             2
         }
     }
@@ -206,5 +323,45 @@ mod tests {
             "101"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn memory_search_compare_cli_parses_query_json_and_k() {
+        let parsed = MemoryCli::try_parse_from([
+            "ca memory",
+            "search",
+            "provider",
+            "retry",
+            "--compare",
+            "--json",
+            "--k",
+            "3",
+        ])
+        .unwrap();
+        match parsed.command {
+            MemoryCommand::Search {
+                query,
+                compare,
+                json,
+                k,
+                ..
+            } => {
+                assert_eq!(query, vec!["provider", "retry"]);
+                assert!(compare);
+                assert!(json);
+                assert_eq!(k, 3);
+            }
+            MemoryCommand::Benchmark { .. } | MemoryCommand::Trial { .. } => {
+                panic!("expected search")
+            }
+        }
+        let missing_compare =
+            MemoryCli::try_parse_from(["ca memory", "search", "provider", "--json"]).unwrap();
+        match missing_compare.command {
+            MemoryCommand::Search { compare, .. } => assert!(!compare),
+            MemoryCommand::Benchmark { .. } | MemoryCommand::Trial { .. } => {
+                panic!("expected search")
+            }
+        }
     }
 }

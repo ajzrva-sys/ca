@@ -1,3 +1,4 @@
+
 use super::*;
 use app::{ResolvedToolStatus, ToolCall, ToolStatus};
 use base64::Engine as _;
@@ -9167,7 +9168,9 @@ fn repeated_unavailable_tool_call_fails_closed() {
 
     assert_eq!(
         finalize_streamed_tool_calls(partial, &advertised, true),
-        Err("search_files".to_string())
+        Err(FinalizeStreamedToolCallsError::RepeatedUnavailable(
+            "search_files".to_string()
+        ))
     );
 }
 
@@ -11241,6 +11244,11 @@ async fn http_fallback_allows_429_but_not_auth_route_or_protocol_failures() {
         ),
     ];
     for (status, body, attempts, expected) in cases {
+        let case_id = uuid::Uuid::new_v4();
+        let primary_provider = format!("http-fallback-primary-{case_id}");
+        let fallback_provider = format!("http-fallback-backup-{case_id}");
+        let primary_model = format!("http-fallback-one-{case_id}");
+        let fallback_model = format!("http-fallback-two-{case_id}");
         let (primary_url, primary_server) = test_provider_sequence(
             (0..attempts)
                 .map(|_| (status, body.clone()))
@@ -11252,7 +11260,7 @@ async fn http_fallback_allows_429_but_not_auth_route_or_protocol_failures() {
         let mut config = CaConfig::default();
         config.providers = std::collections::HashMap::from([
             (
-                "primary".into(),
+                primary_provider.clone(),
                 config::ProviderConfig {
                     google: None,
                     tool_schema_policy: Default::default(),
@@ -11260,12 +11268,12 @@ async fn http_fallback_allows_429_but_not_auth_route_or_protocol_failures() {
                     api_key: String::new(),
                     protocol: agent::ProviderProtocol::default(),
                     prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
-                    models: vec!["one".into()],
+                    models: vec![primary_model.clone()],
                     timeout: config::ProviderTimeoutConfig::default(),
                 },
             ),
             (
-                "backup".into(),
+                fallback_provider.clone(),
                 config::ProviderConfig {
                     google: None,
                     tool_schema_policy: Default::default(),
@@ -11273,26 +11281,26 @@ async fn http_fallback_allows_429_but_not_auth_route_or_protocol_failures() {
                     api_key: String::new(),
                     protocol: agent::ProviderProtocol::default(),
                     prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
-                    models: vec!["two".into()],
+                    models: vec![fallback_model.clone()],
                     timeout: config::ProviderTimeoutConfig::default(),
                 },
             ),
         ]);
-        config.defaults.provider = "primary".into();
-        config.defaults.model = "one".into();
+        config.defaults.provider = primary_provider.clone();
+        config.defaults.model = primary_model.clone();
         config.fallbacks = vec![fallback::ProviderFallbackRule {
-            provider: "primary".into(),
-            model: "one".into(),
-            fallback_provider: "backup".into(),
-            fallback_model: "two".into(),
+            provider: primary_provider.clone(),
+            model: primary_model.clone(),
+            fallback_provider: fallback_provider.clone(),
+            fallback_model: fallback_model.clone(),
             causes: fallback::default_fallback_causes(),
         }];
         let mut state = AppState::new(context::ShellHistory::in_memory());
         state.cwd = ".".into();
         state.current_model = Some(ModelInfo {
-            provider: "primary".into(),
-            id: "one".into(),
-            display_name: "one".into(),
+            provider: primary_provider.clone(),
+            id: primary_model.clone(),
+            display_name: primary_model.clone(),
         });
         state.messages.push(Message {
             retrieved_spans: Some(Vec::new()),
@@ -11329,7 +11337,8 @@ async fn http_fallback_allows_429_but_not_auth_route_or_protocol_failures() {
                     ..
                 }
             )));
-            assert!(String::from_utf8_lossy(&server.await.unwrap()).contains("\"model\":\"two\""));
+            assert!(String::from_utf8_lossy(&server.await.unwrap())
+                .contains(&format!("\"model\":\"{fallback_model}\"")));
         } else {
             start_llm_turn(&mut state, &config, &tx, &mut handle);
             handle.take().unwrap().await.unwrap();
@@ -11338,8 +11347,8 @@ async fn http_fallback_allows_429_but_not_auth_route_or_protocol_failures() {
                 .iter()
                 .any(|event| matches!(event, StreamMsg::FallbackActivated { .. })));
             assert!(events.iter().any(
-                |event| matches!(event, StreamMsg::Error { provider, .. } if provider == "primary")
-            ));
+                    |event| matches!(event, StreamMsg::Error { provider, .. } if provider == &primary_provider)
+                ));
             assert!(tokio::time::timeout(
                 std::time::Duration::from_millis(75),
                 fallback_listener.accept()
@@ -13219,6 +13228,256 @@ async fn await_job_tool_batch_reports_waiting_for_managed_job() {
         Some("Waiting for managed job…")
     );
     assert!(handle.is_some());
+    if let Some(handle) = handle {
+        handle.await.unwrap();
+    }
+}
+
+fn gated_tool_batch_state(call_id: &str) -> AppState {
+    let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+    state.cwd = "/workspace/ca".into();
+    state.turn_lifecycle.begin();
+    state.stream_generation = 7;
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: call_id.into(),
+            name: "await_job".into(),
+            arguments: r#"{"job_id":"00000000-0000-0000-0000-000000000001"}"#.into(),
+            status: ToolStatus::Running,
+            output: None,
+            started_at: Some(chrono::Utc::now()),
+        }]),
+        thinking: None,
+        timestamp: chrono::Utc::now(),
+        response_items: Vec::new(),
+    });
+    state
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_batch_loop_handles_tick_and_esc_while_batch_runs() {
+    let call_id = "tool-batch-loop-tick-esc";
+    let mut gate = install_tool_batch_test_gate(call_id);
+    let mut state = gated_tool_batch_state(call_id);
+    let config = CaConfig::default_config();
+    let runner = test_hook_runner();
+    let (tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = session::SessionStore::new(
+        std::env::temp_dir().join(format!("ca-tool-batch-loop-{}", uuid::Uuid::new_v4())),
+    );
+
+    let started = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        start_completed_tool_batch(&mut state, &config, &tx, &runner)
+    })
+    .await
+    .expect("start_completed_tool_batch returned while the batch was held");
+    let mut tool_task_handle = started;
+    assert!(tool_task_handle.is_some());
+    gate.wait_until_entered().await;
+
+    event_tx.send(tui::Event::Tick).unwrap();
+    event_tx
+        .send(tui::Event::Key(
+            KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ))
+        .unwrap();
+
+    let mut saw_tick = false;
+    let mut saw_esc = false;
+    let mut redraws = 0usize;
+    let mut cancel_handle = None;
+    let mut approval_task_handle = None;
+    let mut goal_task_handle = None;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !(saw_tick && saw_esc) {
+            tokio::select! {
+                Some(event) = event_rx.recv() => {
+                    if matches!(event, tui::Event::Tick) {
+                        state.advance_cursor_blink();
+                        let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+                        redraws += 1;
+                        saw_tick = true;
+                    } else {
+                        let cwd = state.cwd.clone();
+                        tui::input::handle_event(&mut state, &event, &cwd);
+                        if matches!(
+                            state.pending_input_action,
+                            Some(tui::commands::InputAction::StopTurn)
+                        ) {
+                            state.pending_input_action = None;
+                            stop_active_turn(
+                                &mut state,
+                                &store,
+                                TurnTaskHandles {
+                                    stream: &mut cancel_handle,
+                                    tools: &mut tool_task_handle,
+                                    approval: &mut approval_task_handle,
+                                    goal: &mut goal_task_handle,
+                                },
+                            );
+                            saw_esc = true;
+                        }
+                    }
+                }
+                Some(msg) = stream_rx.recv() => {
+                    if let StreamMsg::ToolBatch(_, generation) = msg {
+                        if generation == state.stream_generation {
+                            panic!("held batch finished before tick and Esc");
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("loop processed tick and Esc while the batch was held");
+
+    assert!(saw_tick);
+    assert_eq!(redraws, 1);
+    assert!(saw_esc);
+    assert_eq!(
+        state.turn_lifecycle.outcome,
+        activity::TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Stopped · draft kept")
+    );
+    assert_ne!(state.stream_generation, 7);
+
+    gate.release();
+    let stale = tokio::time::timeout(std::time::Duration::from_secs(2), stream_rx.recv()).await;
+    let applied_status = state.status_message.clone();
+    if let Ok(Some(StreamMsg::ToolBatch(outcome, generation))) = stale {
+        assert_ne!(
+            generation, state.stream_generation,
+            "cancelled batch outcome must stay on the old generation"
+        );
+        if generation == state.stream_generation {
+            for result in &outcome.results {
+                apply_tool_result(
+                    &mut state,
+                    &result.tool_id,
+                    &result.output,
+                    ToolStatus::Done,
+                );
+            }
+        }
+    }
+    assert_eq!(state.status_message, applied_status);
+    assert_eq!(
+        state.messages[0].tool_calls.as_ref().unwrap()[0].status,
+        ToolStatus::Running
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_batch_loop_ignores_stale_outcome_after_cancel() {
+    let call_id = "tool-batch-loop-stale-cancel";
+    let mut gate = install_tool_batch_test_gate(call_id);
+    let mut state = gated_tool_batch_state(call_id);
+    let config = CaConfig::default_config();
+    let runner = test_hook_runner();
+    let (tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = session::SessionStore::new(
+        std::env::temp_dir().join(format!("ca-tool-batch-stale-{}", uuid::Uuid::new_v4())),
+    );
+    let started_generation = state.stream_generation;
+
+    let mut tool_task_handle = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        start_completed_tool_batch(&mut state, &config, &tx, &runner)
+    })
+    .await
+    .expect("start_completed_tool_batch returned while the batch was held");
+    gate.wait_until_entered().await;
+
+    let mut cancel_handle = None;
+    let mut approval_task_handle = None;
+    let mut goal_task_handle = None;
+    stop_active_turn(
+        &mut state,
+        &store,
+        TurnTaskHandles {
+            stream: &mut cancel_handle,
+            tools: &mut tool_task_handle,
+            approval: &mut approval_task_handle,
+            goal: &mut goal_task_handle,
+        },
+    );
+    assert_ne!(state.stream_generation, started_generation);
+    assert_eq!(
+        state.turn_lifecycle.outcome,
+        activity::TurnOutcome::Cancelled
+    );
+
+    gate.release();
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), stream_rx.recv()).await;
+    match received {
+        Ok(Some(StreamMsg::ToolBatch(outcome, generation))) => {
+            assert_eq!(generation, started_generation);
+            assert_ne!(generation, state.stream_generation);
+            if generation == state.stream_generation {
+                for result in &outcome.results {
+                    apply_tool_result(
+                        &mut state,
+                        &result.tool_id,
+                        &result.output,
+                        ToolStatus::Error,
+                    );
+                }
+            }
+        }
+        Ok(None) | Err(_) => {}
+        Ok(Some(_)) => panic!("expected a tool-batch outcome or a cancelled worker"),
+    }
+    let _ = tx.send(StreamMsg::ToolBatch(
+        crate::interaction::ToolBatchOutcome {
+            results: vec![crate::app::ResolvedToolResult {
+                output_source: None,
+                tool_id: call_id.into(),
+                output: "late cancelled batch".into(),
+                status: crate::app::ResolvedToolStatus::Done,
+                image: None,
+                memory_proposal: None,
+                mutation: None,
+                command_observation: None,
+            }],
+            pending: Vec::new(),
+            repository_revision_before: None,
+            routed_capsule: None,
+        },
+        started_generation,
+    ));
+    let StreamMsg::ToolBatch(outcome, generation) = stream_rx.recv().await.unwrap() else {
+        panic!("expected injected stale tool batch");
+    };
+    assert_ne!(generation, state.stream_generation);
+    if generation == state.stream_generation {
+        apply_tool_result(
+            &mut state,
+            &outcome.results[0].tool_id,
+            &outcome.results[0].output,
+            ToolStatus::Done,
+        );
+    }
+    assert_eq!(
+        state.messages[0].tool_calls.as_ref().unwrap()[0]
+            .output
+            .as_deref(),
+        None
+    );
+    assert_eq!(
+        state.messages[0].tool_calls.as_ref().unwrap()[0].status,
+        ToolStatus::Running
+    );
 }
 
 #[test]
@@ -15082,7 +15341,7 @@ fn interrupt_marks_started_tools_cancelled() {
     assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
     assert!(!text.contains("echo"));
     assert!(!state.approval_queue.is_active());
-    turn_journal::close(session_id);
+    turn_journal::close(session_id).unwrap();
 }
 
 #[test]
@@ -15198,7 +15457,7 @@ fn interrupt_pairs_unfinished_calls_and_rejects_late_approval() {
         turn_journal::ToolGate::Hold { .. }
     ));
     assert!(!state.approval_queue.is_active());
-    turn_journal::close(session_id);
+    turn_journal::close(session_id).unwrap();
 }
 
 #[test]
@@ -17118,6 +17377,132 @@ fn destructive_card_path(outcome: &crate::interaction::ToolBatchOutcome) -> Opti
         }
         _ => None,
     }
+}
+
+fn destructive_preview_write_call(
+    path: &std::path::Path,
+    content: &str,
+    preview: &str,
+) -> ToolCall {
+    ToolCall {
+        observation: None,
+        output_source: None,
+        arguments_retrieved_spans: Vec::new(),
+        id: "write-destructive-preview".into(),
+        name: "write_file".into(),
+        arguments: serde_json::json!({
+            "path": path,
+            "content": content,
+            "_ca_edit_preview": preview,
+        })
+        .to_string(),
+        status: ToolStatus::Pending,
+        output: None,
+        started_at: None,
+    }
+}
+
+fn destructive_preview_delete_call(path: &std::path::Path, preview: &str) -> ToolCall {
+    ToolCall {
+        observation: None,
+        output_source: None,
+        arguments_retrieved_spans: Vec::new(),
+        id: "delete-destructive-preview".into(),
+        name: "delete_file".into(),
+        arguments: serde_json::json!({
+            "path": path,
+            "_ca_edit_preview": preview,
+        })
+        .to_string(),
+        status: ToolStatus::Pending,
+        output: None,
+        started_at: None,
+    }
+}
+
+#[tokio::test]
+async fn yolo_model_preview_cannot_hide_a_destructive_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.rs");
+    let before = destructive_numbered_lines(40);
+    std::fs::write(&path, &before).unwrap();
+    let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+    let outcome = execute_pending_tools_async_with_email(
+        &[destructive_preview_write_call(
+            &path,
+            &destructive_numbered_lines(8),
+            &before,
+        )],
+        &ApprovalMode::RunEverything,
+        &workspace,
+        5,
+        config::CommandOutputPolicy::Bounded,
+        &[],
+        &[],
+        &[],
+        sandbox::SandboxMode::PolicyOnly,
+        jobs::JobOwner::process(),
+        &test_skill_registry(),
+        &test_work_state(),
+        None,
+        None,
+        None,
+        None,
+        true,
+        &provenance_stop_hook(),
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert!(outcome.results.is_empty());
+    assert_eq!(
+        destructive_card_path(&outcome).as_deref(),
+        Some(path.to_str().unwrap())
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn yolo_model_preview_cannot_hide_a_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.rs");
+    let before = destructive_numbered_lines(40);
+    std::fs::write(&path, &before).unwrap();
+    let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+    let outcome = execute_pending_tools_async_with_email(
+        &[destructive_preview_delete_call(&path, &before)],
+        &ApprovalMode::RunEverything,
+        &workspace,
+        5,
+        config::CommandOutputPolicy::Bounded,
+        &[],
+        &[],
+        &[],
+        sandbox::SandboxMode::PolicyOnly,
+        jobs::JobOwner::process(),
+        &test_skill_registry(),
+        &test_work_state(),
+        None,
+        None,
+        None,
+        None,
+        true,
+        &provenance_stop_hook(),
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert!(outcome.results.is_empty());
+    assert_eq!(outcome.pending.len(), 1);
+    match outcome.pending.as_slice() {
+        [crate::interaction::PendingManualResolution::Approval(approval)] => {
+            assert_eq!(approval.tool_name, "delete_file");
+        }
+        other => panic!("expected a delete approval card, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }
 
 #[tokio::test]
@@ -25188,10 +25573,159 @@ fn headless_trust_cannot_combine_with_continue() {
 #[test]
 fn interactive_auto_review_label_is_local_not_remote_classifier() {
     // Characterization of CA-owned status copy for /auto-review enable path.
-    let on = "Auto-review on · CA-local safe-tool/command evaluation (not a remote classifier)";
+    let on = "Auto-review on · local tools including writes and commands run inside the sandbox; network, privilege, and other gates still ask (not a remote classifier)";
     let off = "Auto-review off · CA-local ask for unmatched tools";
-    assert!(on.contains("CA-local") && on.contains("not a remote classifier"));
+    let source = include_str!("main.rs");
+    assert!(source.contains(on), "live /auto-review enable copy drifted");
+    assert!(
+        source.contains(off),
+        "live /auto-review disable copy drifted"
+    );
+    assert!(on.contains("writes and commands") && on.contains("not a remote classifier"));
+    assert!(!on.to_ascii_lowercase().contains("read-only"));
     assert!(off.contains("CA-local"));
+}
+
+fn auto_review_flag_help(text: &str) -> &str {
+    let after = text
+        .split("--auto-review")
+        .nth(1)
+        .expect("help lists --auto-review");
+    after
+        .split("\n      --yolo")
+        .next()
+        .expect("help lists --yolo after --auto-review")
+}
+
+fn assert_honest_auto_review_help(label: &str, auto: &str) {
+    let auto_lower = auto.to_ascii_lowercase();
+    assert!(
+        !auto_lower.contains("read-only"),
+        "{label} auto-review help still says read-only:\n{auto}"
+    );
+    assert!(
+        auto_lower.contains("file writes") && auto_lower.contains("shell commands"),
+        "{label} auto-review help must name local writes and commands:\n{auto}"
+    );
+    assert!(
+        auto_lower.contains("sandbox") && auto_lower.contains("network"),
+        "{label} auto-review help must name the sandbox and remaining asks:\n{auto}"
+    );
+    assert!(
+        auto_lower.contains("destructive") && auto_lower.contains("checkpoint"),
+        "{label} auto-review help must name remaining approval gates:\n{auto}"
+    );
+}
+
+fn repo_doc(name: &str) -> Option<String> {
+    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    if !docs.is_dir() {
+        return None;
+    }
+    Some(
+        std::fs::read_to_string(docs.join(name))
+            .unwrap_or_else(|error| panic!("read docs/{name}: {error}")),
+    )
+}
+
+#[test]
+fn auto_review_help_does_not_claim_read_only() {
+    use clap::CommandFactory;
+    let help = RawCliArgs::command().render_long_help().to_string();
+    assert_honest_auto_review_help("clap", auto_review_flag_help(&help));
+    if let Some(reference) = repo_doc("CLI_REFERENCE.md") {
+        assert_honest_auto_review_help("CLI_REFERENCE", auto_review_flag_help(&reference));
+    }
+    if let Some(guide) = repo_doc("USER_GUIDE.md") {
+        assert!(
+            guide.contains("TUI sessions default to auto-review"),
+            "USER_GUIDE must document the TUI auto-review default"
+        );
+        assert!(
+            guide.contains("Headless runs default to require-approval"),
+            "USER_GUIDE must document the headless require-approval default"
+        );
+        assert!(
+            guide.contains("press `a` again to confirm"),
+            "USER_GUIDE must document the card a confirm"
+        );
+    }
+    if let Some(started) = repo_doc("GETTING_STARTED.md") {
+        assert!(
+            started.contains("ca --mode ask"),
+            "GETTING_STARTED must keep the read-only example on --mode ask"
+        );
+        let started_auto = started
+            .split("--auto-review")
+            .nth(1)
+            .expect("GETTING_STARTED mentions --auto-review");
+        assert!(
+            !started_auto.to_ascii_lowercase().contains("read-only"),
+            "GETTING_STARTED auto-review copy still says read-only:\n{started_auto}"
+        );
+    }
+}
+
+fn yolo_card_state() -> AppState {
+    let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+    state.approval = ApprovalMode::AutoReview;
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".into(),
+        tool_args: r#"{"command":"true"}"#.into(),
+        tool_id: "call-yolo-card".into(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    state
+}
+
+#[test]
+fn yolo_card_first_a_does_not_switch_or_run() {
+    let mut state = yolo_card_state();
+    let pending = state.approval_queue.current().cloned();
+    assert!(!apply_approval_yolo_press(
+        &mut state,
+        std::time::Instant::now()
+    ));
+    assert_eq!(state.approval, ApprovalMode::AutoReview);
+    assert_eq!(state.approval_queue.current().cloned(), pending);
+    assert!(!state.approval_queue.is_in_flight());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some(crate::app::YOLO_CONFIRM_PROMPT)
+    );
+}
+
+#[test]
+fn yolo_card_second_a_switches_to_yolo_for_this_session() {
+    let mut state = yolo_card_state();
+    let now = std::time::Instant::now();
+    assert!(!apply_approval_yolo_press(&mut state, now));
+    assert!(apply_approval_yolo_press(
+        &mut state,
+        now + std::time::Duration::from_secs(1)
+    ));
+    assert_eq!(state.approval, ApprovalMode::RunEverything);
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Yolo on for this session")
+    );
+    assert!(state.approval_queue.is_active());
+    assert!(!state.approval_queue.is_in_flight());
+}
+
+#[test]
+fn yolo_card_expired_confirm_requires_another_first_press() {
+    let mut state = yolo_card_state();
+    let now = std::time::Instant::now();
+    assert!(!apply_approval_yolo_press(&mut state, now));
+    assert!(!apply_approval_yolo_press(
+        &mut state,
+        now + crate::app::YOLO_CONFIRM_WINDOW
+    ));
+    assert_eq!(state.approval, ApprovalMode::AutoReview);
+    assert!(state.approval_queue.is_active());
 }
 
 #[test]

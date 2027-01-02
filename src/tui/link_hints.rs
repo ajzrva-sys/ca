@@ -44,7 +44,7 @@ pub(crate) fn matched_safe_links(
     links: &[MarkdownLink],
     workspace: &WorkspaceContext,
 ) -> Vec<MatchedTranscriptLink> {
-    if area.is_empty() {
+    if area.is_empty() || links.is_empty() {
         return Vec::new();
     }
     let mut destinations = std::collections::HashMap::new();
@@ -316,14 +316,45 @@ fn open_selected_destination<O>(state: &mut crate::app::AppState, destination: &
 where
     O: FnOnce(&str) -> Result<(), ()>,
 {
-    let Some(url) = openable_http_destination(destination) else {
-        state.status_message = Some("Only http and https links can be opened".into());
+    if let Some(url) = openable_http_destination(destination) {
+        if open(&url).is_ok() {
+            state.status_message = Some("Opened link".into());
+        } else {
+            state.status_message = Some("Could not open link".into());
+        }
         return;
+    }
+    if open_workspace_location(state, destination) {
+        return;
+    }
+    state.status_message = Some("Only http and https links can be opened".into());
+}
+
+pub(crate) fn open_workspace_location(state: &mut crate::app::AppState, destination: &str) -> bool {
+    let Some(location) =
+        crate::diagnostic_location::opened_location_from_destination(destination, &state.workspace)
+    else {
+        return false;
     };
-    if open(&url).is_ok() {
-        state.status_message = Some("Opened link".into());
-    } else {
-        state.status_message = Some("Could not open link".into());
+    match crate::diagnostic_location::read_location_view(&location.path, location.line) {
+        Ok((content, scroll)) => {
+            state.learning_review_pager_open = false;
+            state.pager_content = content;
+            state.pager_scroll = scroll;
+            state.pager_open = true;
+            leave_transcript_link_mode(state);
+            let shown = location
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("file");
+            state.status_message = Some(format!("Opened {shown}:{}", location.line));
+            true
+        }
+        Err(error) => {
+            state.status_message = Some(error);
+            true
+        }
     }
 }
 

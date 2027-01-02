@@ -6818,6 +6818,121 @@ fn transcript_link_mode_open_refuses_file_and_mailto() {
 }
 
 #[test]
+fn transcript_link_mode_opens_a_diagnostic_location_in_the_pager() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(
+        root.path().join("src/main.rs"),
+        "fn main() {}\nlet value = 1;\n",
+    )
+    .unwrap();
+    let mut state = assistant_link_state("failed at src/main.rs:2:5");
+    state.cwd = root.path().to_string_lossy().into_owned();
+    state.workspace = crate::workspace::WorkspaceContext::from_roots(root.path(), &[]).unwrap();
+    let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+    crate::tui::link_hints::enter_transcript_link_mode(&mut state);
+    let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+    crate::tui::link_hints::handle_transcript_link_mode_with(
+        &mut state,
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    crate::tui::link_hints::handle_transcript_link_mode_with(
+        &mut state,
+        KeyCode::Char('o'),
+        KeyModifiers::NONE,
+        |_| Ok(()),
+        |_| panic!("diagnostic locations must not use the HTTP opener"),
+    );
+    assert!(state.pager_open);
+    assert!(state.pager_content.contains("let value = 1;"));
+    assert_eq!(state.pager_scroll, 1);
+    assert!(state.transcript_link_mode.is_none());
+    assert_eq!(state.status_message.as_deref(), Some("Opened main.rs:2"));
+}
+
+#[test]
+fn ctrl_z_does_not_insert_into_the_composer() {
+    let mut state = state_with_input("draft", 5);
+    let _ = handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('z'), KeyModifiers::CONTROL),
+        "/workspace/ca",
+    );
+    assert_eq!(state.input, "draft");
+    assert_eq!(state.input_cursor, 5);
+}
+
+#[test]
+fn ctrl_z_leaves_a_pending_approval_unanswered() {
+    let mut state = state_with_input("", 0);
+    state
+        .approval_queue
+        .begin_batch(vec![crate::app::PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: r#"{"command":"true"}"#.into(),
+            tool_id: "call-ctrl-z".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }]);
+    assert!(state.approval_queue.is_active());
+    assert!(!approval_card_owns_key(
+        &state,
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL,
+    ));
+    let _ = handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('z'), KeyModifiers::CONTROL),
+        "/workspace/ca",
+    );
+    assert!(state.approval_queue.is_active());
+    assert!(!state.approval_queue.is_in_flight());
+    assert_eq!(
+        state
+            .approval_queue
+            .current()
+            .map(|item| item.tool_id.as_str()),
+        Some("call-ctrl-z")
+    );
+    assert!(state.input.is_empty());
+}
+
+#[test]
+fn shortcut_help_lists_ctrl_z_suspend() {
+    let mut state = state_with_input("", 0);
+    handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('?'), KeyModifiers::NONE),
+        "/workspace/ca",
+    );
+    assert!(state.pager_open);
+    assert!(state.pager_content.contains("Ctrl+Z"));
+    assert!(state
+        .pager_content
+        .contains("suspend ca and restore the terminal"));
+}
+
+#[test]
+fn screen_reader_resize_updates_viewport() {
+    let mut state = state_with_input("", 0);
+    state.screen_reader = true;
+    state.viewport_width = 80;
+    state.viewport_height = 24;
+    assert!(handle_event(
+        &mut state,
+        &Event::Resize(120, 40),
+        "/tmp/screen-reader-resize",
+    ));
+    assert_eq!(state.viewport_width, 120);
+    assert_eq!(state.viewport_height, 40);
+    assert!(state.screen_reader);
+}
+
+#[test]
 fn transcript_links_command_parses() {
     assert_eq!(
         crate::tui::commands::parse_command_line("/links"),
