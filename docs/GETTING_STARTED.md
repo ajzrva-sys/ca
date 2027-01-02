@@ -82,10 +82,17 @@ For an initial read-only task:
 
 ```sh
 ca --mode ask
-# Or one headless task:
+```
+
+For one headless task that auto-runs local tools inside the sandbox:
+
+```sh
 ca --prompt "Explain the main entry points" --auto-review
 ```
 
-`--auto-review` permits CA-local evaluation of read-only tools in headless mode.
-Mutations still need the applicable authorization. See the [User guide](USER_GUIDE.md)
+`--auto-review` auto-runs local tools, including file writes and shell commands,
+inside the sandbox. Network, privilege, external communication, destructive
+edits, provenance-held fetches, checkpoints, and deny/ask rules still ask.
+Headless runs otherwise default to require-approval. TUI sessions default to
+auto-review. See the [User guide](USER_GUIDE.md)
 for session persistence, workspace selection, and structured output.

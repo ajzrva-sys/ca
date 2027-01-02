@@ -135,6 +135,7 @@ struct TerminalLifecycle<C: LifecycleControl> {
     control: C,
     raw_enabled: bool,
     alternate_screen_entered: bool,
+    main_screen_entered: bool,
     mouse_mode: crate::ui_settings::MouseMode,
     mouse_capture_enabled: bool,
     mouse_warning: Option<String>,
@@ -159,6 +160,7 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
             control,
             raw_enabled: true,
             alternate_screen_entered: false,
+            main_screen_entered: false,
             mouse_mode,
             mouse_capture_enabled: false,
             mouse_warning: None,
@@ -167,8 +169,7 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
             focus_change_enabled: false,
             screen_reader,
         };
-        lifecycle.control.enter_alternate_screen()?;
-        lifecycle.alternate_screen_entered = true;
+        lifecycle.enter_display()?;
         lifecycle.acquire_focus_change_best_effort();
         lifecycle.acquire_keyboard_enhancement_best_effort();
         lifecycle.acquire_mouse_best_effort();
@@ -209,11 +210,7 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
             restoration_step(self.control.disable_focus_change())?;
             self.focus_change_enabled = false;
         }
-        if self.alternate_screen_entered {
-            let _ = restoration_step(self.control.clear_title());
-            restoration_step(self.control.leave_alternate_screen())?;
-            self.alternate_screen_entered = false;
-        }
+        self.leave_display()?;
         if self.raw_enabled {
             restoration_step(self.control.disable_raw())?;
             self.raw_enabled = false;
@@ -230,13 +227,12 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
             self.control.enable_raw()?;
             self.raw_enabled = true;
         }
-        if !self.alternate_screen_entered {
-            if let Err(error) = self.control.enter_alternate_screen() {
+        if !self.display_entered() {
+            if let Err(error) = self.enter_display() {
                 let _ = self.control.disable_raw();
                 self.raw_enabled = false;
                 return Err(error);
             }
-            self.alternate_screen_entered = true;
         }
         self.acquire_focus_change_best_effort();
         self.acquire_keyboard_enhancement_best_effort();
@@ -256,10 +252,7 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
                     let _ = self.control.disable_focus_change();
                     self.focus_change_enabled = false;
                 }
-                if self.alternate_screen_entered {
-                    let _ = self.control.leave_alternate_screen();
-                    self.alternate_screen_entered = false;
-                }
+                let _ = self.leave_display();
                 if self.raw_enabled {
                     let _ = self.control.disable_raw();
                     self.raw_enabled = false;
@@ -292,7 +285,7 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
     fn acquire_mouse_best_effort(&mut self) {
         if self.mouse_mode == crate::ui_settings::MouseMode::Off
             || self.mouse_capture_enabled
-            || !self.alternate_screen_entered
+            || !self.display_entered()
         {
             return;
         }
@@ -307,7 +300,7 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
     }
 
     fn acquire_keyboard_enhancement_best_effort(&mut self) {
-        if self.keyboard_enhancement_enabled || !self.alternate_screen_entered {
+        if self.keyboard_enhancement_enabled || !self.display_entered() {
             return;
         }
         if self.control.enable_keyboard_enhancement().is_ok() {
@@ -316,12 +309,38 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
     }
 
     fn acquire_focus_change_best_effort(&mut self) {
-        if self.focus_change_enabled || !self.alternate_screen_entered {
+        if self.focus_change_enabled || !self.display_entered() {
             return;
         }
         if self.control.enable_focus_change().is_ok() {
             self.focus_change_enabled = true;
         }
+    }
+
+    fn display_entered(&self) -> bool {
+        self.alternate_screen_entered || self.main_screen_entered
+    }
+
+    fn enter_display(&mut self) -> io::Result<()> {
+        if self.screen_reader {
+            self.main_screen_entered = true;
+            return Ok(());
+        }
+        self.control.enter_alternate_screen()?;
+        self.alternate_screen_entered = true;
+        Ok(())
+    }
+
+    fn leave_display(&mut self) -> io::Result<()> {
+        if self.alternate_screen_entered {
+            let _ = restoration_step(self.control.clear_title());
+            restoration_step(self.control.leave_alternate_screen())?;
+            self.alternate_screen_entered = false;
+        } else if self.main_screen_entered {
+            let _ = restoration_step(self.control.clear_title());
+            self.main_screen_entered = false;
+        }
+        Ok(())
     }
 }
 
@@ -343,11 +362,9 @@ impl<C: LifecycleControl> Drop for TerminalLifecycle<C> {
             let _ = restoration_step(self.control.disable_focus_change());
             self.focus_change_enabled = false;
         }
-        if self.alternate_screen_entered {
+        if self.display_entered() {
             reset_cursor_color();
-            let _ = restoration_step(self.control.clear_title());
-            let _ = restoration_step(self.control.leave_alternate_screen());
-            self.alternate_screen_entered = false;
+            let _ = self.leave_display();
         }
         if self.raw_enabled {
             let _ = restoration_step(self.control.disable_raw());
@@ -544,7 +561,21 @@ pub struct Tui {
 
 impl Tui {
     pub fn new(mouse_mode: crate::ui_settings::MouseMode) -> io::Result<Self> {
-        let lifecycle = TerminalLifecycle::enter(CrosstermControl, mouse_mode)?;
+        Self::open(TerminalLifecycle::enter(CrosstermControl, mouse_mode)?)
+    }
+
+    pub fn new_with_screen_reader(
+        mouse_mode: crate::ui_settings::MouseMode,
+        screen_reader: bool,
+    ) -> io::Result<Self> {
+        Self::open(TerminalLifecycle::enter_with_screen_reader(
+            CrosstermControl,
+            mouse_mode,
+            screen_reader,
+        )?)
+    }
+
+    fn open(lifecycle: TerminalLifecycle<CrosstermControl>) -> io::Result<Self> {
         let backend = CrosstermBackend::new(stdout());
         let terminal = Terminal::new(backend)?;
         let image_picker = crate::tui::image_preview::query_picker();
@@ -1504,18 +1535,250 @@ mod lifecycle_tests {
         );
     }
 
-    #[test]
-    fn screen_reader_mode_still_enters_the_alternate_screen() {
+    fn screen_reader_guard(
+        mouse_mode: crate::ui_settings::MouseMode,
+    ) -> (
+        TerminalLifecycle<FakeControl>,
+        Arc<Mutex<Vec<&'static str>>>,
+    ) {
         let (control, trace) = control(false, None);
-        let guard = TerminalLifecycle::enter_with_screen_reader(
+        let guard = TerminalLifecycle::enter_with_screen_reader(control, mouse_mode, true).unwrap();
+        (guard, trace)
+    }
+
+    #[test]
+    fn screen_reader_mode_stays_on_the_main_screen() {
+        let (guard, trace) = screen_reader_guard(crate::ui_settings::MouseMode::Off);
+        assert!(guard.screen_reader);
+        assert!(!guard.alternate_screen_entered);
+        assert_eq!(
+            trace.lock().unwrap().clone(),
+            ["raw-on", "key-on", "paste-on"]
+        );
+        drop(guard);
+        let steps = trace.lock().unwrap().clone();
+        assert_eq!(
+            steps,
+            [
+                "raw-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "raw-off"
+            ]
+        );
+        assert!(!steps.iter().any(|step| step.starts_with("alt-")));
+    }
+
+    #[test]
+    fn default_mode_still_enters_and_leaves_the_alternate_screen() {
+        let (control, trace) = control(false, None);
+        let guard = TerminalLifecycle::enter(control, crate::ui_settings::MouseMode::Off).unwrap();
+        assert!(!guard.screen_reader);
+        assert!(guard.alternate_screen_entered);
+        drop(guard);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [
+                "raw-on",
+                "alt-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "alt-off",
+                "raw-off"
+            ]
+        );
+    }
+
+    #[test]
+    fn screen_reader_suspend_and_resume_stay_on_the_main_screen() {
+        let (mut guard, trace) = screen_reader_guard(crate::ui_settings::MouseMode::Off);
+        guard.suspend().unwrap();
+        assert!(!guard.alternate_screen_entered);
+        assert!(!guard.raw_enabled);
+        assert_eq!(
+            trace.lock().unwrap().clone(),
+            [
+                "raw-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "raw-off"
+            ]
+        );
+        guard.resume().unwrap();
+        assert!(!guard.alternate_screen_entered);
+        assert!(guard.raw_enabled);
+        assert_eq!(
+            trace.lock().unwrap().clone(),
+            [
+                "raw-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "raw-off",
+                "raw-on",
+                "key-on",
+                "paste-on"
+            ]
+        );
+        drop(guard);
+        let steps = trace.lock().unwrap().clone();
+        assert_eq!(
+            steps,
+            [
+                "raw-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "raw-off",
+                "raw-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "raw-off"
+            ]
+        );
+        assert!(!steps.iter().any(|step| step.starts_with("alt-")));
+    }
+
+    #[test]
+    fn screen_reader_editor_handoff_suspend_resume_stays_on_the_main_screen() {
+        let (mut guard, trace) = screen_reader_guard(crate::ui_settings::MouseMode::Off);
+        guard.suspend().unwrap();
+        guard.resume().unwrap();
+        drop(guard);
+        let steps = trace.lock().unwrap().clone();
+        assert!(
+            steps.iter().all(|step| !step.starts_with("alt-")),
+            "{steps:?}"
+        );
+        assert_eq!(steps.first(), Some(&"raw-on"));
+        assert_eq!(steps.last(), Some(&"raw-off"));
+        assert_eq!(steps.iter().filter(|step| **step == "raw-on").count(), 2);
+        assert_eq!(steps.iter().filter(|step| **step == "raw-off").count(), 2);
+    }
+
+    #[test]
+    fn screen_reader_resume_paste_failure_releases_main_screen_modes() {
+        let (control, trace) = control(false, Some(2));
+        let mut guard = TerminalLifecycle::enter_with_screen_reader(
             control,
             crate::ui_settings::MouseMode::Off,
             true,
         )
         .unwrap();
-        assert!(guard.screen_reader);
-        assert!(guard.alternate_screen_entered);
-        assert!(trace.lock().unwrap().contains(&"alt-on"));
+        guard.suspend().unwrap();
+        assert!(guard.resume().is_err());
+        assert!(!guard.bracketed_paste_enabled);
+        assert!(!guard.alternate_screen_entered);
+        assert!(!guard.raw_enabled);
+        let steps = trace.lock().unwrap().clone();
+        assert!(
+            steps.iter().all(|step| !step.starts_with("alt-")),
+            "{steps:?}"
+        );
+        assert_eq!(
+            steps,
+            [
+                "raw-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "raw-off",
+                "raw-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "raw-off"
+            ]
+        );
+        drop(guard);
+        assert_eq!(trace.lock().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn screen_reader_paste_setup_failure_releases_main_screen_state() {
+        let (control, trace) = control(false, Some(1));
+        assert!(TerminalLifecycle::enter_with_screen_reader(
+            control,
+            crate::ui_settings::MouseMode::Off,
+            true,
+        )
+        .is_err());
+        assert_eq!(
+            trace.lock().unwrap().clone(),
+            [
+                "raw-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "raw-off"
+            ]
+        );
+    }
+
+    #[test]
+    fn screen_reader_panic_unwinding_releases_main_screen_state() {
+        let (control, trace) = control(false, None);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = TerminalLifecycle::enter_with_screen_reader(
+                control,
+                crate::ui_settings::MouseMode::Off,
+                true,
+            )
+            .unwrap();
+            panic!("fake panic");
+        }));
+        assert_eq!(
+            trace.lock().unwrap().clone(),
+            [
+                "raw-on",
+                "key-on",
+                "paste-on",
+                "paste-off",
+                "key-off",
+                "raw-off"
+            ]
+        );
+    }
+
+    #[test]
+    fn screen_reader_mouse_capture_runs_on_the_main_screen() {
+        let (guard, trace) = screen_reader_guard(crate::ui_settings::MouseMode::Scroll);
+        assert_eq!(
+            trace.lock().unwrap().clone(),
+            ["raw-on", "key-on", "mouse-on", "paste-on"]
+        );
+        drop(guard);
+        let steps = trace.lock().unwrap().clone();
+        assert!(
+            steps.iter().all(|step| !step.starts_with("alt-")),
+            "{steps:?}"
+        );
+        assert_eq!(
+            steps,
+            [
+                "raw-on",
+                "key-on",
+                "mouse-on",
+                "paste-on",
+                "paste-off",
+                "mouse-off",
+                "key-off",
+                "raw-off"
+            ]
+        );
     }
 
     #[test]
