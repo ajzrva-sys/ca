@@ -59,6 +59,7 @@ pub(crate) struct IsolationSession {
     target: PathBuf,
     home: PathBuf,
     cargo_home: PathBuf,
+    rustup_home: PathBuf,
     tmp: PathBuf,
     cache_reads: Vec<PathBuf>,
     sandboxed: bool,
@@ -195,6 +196,7 @@ impl IsolationSession {
         };
         let mut cache_reads = Vec::new();
         prepare_sanitized_cargo_home(&cargo_home, &mut cache_reads)?;
+        let rustup_home = prepare_rustup_home(&home, &mut cache_reads)?;
         Ok(Self {
             scratch,
             denied_source_root: paths.root.clone(),
@@ -202,6 +204,7 @@ impl IsolationSession {
             target,
             home,
             cargo_home,
+            rustup_home,
             tmp,
             cache_reads,
             sandboxed,
@@ -316,8 +319,9 @@ impl IsolationSession {
             ("CARGO_NET_OFFLINE".to_string(), "true".to_string()),
             (
                 "RUSTUP_HOME".to_string(),
-                self.home.join("rustup").display().to_string(),
+                self.rustup_home.display().to_string(),
             ),
+            ("RUSTUP_AUTO_INSTALL".to_string(), "0".to_string()),
             ("PATH".to_string(), path_value),
             ("LANG".to_string(), "C.UTF-8".to_string()),
             ("LC_ALL".to_string(), "C.UTF-8".to_string()),
@@ -511,9 +515,7 @@ fn resolve_test_program(program: &str) -> Result<PathBuf> {
         if !candidate.exists() {
             continue;
         }
-        let canonical = fs::canonicalize(candidate)?;
-        require_regular_executable(&canonical)?;
-        return Ok(canonical);
+        return invocation_executable(&candidate);
     }
     bail!("isolated verification executable is unavailable")
 }
@@ -1060,11 +1062,20 @@ fn reject_git_dependencies(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
+fn host_cargo_registry() -> Option<PathBuf> {
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
+        let registry = PathBuf::from(cargo_home).join("registry");
+        if registry.is_dir() {
+            return Some(registry);
+        }
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo").join("registry"))
+}
+
 fn prepare_sanitized_cargo_home(cargo_home: &Path, reads: &mut Vec<PathBuf>) -> Result<()> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(source) = host_cargo_registry() else {
         return Ok(());
     };
-    let source = home.join(".cargo").join("registry");
     let metadata = match fs::symlink_metadata(&source) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1080,6 +1091,20 @@ fn prepare_sanitized_cargo_home(cargo_home: &Path, reads: &mut Vec<PathBuf>) -> 
     Ok(())
 }
 
+fn prepare_rustup_home(isolated_home: &Path, reads: &mut Vec<PathBuf>) -> Result<PathBuf> {
+    let candidate = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".rustup")));
+    if let Some(source) = candidate {
+        if source.is_dir() {
+            let canonical = fs::canonicalize(&source)?;
+            reads.push(canonical.clone());
+            return Ok(canonical);
+        }
+    }
+    Ok(isolated_home.join("rustup"))
+}
+
 fn resolve_trusted_program(program: &str) -> Result<PathBuf> {
     if program.contains('/') {
         bail!(
@@ -1089,12 +1114,20 @@ fn resolve_trusted_program(program: &str) -> Result<PathBuf> {
     for directory in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
         let candidate = Path::new(directory).join(program);
         if candidate.exists() {
-            let canonical = fs::canonicalize(candidate)?;
-            require_regular_executable(&canonical)?;
-            return Ok(canonical);
+            return invocation_executable(&candidate);
         }
     }
     bail!("isolated verification executable is unavailable")
+}
+
+fn invocation_executable(candidate: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(candidate)?;
+    require_regular_executable(&canonical)?;
+    if candidate.file_name() != canonical.file_name() {
+        Ok(candidate.to_path_buf())
+    } else {
+        Ok(canonical)
+    }
 }
 
 #[derive(Debug)]
@@ -2218,6 +2251,83 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("symlink chain exceeds its bound"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_cargo_keeps_proxy_argv0_and_host_rustup_home() -> Result<()> {
+        enable_test_isolation_backend();
+        let repository = tempfile::tempdir()?;
+        fs::create_dir(repository.path().join("src"))?;
+        fs::write(
+            repository.path().join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        )?;
+        fs::write(repository.path().join("src/lib.rs"), "pub fn value() {}\n")?;
+        fs::write(
+            repository.path().join("Cargo.lock"),
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 3\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )?;
+        let paths = Paths::new(repository.path())?;
+        let session = IsolationSession::new(&paths)?;
+        let cargo = session.prepare(
+            &VerificationCommand::new(
+                "cargo".into(),
+                vec![
+                    "metadata".into(),
+                    "--format-version".into(),
+                    "1".into(),
+                    "--no-deps".into(),
+                    "--locked".into(),
+                    "--offline".into(),
+                ],
+                "isolation.cargo-metadata",
+            ),
+            &CancellationToken::default(),
+        )?;
+        assert_eq!(cargo.program.file_name(), Some(OsStr::new("cargo")));
+        let rustup_home = cargo
+            .env
+            .iter()
+            .find(|(key, _)| key == "RUSTUP_HOME")
+            .map(|(_, value)| value.as_str())
+            .context("isolated cargo omitted RUSTUP_HOME")?;
+        if let Some(host) = std::env::var_os("RUSTUP_HOME") {
+            assert_eq!(Path::new(rustup_home), fs::canonicalize(host)?);
+        }
+        let metadata = Command::new(&cargo.program)
+            .args(&cargo.args)
+            .current_dir(&cargo.cwd)
+            .env_clear()
+            .envs(cargo.env.iter().cloned())
+            .output()?;
+        assert!(
+            metadata.status.success(),
+            "{}",
+            String::from_utf8_lossy(&metadata.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&metadata.stdout).contains("\"name\":\"fixture\"")
+                || String::from_utf8_lossy(&metadata.stdout).contains("\"name\": \"fixture\"")
+        );
+        let rustc = session.prepare(
+            &VerificationCommand::new("rustc".into(), vec!["-vV".into()], "isolation.rustc"),
+            &CancellationToken::default(),
+        )?;
+        assert_eq!(rustc.program.file_name(), Some(OsStr::new("rustc")));
+        let version = Command::new(&rustc.program)
+            .args(&rustc.args)
+            .current_dir(&rustc.cwd)
+            .env_clear()
+            .envs(rustc.env.iter().cloned())
+            .output()?;
+        assert!(
+            version.status.success(),
+            "{}",
+            String::from_utf8_lossy(&version.stderr)
+        );
+        assert!(String::from_utf8_lossy(&version.stdout).starts_with("rustc "));
         Ok(())
     }
 }
