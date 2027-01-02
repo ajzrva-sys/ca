@@ -120,6 +120,7 @@ pub enum CommandId {
     Tools,
     Browser,
     Checkpoint,
+    Privacy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1061,7 +1062,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         Filter,
         "filter",
         [],
-        "Report that the filter was removed",
+        "Show whether the keyword filter is active",
         "",
         General,
         Always,
@@ -1661,6 +1662,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         [],
         "Take or release the attached local browser",
         "take|release",
+        General,
+        Always,
+        State,
+        true
+    ),
+    command!(
+        Privacy,
+        "privacy",
+        [],
+        "Show or toggle opt-in outbound secret redaction",
+        "[on|off|status]",
         General,
         Always,
         State,
@@ -2699,32 +2711,17 @@ mod tests {
 
     #[test]
     fn filter_command_accepts_on_and_stays_available_while_busy() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("project");
-        std::fs::create_dir(&workspace).unwrap();
-        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
-        let workspace = workspace.canonicalize().unwrap();
-        let context = crate::privacy::Context::open(
-            temp.path().join("profile"),
-            workspace.clone(),
-            uuid::Uuid::new_v4(),
-            None,
-        )
-        .unwrap();
-        assert!(!context.enabled());
-        assert!(!context.filenames_enabled());
-        let shown = context
-            .project_filename_path(&workspace.join("real-name.txt"))
-            .unwrap();
-        assert!(shown.ends_with("real-name.txt"), "{shown}");
-        assert_eq!(context.mask_known(&shown).unwrap(), shown);
-        let text = "secret real-name.txt";
-        assert_eq!(context.mask_known(text).unwrap(), text);
-        let filter = crate::provider_filter::current();
-        let raw = b"secret real-name.txt";
-        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        assert!(!filter.shows_banner());
+        assert_eq!(
+            parse_command_line("/filter"),
+            Some(CommandAction {
+                id: CommandId::Filter,
+                args: String::new(),
+            })
+        );
+        let command = find_command("filter").unwrap();
+        assert!(command.visible);
+        assert_eq!(command.availability, CommandAvailability::Always);
+        assert_eq!(command.mutation, MutationClass::State);
     }
 
     #[test]
@@ -3260,7 +3257,8 @@ mod tests {
         Disconnect => 115,
         Tools => 116,
         Browser => 117,
-        Checkpoint => 118
+        Checkpoint => 118,
+        Privacy => 120
     }
 
     #[test]

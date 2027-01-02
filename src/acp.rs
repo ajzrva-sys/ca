@@ -822,6 +822,7 @@ fn agent_component(state: AcpState) -> impl ConnectTo<Client> {
                 async move |request: NewSessionRequest, responder, connection| {
                     state.require_initialized()?;
                     validate_session_request(&request.cwd, request.mcp_servers.len())?;
+                    crate::outbound_redaction::set_workspace(&request.cwd);
                     connection.spawn({
                         let state = state.clone();
                         async move {

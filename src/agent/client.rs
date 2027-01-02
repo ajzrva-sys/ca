@@ -444,8 +444,14 @@ impl AgentClient {
     /// An idle process may be armed while a request is waiting for bytes.
     /// Re-read the process slot so that wait cannot keep an unarmed snapshot.
     async fn until_filter_tripped(&self) -> ProviderError {
-        let _ = self;
-        std::future::pending().await
+        loop {
+            let filter = self.active_filter();
+            tokio::select! {
+                biased;
+                _ = filter.until_tripped() => return filter.stopped_error(),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            }
+        }
     }
 
     /// A connectivity probe uses a fixed local prompt. It must not trip or
@@ -811,7 +817,13 @@ impl AgentClient {
             configured_inline_tools,
             session,
         );
-        let request = &effective;
+        let mut outbound = effective.clone();
+        if let Err(detail) = crate::outbound_redaction::redact_prepared_request(&mut outbound) {
+            return Err(ProviderError::PrivacyBlocked { detail });
+        }
+        self.active_filter()
+            .rewrite_prepared_request(&mut outbound)?;
+        let request = &outbound;
         if request.model != self.model {
             return Err(ProviderError::Protocol(
                 "prepared request model does not match runtime client".into(),
@@ -2019,6 +2031,10 @@ async fn execute_provider_request(
     } else {
         request
     };
+    if let Err(detail) = crate::outbound_redaction::scan_serialized_body(&body) {
+        return Err(ProviderError::PrivacyBlocked { detail });
+    }
+    client.active_filter().scan_prepared_request(&body)?;
     let (wire, compressed) = compressed_request_body(&client.base_url, &body);
     let request = if compressed {
         request.header("content-encoding", "zstd")

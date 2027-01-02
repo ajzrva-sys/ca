@@ -257,6 +257,18 @@ pub fn diagnose_offline_with_workspace(
         }
     }
 
+    if config_path.is_file() {
+        if let Ok(config) = config_store.load() {
+            if let Some(filter_warning) =
+                crate::keyword_filter::inert_warning(&config.provider_filter)
+            {
+                checks.push(warning("Provider filter", &filter_warning));
+            } else if crate::keyword_filter::active() {
+                checks.push(pass("Provider filter", "keyword filter is active"));
+            }
+        }
+    }
+
     let mut providers = Vec::new();
     if let Some(snapshot) = snapshot.as_ref() {
         let mut entries = snapshot.providers.iter().collect::<Vec<_>>();

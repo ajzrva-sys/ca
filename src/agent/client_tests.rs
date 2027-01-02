@@ -2089,16 +2089,14 @@ fn private_chat_reasoning_receipt_keeps_visible_data_and_stops_guarded() {
             },
         )
         .unwrap();
-        let (stopped_body, _, _) = crate::provider_replay::prepare_outbound_with_host(
+        assert!(crate::provider_replay::prepare_outbound_with_host(
             &body,
             &actual.replay,
             &stopped,
             None,
             receipt,
         )
-        .unwrap();
-        let stopped_value: serde_json::Value = serde_json::from_slice(&stopped_body).unwrap();
-        assert_eq!(stopped_value["messages"][0]["reasoning_content"], synthetic);
+        .is_err());
     });
 }
 
@@ -2530,32 +2528,27 @@ async fn capture_chat_completions_request(api_key: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn chatgpt_plan_request_skips_provider_filter() {
-    let temp = tempfile::tempdir().unwrap();
-    let workspace = temp.path().join("project");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
-    let workspace = workspace.canonicalize().unwrap();
-    let context = crate::privacy::Context::open(
-        temp.path().join("profile"),
-        workspace.clone(),
-        uuid::Uuid::new_v4(),
-        None,
-    )
-    .unwrap();
-    assert!(!context.enabled());
-    assert!(!context.filenames_enabled());
-    let shown = context
-        .project_filename_path(&workspace.join("real-name.txt"))
-        .unwrap();
-    assert!(shown.ends_with("real-name.txt"), "{shown}");
-    assert_eq!(context.mask_known(&shown).unwrap(), shown);
-    let text = "secret real-name.txt";
-    assert_eq!(context.mask_known(text).unwrap(), text);
-    let filter = crate::provider_filter::current();
-    let raw = b"secret real-name.txt";
-    assert_eq!(filter.prepare_request(raw).unwrap(), raw);
-    assert!(filter.admit_outbound(raw).is_ok());
-    assert!(!filter.shows_banner());
+    let filter = std::sync::Arc::new(
+        crate::provider_filter::ProviderFilter::compile(
+            &crate::provider_filter::ProviderFilterConfig {
+                enabled: true,
+                adjustments: vec![crate::provider_filter::ContentAdjustment {
+                    from: "hello".into(),
+                    to: "rewritten".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let plan = capture_filtered_responses("openai-chatgpt", filter.clone()).await;
+    assert!(plan.contains("hello"), "{plan}");
+    assert!(!plan.contains("rewritten"), "{plan}");
+    assert!(!crate::provider_filter::is_tripped());
+
+    let codex = capture_filtered_responses("openai-codex", filter).await;
+    assert!(codex.contains("rewritten"), "{codex}");
+    assert!(!codex.contains("\"hello\""), "{codex}");
 }
 
 #[tokio::test]
@@ -4575,13 +4568,13 @@ async fn error_body_response_rule_stops_without_echoing_the_match() {
         .chat_stream(&[], &[])
         .await
         .unwrap_err();
-    match &error {
-        ProviderError::Http {
-            status: 400,
-            body_excerpt,
-        } => assert_eq!(body_excerpt.as_deref(), Some("blocked NEEDLE value")),
-        other => panic!("response rule must leave the error body excerpt, got {other:?}"),
-    }
+    assert_eq!(
+        error,
+        ProviderError::PrivacyBlocked {
+            detail: "keyword filter stopped the request (phrase)".into()
+        }
+    );
+    assert!(!error.to_string().contains("NEEDLE"));
     server.await.unwrap();
 
     let (url, server) = serve_error().await;
@@ -4709,8 +4702,14 @@ async fn filter_response_stops_decoded_text_across_frames_and_json_escapes() {
         "data: {\"choices\":[{\"delta\":{\"content\":\"sec\\u0072et\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
     ] {
         let (events, error) = filtered_response_events(body, "secret").await;
-        assert_eq!(error, None);
-        assert!(events.contains(&ProviderEvent::Done));
+        assert_eq!(
+            error,
+            Some(ProviderError::PrivacyBlocked {
+                detail: "keyword filter stopped the request (response-stop)".into()
+            })
+        );
+        assert!(!events.contains(&ProviderEvent::Text("ret".into())));
+        assert!(!events.contains(&ProviderEvent::Text("secret".into())));
     }
 }
 
@@ -4721,8 +4720,13 @@ async fn filter_response_stops_decoded_reasoning_and_tool_arguments_across_frame
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"sec\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ret\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
     ] {
         let (events, error) = filtered_response_events(body, "secret").await;
-        assert_eq!(error, None);
-        assert!(events.contains(&ProviderEvent::Done));
+        assert_eq!(
+            error,
+            Some(ProviderError::PrivacyBlocked {
+                detail: "keyword filter stopped the request (response-stop)".into()
+            })
+        );
+        assert!(!events.contains(&ProviderEvent::Done));
     }
 }
 
@@ -4745,8 +4749,13 @@ async fn filter_response_stops_escaped_tool_argument_values() {
         "\n\ndata: [DONE]\n\n"
     );
     let (events, error) = filtered_response_events(body, "secret").await;
-    assert_eq!(error, None);
-    assert!(events.contains(&ProviderEvent::Done));
+    assert_eq!(
+        error,
+        Some(ProviderError::PrivacyBlocked {
+            detail: "keyword filter stopped the request (response-stop)".into()
+        })
+    );
+    assert!(!events.contains(&ProviderEvent::Done));
 }
 
 fn tool_argument_sse(arguments: &[String]) -> String {
@@ -4788,9 +4797,10 @@ fn filter_response_argument_lexer_tracks_activation_without_validating_disabled_
         arguments.observe(&idle, prefix).unwrap();
         assert_eq!(arguments.strings.fragment.capacity(), 0);
         assert_eq!(arguments.strings.decoded.capacity(), 0);
-        arguments
-            .observe(&response_filter("secret"), suffix)
-            .unwrap();
+        assert!(matches!(
+            arguments.observe(&response_filter("secret"), suffix),
+            Err(ProviderError::PrivacyBlocked { .. })
+        ));
     }
     let mut arguments = FilteredToolArguments::default();
     arguments
@@ -4810,7 +4820,7 @@ async fn filter_response_stops_long_escaped_tool_arguments_without_retaining_the
         ],
         vec![
             format!("{{\"path\":\"{}", "x".repeat(9000)),
-            "sec\\u0072et\"}".into(),
+            " sec\\u0072et\"}".into(),
         ],
         vec![
             "{\"path\":\"\\uD83D".into(),
@@ -4820,8 +4830,13 @@ async fn filter_response_stops_long_escaped_tool_arguments_without_retaining_the
     ] {
         let body = tool_argument_sse(&arguments);
         let (events, error) = filtered_response_events(&body, "secret").await;
-        assert_eq!(error, None);
-        assert!(events.contains(&ProviderEvent::Done));
+        assert_eq!(
+            error,
+            Some(ProviderError::PrivacyBlocked {
+                detail: "keyword filter stopped the request (response-stop)".into()
+            })
+        );
+        assert!(!events.contains(&ProviderEvent::Done));
     }
 }
 
@@ -4852,8 +4867,18 @@ async fn filter_response_exact_url_split_across_frames_is_flushed_at_eof() {
             serde_json::json!({"choices":[{"delta":{"content":suffix},"finish_reason":"stop"}]}),
         );
         let (events, error) = filtered_response_events_with_filter(&body, filter).await;
-        assert_eq!(error, None, "{suffix}");
-        assert!(events.contains(&ProviderEvent::Done), "{suffix}");
+        if suffix == ".com" {
+            assert_eq!(
+                error,
+                Some(ProviderError::PrivacyBlocked {
+                    detail: "keyword filter stopped the request (url-1)".into()
+                })
+            );
+            assert!(!events.contains(&ProviderEvent::Done));
+        } else {
+            assert_eq!(error, None, "{suffix}");
+            assert!(events.contains(&ProviderEvent::Done), "{suffix}");
+        }
     }
 }
 
@@ -4911,7 +4936,7 @@ async fn assert_arming_interrupts_silent_response(status: Option<u16>) {
         async move { client.chat_stream(&[], &[]).await },
     ));
     ready.await.unwrap();
-    let receiver = if status == Some(200) {
+    let mut receiver = if status == Some(200) {
         let mut receiver = pending.take().unwrap().await.unwrap().unwrap();
         assert_eq!(
             receiver.recv().await.unwrap().unwrap(),
@@ -4922,13 +4947,25 @@ async fn assert_arming_interrupts_silent_response(status: Option<u16>) {
         None
     };
     *slot.write().unwrap() = armed.clone();
-    assert!(armed.admit_outbound(b"stop").is_ok());
-    assert!(!armed.is_tripped());
-    drop(receiver);
-    if let Some(pending) = pending.take() {
-        pending.abort();
-    }
-    server.abort();
+    let error = if let Some(receiver) = receiver.as_mut() {
+        tokio::time::timeout(Duration::from_millis(700), receiver.recv())
+            .await
+            .expect("arming must stop a silent body")
+            .unwrap()
+            .unwrap_err()
+    } else {
+        tokio::time::timeout(Duration::from_millis(700), pending.take().unwrap())
+            .await
+            .expect("arming must stop pending headers and error bodies")
+            .unwrap()
+            .unwrap_err()
+    };
+    assert!(matches!(error, ProviderError::PrivacyBlocked { .. }));
+    assert!(armed.is_tripped());
+    assert!(
+        server.await.unwrap(),
+        "stopping must close the provider socket"
+    );
 }
 
 #[tokio::test]
@@ -4988,11 +5025,24 @@ async fn filter_arming_checks_the_next_in_flight_response_frame() {
     *slot.write().unwrap() = response_filter("secret");
     release.send(()).unwrap();
     let mut delivered = Vec::new();
+    let mut failure = None;
     while let Some(item) = receiver.recv().await {
-        delivered.push(item.unwrap());
+        match item {
+            Ok(event) => delivered.push(event),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
     }
-    assert!(delivered.contains(&ProviderEvent::Text("secret".into())));
-    assert!(delivered.contains(&ProviderEvent::Done));
+    assert_eq!(
+        failure,
+        Some(ProviderError::PrivacyBlocked {
+            detail: "keyword filter stopped the request (response-stop)".into()
+        })
+    );
+    assert!(!delivered.contains(&ProviderEvent::Text("secret".into())));
+    assert!(!delivered.contains(&ProviderEvent::Done));
     server.await.unwrap();
 }
 
@@ -6472,8 +6522,8 @@ async fn retrieved_content_crosses_all_four_actual_provider_transports() {
             "FileCanary",
         ] {
             assert!(
-                sent.contains(canary),
-                "{protocol:?} dropped original retrieved text {canary}: {sent}"
+                !sent.contains(canary),
+                "{protocol:?} sent retrieved plaintext {canary}: {sent}"
             );
         }
         for authored in [
@@ -6494,12 +6544,22 @@ async fn retrieved_content_crosses_all_four_actual_provider_transports() {
             );
         }
         assert!(
-            sent.contains("image/png")
-                || sent.contains("image_url")
-                || sent.contains("inlineData")
-                || sent.contains("input_image"),
-            "{protocol:?} dropped the original image: {sent}"
+            sent.contains("[image]"),
+            "{protocol:?} omitted the image placeholder"
         );
+        for media_field in [
+            "image_url",
+            "input_image",
+            "inlineData",
+            "fileData",
+            "base64",
+            "image/png",
+        ] {
+            assert!(
+                !sent.contains(media_field),
+                "{protocol:?} kept opaque image field {media_field}"
+            );
+        }
         let (sent_schema, sent_arguments) = match protocol {
             ProviderProtocol::ChatCompletions => {
                 assert_eq!(body["stream"], true);
@@ -6689,7 +6749,7 @@ async fn restored_argument_sources_cross_all_four_actual_provider_transports() {
         "{guidance_prefix}{}{guidance_suffix}",
         retrieved_wire_filter().encode_retrieved(canary)
     );
-    assert!(expected_task.contains(canary));
+    assert!(!expected_task.contains(canary));
     for protocol in [
         ProviderProtocol::ChatCompletions,
         ProviderProtocol::OpenAiResponses,
@@ -6698,10 +6758,7 @@ async fn restored_argument_sources_cross_all_four_actual_provider_transports() {
     ] {
         let body = capture_retrieved_wire_request(protocol, &messages, &tools).await;
         let sent = body.to_string();
-        assert!(
-            sent.contains(canary),
-            "{protocol:?} dropped restored source"
-        );
+        assert!(!sent.contains(canary), "{protocol:?} sent restored source");
         assert!(!sent.contains("arguments_retrieved_spans"));
         for authored in [
             guidance_prefix,
@@ -6817,15 +6874,26 @@ async fn retrieved_legacy_unknown_is_withheld_before_http_but_authored_markers_r
         ProviderProtocol::AnthropicMessages,
         ProviderProtocol::GoogleGenerateContent,
     ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = test_client_with_protocol(
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+            fast_policy(),
+            protocol,
+        )
+        .with_filter_for_test(retrieved_wire_filter());
         let mut legacy = user(text);
         legacy.retrieved_spans = None;
         let messages = AgentClient::build_messages(None, &[legacy], None, &[]).unwrap();
-        let sent = capture_retrieved_wire_request(protocol, &messages, &[])
-            .await
-            .to_string();
+        let error = client.chat_stream(&messages, &[]).await.unwrap_err();
         assert!(
-            sent.contains("UserPromptCanary") && sent.contains("AuthoredMarkerCanary"),
-            "{protocol:?} dropped original legacy text: {sent}"
+            matches!(error,ProviderError::Protocol(ref message) if message.contains("source metadata")),
+            "{protocol:?}: {error}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                .await
+                .is_err(),
+            "{protocol:?} sent legacy plaintext"
         );
         let messages = AgentClient::build_messages(None, &[user(text)], None, &[]).unwrap();
         let sent = capture_retrieved_wire_request(protocol, &messages, &[])

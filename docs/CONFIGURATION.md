@@ -127,9 +127,13 @@ the ca config directory. It uses the same official route and models.
 
 ## Provider filter
 
-`[provider_filter]` still parses, including `enabled`, `hide.filenames`, phrases, URLs, and stop rules. A current `ca` process does not rewrite paths or file text, and a phrase, URL, or trip file does not stop the session. `ca --filter` and `ca filter check` do not arm a filter. `/filter` reports that the filter was removed.
+`[provider_filter] enabled = true` arms the keyword filter on the same outbound copy as secret redaction. Phrases, URLs, and rules can stop a request or a response. The error names the rule id, never the matched text. `obfuscate`, `obfuscation_patterns`, and `adjustments` rewrite the outbound copy with deterministic stand-ins such as `ca-kw-01`. Local file edits restore those stand-ins. Shell, web, MCP, and send tools keep the stand-ins. Matching uses NFKC, case folding, ignored zero-width characters, and word boundaries for literal phrases. A lookalike host does not match a URL rule. `trip_file` still trips the filter when the file contains `stop`. Further provider sends stay blocked for this process.
 
-The previous implementation is archived at `docs/archive/filter-removed-2026-11-18/` and is not compiled. Approval prompts, the ordinary sandbox, and trace redaction of API keys stay.
+If `enabled = true` and no keyword rule is armed, startup and `ca doctor` print a warning. Filename aliases stay off. Page stand-ins and image placeholders still follow `[provider_filter]`. Matching uses NFKC and Unicode lowercase, and expands `ß` to `ss`. Detection of an evasive spelling is best-effort: a keyword split across distant chunks, a homoglyph outside NFKC, a regex written for the original spelling, or a phrase broken by punctuation can be missed.
+
+## Outbound redaction
+
+`[privacy] outbound_redaction` defaults to `false`. When it is `true`, CA redacts a copy of every provider request before serialization. Related keys: `secrets` (default true), `env_files` (default true), `pii` (default false), `home_paths` (default false), `entropy` (default false), `min_length` (default 8), `literals`, `regexes`, `allowlist`, and `extra_values_file`. `extra_values_file` is a local file of literal secrets, one per line. `entropy` checks long base64 or hex strings and stays off by default. `/privacy on|off|status` toggles the process flag. `ca --outbound-redaction` turns it on for that launch. The session HMAC key is stored under the private data directory with mode `0600`, not in the session transcript. Detection is best-effort; see the user guide. Approval cards show restored local writes and mark them restored.
 
 ## Profiles and process overrides
 

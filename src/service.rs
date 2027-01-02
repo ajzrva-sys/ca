@@ -3172,6 +3172,11 @@ async fn wait_for_approval(
     network: bool,
     destructive: Option<&crate::precise_edit::DestructiveServiceApproval>,
 ) -> ApprovalDecision {
+    let arguments = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
+    let reason = match crate::outbound_redaction::approval_reason(&call.name, &arguments, reason) {
+        Ok(reason) => reason,
+        Err(_) => return ApprovalDecision::Deny,
+    };
     let request = PendingRequest {
         id: wire_request_id("apr"),
         kind: PendingKind::Approval,
@@ -3184,7 +3189,7 @@ async fn wait_for_approval(
             request,
             call_id: bounded_identifier(&call.id),
             name: bounded_identifier(&call.name),
-            reason: reason.into(),
+            reason,
             network,
             approval_digest: None,
             email: None,
@@ -3447,6 +3452,14 @@ impl ProductionFactory {
         )
         .load()
         .map_err(|error| bounded_safe_text(&error.to_string(), &[]))?;
+        if let Some(notice) = crate::provider_filter::take_process_notice() {
+            if notice.starts_with("WARNING") {
+                eprintln!("{notice}");
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            crate::outbound_redaction::set_workspace(cwd);
+        }
         crate::plugin::compose_enabled(&paths, &self.active_profile, &mut config)
             .map_err(|error| bounded_safe_text(&error.to_string(), &[]))?;
         crate::jobs::arm_timing_history(
@@ -3845,9 +3858,17 @@ impl LocalAgentFactory {
         let paths = crate::runtime::RuntimePaths::discover()
             .map_err(|error| error.to_string())?
             .for_profile(&self.active_profile);
-        let saved = crate::session::SessionStore::new(paths.sessions_dir)
+        let sessions_dir = paths.sessions_dir.clone();
+        let saved = crate::session::SessionStore::new(sessions_dir.clone())
             .load(&id.to_string())
             .map_err(|error| bounded_safe_text(&error.to_string(), &[]))?;
+        crate::outbound_redaction::set_workspace(&saved.workspace);
+        let data_dir = sessions_dir.parent().unwrap_or(sessions_dir.as_path());
+        crate::outbound_redaction::bind_saved_session(
+            data_dir,
+            &saved.id.to_string(),
+            saved.outbound_redaction_key.as_deref(),
+        );
         let requested_cwd = cwd
             .canonicalize()
             .map_err(|_| "ACP cwd must be an existing directory".to_string())?;

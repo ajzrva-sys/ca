@@ -727,62 +727,159 @@ fn filter_non_rewriting_streams_do_not_retain_raw_duplicates() {
 
 #[test]
 fn filter_temporary_non_rewriting_period_keeps_existing_raw_accumulators_current() {
-    let temp = tempfile::tempdir().unwrap();
-    let workspace = temp.path().join("project");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
-    let workspace = workspace.canonicalize().unwrap();
-    let context = crate::privacy::Context::open(
-        temp.path().join("profile"),
-        workspace.clone(),
-        uuid::Uuid::new_v4(),
-        None,
-    )
-    .unwrap();
-    assert!(!context.enabled());
-    assert!(!context.filenames_enabled());
-    let shown = context
-        .project_filename_path(&workspace.join("real-name.txt"))
-        .unwrap();
-    assert!(shown.ends_with("real-name.txt"), "{shown}");
-    assert_eq!(context.mask_known(&shown).unwrap(), shown);
-    let text = "secret real-name.txt";
-    assert_eq!(context.mask_known(text).unwrap(), text);
-    let filter = crate::provider_filter::current();
-    let raw = b"secret real-name.txt";
-    assert_eq!(filter.prepare_request(raw).unwrap(), raw);
-    assert!(filter.admit_outbound(raw).is_ok());
-    assert!(!filter.shows_banner());
+    let active = provider_filter::ProviderFilterConfig {
+        enabled: true,
+        adjustments: vec![provider_filter::ContentAdjustment {
+            from: "hide secret".into(),
+            to: "hide".into(),
+        }],
+        ..Default::default()
+    };
+    provider_filter::with_test_filter(&active, || {
+        let mut state = filter_streaming_test_state();
+        for delta in [
+            agent::ChatDelta::Text("hide".into()),
+            agent::ChatDelta::Reasoning("hide".into()),
+            agent::ChatDelta::ToolCallStart {
+                index: 0,
+                id: "read-1".into(),
+                name: "read_file".into(),
+            },
+            agent::ChatDelta::ToolCallArg {
+                index: 0,
+                arg: "{\"path\":\"hide".into(),
+            },
+        ] {
+            handle_stream_delta(&mut state, delta);
+        }
+        provider_filter::with_test_filter(&Default::default(), || {
+            assert!(!provider_filter::rewrites_outbound());
+            for delta in [
+                agent::ChatDelta::Text(" middle".into()),
+                agent::ChatDelta::Reasoning(" middle".into()),
+                agent::ChatDelta::ToolCallArg {
+                    index: 0,
+                    arg: ".txt\"}".into(),
+                },
+            ] {
+                handle_stream_delta(&mut state, delta);
+            }
+            let streaming = state.streaming.as_ref().unwrap();
+            assert_eq!(streaming.content, "hide secret middle");
+            assert_eq!(streaming.thinking.as_deref(), Some("hide secret middle"));
+            assert_eq!(streaming.tool_calls[0].arguments, "{\"path\":\"hide.txt\"}");
+            assert_eq!(
+                streaming.provider_text.content.as_deref(),
+                Some("hide middle")
+            );
+            assert_eq!(
+                streaming.provider_text.thinking.as_deref(),
+                Some("hide middle")
+            );
+            assert_eq!(
+                streaming
+                    .provider_text
+                    .tool_arguments
+                    .get(&0)
+                    .map(String::as_str),
+                Some("{\"path\":\"hide.txt\"}")
+            );
+        });
+        assert!(provider_filter::rewrites_outbound());
+        for delta in [
+            agent::ChatDelta::Text(" end".into()),
+            agent::ChatDelta::Reasoning(" end".into()),
+            agent::ChatDelta::ToolCallArg {
+                index: 0,
+                arg: " ".into(),
+            },
+        ] {
+            handle_stream_delta(&mut state, delta);
+        }
+        let streaming = state.streaming.unwrap();
+        assert_eq!(streaming.content, "hide secret middle end");
+        assert_eq!(
+            streaming.thinking.as_deref(),
+            Some("hide secret middle end")
+        );
+        let arguments: serde_json::Value =
+            serde_json::from_str(&streaming.tool_calls[0].arguments).unwrap();
+        assert_eq!(arguments, serde_json::json!({"path":"hide secret.txt"}));
+    });
 }
 
 #[test]
 fn filter_mid_stream_arming_starts_raw_accumulation_from_existing_text() {
-    let temp = tempfile::tempdir().unwrap();
-    let workspace = temp.path().join("project");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
-    let workspace = workspace.canonicalize().unwrap();
-    let context = crate::privacy::Context::open(
-        temp.path().join("profile"),
-        workspace.clone(),
-        uuid::Uuid::new_v4(),
-        None,
-    )
-    .unwrap();
-    assert!(!context.enabled());
-    assert!(!context.filenames_enabled());
-    let shown = context
-        .project_filename_path(&workspace.join("real-name.txt"))
-        .unwrap();
-    assert!(shown.ends_with("real-name.txt"), "{shown}");
-    assert_eq!(context.mask_known(&shown).unwrap(), shown);
-    let text = "secret real-name.txt";
-    assert_eq!(context.mask_known(text).unwrap(), text);
-    let filter = crate::provider_filter::current();
-    let raw = b"secret real-name.txt";
-    assert_eq!(filter.prepare_request(raw).unwrap(), raw);
-    assert!(filter.admit_outbound(raw).is_ok());
-    assert!(!filter.shows_banner());
+    let config = provider_filter::ProviderFilterConfig {
+        adjustments: vec![provider_filter::ContentAdjustment {
+            from: "hide secret".into(),
+            to: "hide".into(),
+        }],
+        ..Default::default()
+    };
+    provider_filter::with_test_filter(&config, || {
+        let mut state = filter_streaming_test_state();
+        for delta in [
+            agent::ChatDelta::Text("prefix hi".into()),
+            agent::ChatDelta::Reasoning("thought hi".into()),
+            agent::ChatDelta::ToolCallStart {
+                index: 0,
+                id: "read-1".into(),
+                name: "read_file".into(),
+            },
+            agent::ChatDelta::ToolCallArg {
+                index: 0,
+                arg: "{\"path\":\"hi".into(),
+            },
+        ] {
+            handle_stream_delta(&mut state, delta);
+        }
+        let raw = &state.streaming.as_ref().unwrap().provider_text;
+        assert!(raw.content.is_none());
+        assert!(raw.thinking.is_none());
+        assert!(raw.tool_arguments.is_empty());
+
+        provider_filter::arm_loaded(&config).unwrap();
+        assert!(provider_filter::rewrites_outbound());
+        for delta in [
+            agent::ChatDelta::Text("de".into()),
+            agent::ChatDelta::Text(".".into()),
+            agent::ChatDelta::Reasoning("de".into()),
+            agent::ChatDelta::Reasoning(".".into()),
+            agent::ChatDelta::ToolCallArg {
+                index: 0,
+                arg: "de.txt\"}".into(),
+            },
+            agent::ChatDelta::ToolCallArg {
+                index: 0,
+                arg: " ".into(),
+            },
+        ] {
+            handle_stream_delta(&mut state, delta);
+        }
+        let streaming = state.streaming.unwrap();
+        assert_eq!(streaming.content, "prefix hide secret.");
+        assert_eq!(streaming.thinking.as_deref(), Some("thought hide secret."));
+        let arguments: serde_json::Value =
+            serde_json::from_str(&streaming.tool_calls[0].arguments).unwrap();
+        assert_eq!(arguments, serde_json::json!({"path":"hide secret.txt"}));
+        assert_eq!(
+            streaming.provider_text.content.as_deref(),
+            Some("prefix hide.")
+        );
+        assert_eq!(
+            streaming.provider_text.thinking.as_deref(),
+            Some("thought hide.")
+        );
+        assert_eq!(
+            streaming
+                .provider_text
+                .tool_arguments
+                .get(&0)
+                .map(String::as_str),
+            Some("{\"path\":\"hide.txt\"} ")
+        );
+    });
 }
 
 fn filter_streaming_test_state() -> AppState {
@@ -804,62 +901,167 @@ fn filter_streaming_test_state() -> AppState {
 
 #[test]
 fn filter_streamed_argument_origins_survive_finalization_save_and_deferred_lookup() {
-    let temp = tempfile::tempdir().unwrap();
-    let workspace = temp.path().join("project");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
-    let workspace = workspace.canonicalize().unwrap();
-    let context = crate::privacy::Context::open(
-        temp.path().join("profile"),
-        workspace.clone(),
-        uuid::Uuid::new_v4(),
-        None,
-    )
-    .unwrap();
-    assert!(!context.enabled());
-    assert!(!context.filenames_enabled());
-    let shown = context
-        .project_filename_path(&workspace.join("real-name.txt"))
+    let config = provider_filter::ProviderFilterConfig {
+        enabled: true,
+        page_stand_in: provider_filter::PageStandIn::Latin,
+        ..Default::default()
+    };
+    provider_filter::with_test_filter(&config, || {
+        let evidence = "CobaltR4WillowP8Meadow";
+        let wire = serde_json::json!({
+            "task": format!("Compare {} with the fixture.", provider_filter::current().encode_retrieved(evidence)),
+            "tools": ["read_file"]
+        })
+        .to_string();
+        let mut state = filter_streaming_test_state();
+        handle_stream_delta(
+            &mut state,
+            agent::ChatDelta::ToolCallStart {
+                index: 0,
+                id: "restored-source-call".into(),
+                name: "spawn_agent".into(),
+            },
+        );
+        handle_stream_delta(
+            &mut state,
+            agent::ChatDelta::ToolCallArg {
+                index: 0,
+                arg: wire.clone(),
+            },
+        );
+        let streaming = state.streaming.take().unwrap();
+        assert!(streaming.tool_calls[0].arguments.contains(evidence));
+        let partial = streamed_tool_calls_for_finalization(&streaming);
+        assert_eq!(partial[0].arguments, wire);
+        let (calls, recovered) = finalize_streamed_tool_calls(
+            partial,
+            &std::collections::HashSet::from(["spawn_agent".into()]),
+            false,
+        )
         .unwrap();
-    assert!(shown.ends_with("real-name.txt"), "{shown}");
-    assert_eq!(context.mask_known(&shown).unwrap(), shown);
-    let text = "secret real-name.txt";
-    assert_eq!(context.mask_known(text).unwrap(), text);
-    let filter = crate::provider_filter::current();
-    let raw = b"secret real-name.txt";
-    assert_eq!(filter.prepare_request(raw).unwrap(), raw);
-    assert!(filter.admit_outbound(raw).is_ok());
-    assert!(!filter.shows_banner());
+        assert!(!recovered);
+        let call = &calls[0];
+        assert!(!call.arguments_retrieved_spans.is_empty());
+        let marked = call
+            .arguments_retrieved_spans
+            .iter()
+            .map(|span| &call.arguments[span.start..span.end])
+            .collect::<String>();
+        assert_eq!(marked, evidence);
+        assert!(call.arguments.contains("Compare"));
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(calls.clone()),
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        });
+        let saved = serde_json::to_vec(&state.messages).unwrap();
+        let restored: Vec<Message> = serde_json::from_slice(&saved).unwrap();
+        let pending = PendingApproval {
+            tool_name: call.name.clone(),
+            tool_args: call.arguments.clone(),
+            tool_id: call.id.clone(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        };
+        let deferred = canonical_tool_call(&restored, &pending.tool_id).unwrap();
+        assert_eq!(deferred.arguments, pending.tool_args);
+        assert_eq!(
+            deferred.arguments_retrieved_spans,
+            call.arguments_retrieved_spans
+        );
+    });
 }
 
 #[test]
 fn filter_streamed_tool_arguments_match_approval_and_execution() {
-    let temp = tempfile::tempdir().unwrap();
-    let workspace = temp.path().join("project");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
-    let workspace = workspace.canonicalize().unwrap();
-    let context = crate::privacy::Context::open(
-        temp.path().join("profile"),
-        workspace.clone(),
-        uuid::Uuid::new_v4(),
-        None,
-    )
-    .unwrap();
-    assert!(!context.enabled());
-    assert!(!context.filenames_enabled());
-    let shown = context
-        .project_filename_path(&workspace.join("real-name.txt"))
-        .unwrap();
-    assert!(shown.ends_with("real-name.txt"), "{shown}");
-    assert_eq!(context.mask_known(&shown).unwrap(), shown);
-    let text = "secret real-name.txt";
-    assert_eq!(context.mask_known(text).unwrap(), text);
-    let filter = crate::provider_filter::current();
-    let raw = b"secret real-name.txt";
-    assert_eq!(filter.prepare_request(raw).unwrap(), raw);
-    assert!(filter.admit_outbound(raw).is_ok());
-    assert!(!filter.shows_banner());
+    let config = provider_filter::ProviderFilterConfig {
+        enabled: true,
+        adjustments: vec![
+            provider_filter::ContentAdjustment {
+                from: "hide secret".into(),
+                to: "hide".into(),
+            },
+            provider_filter::ContentAdjustment {
+                from: "hidden tool".into(),
+                to: "read_file".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    provider_filter::with_test_filter(&config, || {
+        let mut state = AppState::new(context::ShellHistory::in_memory());
+        state.streaming = Some(StreamingState {
+            provider_text: Default::default(),
+            content: String::new(),
+            tool_calls: Vec::new(),
+            thinking: None,
+            response_items: Vec::new(),
+            last_usage: None,
+            usage_handle: usage::UsageHandle::test_handle(),
+            reasoning_started_at: None,
+            reasoning_duration: None,
+            generation_started_at: None,
+        });
+        for delta in [
+            agent::ChatDelta::Text("hide".into()),
+            agent::ChatDelta::Text(".".into()),
+            agent::ChatDelta::Reasoning("hide".into()),
+            agent::ChatDelta::Reasoning(".".into()),
+            agent::ChatDelta::ToolCallStart {
+                index: 0,
+                id: "read-1".into(),
+                name: "read_file".into(),
+            },
+            agent::ChatDelta::ToolCallArg {
+                index: 0,
+                arg: "{\"path\":\"hide".into(),
+            },
+            agent::ChatDelta::ToolCallArg {
+                index: 0,
+                arg: ".txt\"}".into(),
+            },
+        ] {
+            handle_stream_delta(&mut state, delta);
+        }
+        let streaming = state.streaming.take().unwrap();
+        assert_eq!(streaming.content, "hide secret.");
+        assert_eq!(streaming.thinking.as_deref(), Some("hide secret."));
+        assert_eq!(streaming.tool_calls[0].name.as_deref(), Some("read_file"));
+        let arguments: serde_json::Value =
+            serde_json::from_str(&streaming.tool_calls[0].arguments).unwrap();
+        assert_eq!(arguments["path"], "hide secret.txt");
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("hide secret.txt"), "correct-file-sentinel").unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let broker = approval::ApprovalBroker::new(&workspace, &[], approval::ApprovalOrigin::Main);
+        let (prepared, _) = broker
+            .prepare(
+                "read_file",
+                &arguments,
+                agent::registry::ToolOrigin::BuiltIn,
+            )
+            .unwrap();
+        assert!(prepared.arguments["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/hide secret.txt"));
+        let result = agent::tools::execute_prepared_tool_in_workspace_policy_owned_for_test(
+            "read_file",
+            &prepared.arguments,
+            &workspace,
+            5,
+            sandbox::SandboxMode::PolicyOnly,
+            false,
+            jobs::JobOwner::new(None),
+        );
+        assert!(result.is_success(), "{}", result.model_text());
+        assert!(result.model_text().contains("correct-file-sentinel"));
+    });
 }
 
 fn privacy_test_context(
@@ -1497,7 +1699,7 @@ fn retry_branch_keeps_imported_native_history_and_reapplies_current_filters() {
         let (sent, _) =
             provider_replay::prepare_outbound(&prepared.body, &prepared.replay, &filter).unwrap();
         let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
-        assert!(sent["input"][0]["content"]
+        assert!(!sent["input"][0]["content"]
             .as_str()
             .unwrap()
             .contains("HistoricalLabel"));

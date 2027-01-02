@@ -802,6 +802,7 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width 0.2.0",
  "url",

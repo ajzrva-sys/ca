@@ -4600,32 +4600,27 @@ mod tests {
 
     #[test]
     fn provider_filter_job_capture_defers_url_prefix_and_flushes_eof() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("project");
-        std::fs::create_dir(&workspace).unwrap();
-        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
-        let workspace = workspace.canonicalize().unwrap();
-        let context = crate::privacy::Context::open(
-            temp.path().join("profile"),
-            workspace.clone(),
-            uuid::Uuid::new_v4(),
-            None,
-        )
-        .unwrap();
-        assert!(!context.enabled());
-        assert!(!context.filenames_enabled());
-        let shown = context
-            .project_filename_path(&workspace.join("real-name.txt"))
-            .unwrap();
-        assert!(shown.ends_with("real-name.txt"), "{shown}");
-        assert_eq!(context.mask_known(&shown).unwrap(), shown);
-        let text = "secret real-name.txt";
-        assert_eq!(context.mask_known(text).unwrap(), text);
-        let filter = crate::provider_filter::current();
-        let raw = b"secret real-name.txt";
-        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        assert!(!filter.shows_banner());
+        let config = crate::provider_filter::ProviderFilterConfig {
+            enabled: true,
+            urls: vec!["http://stop.example".into()],
+            ..Default::default()
+        };
+        crate::provider_filter::with_test_filter(&config, || {
+            let mut capture = BoundedText::new(8);
+            capture.push(b"http://stop.example");
+            assert!(!crate::provider_filter::is_tripped());
+            capture.push(b".allowed/path");
+            capture.push(&[]);
+            assert!(!crate::provider_filter::is_tripped());
+        });
+        crate::provider_filter::with_test_filter(&config, || {
+            let mut capture = BoundedText::new(8);
+            capture.push(b"http://stop.example");
+            assert!(!crate::provider_filter::is_tripped());
+            capture.push(&[]);
+            assert!(crate::provider_filter::is_tripped());
+            assert_eq!(capture.render("stdout"), "");
+        });
     }
 
     #[tokio::test]

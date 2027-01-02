@@ -1,7 +1,7 @@
-//! The provider filter and project-privacy rewriter no longer change a request.
+//! Keyword filter behavior on the outbound request path.
 
 #[test]
-fn removed_filter_shell_keeps_workspace_path() {
+fn keyword_filter_shell_keeps_workspace_path() {
     let command = "ls /Volumes/projects/ca";
     let restored = crate::privacy::shell::restore_filename_references(command, |_| {
         Err("private reference".into())
@@ -11,7 +11,7 @@ fn removed_filter_shell_keeps_workspace_path() {
 }
 
 #[test]
-fn removed_filter_listing_keeps_real_filename() {
+fn keyword_filter_listing_keeps_real_filename() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("project");
     std::fs::create_dir(&workspace).unwrap();
@@ -30,54 +30,108 @@ fn removed_filter_listing_keeps_real_filename() {
         .project_filename_path(&workspace.join("real-name.txt"))
         .unwrap();
     assert!(shown.ends_with("real-name.txt"), "{shown}");
-    assert_eq!(context.mask_known(&shown).unwrap(), shown);
-    let names = std::fs::read_dir(&workspace)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    assert!(names.contains(&"real-name.txt".to_string()), "{names:?}");
 }
 
 #[test]
-fn removed_filter_stop_phrase_passes() {
-    let config: crate::provider_filter::ProviderFilterConfig = toml::from_str(
-        "enabled = true\nphrases = [\"stop-phrase-sample\"]\n[hide]\nfilenames = true\n",
-    )
-    .unwrap();
-    let filter = crate::provider_filter::ProviderFilter::compile(&config).unwrap();
-    let body = br#"{"text":"stop-phrase-sample"}"#;
-    assert_eq!(filter.prepare_request(body).unwrap(), body);
-    assert!(!filter.is_tripped());
-    assert!(crate::provider_filter::scan_outbound(body).is_ok());
-    assert!(!crate::provider_filter::is_tripped());
-}
-
-#[test]
-fn removed_filter_enabled_config_does_not_rewrite() {
+fn keyword_filter_stop_phrase_blocks() {
     let config: crate::provider_filter::ProviderFilterConfig =
-        toml::from_str("enabled = true\n[hide]\nfilenames = true\n").unwrap();
-    assert!(config.enabled);
-    assert!(config.hide.filenames);
-    let filter = crate::provider_filter::ProviderFilter::compile(&config).unwrap();
-    assert!(!filter.filenames());
-    let body = b"src/main.rs";
-    assert_eq!(filter.prepare_request(body).unwrap(), body);
-    assert!(!filter.is_tripped());
+        toml::from_str("enabled = true\nphrases = [\"stop-phrase-sample\"]\n").unwrap();
+    crate::provider_filter::with_test_filter(&config, || {
+        let filter = crate::provider_filter::current();
+        let error = filter
+            .prepare_request(br#"{"messages":[{"role":"user","content":"stop-phrase-sample"}]}"#)
+            .unwrap_err();
+        let detail = error.to_string();
+        assert!(detail.contains("phrase-1"), "{detail}");
+        assert!(!detail.contains("stop-phrase-sample"), "{detail}");
+    });
 }
 
 #[test]
-fn removed_filter_transcript_has_no_status_row() {
-    let mut state = crate::tui::test_support::test_state();
-    state.task_filter_preview_enabled = true;
-    *state.filter_presentation.lock().unwrap() = crate::provider_filter::FilterPresentation {
-        status: crate::provider_filter::FilterStatus::Active,
-        detail: "Project privacy · Selected values only · filenames on · 0 selected values".into(),
-    };
-    let screen = crate::tui::test_support::render_to_text(&state, 100, 24);
-    assert!(!screen.contains("Project privacy"), "{screen}");
-    assert!(!screen.contains("Filter off"), "{screen}");
-    assert!(!screen.contains("Selected values"), "{screen}");
-    assert!(!screen.contains("filenames on"), "{screen}");
-    assert!(!screen.contains("FILTER ON"), "{screen}");
-    assert!(!screen.contains("TO PROVIDER"), "{screen}");
+fn keyword_filter_url_rule_blocks_without_lookalike_hosts() {
+    let config: crate::provider_filter::ProviderFilterConfig =
+        toml::from_str("enabled = true\nurls = [\"http://stop.com\"]\n").unwrap();
+    crate::provider_filter::with_test_filter(&config, || {
+        let filter = crate::provider_filter::current();
+        assert!(filter
+            .prepare_request(b"see http://stop.com.evil/path")
+            .is_ok());
+        assert!(filter.prepare_request(b"see http://notstop.com").is_ok());
+        let error = filter.prepare_request(b"see http://stop.com").unwrap_err();
+        let detail = error.to_string();
+        assert!(detail.contains("url-1"), "{detail}");
+        assert!(!detail.contains("stop.com"), "{detail}");
+    });
+}
+
+#[test]
+fn keyword_filter_obfuscation_round_trips_through_an_edit() {
+    let config: crate::provider_filter::ProviderFilterConfig =
+        toml::from_str("enabled = true\nobfuscate = true\nphrases = [\"secret-word\"]\n").unwrap();
+    crate::provider_filter::with_test_filter(&config, || {
+        let filter = crate::provider_filter::current();
+        let file = "keep secret-word here\n";
+        let sent = String::from_utf8(filter.prepare_request(file.as_bytes()).unwrap()).unwrap();
+        assert!(!sent.contains("secret-word"), "{sent}");
+        assert!(sent.contains("ca-kw-01"), "{sent}");
+        let fullwidth = String::from_utf8(
+            filter
+                .prepare_request("keep ｓｅｃｒｅｔ－ｗｏｒｄ here".as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(fullwidth.contains("ca-kw-01"), "{fullwidth}");
+        let args = serde_json::json!({
+            "path": "notes.txt",
+            "old_string": sent.replace("here", "here"),
+            "new_string": sent.replace("here", "there"),
+        });
+        let restored = crate::outbound_redaction::restore_tool_arguments("edit_file", &args)
+            .unwrap()
+            .unwrap();
+        let applied = crate::precise_edit::apply(
+            file,
+            restored["old_string"].as_str().unwrap(),
+            restored["new_string"].as_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            applied.content.contains("secret-word"),
+            "{}",
+            applied.content
+        );
+        assert!(applied.content.contains("there"), "{}", applied.content);
+        assert!(!applied.content.contains("ca-kw-01"), "{}", applied.content);
+        let shell = serde_json::json!({"command": format!("echo {sent}")});
+        assert!(
+            crate::outbound_redaction::restore_tool_arguments("run_command", &shell)
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn keyword_filter_response_trip_stops_the_stream() {
+    let config: crate::provider_filter::ProviderFilterConfig =
+        toml::from_str("enabled = true\nphrases = [\"response-stop\"]\n").unwrap();
+    crate::provider_filter::with_test_filter(&config, || {
+        let filter = crate::provider_filter::current();
+        let mut carry = Vec::new();
+        let error = filter
+            .observe_response(&mut carry, b"response-stop")
+            .unwrap_err();
+        let detail = error.to_string();
+        assert!(detail.contains("phrase-1"), "{detail}");
+        assert!(!detail.contains("response-stop"), "{detail}");
+    });
+}
+
+#[test]
+fn keyword_filter_enabled_without_rules_warns() {
+    let config: crate::provider_filter::ProviderFilterConfig =
+        toml::from_str("enabled = true\n").unwrap();
+    let warning = crate::keyword_filter::inert_warning(&config).unwrap();
+    assert!(warning.contains("WARNING"), "{warning}");
 }

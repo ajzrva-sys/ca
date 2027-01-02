@@ -107,6 +107,24 @@ impl HostContextFrame {
             response_items: Vec::new(),
         }
     }
+
+    pub(crate) fn persist_outbound_secrets(&mut self) {
+        let next = crate::outbound_redaction::persist_text(&self.text);
+        if next == self.text {
+            return;
+        }
+        self.text = next;
+        self.spans = None;
+        self.key = context_hash(&(&self.group, &self.role, &self.text, &self.spans));
+        self.sha256 = context_hash(&(
+            &self.anchor,
+            &self.group,
+            &self.key,
+            &self.role,
+            &self.text,
+            &self.spans,
+        ));
+    }
 }
 
 pub(crate) fn deserialize_host_contexts<'de, D: serde::Deserializer<'de>>(

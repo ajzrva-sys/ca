@@ -104,6 +104,31 @@ pub async fn execute_native_read_run(
             })
             .collect();
     }
+    let restored_calls;
+    let calls =
+        if crate::outbound_redaction::enabled() || crate::provider_filter::rewrites_outbound() {
+            let mut next = Vec::with_capacity(calls.len());
+            for call in calls {
+                match crate::outbound_redaction::restore_tool_arguments(&call.name, &call.args) {
+                    Ok(Some(args)) => next.push(PreparedNativeRead {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        args,
+                    }),
+                    Ok(None) => next.push(call.clone()),
+                    Err(error) => {
+                        return calls
+                            .iter()
+                            .map(|_| ToolExecutionResult::Failure(error.clone()))
+                            .collect();
+                    }
+                }
+            }
+            restored_calls = next;
+            restored_calls.as_slice()
+        } else {
+            calls
+        };
     let keyed = calls
         .iter()
         .map(|call| {
@@ -500,6 +525,32 @@ pub async fn execute_prepared_tool_in_workspace_policy_owned(
     .await
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_prepared_tool_in_workspace_policy_owned_for_test(
+    name: &str,
+    prepared_args: &Value,
+    workspace: &crate::workspace::WorkspaceContext,
+    timeout_secs: u64,
+    sandbox_mode: crate::sandbox::SandboxMode,
+    network_allowed: bool,
+    job_owner: crate::jobs::JobOwner,
+) -> ToolExecutionResult {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime")
+        .block_on(execute_prepared_tool_in_workspace_policy_owned(
+            name,
+            prepared_args,
+            workspace,
+            timeout_secs,
+            sandbox_mode,
+            network_allowed,
+            job_owner,
+        ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_prepared_tool_in_workspace_policy_owned_with_job_policy(
     name: &str,
@@ -818,6 +869,15 @@ pub async fn execute_tool_with_context(
     args: &Value,
     context: &ToolContext,
 ) -> ToolExecutionResult {
+    let restored_args;
+    let args = match crate::outbound_redaction::restore_tool_arguments(name, args) {
+        Ok(Some(value)) => {
+            restored_args = value;
+            &restored_args
+        }
+        Ok(None) => args,
+        Err(error) => return ToolExecutionResult::Failure(error),
+    };
     let result = pin_execute_tool_with_context_inner(name, args, context).await;
     if let Ok(workspace) =
         crate::workspace::WorkspaceContext::from_roots(&context.cwd, &context.workspace_roots)
@@ -5296,8 +5356,17 @@ async fn image_filter_guarded<F: std::future::Future>(
     active_filter: &impl Fn() -> std::sync::Arc<crate::provider_filter::ProviderFilter>,
     operation: F,
 ) -> Result<F::Output, String> {
-    let _ = active_filter;
-    Ok(operation.await)
+    let filter = active_filter();
+    if !filter.watches() && !filter.is_tripped() {
+        return Ok(operation.await);
+    }
+    tokio::select! {
+        biased;
+        _ = filter.until_tripped() => {
+            Err(crate::provider_filter::withheld_message(&filter.stopped_error()))
+        }
+        result = operation => Ok(result),
+    }
 }
 
 fn scan_image_response_strings(
@@ -5331,7 +5400,7 @@ fn scan_image_response_strings(
 #[cfg(test)]
 mod image_provider_filter_tests {
     use super::*;
-    use crate::provider_filter::{ProviderFilter, ProviderFilterConfig};
+    use crate::provider_filter::{FilterHide, ProviderFilter, ProviderFilterConfig};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -5378,32 +5447,27 @@ mod image_provider_filter_tests {
 
     #[tokio::test]
     async fn image_provider_filter_sends_the_rewritten_prompt_and_placeholder() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("project");
-        std::fs::create_dir(&workspace).unwrap();
-        std::fs::write(workspace.join("real-name.txt"), "hello secret").unwrap();
-        let workspace = workspace.canonicalize().unwrap();
-        let context = crate::privacy::Context::open(
-            temp.path().join("profile"),
-            workspace.clone(),
-            uuid::Uuid::new_v4(),
-            None,
-        )
-        .unwrap();
-        assert!(!context.enabled());
-        assert!(!context.filenames_enabled());
-        let shown = context
-            .project_filename_path(&workspace.join("real-name.txt"))
-            .unwrap();
-        assert!(shown.ends_with("real-name.txt"), "{shown}");
-        assert_eq!(context.mask_known(&shown).unwrap(), shown);
-        let text = "secret real-name.txt";
-        assert_eq!(context.mask_known(text).unwrap(), text);
-        let filter = crate::provider_filter::current();
-        let raw = b"secret real-name.txt";
-        assert_eq!(filter.prepare_request(raw).unwrap(), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        assert!(!filter.shows_banner());
+        let filter = Arc::new(
+            ProviderFilter::compile(&ProviderFilterConfig {
+                enabled: true,
+                hide: FilterHide {
+                    words: vec!["secret".into()],
+                    ..Default::default()
+                },
+                placeholder_images: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let (url, server) = image_fixture(br#"{"data":[{"b64_json":"b2s="}]}"#).await;
+        let result = image_provider_response(&reqwest::Client::new(), &url, &serde_json::json!({
+            "model":"image-model", "prompt":"paint SECRET", "image":"data:image/png;base64,c2VjcmV0"
+        }), "", Some(filter)).await;
+        assert!(result.is_ok(), "{result:?}");
+        let sent = server.await.unwrap();
+        assert_eq!(sent["model"], "image-model");
+        assert_eq!(sent["prompt"], "paint ca-kw-01");
+        assert_eq!(sent["image"], "[image]");
     }
 
     #[tokio::test]
@@ -5456,8 +5520,10 @@ mod image_provider_filter_tests {
         )
         .await;
         server.await.unwrap();
-        assert!(!filter.is_tripped());
-        assert!(result.is_ok(), "{result:?}");
+        assert!(filter.is_tripped());
+        let error = result.expect_err("response trip");
+        assert!(error.contains("phrase-1"), "{error}");
+        assert!(!error.contains("SECRET"), "{error}");
     }
 
     #[tokio::test]
@@ -5480,8 +5546,9 @@ mod image_provider_filter_tests {
         )
         .await;
         server.await.unwrap();
-        assert!(!filter.is_tripped());
-        assert!(result.is_ok(), "{result:?}");
+        assert!(filter.is_tripped());
+        let error = result.expect_err("decoded response trip");
+        assert!(error.contains("phrase-1"), "{error}");
     }
 
     #[tokio::test]
@@ -5503,9 +5570,10 @@ mod image_provider_filter_tests {
             Some(filter),
         )
         .await;
-        let sent = server.await.unwrap();
-        assert!(result.is_ok(), "{result:?}");
-        assert!(sent["prompt"].as_str().unwrap().contains("SECRET"));
+        server.abort();
+        let error = result.expect_err("blocked prompt");
+        assert!(error.contains("phrase-1"), "{error}");
+        assert!(!error.contains("SECRET"), "{error}");
     }
 
     #[tokio::test]
@@ -5543,9 +5611,11 @@ mod image_provider_filter_tests {
             .await
         });
         accepted_rx.await.unwrap();
-        assert!(filter.admit_outbound(b"secret").is_ok());
-        assert!(!filter.is_tripped());
-        worker.abort();
+        assert!(filter.admit_outbound(b"secret").is_err());
+        assert!(filter.is_tripped());
+        let result = worker.await.unwrap();
+        let error = result.expect_err("inflight trip");
+        assert!(error.contains("phrase-1"), "{error}");
         server.abort();
     }
 }

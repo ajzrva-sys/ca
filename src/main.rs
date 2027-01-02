@@ -134,6 +134,7 @@ mod jobs;
 mod json_compat;
 mod keep_awake;
 mod keymap;
+mod keyword_filter;
 mod knowledge_assets;
 mod learning;
 mod learning_automation;
@@ -171,6 +172,8 @@ mod multi_run;
 mod mutation_sensitivity;
 mod narrow_worker;
 mod network_broker;
+mod outbound_e2e;
+mod outbound_redaction;
 mod owned_tools;
 mod panes;
 mod parallel_parts;
@@ -1194,6 +1197,10 @@ struct RawCliArgs {
     #[arg(long)]
     filter: bool,
 
+    /// Replace detected secrets with reversible placeholders before provider requests
+    #[arg(long)]
+    outbound_redaction: bool,
+
     /// Atomically write the terminal assistant message to a file
     #[arg(long, value_name = "PATH")]
     output_last_message: Option<std::path::PathBuf>,
@@ -1971,6 +1978,7 @@ struct CliArgs {
     allow_network: bool,
     trace: bool,
     filter: bool,
+    outbound_redaction: bool,
     output_last_message: Option<std::path::PathBuf>,
     check_mode: headless_contract::CheckMode,
     check_converge: bool,
@@ -2374,6 +2382,7 @@ where
         allow_network: raw.allow_network,
         trace: raw.trace,
         filter: raw.filter,
+        outbound_redaction: raw.outbound_redaction,
         output_last_message: raw.output_last_message,
         check_mode: if raw.check_repair {
             headless_contract::CheckMode::Repair
@@ -2844,9 +2853,132 @@ async fn run_doctor(cli: &CliArgs) -> i32 {
 }
 
 fn run_filter_check(cli: FilterCheckCliArgs) -> i32 {
-    let _ = cli;
-    eprintln!("ca filter was removed");
-    2
+    provider_filter::suspend_install();
+    let paths = match runtime::RuntimePaths::discover() {
+        Ok(paths) => paths.for_profile(&cli.active_profile),
+        Err(error) => {
+            eprintln!("ca filter check: {error}");
+            return 1;
+        }
+    };
+    let config = match ConfigStore::for_profile(
+        paths.config_file.clone(),
+        cli.active_profile.clone(),
+    )
+    .load()
+    {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("ca filter check: {error}");
+            return 1;
+        }
+    };
+    let mut filter_config = config.provider_filter;
+    if let Err(error) = provider_filter::apply_cli_overlay(
+        &mut filter_config,
+        &cli.hide,
+        cli.hide_urls,
+        cli.pages.as_deref(),
+    ) {
+        eprintln!("ca filter check: {error}");
+        return 1;
+    }
+    if cli.filenames {
+        filter_config.enabled = true;
+        filter_config.hide.filenames = true;
+    }
+    if filter_config.enabled && filter_config.hide.filenames {
+        let Some(workspace) = cli.workspace.as_deref() else {
+            eprintln!("ca filter check: filename preview requires --workspace PATH");
+            return 1;
+        };
+        let file_text = if let Some(path) = &cli.file {
+            match std::fs::read(path) {
+                Ok(bytes) if bytes.len() <= 8 * 1024 * 1024 => match String::from_utf8(bytes) {
+                    Ok(text) => Some(text),
+                    Err(_) => {
+                        eprintln!("ca filter check: preview file is not UTF-8 text");
+                        return 1;
+                    }
+                },
+                Ok(_) => {
+                    eprintln!("ca filter check: preview file exceeds 8 MiB");
+                    return 1;
+                }
+                Err(_) => {
+                    eprintln!("ca filter check: preview file is unavailable");
+                    return 1;
+                }
+            }
+        } else {
+            None
+        };
+        return match provider_filter::format_check_filenames(
+            &filter_config,
+            workspace,
+            file_text.as_deref().or(cli.text.as_deref()),
+            cli.file.is_some(),
+        ) {
+            Ok(report) => {
+                print!("{report}");
+                0
+            }
+            Err(error) => {
+                eprintln!("ca filter check: {error}");
+                1
+            }
+        };
+    }
+    if cli.workspace.is_some() {
+        eprintln!("ca filter check: --workspace requires enabled filename aliases or --filenames");
+        return 1;
+    }
+    if let Some(path) = &cli.file {
+        const FILE_READ_CAP: u64 = 8 * 1024 * 1024;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("ca filter check: {}: {error}", path.display());
+                return 1;
+            }
+        };
+        if bytes.len() as u64 > FILE_READ_CAP {
+            eprintln!(
+                "ca filter check: {} is larger than {} bytes",
+                path.display(),
+                FILE_READ_CAP
+            );
+            return 1;
+        }
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                eprintln!("ca filter check: {} is not UTF-8 text", path.display());
+                return 1;
+            }
+        };
+        match provider_filter::format_check_page(&filter_config, &text) {
+            Ok(report) => {
+                print!("{report}");
+                0
+            }
+            Err(error) => {
+                eprintln!("ca filter check: {error}");
+                1
+            }
+        }
+    } else {
+        match provider_filter::format_check(&filter_config, cli.text.as_deref()) {
+            Ok(report) => {
+                print!("{report}");
+                0
+            }
+            Err(error) => {
+                eprintln!("ca filter check: {error}");
+                1
+            }
+        }
+    }
 }
 
 fn list_models_and_exit(profile: &runtime::ActiveProfile) -> Result<()> {
@@ -3131,6 +3263,10 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
         startup_warnings.push(warning);
     }
     let workspace = launch_worktree.workspace.clone();
+    if cli.outbound_redaction {
+        outbound_redaction::enable_from_cli();
+    }
+    outbound_redaction::set_workspace(workspace.cwd());
     let git_context = if cli.with_diffs {
         match local_automation::capture_git_context(&workspace).await {
             Ok(snapshot) => {
@@ -5217,6 +5353,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         });
     }
     let launch_workspace = launch_worktree.workspace.clone();
+    if cli.outbound_redaction {
+        outbound_redaction::enable_from_cli();
+    }
+    outbound_redaction::set_workspace(launch_workspace.cwd());
     activate_launch_direnv(
         &cli,
         &config_store,
@@ -5596,6 +5736,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         }
     }
     if let Some(notice) = filter_notice {
+        if notice.starts_with("WARNING") {
+            eprintln!("{notice}");
+        }
         launch_notice = Some(match launch_notice {
             Some(existing) => format!("{existing} · {notice}"),
             None => notice,
@@ -13550,14 +13693,31 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             let reasoning_duration = streaming.reasoning_duration;
                                             let response_items = streaming.response_items;
                                             let message_timestamp = chrono::Utc::now();
+                                            let tool_calls = tool_calls
+                                                .into_iter()
+                                                .map(|mut call| {
+                                                    call.arguments = outbound_redaction::persist_text(
+                                                        &call.arguments,
+                                                    );
+                                                    call
+                                                })
+                                                .collect::<Vec<_>>();
                                             state.messages.push(Message {
                                                 retrieved_spans: Some(content_spans),
                                                 role: Role::Assistant,
-                                                content: content.clone(),
+                                                content: outbound_redaction::persist_text(&content),
                                                 tool_calls: has_tools.then_some(tool_calls),
-                                                thinking: thinking.clone(),
+                                                thinking: thinking
+                                                    .as_ref()
+                                                    .map(|text| outbound_redaction::persist_text(text)),
                                                 timestamp: message_timestamp,
-                                                response_items,
+                                                response_items: {
+                                                    let mut items = response_items;
+                                                    for item in &mut items {
+                                                        persist_response_item(item);
+                                                    }
+                                                    items
+                                                },
                                             });
                                             if recovered_unavailable {
                                                 if let Some(calls) = state
@@ -13761,7 +13921,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             continue;
                                         }
                                         if let agent::stream::ProviderError::PrivacyBlocked { detail } = &error {
-                                            record_privacy_block(&mut state, detail);
+                                            if detail.starts_with("keyword filter stopped") {
+                                                record_keyword_filter_stop(&mut state, detail);
+                                            } else {
+                                                record_privacy_block(&mut state, detail);
+                                            }
                                             tui.draw(&state)?;
                                             continue;
                                         }
@@ -24308,7 +24472,9 @@ fn execute_command_action(
         }
         CommandId::Filter => {
             state.status_set_at = None;
-            state.status_message = Some("The filter was removed.".into());
+            state.status_message = Some(
+                keyword_filter::status_line().unwrap_or_else(|| "Keyword filter is off.".into()),
+            );
         }
         CommandId::Jobs => {
             state.jobs_view_open = true;
@@ -24541,6 +24707,9 @@ fn execute_command_action(
                     .apply_user_browser_command(&action.args)
                     .to_string(),
             );
+        }
+        CommandId::Privacy => {
+            state.status_message = Some(outbound_redaction::command_status(&action.args));
         }
         CommandId::Personality => match runtime::RuntimePaths::discover() {
             Ok(paths) => {
@@ -30419,7 +30588,28 @@ fn portable_session_snapshot(state: &AppState) -> session::SessionV2 {
     snapshot.title = state.session_name.clone();
     snapshot.provider = provider;
     snapshot.model = model;
-    snapshot.messages = state.messages.clone();
+    snapshot.messages = state
+        .messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            message.content = outbound_redaction::persist_text(&message.content);
+            if let Some(thinking) = message.thinking.as_mut() {
+                *thinking = outbound_redaction::persist_text(thinking);
+            }
+            if let Some(calls) = message.tool_calls.as_mut() {
+                for call in calls {
+                    call.arguments = outbound_redaction::persist_text(&call.arguments);
+                }
+            }
+            for item in &mut message.response_items {
+                persist_response_item(item);
+            }
+            message
+        })
+        .collect();
+    snapshot.outbound_redaction_key = None;
+    snapshot.persist_outbound_secrets();
     snapshot.transcript_annotations = state.transcript_annotations.clone();
     snapshot.transcript_agent_summaries = state.transcript_agent_summaries.clone();
     snapshot.agent_groups = state.agent_groups.clone();
@@ -31771,6 +31961,19 @@ fn apply_session_state(
     state.checkpoint_generation = state.checkpoint_generation.wrapping_add(1);
     state.checkpoint_in_flight = false;
     state.messages = std::mem::take(&mut loaded.messages);
+    if let Some(store) = state.session_store.as_ref() {
+        let data_dir = store
+            .state_dir()
+            .parent()
+            .unwrap_or_else(|| store.state_dir());
+        outbound_redaction::bind_saved_session(
+            data_dir,
+            &loaded.id.to_string(),
+            loaded.outbound_redaction_key.as_deref(),
+        );
+    } else {
+        outbound_redaction::bind_session_key(loaded.outbound_redaction_key.as_deref());
+    }
     state.omitted_tool_call_ids.clear();
     if let Some(manager) = &state.mcp {
         mechanistic_delegation::restore_from_tool_receipts(manager, &state.messages);
@@ -32120,7 +32323,36 @@ fn current_session_snapshot(state: &AppState) -> session::SessionV2 {
     current.provider = provider;
     current.model = model;
     current.reasoning_effort = state.reasoning_effort;
-    current.messages = state.messages.clone();
+    current.messages = state
+        .messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            message.content = outbound_redaction::persist_text(&message.content);
+            if let Some(thinking) = message.thinking.as_mut() {
+                *thinking = outbound_redaction::persist_text(thinking);
+            }
+            if let Some(calls) = message.tool_calls.as_mut() {
+                for call in calls {
+                    call.arguments = outbound_redaction::persist_text(&call.arguments);
+                }
+            }
+            for item in &mut message.response_items {
+                persist_response_item(item);
+            }
+            message
+        })
+        .collect();
+    if let Some(checkpoint) = current.context_checkpoint.as_mut() {
+        checkpoint.summary = outbound_redaction::persist_text(&checkpoint.summary);
+        for anchor in &mut checkpoint.anchors {
+            *anchor = outbound_redaction::persist_text(anchor);
+        }
+        for quote in &mut checkpoint.user_quotes {
+            *quote = outbound_redaction::persist_text(quote);
+        }
+    }
+    current.outbound_redaction_key = None;
     current.transcript_annotations = state.transcript_annotations.clone();
     current.transcript_agent_summaries = state.transcript_agent_summaries.clone();
     current.agent_groups = state.agent_groups.clone();
@@ -32137,7 +32369,41 @@ fn current_session_snapshot(state: &AppState) -> session::SessionV2 {
         .attached_worktree
         .as_ref()
         .map(|record| worktree::WorktreeAttachment { id: record.id });
+    current.persist_outbound_secrets();
     current
+}
+
+fn persist_response_item(item: &mut crate::agent::stream::ProviderResponseItem) {
+    match item {
+        crate::agent::stream::ProviderResponseItem::ChatReasoning { content, .. } => {
+            *content = outbound_redaction::persist_text(content);
+        }
+        crate::agent::stream::ProviderResponseItem::ResponsesOutput { item, .. } => {
+            persist_json_strings(item);
+        }
+        crate::agent::stream::ProviderResponseItem::NativeContent { content, .. } => {
+            for part in content {
+                persist_json_strings(part);
+            }
+        }
+    }
+}
+
+fn persist_json_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => *text = outbound_redaction::persist_text(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                persist_json_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                persist_json_strings(child);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn save_current_session(
@@ -32448,6 +32714,25 @@ fn fully_resolved_tool_batch(message: &Message) -> bool {
                 matches!(call.status, ToolStatus::Done | ToolStatus::Error) && call.output.is_some()
             })
     })
+}
+
+fn record_keyword_filter_stop(state: &mut AppState, detail: &str) {
+    preserve_failed_assistant(state);
+    state.active_turn_route = None;
+    state.turn_start = None;
+    state.soft_pause.clear();
+    reset_loop_guard_state(state);
+    state.turn_lifecycle.fail();
+    state.turn_recovery.cancel();
+    state.retry_boundary = None;
+    state.retry_requested = false;
+    state.privacy_retry_pending = false;
+    state.active_turn_start_message_count = None;
+    pause_active_goal(state, crate::goal::GoalPauseReason::EvaluationFailed);
+    let notice = provider_filter::current()
+        .local_stop_notice()
+        .unwrap_or_else(|| detail.to_string());
+    state.status_message = Some(notice);
 }
 
 fn record_privacy_block(state: &mut AppState, detail: &str) {
@@ -38008,14 +38293,38 @@ fn prepare_native_mutation_drain(
 
 async fn enforce_provider_filter_stop(
     state: &mut AppState,
-    _session_store: &session::SessionStore,
-    _tasks: TurnTaskHandles<'_>,
+    session_store: &session::SessionStore,
+    tasks: TurnTaskHandles<'_>,
 ) {
     let notice = provider_filter::take_process_notice();
-    if notice.is_some() && !provider_filter::is_tripped() {
-        state.status_message = notice;
-        state.status_set_at = None;
+    if !provider_filter::is_tripped() {
+        if notice.is_some() {
+            state.status_message = notice;
+            state.status_set_at = None;
+        }
+        return;
     }
+    let busy =
+        state.turn_lifecycle.is_active() || state.streaming.is_some() || state.goal_evaluating;
+    if busy {
+        stop_active_turn(state, session_store, tasks);
+    }
+    if let Some(agents) = &state.agents {
+        agents.request_cancel_all().await;
+    }
+    state.retry_boundary = None;
+    state.retry_requested = false;
+    state.workflow_next_requested = false;
+    state.workflow_start_requested = false;
+    state.goal_resume_requested = false;
+    state.privacy_retry_pending = false;
+    state.status_message = Some(
+        provider_filter::current()
+            .local_stop_notice()
+            .or(notice)
+            .unwrap_or_else(|| "keyword filter stopped this process".into()),
+    );
+    state.status_set_at = None;
 }
 
 fn resume_privacy_recovery_owner(state: &mut AppState) -> bool {
@@ -43156,6 +43465,19 @@ async fn execute_pending_tools_in_privacy_context(
                 }
             }
         };
+        if let Err(error) = outbound_redaction::approval_preview(&tc.name, &args) {
+            results.push(ResolvedToolResult {
+                output_source: None,
+                tool_id: tc.id.clone(),
+                output: error,
+                status: ResolvedToolStatus::Error,
+                image: None,
+                memory_proposal: None,
+                mutation: None,
+                command_observation: None,
+            });
+            continue;
+        }
         let prepared_args = args.to_string();
         let fetch_url = args
             .get("url")
@@ -51275,8 +51597,8 @@ mod flt300_submission_tests {
         let projected = messages[0].content.project_retrieved(&filter).unwrap();
         let sent = projected.as_str().unwrap();
         assert!(sent.starts_with(prompt));
-        assert!(sent.contains("PrivateFileCanary"));
-        assert!(sent.contains("PrivateMcpCanary"));
+        assert!(!sent.contains("PrivateFileCanary"));
+        assert!(!sent.contains("PrivateMcpCanary"));
         assert_eq!(state.messages[0].content, content);
         assert!(state.pending_input_provenance.is_none());
     }
