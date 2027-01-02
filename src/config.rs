@@ -1992,6 +1992,30 @@ pub struct AgentConfig {
     /// Files with fewer lines than this stay exempt unless they are large in bytes.
     #[serde(default = "default_destructive_edit_min_lines")]
     pub destructive_edit_min_lines: usize,
+    #[serde(
+        default = "default_steer_running_command",
+        skip_serializing_if = "SteerRunningCommand::is_cancel"
+    )]
+    pub steer_running_command: SteerRunningCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SteerRunningCommand {
+    Background,
+    Wait,
+    #[default]
+    Cancel,
+}
+
+impl SteerRunningCommand {
+    pub const fn is_cancel(&self) -> bool {
+        matches!(self, Self::Cancel)
+    }
+}
+
+fn default_steer_running_command() -> SteerRunningCommand {
+    SteerRunningCommand::Cancel
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2150,6 +2174,7 @@ impl Default for AgentConfig {
             mutation_sensitivity_timeout_secs: default_mutation_sensitivity_timeout(),
             destructive_edit_loss_percent: default_destructive_edit_loss_percent(),
             destructive_edit_min_lines: default_destructive_edit_min_lines(),
+            steer_running_command: default_steer_running_command(),
         }
     }
 }
@@ -9276,6 +9301,34 @@ open_editor = "ctrl+k"
         std::fs::write(&path, "[keymap]\nhistory_search = \"ctrl+c\"\n").unwrap();
         let error = ConfigStore::new(&path).load().unwrap_err().to_string();
         assert!(error.contains("reserved for emergency control"));
+    }
+
+    #[test]
+    fn steer_running_command_defaults_to_cancel_and_parses_modes() {
+        let default: CaConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            default.agent.steer_running_command,
+            SteerRunningCommand::Cancel
+        );
+        assert_eq!(
+            AgentConfig::default().steer_running_command,
+            SteerRunningCommand::Cancel
+        );
+        let background: CaConfig =
+            toml::from_str("[agent]\nsteer_running_command = 'background'\n").unwrap();
+        assert_eq!(
+            background.agent.steer_running_command,
+            SteerRunningCommand::Background
+        );
+        let wait: CaConfig = toml::from_str("[agent]\nsteer_running_command = 'wait'\n").unwrap();
+        assert_eq!(wait.agent.steer_running_command, SteerRunningCommand::Wait);
+        let cancel: CaConfig =
+            toml::from_str("[agent]\nsteer_running_command = 'cancel'\n").unwrap();
+        assert_eq!(
+            cancel.agent.steer_running_command,
+            SteerRunningCommand::Cancel
+        );
+        assert!(toml::from_str::<CaConfig>("[agent]\nsteer_running_command = 'detach'\n").is_err());
     }
 
     #[test]
