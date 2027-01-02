@@ -12,8 +12,12 @@ opens it, and Alt+Q quotes it into the composer. Left-drag selects visible
 transcript text and copies it on release. Double-click selects a word;
 triple-click selects the wrapped line. `/links` labels visible
 transcript links so you can type a hint, press `c` to copy the address, or
-press `o` or Enter to open an `http` or `https` destination. Esc leaves that
-mode and keeps the composer unchanged. Questions and approvals sit
+press `o` or Enter to open an `http` or `https` destination. Compiler and
+linter locations such as `src/main.rs:12:3`, rustc `-->` lines, tsc
+`path(line,col)`, and Python `File "...", line N` traces are labeled the same
+way when the path stays inside the workspace; `o` or Enter opens that file in
+the pager at the named line. Esc leaves that mode and keeps the composer
+unchanged. Questions and approvals sit
 above the composer. Esc parks a choice there; a second Esc cancels it. On
 macOS, a non-empty draft shows Shift+Enter and Ctrl+J for a newline. Alt+Enter
 still queues the draft. Use the help menu for the rest of the keys.
@@ -383,6 +387,9 @@ broad walk does not download iCloud, OneDrive, or similar online-only content.
 The tool result reports how many were skipped, for example `skipped 37 cloud-only files`.
 An explicit `read_file` of one named path still reads that file and notes when
 it is cloud-only. On Linux the detector usually finds nothing to skip.
+`read_file` accepts `start_line`/`end_line`, or `around_line` with optional
+`context` (default 20 lines on each side) so a diagnostic location can be
+opened without a search.
 
 Skills, MCP, LSP, hooks, plugins, and managed local runtimes are optional.
 After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin of that canonical tool manifest in the profile config. A later change to tool names, descriptions, or input schemas is reported by `/mcp` and blocks calls until `/mcp trust-manifest <server> <sha256>` confirms the live hash. Key order in a schema does not count as drift.
