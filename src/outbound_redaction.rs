@@ -2780,13 +2780,24 @@ mod tests {
         let off = score_corpus(false);
         let on = score_corpus(true);
         eprintln!("{off}{on}");
-        let rows = read_encoded_fixture(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/outbound_redaction/corpus.jsonl"),
-        )
-        .lines()
-        .filter(|line| !line.is_empty())
-        .count();
+        let corpus_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/outbound_redaction/corpus.jsonl");
+        let stored_corpus = std::fs::read_to_string(&corpus_path).unwrap();
+        let decoded_corpus = decode_fixture_text(&stored_corpus);
+        assert_stored_fixture_omits_raw_needles(&stored_corpus, &decoded_corpus, "corpus.jsonl");
+        let documents_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/outbound_redaction/documents.jsonl");
+        let stored_documents = std::fs::read_to_string(&documents_path).unwrap();
+        let decoded_documents = decode_fixture_text(&stored_documents);
+        assert_stored_fixture_omits_raw_needles(
+            &stored_documents,
+            &decoded_documents,
+            "documents.jsonl",
+        );
+        let rows = decoded_corpus
+            .lines()
+            .filter(|line| !line.is_empty())
+            .count();
         assert!(rows >= 300, "corpus rows {rows}");
         assert!(off.contains("leak_rate=0.000"), "{off}");
         assert!(off.contains("split_word_detected=4"), "{off}");
@@ -2918,6 +2929,7 @@ mod tests {
                 "{name} is not stored encoded"
             );
             let decoded = decode_fixture_text(&stored);
+            assert_stored_fixture_omits_raw_needles(&stored, &decoded, name);
             let digest = sha256_hex(decoded.as_bytes());
             assert_eq!(digest, expect, "{name}");
         }
@@ -2932,6 +2944,34 @@ mod tests {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(bytes);
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn assert_stored_fixture_omits_raw_needles(stored: &str, decoded: &str, name: &str) {
+        for line in decoded.lines().filter(|line| !line.is_empty()) {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let mut values = Vec::new();
+            if let Some(needle) = row.get("needle").and_then(|value| value.as_str()) {
+                values.push(needle);
+            }
+            if let Some(secret) = row.get("secret").and_then(|value| value.as_str()) {
+                values.push(secret);
+            }
+            if let Some(needles) = row.get("needles").and_then(|value| value.as_array()) {
+                for needle in needles {
+                    if let Some(text) = needle.as_str() {
+                        values.push(text);
+                    }
+                }
+            }
+            for value in values {
+                if value.len() >= 16 && !value.contains(' ') {
+                    assert!(
+                        !stored.contains(value),
+                        "{name} still stores a raw fixture needle"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
