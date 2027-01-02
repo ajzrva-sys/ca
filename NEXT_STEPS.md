@@ -5,6 +5,31 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## web_fetch SSRF hardening
+
+Status: Done
+Production `web_fetch` refuses loopback on every hop, including the first. Each hop resolves once, checks every address, pins the HTTP client to those checked addresses, and verifies the connected peer when it is available. Mixed public and private answers are refused. CGNAT, IPv4-mapped IPv6, unspecified, and metadata ranges stay blocked. Local fetch tests still reach a temporary loopback server through the `cfg(test)` policy. This is not the queue.
+
+## Formatter stdin close race
+
+Status: Done
+`formatting::run` classifies formatter stdout even when the child closes stdin before the parent write. A broken pipe on stdin is ignored, and `tokio::join!` keeps UTF-8 and size-bound errors instead of `formatter stdin failed`. `orc290_formatter_classifies_stdout_after_child_closes_stdin` delays the stdin write so `/usr/bin/printf` exits first. This is not the queue.
+
+## Cold identity inventory delivery flake
+
+Status: Done
+A warmed identity scan no longer spends the 25 ms owned-write budget on cache SHA-256 verification or probe-cache lock wait. Recorded automation delivery can finish after preparing a cold inventory that includes a large unrelated legacy history. SHA-256 verification stays on when `max_uncached_bytes > 0`. Budget 0 stays stamp-only. This is not the queue.
+
+## Hermetic ca-automation lib tests
+
+Status: Done
+`cargo test --locked --offline -p ca-automation --lib` no longer needs host `rsync` or a networked Cargo registry. Local controller sync copies with `crates/ca-automation/src/local_sync.rs` and keeps archive semantics for permissions, symlinks, delete, keep-both backups, and file lists. Isolated cargo and rustc keep the rustup proxy name. Isolated rustup reads are limited to `settings.toml` and the active toolchain, and isolated Cargo still sees only the sanitized registry. Cross-filesystem private-move fixtures use `/dev/shm` when `/tmp` shares the build device. This is not the queue.
+
+## check-change Clippy without `--no-deps`
+
+Status: Done
+`python3 scripts/check-change.py` lints `ca` without `--no-deps`, so pre-existing `crates/ca-automation` Clippy findings failed the lint stage. Those findings are fixed in the crate. `evaluate_harness` is unchanged. This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
