@@ -1,5 +1,10 @@
 # Next steps
 
+## TUI tool-batch loop freeze
+
+Status: Done
+The interactive loop no longer joins the tool-batch worker, so ticks, redraws, and Esc stay live while tools run. The batch still uses the 32 MiB `ca-tool-batch` stack and boxed futures. `StreamMsg::ToolBatch` resumes the turn, stale generations after cancel are ignored, and one batch runs at a time. The plan is [TUI-tool-batch-unjoin](docs/exec-plans/completed/TUI-tool-batch-unjoin.md). This is not the queue.
+
 ## Auto-review honesty and card yolo confirm
 
 Status: Done
