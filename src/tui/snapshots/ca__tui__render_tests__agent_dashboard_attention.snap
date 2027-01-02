@@ -12,8 +12,8 @@ ca v0.0.0 │ main /workspace/ca  [Choose Ctrl+l]                               
                                                        │y runs this exact call once · g grants this│
                                                        │exact call for this run · s allows this    │
                                                        │tool always · p allows this path always · e│
-                                                       │edits the command · a yolo, stop asking · x│
-                                                       │always denies · n denies                   │
+                                                       │edits the command · a yolo, a again        │
+                                                       │confirms · x always denies · n denies      │
                                                        │                                           │
                                                        │                                           │
                                                        │                                           │

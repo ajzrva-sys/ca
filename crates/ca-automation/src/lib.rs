@@ -44,6 +44,7 @@ pub mod git_metadata;
 pub mod guard;
 mod json_identity;
 pub mod learning;
+pub(crate) mod local_sync;
 pub mod lock;
 pub mod machine_json;
 pub mod mcp;

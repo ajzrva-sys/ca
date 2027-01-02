@@ -152,6 +152,8 @@ struct ConfinementRequest {
     temporary_directory: PathBuf,
     network_allowed: bool,
     host_credentials: bool,
+    #[serde(default)]
+    host_credentials_writable: bool,
     proxy_port: Option<u16>,
     hide_other_processes: bool,
     denied_paths: Vec<PathBuf>,
@@ -170,6 +172,7 @@ impl ConfinementRequest {
             temporary_directory: policy.temporary_directory.clone(),
             network_allowed: policy.network_allowed,
             host_credentials: policy.host_credentials,
+            host_credentials_writable: policy.host_credentials_writable,
             proxy_port: policy.proxy_port,
             hide_other_processes: policy.hide_other_processes,
             denied_paths: denied_paths.to_vec(),
@@ -204,7 +207,7 @@ fn capability_set(request: &ConfinementRequest) -> Result<CapabilitySet, Sandbox
         AccessMode::ReadWrite,
     )?;
     if request.network_allowed && request.host_credentials {
-        grant_credential_paths(&mut caps, &mut seen)?;
+        grant_credential_paths(&mut caps, &mut seen, request.host_credentials_writable)?;
     }
     for path in &request.denied_paths {
         let path = concrete_path(path)?;
@@ -245,16 +248,22 @@ fn system_reads() -> &'static [&'static str] {
 fn grant_credential_paths(
     caps: &mut CapabilitySet,
     seen: &mut HashSet<PathBuf>,
+    writable: bool,
 ) -> Result<(), SandboxError> {
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(());
     };
     let home = PathBuf::from(home);
+    let mode = if writable {
+        AccessMode::ReadWrite
+    } else {
+        AccessMode::Read
+    };
     for relative in [".ssh", ".config/gh", ".config/git"] {
-        grant_existing(caps, seen, &home.join(relative), AccessMode::ReadWrite)?;
+        grant_existing(caps, seen, &home.join(relative), mode)?;
     }
     for relative in [".gitconfig", ".git-credentials"] {
-        grant_existing(caps, seen, &home.join(relative), AccessMode::ReadWrite)?;
+        grant_existing(caps, seen, &home.join(relative), mode)?;
     }
     Ok(())
 }
@@ -359,6 +368,7 @@ mod tests {
             temporary_directory: root.to_path_buf(),
             network_allowed,
             host_credentials: false,
+            host_credentials_writable: false,
             proxy_port,
             hide_other_processes: true,
         }
@@ -484,5 +494,109 @@ mod tests {
         assert!(report.contains("udp=err"), "{report}");
         assert_eq!(std::fs::read_to_string(&hidden).unwrap(), "hidden-secret");
         assert!(!outside.join("nope.txt").exists());
+    }
+
+    fn credential_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/config"), "Host example\n").unwrap();
+        std::fs::write(home.path().join(".git-credentials"), "https://example\n").unwrap();
+        home
+    }
+
+    fn credential_probe_script() -> &'static str {
+        "import pathlib,sys\n\
+         home, result = sys.argv[1:]\n\
+         ssh = pathlib.Path(home, '.ssh', 'config')\n\
+         creds = pathlib.Path(home, '.git-credentials')\n\
+         def probe(action):\n\
+         \ttry:\n\
+         \t\taction()\n\
+         \t\treturn 'ok'\n\
+         \texcept OSError:\n\
+         \t\treturn 'err'\n\
+         lines = [\n\
+         \t'ssh_read=' + probe(lambda: ssh.read_text()),\n\
+         \t'creds_read=' + probe(lambda: creds.read_text()),\n\
+         \t'ssh_write=' + probe(lambda: ssh.write_text(ssh.read_text() + 'x')),\n\
+         \t'creds_write=' + probe(lambda: creds.write_text(creds.read_text() + 'x')),\n\
+         ]\n\
+         pathlib.Path(result).write_text('\\n'.join(lines) + '\\n')\n"
+    }
+
+    fn run_credential_probe(work: &Path, home: &Path, writable: bool) -> String {
+        let result = work.join("credentials.txt");
+        let args = vec![
+            "-c".to_string(),
+            credential_probe_script().to_string(),
+            home.display().to_string(),
+            result.display().to_string(),
+        ];
+        let policy = SandboxPolicy {
+            roots: vec![work.to_path_buf()],
+            read_only_roots: Vec::new(),
+            temporary_directory: work.to_path_buf(),
+            network_allowed: true,
+            host_credentials: true,
+            host_credentials_writable: writable,
+            proxy_port: None,
+            hide_other_processes: true,
+        };
+        let prepared = SandboxBackend::new(SandboxMode::Required)
+            .prepare_process(Path::new("/usr/bin/python3"), &args, &policy)
+            .unwrap();
+        let confined = std::process::Command::new(&prepared.program)
+            .args(&prepared.arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .unwrap();
+        let report = std::fs::read_to_string(&result).unwrap_or_default();
+        assert!(
+            confined.status.success(),
+            "credential probe failed: {} {report}",
+            String::from_utf8_lossy(&confined.stderr)
+        );
+        report
+    }
+
+    #[test]
+    fn linux_read_only_host_credentials_allow_reads_and_deny_writes() {
+        assert!(
+            confinement_available(),
+            "this host cannot fail-close linux confinement"
+        );
+        let work = tempfile::tempdir().unwrap();
+        let home = credential_home();
+        let report = run_credential_probe(work.path(), home.path(), false);
+        assert!(report.contains("ssh_read=ok"), "{report}");
+        assert!(report.contains("creds_read=ok"), "{report}");
+        assert!(report.contains("ssh_write=err"), "{report}");
+        assert!(report.contains("creds_write=err"), "{report}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".ssh/config")).unwrap(),
+            "Host example\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".git-credentials")).unwrap(),
+            "https://example\n"
+        );
+    }
+
+    #[test]
+    fn linux_writable_host_credentials_keep_ordinary_command_writes() {
+        assert!(
+            confinement_available(),
+            "this host cannot fail-close linux confinement"
+        );
+        let work = tempfile::tempdir().unwrap();
+        let home = credential_home();
+        let report = run_credential_probe(work.path(), home.path(), true);
+        assert!(report.contains("ssh_read=ok"), "{report}");
+        assert!(report.contains("creds_read=ok"), "{report}");
+        assert!(report.contains("ssh_write=ok"), "{report}");
+        assert!(report.contains("creds_write=ok"), "{report}");
     }
 }
