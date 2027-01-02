@@ -5,6 +5,12 @@
 Status: Done
 TUI first frame no longer waits on identity-inventory warmup or unheld lock sweeps. Headless `ping` sends the first provider request before the native repository revision and git baseline finish, then joins that work before tools. `ca --doctor --startup` prints the phase breakdown. MCP catalogs are still resolved before tools are offered. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged. This is not the queue.
 
+## Opt-in job timing history
+
+Status: Done
+`[jobs] timing_history` defaults off. When on, repeated recognized test and build jobs store timing-only records keyed by a hash of the normalized command and working directory. Finished repeated runs show a one-line median comparison in the job result and TUI. `ca jobs history --clear` deletes the store. Arguments, environment, and output are not stored. This is not the queue.
+
+
 ## Steer a running command into the background
 
 Status: Done

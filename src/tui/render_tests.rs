@@ -11196,6 +11196,22 @@ fn jobs_list_snapshots() {
 }
 
 #[test]
+fn jobs_list_and_detail_show_timing_comparison() {
+    let mut state = jobs_state();
+    let id = crate::jobs::JobId::new();
+    state.job_list[0].id = id;
+    state.job_list[0].status = crate::jobs::JobStatus::Completed { exit_code: 0 };
+    let line = "cargo test: 3m12s (median 2m40s over 5 runs, +20%)";
+    crate::jobs::set_timing_comparison_for_test(id, line);
+    let list = render_to_text(&state, 160, 30);
+    assert!(list.contains(line), "{list}");
+    state.job_detail_open = true;
+    let detail = render_to_text(&state, 160, 30);
+    assert!(detail.contains(&format!("Timing: {line}")), "{detail}");
+    crate::jobs::clear_timing_comparison_for_test(id);
+}
+
+#[test]
 fn jobs_list_and_detail_show_quiet_and_resume_notes() {
     let mut state = jobs_state();
     state.job_list[0].quiet_for = Some(std::time::Duration::from_secs(42));

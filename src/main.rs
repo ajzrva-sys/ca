@@ -377,6 +377,7 @@ async fn tokio_main() {
         LaunchArgs::Memory(cli) => memory_benchmark_cli::run(cli).await,
         LaunchArgs::Learn(cli) => codex_learning::run_cli(cli).await,
         LaunchArgs::Audit(cli) => security_audit::run_cli(cli),
+        LaunchArgs::Jobs(cli) => jobs::run_jobs_cli(cli),
         LaunchArgs::Runtime(cli) => external_runtime::run_cli(cli).await,
         LaunchArgs::Local(cli) => local_models::run_cli(cli).await,
         LaunchArgs::Update(cli) => self_update::run_cli(cli).await,
@@ -1119,7 +1120,7 @@ mod session_retention_orchestration_tests {
     name = "ca",
     version,
     about = "Cursor-compatible terminal coding agent",
-    after_help = "Commands:\n  dashboard                           Open the agent dashboard\n  serve [--stdio | --listen IP:PORT]  Run the versioned JSONL service\n  acp                                 Run the stable ACP v1 stdio agent\n  attach ws://IP:PORT                 Bridge JSONL to an authenticated loopback service\n  schedule <COMMAND>                  Manage explicit profile-scoped scheduled runs\n  automation <COMMAND>                Manage confirmed local automations and results\n  automation-engine <COMMAND>         Operate durable typed automations without a provider\n  role-run --profile NAME             Run one restricted orchestrator role\n  learning-bridge <COMMAND>           Exchange sanitized enrolled learning evidence\n  email <COMMAND>                     Manage the dedicated draft-only email gateway\n  skill <COMMAND>                     Inspect and manage portable Agent Skills\n  learn <COMMAND>                     Operate continuous local Dream/Distill learning\n  audit                               Audit the local agent harness without execution\n  support-bundle                      Create a private metadata-only support archive\n  config explain [SELECTOR]           Explain setting origins without showing values\n  filter check [--text TEXT|--file PATH] [--hide WORD] [--hide-urls] [--filenames --workspace PATH] [--pages SPEC]  Print the armed provider filter without contacting a provider\n  import setup claude                 Preview/apply inert Claude setup assets\n  plugin <COMMAND>                    Manage explicit local plugin bundles\n  pricing <COMMAND>                   Inspect or refresh official route pricing\n  runtime <COMMAND>                   Manage explicitly selected signed runtimes\n  local <COMMAND>                     Manage explicit GGUF models and local runs\n  update <COMMAND>                    Explicitly verify and install signed ca releases\n  repo info|status|worktree-setup     Inspect local repository state and setup\n  shell-integration zsh               Print zsh completion and terminal-key setup\n  install-shell-integration           Install the managed zsh integration block\n  uninstall-shell-integration         Remove only the managed zsh integration block\n\nAttachments may be supplied as @path positional arguments."
+    after_help = "Commands:\n  dashboard                           Open the agent dashboard\n  serve [--stdio | --listen IP:PORT]  Run the versioned JSONL service\n  acp                                 Run the stable ACP v1 stdio agent\n  attach ws://IP:PORT                 Bridge JSONL to an authenticated loopback service\n  schedule <COMMAND>                  Manage explicit profile-scoped scheduled runs\n  automation <COMMAND>                Manage confirmed local automations and results\n  automation-engine <COMMAND>         Operate durable typed automations without a provider\n  role-run --profile NAME             Run one restricted orchestrator role\n  learning-bridge <COMMAND>           Exchange sanitized enrolled learning evidence\n  email <COMMAND>                     Manage the dedicated draft-only email gateway\n  skill <COMMAND>                     Inspect and manage portable Agent Skills\n  learn <COMMAND>                     Operate continuous local Dream/Distill learning\n  audit                               Audit the local agent harness without execution\n  jobs history [--clear]              Inspect or clear opt-in job timing history\n  support-bundle                      Create a private metadata-only support archive\n  config explain [SELECTOR]           Explain setting origins without showing values\n  filter check [--text TEXT|--file PATH] [--hide WORD] [--hide-urls] [--filenames --workspace PATH] [--pages SPEC]  Print the armed provider filter without contacting a provider\n  import setup claude                 Preview/apply inert Claude setup assets\n  plugin <COMMAND>                    Manage explicit local plugin bundles\n  pricing <COMMAND>                   Inspect or refresh official route pricing\n  runtime <COMMAND>                   Manage explicitly selected signed runtimes\n  local <COMMAND>                     Manage explicit GGUF models and local runs\n  update <COMMAND>                    Explicitly verify and install signed ca releases\n  repo info|status|worktree-setup     Inspect local repository state and setup\n  shell-integration zsh               Print zsh completion and terminal-key setup\n  install-shell-integration           Install the managed zsh integration block\n  uninstall-shell-integration         Remove only the managed zsh integration block\n\nAttachments may be supplied as @path positional arguments."
 )]
 struct RawCliArgs {
     /// Fail before initialization unless this CA version satisfies the strict SemVer minimum
@@ -1547,6 +1548,7 @@ enum LaunchArgs {
     Memory(memory_benchmark_cli::MemoryCli),
     Learn(codex_learning::LearnCliArgs),
     Audit(security_audit::AuditCliArgs),
+    Jobs(jobs::JobsCliArgs),
     Runtime(external_runtime::RuntimeCliArgs),
     Local(local_models::LocalCliArgs),
     Update(self_update::UpdateCliArgs),
@@ -1707,6 +1709,7 @@ where
                 | "memory"
                 | "learn"
                 | "audit"
+                | "jobs"
                 | "runtime"
                 | "local"
                 | "update"
@@ -1765,6 +1768,11 @@ where
     }
     if command.as_deref() == Some("learn") {
         return codex_learning::parse_args(service_args).map(LaunchArgs::Learn);
+    }
+    if command.as_deref() == Some("jobs") {
+        let mut jobs_args = service_args;
+        jobs_args[0] = std::ffi::OsString::from("ca jobs");
+        return jobs::parse_jobs_cli(jobs_args).map(LaunchArgs::Jobs);
     }
     if command.as_deref() == Some("audit") {
         let raw = RawAuditArgs::try_parse_from(service_args)?;
@@ -3047,6 +3055,12 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
             }
         }
     };
+    jobs::arm_timing_history(
+        config.jobs.timing_history,
+        runtime_paths
+            .profile_data_dir(&cli.active_profile)
+            .join("jobs"),
+    );
     cache_memory::configure(config.memory.cache_budget_mib);
     if let Some(notice) = provider_filter::take_process_notice() {
         let _ = std::io::Write::write_all(&mut stderr, format!("{notice}\n").as_bytes());
@@ -5137,6 +5151,12 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         let _span = startup_timing::span("config_load");
         config_store.load()?
     };
+    jobs::arm_timing_history(
+        config.jobs.timing_history,
+        runtime_paths
+            .profile_data_dir(&cli.active_profile)
+            .join("jobs"),
+    );
     cache_memory::configure(config.memory.cache_budget_mib);
     let filter_notice = provider_filter::take_process_notice();
     let keep_awake_availability = configure_keep_awake_for_launch(&cli, &config);
@@ -77467,6 +77487,29 @@ mod flt300_submission_tests {
             .events
             .iter()
             .any(|event| event.id.0 == event_id && event.succeeded));
+    }
+}
+
+#[cfg(test)]
+mod jobs_history_cli_tests {
+    use super::*;
+
+    #[test]
+    fn jobs_history_clear_parses_as_jobs_launch() {
+        match parse_launch_args(["ca", "jobs", "history", "--clear"]).expect("jobs history parses")
+        {
+            LaunchArgs::Jobs(cli) => {
+                assert!(cli.clear);
+            }
+            other => panic!("expected jobs launch, got {other:?}"),
+        }
+        match parse_launch_args(["ca", "jobs", "history"]).expect("jobs history list parses") {
+            LaunchArgs::Jobs(cli) => {
+                assert!(!cli.clear);
+            }
+            other => panic!("expected jobs launch, got {other:?}"),
+        }
+        assert!(parse_launch_args(["ca", "jobs"]).is_err());
     }
 }
 

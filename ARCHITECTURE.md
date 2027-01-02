@@ -41,6 +41,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Incomplete streamed tool calls | `finalize_streamed_tool_calls` in `src/main.rs` and `AssistantTurnAssembler::finish` in `src/agent/stream.rs`. A missing id, name, or arguments, or a Finish finalize mismatch, ends the turn with `provider sent an incomplete tool call` and runs no tool. |
 | Host-mediated HTTP, Git, and SSH | `src/mediated_ops.rs`. `ssh_operation` batches related remote commands and reuses a private ControlMaster connection when available. |
 | Child admission | `src/agent/subagent.rs`, `src/execution_grant.rs` |
+| Jobs and environment | `src/jobs.rs`. Opt-in `[jobs] timing_history` stores hashed timing-only records for repeated test and build jobs and shows a one-line median comparison when a later run finishes. |
 | Jobs and environment | `src/jobs.rs`. Ctrl+B can promote a foreground job. `[agent] steer_running_command` can wait, cancel, or promote a running `run_command` when the user steers. |
 | OS sandbox | `src/sandbox.rs`, `crates/ca-automation/src/freebsd_sandbox.rs` |
 | Jobs and environment | `src/jobs.rs` |

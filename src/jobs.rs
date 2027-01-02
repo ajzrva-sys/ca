@@ -1,9 +1,14 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -716,6 +721,10 @@ impl JobInfo {
             result.push('\n');
             result.push_str(&note);
         }
+        if let Some(comparison) = timing_comparison_for_job(self.id) {
+            result.push('\n');
+            result.push_str(&comparison);
+        }
         let stdout_present = !self.stdout.is_empty() || self.stdout_omitted_bytes > 0;
         let stderr_present = !self.stderr.is_empty() || self.stderr_omitted_bytes > 0;
         let labels = usize::from(stdout_present) * "\nstdout:\n".len()
@@ -755,6 +764,473 @@ impl JobInfo {
         }
         result
     }
+}
+
+const TIMING_HISTORY_SCHEMA: &str = "ca.job-timing-history.v1";
+const TIMING_HISTORY_PER_COMMAND: usize = 32;
+const TIMING_HISTORY_TOTAL: usize = 512;
+const TIMING_HISTORY_FILE: &str = "timing-history.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct TimingHistoryFile {
+    schema: String,
+    records: Vec<TimingRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct TimingRecord {
+    command_hash: String,
+    kind: String,
+    duration_ms: u64,
+    exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tests_passed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tests_failed: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+struct TimingHistoryState {
+    enabled: bool,
+    directory: Option<PathBuf>,
+    comparisons: HashMap<JobId, String>,
+}
+
+static TIMING_HISTORY: LazyLock<StdMutex<TimingHistoryState>> =
+    LazyLock::new(|| StdMutex::new(TimingHistoryState::default()));
+
+#[cfg(test)]
+static TIMING_HISTORY_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+pub fn arm_timing_history(enabled: bool, directory: PathBuf) {
+    let mut state = TIMING_HISTORY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    state.enabled = enabled;
+    state.directory = Some(directory);
+}
+
+pub fn timing_comparison_for_job(id: JobId) -> Option<String> {
+    TIMING_HISTORY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .comparisons
+        .get(&id)
+        .cloned()
+}
+
+pub fn timing_comparison_line(text: &str) -> Option<&str> {
+    text.lines()
+        .find(|line| line.contains("(median ") && line.contains(" runs"))
+}
+
+pub fn clear_timing_history(directory: &Path) -> io::Result<()> {
+    let path = directory.join(TIMING_HISTORY_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "timing history file is a symlink",
+        )),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn timing_history_summary(directory: &Path) -> io::Result<String> {
+    let records = load_timing_records(&directory.join(TIMING_HISTORY_FILE))?;
+    if records.is_empty() {
+        return Ok("No job timing history.".into());
+    }
+    let mut groups: Vec<(String, String, usize)> = Vec::new();
+    for record in &records {
+        if let Some((_, _, count)) = groups
+            .iter_mut()
+            .find(|(hash, _, _)| hash == &record.command_hash)
+        {
+            *count += 1;
+        } else {
+            groups.push((record.command_hash.clone(), record.kind.clone(), 1));
+        }
+    }
+    let mut lines = vec![format!("{} timing records", records.len())];
+    for (hash, kind, count) in groups {
+        let short = hash.get(..12).unwrap_or(&hash);
+        lines.push(format!("{kind}: {count} runs · {short}"));
+    }
+    Ok(lines.join("\n"))
+}
+
+#[derive(Debug, Clone)]
+pub struct JobsCliArgs {
+    pub clear: bool,
+    pub profile: crate::runtime::ActiveProfile,
+}
+
+pub fn parse_jobs_cli<I, T>(args: I) -> Result<JobsCliArgs, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    use clap::{CommandFactory, Parser, Subcommand};
+
+    #[derive(Debug, Parser)]
+    #[command(name = "ca jobs", about = "Inspect or clear opt-in job timing history")]
+    struct RawJobsArgs {
+        #[command(subcommand)]
+        command: RawJobsCommand,
+    }
+
+    #[derive(Debug, Subcommand)]
+    enum RawJobsCommand {
+        History {
+            #[arg(long)]
+            clear: bool,
+            #[arg(long, value_name = "NAME")]
+            profile: Option<String>,
+        },
+    }
+
+    let raw = RawJobsArgs::try_parse_from(args)?;
+    match raw.command {
+        RawJobsCommand::History { clear, profile } => {
+            let profile =
+                crate::runtime::ActiveProfile::parse(profile.as_deref()).map_err(|error| {
+                    RawJobsArgs::command()
+                        .error(clap::error::ErrorKind::InvalidValue, error.to_string())
+                })?;
+            Ok(JobsCliArgs { clear, profile })
+        }
+    }
+}
+
+pub fn run_jobs_cli(cli: JobsCliArgs) -> i32 {
+    let paths = match crate::runtime::RuntimePaths::discover() {
+        Ok(paths) => paths,
+        Err(_) => {
+            eprintln!("ca jobs: runtime paths are unavailable");
+            return 1;
+        }
+    };
+    let directory = paths.profile_data_dir(&cli.profile).join("jobs");
+    if cli.clear {
+        return match clear_timing_history(&directory) {
+            Ok(()) => {
+                println!("Cleared job timing history.");
+                0
+            }
+            Err(_) => {
+                eprintln!("ca jobs: could not clear timing history");
+                1
+            }
+        };
+    }
+    match timing_history_summary(&directory) {
+        Ok(summary) => {
+            println!("{summary}");
+            0
+        }
+        Err(_) => {
+            eprintln!("ca jobs: could not read timing history");
+            1
+        }
+    }
+}
+
+fn record_finished_job_timing(
+    id: JobId,
+    command: &str,
+    cwd: &str,
+    elapsed: Duration,
+    status: JobStatus,
+    stdout: &str,
+    stderr: &str,
+) {
+    let Some(kind) = timing_kind_label(command) else {
+        return;
+    };
+    let exit_code = match status {
+        JobStatus::Completed { exit_code } => Some(exit_code),
+        JobStatus::Failed { exit_code } => exit_code,
+        _ => return,
+    };
+    let mut store = TIMING_HISTORY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if !store.enabled {
+        return;
+    }
+    let Some(directory) = store.directory.clone() else {
+        return;
+    };
+    let path = directory.join(TIMING_HISTORY_FILE);
+    let mut records = load_timing_records(&path).unwrap_or_default();
+    let command_hash = timing_command_hash(command, cwd);
+    let previous: Vec<u64> = records
+        .iter()
+        .filter(|record| record.command_hash == command_hash)
+        .map(|record| record.duration_ms)
+        .collect();
+    let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    if let Some(comparison) = format_timing_comparison(kind, duration_ms, &previous) {
+        store.comparisons.insert(id, comparison);
+        if store.comparisons.len() > FINISHED_RETAINED {
+            if let Some(oldest) = store.comparisons.keys().next().copied() {
+                store.comparisons.remove(&oldest);
+            }
+        }
+    }
+    let (tests_passed, tests_failed) = match crate::command_output::recognized_test_counts(
+        &timing_classification_command(command),
+        stdout,
+        stderr,
+    ) {
+        Some((passed, failed)) => (Some(passed), Some(failed)),
+        None => (None, None),
+    };
+    records.push(TimingRecord {
+        command_hash,
+        kind: kind.to_string(),
+        duration_ms,
+        exit_code,
+        tests_passed,
+        tests_failed,
+    });
+    prune_timing_records(&mut records);
+    let _ = save_timing_records(&directory, &path, &records);
+}
+
+fn timing_kind_label(command: &str) -> Option<&'static str> {
+    let classified = timing_classification_command(command);
+    if let Some(kind) = crate::command_output::classify_command(&classified) {
+        return match kind {
+            crate::command_output::CommandKind::CargoTest => Some("cargo test"),
+            crate::command_output::CommandKind::CargoClippy => Some("cargo clippy"),
+            crate::command_output::CommandKind::Pytest => Some("pytest"),
+            crate::command_output::CommandKind::Jest => Some("jest"),
+            crate::command_output::CommandKind::Vitest => Some("vitest"),
+            crate::command_output::CommandKind::Tsc => Some("tsc"),
+            crate::command_output::CommandKind::GoTest => Some("go test"),
+            crate::command_output::CommandKind::GitStatus
+            | crate::command_output::CommandKind::GitDiff
+            | crate::command_output::CommandKind::Gh => None,
+        };
+    }
+    let words = crate::command_output::closed_shell_words(&classified)?;
+    match words.as_slice() {
+        [program, subcommand, ..] if program == "cargo" && subcommand == "build" => {
+            Some("cargo build")
+        }
+        [program, subcommand, ..] if program == "cargo" && subcommand == "check" => {
+            Some("cargo check")
+        }
+        _ => None,
+    }
+}
+
+fn timing_classification_command(command: &str) -> String {
+    let Some(words) = crate::command_output::closed_shell_words(command) else {
+        return command.to_string();
+    };
+    let start = words
+        .iter()
+        .take_while(|word| {
+            word.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+            })
+        })
+        .count();
+    words[start..].join(" ")
+}
+
+fn timing_command_hash(command: &str, cwd: &str) -> String {
+    let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_bytes());
+    hasher.update([0]);
+    hasher.update(cwd.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn format_timing_comparison(kind: &str, duration_ms: u64, previous: &[u64]) -> Option<String> {
+    if previous.is_empty() {
+        return None;
+    }
+    let median = median_duration_ms(previous);
+    let current = format_timing_duration(duration_ms);
+    let median_text = format_timing_duration(median);
+    let runs = previous.len();
+    let run_word = if runs == 1 { "run" } else { "runs" };
+    if median == 0 {
+        return Some(format!(
+            "{kind}: {current} (median {median_text} over {runs} {run_word})"
+        ));
+    }
+    let delta = duration_ms as i128 - median as i128;
+    let percent = ((delta as f64 / median as f64) * 100.0).round() as i64;
+    let sign = if percent > 0 { "+" } else { "" };
+    Some(format!(
+        "{kind}: {current} (median {median_text} over {runs} {run_word}, {sign}{percent}%)"
+    ))
+}
+
+fn median_duration_ms(values: &[u64]) -> u64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        sorted[mid - 1].saturating_add(sorted[mid]) / 2
+    }
+}
+
+fn format_timing_duration(duration_ms: u64) -> String {
+    if duration_ms < 1000 {
+        return format!("{duration_ms}ms");
+    }
+    let seconds = duration_ms / 1000;
+    if seconds < 60 {
+        if duration_ms.is_multiple_of(1000) {
+            format!("{seconds}s")
+        } else {
+            format!("{:.1}s", duration_ms as f64 / 1000.0)
+        }
+    } else {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    }
+}
+
+fn prune_timing_records(records: &mut Vec<TimingRecord>) {
+    let mut kept_for_hash: HashMap<String, usize> = HashMap::new();
+    let mut kept = Vec::new();
+    for record in records.iter().rev() {
+        let count = kept_for_hash
+            .entry(record.command_hash.clone())
+            .or_insert(0);
+        if *count >= TIMING_HISTORY_PER_COMMAND {
+            continue;
+        }
+        *count += 1;
+        kept.push(record.clone());
+        if kept.len() >= TIMING_HISTORY_TOTAL {
+            break;
+        }
+    }
+    kept.reverse();
+    *records = kept;
+}
+
+fn load_timing_records(path: &Path) -> io::Result<Vec<TimingRecord>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "timing history file is a symlink",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+    match fs::read(path) {
+        Ok(bytes) => {
+            let parsed: TimingHistoryFile = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+            if parsed.schema != TIMING_HISTORY_SCHEMA {
+                return Ok(Vec::new());
+            }
+            Ok(parsed.records)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn save_timing_records(directory: &Path, path: &Path, records: &[TimingRecord]) -> io::Result<()> {
+    ensure_timing_history_dir(directory)?;
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "timing history file is a symlink",
+            ));
+        }
+    }
+    let payload = TimingHistoryFile {
+        schema: TIMING_HISTORY_SCHEMA.into(),
+        records: records.to_vec(),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    let tmp = directory.join("timing-history.json.tmp");
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn ensure_timing_history_dir(directory: &Path) -> io::Result<()> {
+    if let Ok(metadata) = fs::symlink_metadata(directory) {
+        if metadata.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "timing history directory is a symlink",
+            ));
+        }
+    }
+    fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn reset_timing_history_for_test() {
+    let mut state = TIMING_HISTORY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *state = TimingHistoryState::default();
+}
+
+#[cfg(test)]
+pub fn set_timing_comparison_for_test(id: JobId, comparison: impl Into<String>) {
+    TIMING_HISTORY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .comparisons
+        .insert(id, comparison.into());
+}
+
+#[cfg(test)]
+pub fn clear_timing_comparison_for_test(id: JobId) {
+    TIMING_HISTORY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .comparisons
+        .remove(&id);
 }
 
 fn model_stream_output(value: &str, capture_omitted: usize, label: &str, budget: usize) -> String {
@@ -2453,12 +2929,28 @@ async fn set_terminal_status(inner: &Inner, id: JobId, record: &Arc<JobRecord>, 
     if let Some(capture) = &record.log_capture {
         capture.finish_terminal(status).await;
     }
-    let mut state = record.state.lock().await;
-    state.status = status;
-    state.finished_at = Some(Instant::now());
-    state.keep_awake_lease.take();
-    state.workspace_activity_lease.take();
-    drop(state);
+    let timing = {
+        let mut state = record.state.lock().await;
+        state.status = status;
+        state.finished_at = Some(Instant::now());
+        state.keep_awake_lease.take();
+        state.workspace_activity_lease.take();
+        let elapsed = state
+            .finished_at
+            .unwrap_or_else(Instant::now)
+            .duration_since(state.started_at);
+        (
+            state.command.clone(),
+            state.cwd.clone(),
+            elapsed,
+            state.status,
+            state.stdout.render("stdout"),
+            state.stderr.render("stderr"),
+        )
+    };
+    record_finished_job_timing(
+        id, &timing.0, &timing.1, timing.2, timing.3, &timing.4, &timing.5,
+    );
     inner.retire_finished(id, record).await;
     record.notify.notify_waiters();
     let _ = inner.events.send(JobEvent::Status { id, status });
@@ -4592,6 +5084,302 @@ mod tests {
         assert!(finished.status.is_terminal());
         assert_eq!(finished.quiet_for, None);
         assert_eq!(finished.resumed_after, None);
+    }
+
+    fn timing_history_guard() -> std::sync::MutexGuard<'static, ()> {
+        TIMING_HISTORY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn write_fake_cargo(dir: &std::path::Path, body: &str) {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = bin.join("cargo");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn timing_history_kind_covers_test_and_build_jobs() {
+        assert_eq!(
+            timing_kind_label("cargo test --offline"),
+            Some("cargo test")
+        );
+        assert_eq!(
+            timing_kind_label("cargo build --offline"),
+            Some("cargo build")
+        );
+        assert_eq!(timing_kind_label("cargo check"), Some("cargo check"));
+        assert_eq!(
+            timing_kind_label("PATH=/tmp/bin cargo test --offline"),
+            Some("cargo test")
+        );
+        assert_eq!(timing_kind_label("printf ordinary"), None);
+        assert_eq!(timing_kind_label("git status"), None);
+    }
+
+    #[test]
+    fn timing_history_flag_defaults_off_and_parses_on() {
+        assert!(!crate::config::CaConfig::default().jobs.timing_history);
+        let enabled: crate::config::CaConfig =
+            toml::from_str("[jobs]\ntiming_history = true\n").expect("parse enabled flag");
+        assert!(enabled.jobs.timing_history);
+        let disabled: crate::config::CaConfig =
+            toml::from_str("[jobs]\ntiming_history = false\n").expect("parse disabled flag");
+        assert!(!disabled.jobs.timing_history);
+    }
+
+    #[test]
+    fn timing_history_comparison_uses_median_and_percent() {
+        let line = format_timing_comparison(
+            "cargo test",
+            192_000,
+            &[160_000, 160_000, 160_000, 160_000, 160_000],
+        )
+        .expect("comparison");
+        assert_eq!(line, "cargo test: 3m12s (median 2m40s over 5 runs, +20%)");
+        assert!(format_timing_comparison("cargo test", 192_000, &[]).is_none());
+    }
+
+    #[test]
+    fn jobs_history_cli_parses_clear_and_profile() {
+        let parsed = parse_jobs_cli(["ca jobs", "history", "--clear", "--profile", "work"])
+            .expect("jobs history parses");
+        assert!(parsed.clear);
+        assert_eq!(
+            parsed.profile,
+            crate::runtime::ActiveProfile::Named("work".into())
+        );
+        assert!(parse_jobs_cli(["ca jobs"]).is_err());
+        assert!(parse_jobs_cli(["ca jobs", "history", "unexpected"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn timing_history_disabled_writes_nothing() {
+        let _guard = timing_history_guard();
+        reset_timing_history_for_test();
+        let job_cwd_dir = isolated_job_cwd();
+        let history_dir = tempfile::tempdir().unwrap();
+        write_fake_cargo(
+            job_cwd_dir.path(),
+            "printf '%s\\n' 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'",
+        );
+        arm_timing_history(false, history_dir.path().to_path_buf());
+        let manager = JobManager::new();
+        let command = format!(
+            "PATH={}/bin cargo test --offline --secret-token",
+            job_cwd_dir.path().display()
+        );
+        let id = manager
+            .start_sandboxed(
+                command,
+                job_cwd(&job_cwd_dir),
+                false,
+                Duration::from_secs(5),
+                job_roots(&job_cwd_dir),
+                false,
+                crate::sandbox::SandboxMode::Off,
+            )
+            .await
+            .unwrap();
+        let job = manager.await_job(id).await.unwrap();
+        assert_eq!(job.status, JobStatus::Completed { exit_code: 0 });
+        assert!(!history_dir.path().join("timing-history.json").exists());
+        assert!(timing_comparison_for_job(id).is_none());
+        assert!(!job.formatted_output().contains("median"));
+        reset_timing_history_for_test();
+    }
+
+    #[tokio::test]
+    async fn timing_history_stores_hash_duration_exit_and_counts_without_command_text() {
+        let _guard = timing_history_guard();
+        reset_timing_history_for_test();
+        let job_cwd_dir = isolated_job_cwd();
+        let history_dir = tempfile::tempdir().unwrap();
+        write_fake_cargo(
+            job_cwd_dir.path(),
+            "printf '%s\\n' 'CANARY_OUTPUT_SHOULD_NOT_BE_STORED'\nprintf '%s\\n' 'test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101",
+        );
+        arm_timing_history(true, history_dir.path().to_path_buf());
+        let manager = JobManager::new();
+        let command = format!(
+            "PATH={}/bin cargo test --offline --secret-token",
+            job_cwd_dir.path().display()
+        );
+        let id = manager
+            .start_sandboxed(
+                command.clone(),
+                job_cwd(&job_cwd_dir),
+                false,
+                Duration::from_secs(5),
+                job_roots(&job_cwd_dir),
+                false,
+                crate::sandbox::SandboxMode::Off,
+            )
+            .await
+            .unwrap();
+        let job = manager.await_job(id).await.unwrap();
+        assert_eq!(
+            job.status,
+            JobStatus::Failed {
+                exit_code: Some(101)
+            }
+        );
+        let stored =
+            std::fs::read_to_string(history_dir.path().join("timing-history.json")).unwrap();
+        assert!(!stored.contains("secret-token"), "{stored}");
+        assert!(
+            !stored.contains("CANARY_OUTPUT_SHOULD_NOT_BE_STORED"),
+            "{stored}"
+        );
+        assert!(!stored.contains(&command), "{stored}");
+        assert!(!stored.contains("PATH="), "{stored}");
+        let parsed: TimingHistoryFile = serde_json::from_str(&stored).unwrap();
+        assert_eq!(parsed.schema, TIMING_HISTORY_SCHEMA);
+        assert_eq!(parsed.records.len(), 1);
+        assert_eq!(parsed.records[0].kind, "cargo test");
+        assert_eq!(parsed.records[0].exit_code, Some(101));
+        assert_eq!(parsed.records[0].tests_passed, Some(3));
+        assert_eq!(parsed.records[0].tests_failed, Some(1));
+        assert_eq!(parsed.records[0].command_hash.len(), 64);
+        reset_timing_history_for_test();
+    }
+
+    #[tokio::test]
+    async fn timing_history_records_comparison_on_repeated_runs() {
+        let _guard = timing_history_guard();
+        reset_timing_history_for_test();
+        let job_cwd_dir = isolated_job_cwd();
+        let history_dir = tempfile::tempdir().unwrap();
+        write_fake_cargo(
+            job_cwd_dir.path(),
+            "printf '%s\\n' 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'",
+        );
+        arm_timing_history(true, history_dir.path().to_path_buf());
+        let manager = JobManager::new();
+        let command = format!(
+            "PATH={}/bin cargo test --offline repeated",
+            job_cwd_dir.path().display()
+        );
+        let first = manager
+            .start_sandboxed(
+                command.clone(),
+                job_cwd(&job_cwd_dir),
+                false,
+                Duration::from_secs(5),
+                job_roots(&job_cwd_dir),
+                false,
+                crate::sandbox::SandboxMode::Off,
+            )
+            .await
+            .unwrap();
+        let first_job = manager.await_job(first).await.unwrap();
+        assert!(timing_comparison_for_job(first).is_none());
+        assert!(!first_job.formatted_output().contains("median"));
+        let second = manager
+            .start_sandboxed(
+                command,
+                job_cwd(&job_cwd_dir),
+                false,
+                Duration::from_secs(5),
+                job_roots(&job_cwd_dir),
+                false,
+                crate::sandbox::SandboxMode::Off,
+            )
+            .await
+            .unwrap();
+        let second_job = manager.await_job(second).await.unwrap();
+        let comparison = timing_comparison_for_job(second).expect("second run comparison");
+        assert!(comparison.starts_with("cargo test: "), "{comparison}");
+        assert!(comparison.contains("median "), "{comparison}");
+        assert!(comparison.contains("over 1 run"), "{comparison}");
+        assert!(
+            second_job.formatted_output().contains(&comparison),
+            "{}",
+            second_job.formatted_output()
+        );
+        reset_timing_history_for_test();
+    }
+
+    #[test]
+    fn timing_history_prunes_to_the_cap() {
+        let mut records = Vec::new();
+        for index in 0..(TIMING_HISTORY_PER_COMMAND + 5) {
+            records.push(TimingRecord {
+                command_hash: "abc".into(),
+                kind: "cargo test".into(),
+                duration_ms: index as u64,
+                exit_code: Some(0),
+                tests_passed: Some(1),
+                tests_failed: Some(0),
+            });
+        }
+        prune_timing_records(&mut records);
+        assert_eq!(records.len(), TIMING_HISTORY_PER_COMMAND);
+        assert_eq!(records[0].duration_ms, 5);
+        let mut many = Vec::new();
+        for index in 0..(TIMING_HISTORY_TOTAL + 3) {
+            many.push(TimingRecord {
+                command_hash: format!("hash-{index}"),
+                kind: "cargo test".into(),
+                duration_ms: 1,
+                exit_code: Some(0),
+                tests_passed: None,
+                tests_failed: None,
+            });
+        }
+        prune_timing_records(&mut many);
+        assert_eq!(many.len(), TIMING_HISTORY_TOTAL);
+        assert_eq!(many[0].command_hash, "hash-3");
+    }
+
+    #[test]
+    fn timing_history_clear_removes_the_store() {
+        let _guard = timing_history_guard();
+        reset_timing_history_for_test();
+        let history_dir = tempfile::tempdir().unwrap();
+        arm_timing_history(true, history_dir.path().to_path_buf());
+        record_finished_job_timing(
+            JobId::new(),
+            "cargo test --offline",
+            "/tmp/project",
+            Duration::from_millis(1200),
+            JobStatus::Completed { exit_code: 0 },
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            "",
+        );
+        assert!(history_dir.path().join("timing-history.json").exists());
+        clear_timing_history(history_dir.path()).unwrap();
+        assert!(!history_dir.path().join("timing-history.json").exists());
+        reset_timing_history_for_test();
+    }
+
+    #[tokio::test]
+    async fn timing_history_ignores_non_test_jobs() {
+        let _guard = timing_history_guard();
+        reset_timing_history_for_test();
+        let job_cwd_dir = isolated_job_cwd();
+        let history_dir = tempfile::tempdir().unwrap();
+        arm_timing_history(true, history_dir.path().to_path_buf());
+        let manager = JobManager::new();
+        let id = manager
+            .start(
+                "printf ordinary",
+                job_cwd(&job_cwd_dir),
+                false,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let job = manager.await_job(id).await.unwrap();
+        assert_eq!(job.status, JobStatus::Completed { exit_code: 0 });
+        assert!(!history_dir.path().join("timing-history.json").exists());
+        reset_timing_history_for_test();
     }
 
     #[tokio::test]
