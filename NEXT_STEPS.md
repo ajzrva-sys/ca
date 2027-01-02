@@ -1,5 +1,10 @@
 # Next steps
 
+## TUI transcript paint cost
+
+Status: Done
+Transcript paint no longer walks every conversation cell to apply the theme fallback. Fallback colors are applied when transcript lines, empty-session guidance, and control lines are built, and unused fallback-buffer cells are prefilled with the theme surface. Cursor blink scans only rows painted this frame. Link matching skips an empty link list. Rendered snapshots stay byte-identical. This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done
