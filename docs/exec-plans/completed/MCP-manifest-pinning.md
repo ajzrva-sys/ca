@@ -1,8 +1,8 @@
 # MCP-manifest-pinning — SHA-256 pin of advertised MCP tool manifests
 
-Status: ACTIVE
-Owner/session: cursor/mcp-manifest-pinning-d134
-Last updated: 2026-12-23
+Status: COMPLETE
+Owner/session: cursor/mcp-manifest-pinning-73db
+Last updated: 2027-01-01
 
 ## Goal
 
@@ -107,6 +107,8 @@ Blocked checks:
 - [x] Canonical hash and pin store
 - [x] Drift detection and human re-approval
 - [x] Focused tests and docs
+- [x] Fail-closed refresh on tool, host, resource, and mechanistic calls
+- [x] `/mcp trust-manifest <server>` reprints live drift without changing the pin
 
 ## Decisions
 
@@ -125,6 +127,8 @@ Blocked checks:
 ## Surprises and Discoveries
 
 - The fake stdio fixture adds a `refreshed` tool after `echo` and currently expects the next catalog to expose it. Those tests must re-approve or assert drift.
+- A running server used to skip `ensure_started` on `call_tool`. After `notifications/tools/list_changed`, the next call could succeed before drift was observed. Tool, host, resource, and mechanistic calls now refresh a stale list and refuse drift.
+- Resource reads already refreshed a stale list, then still succeeded after tool-manifest drift. They now fail closed until re-approval. Resource metadata itself stays outside the pin.
 
 ## Recovery and Rollback
 
@@ -133,8 +137,17 @@ Recovery: revert this branch. Old configs without `pinned_manifests` still load.
 
 ## Completion Record
 
-Changed files: `src/mcp.rs`, `src/mcp_manifest.rs`, `src/config.rs`, `src/main.rs`, `src/service.rs`, `src/tui/commands.rs`, `src/tui/FEATURE_MAP.md`, docs, this plan
-Commands and results: focused `mcp` tests 78 passed, 3 ignored; `cargo fmt --all -- --check` passed. Pyramid and strict Clippy still fail on pre-existing findings outside this diff.
-Artifacts (receipt paths, logs): `scratch/check-change/runs/20261223T133722Z-16900/report.json` failed at pyramid on pre-existing comment ceilings
-Remaining risks: first pin is trust-on-first-use after the server is already trusted. Resource lists are not pinned. Headless re-approval still needs a later `/mcp` equivalent if a headless command path is added.
+Changed files: `src/mcp.rs`, `src/main.rs`, `src/tui/commands.rs`, `src/tui/FEATURE_MAP.md`, `docs/USER_GUIDE.md`, `docs/CONFIGURATION.md`, `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/.INDEX.md`, this plan
+Commands and results:
+- `cargo build --locked --offline --bin ca` finished.
+- `cargo fmt --all -- --check` passed.
+- `python3 scripts/check-pyramid.py` passed.
+- `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed.
+- Focused `mcp` tests: 117 passed, 3 ignored, including restart pin reuse, description-only drift, schema-only drift, list-changed call refusal, resource-read refusal, and hash-less trust-manifest reprint.
+- `cargo test --locked --offline --bin ca` finished 5007 passed, 0 failed, 44 ignored.
+- `python3 scripts/check-change.py` receipt `scratch/check-change/runs/20270101T233103Z-36493/report.json` passed pyramid, the seven focused selectors, and format, then failed lint because Clippy without `--no-deps` reports pre-existing `crates/ca-automation` findings.
+- `./scripts/verify.sh` was not run.
+- `bash tools/bug257_install.sh` exited 1: this host has no `target/release/ca`, no installed `ca`, and no `codesign`.
+Artifacts (receipt paths, logs): `scratch/check-change/runs/20270101T233103Z-36493/report.json`
+Remaining risks: first pin is trust-on-first-use after the server is already trusted. Resource lists are not pinned. Headless runs fail closed on drift and still have no `/mcp` re-approval command.
 Harness updates: CONTINUITY, NEXT_STEPS, INDEX, USER_GUIDE, CONFIGURATION
