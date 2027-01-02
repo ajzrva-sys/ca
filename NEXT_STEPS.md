@@ -5,6 +5,12 @@
 Status: Done
 TUI first frame no longer waits on identity-inventory warmup or unheld lock sweeps. Headless `ping` sends the first provider request before the native repository revision and git baseline finish, then joins that work before tools. `ca --doctor --startup` prints the phase breakdown. MCP catalogs are still resolved before tools are offered. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged. This is not the queue.
 
+## Diagnostic location jump
+
+Status: Done
+Compiler and linter locations in the transcript (`path:line:col`, rustc `-->`, tsc, Go, ESLint, Python traces) are `/links` targets when the path stays in the workspace. `o` or Enter opens the file in the pager at that line. `read_file` accepts `around_line` with optional `context`. This is not the queue.
+
+
 ## TUI Ctrl+Z job control
 
 Status: Done

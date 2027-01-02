@@ -10,6 +10,38 @@ use tokio::io::AsyncReadExt;
 
 const READ_FILE_DEFAULT_LINES: usize = 200;
 const READ_FILE_MAX_LINES: usize = 500;
+const READ_FILE_AROUND_CONTEXT: usize = 20;
+
+pub(crate) fn read_file_range_from_args(
+    args: &Value,
+) -> Result<(Option<usize>, Option<usize>), String> {
+    let start_line = args["start_line"].as_u64().map(|value| value as usize);
+    let end_line = args["end_line"].as_u64().map(|value| value as usize);
+    let around_line = args["around_line"].as_u64().map(|value| value as usize);
+    let context = args["context"].as_u64().map(|value| value as usize);
+    if around_line.is_none() && context.is_some() {
+        return Err("context requires around_line".into());
+    }
+    let Some(around_line) = around_line else {
+        return Ok((start_line, end_line));
+    };
+    if start_line.is_some() || end_line.is_some() {
+        return Err("around_line cannot be combined with start_line or end_line".into());
+    }
+    if around_line == 0 {
+        return Err("around_line must be at least 1".into());
+    }
+    let context = context.unwrap_or(READ_FILE_AROUND_CONTEXT);
+    let start = around_line.saturating_sub(context).max(1);
+    let end = around_line.saturating_add(context);
+    if end.saturating_sub(start).saturating_add(1) > READ_FILE_MAX_LINES {
+        return Err(format!(
+            "requested line span exceeds the {READ_FILE_MAX_LINES}-line maximum"
+        ));
+    }
+    Ok((Some(start), Some(end)))
+}
+
 const READ_FILE_MAX_RESULT_BYTES: usize = 64 * 1024;
 const READ_FILE_LINE_EDGE_BYTES: usize = 4 * 1024;
 const PDF_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -1013,12 +1045,16 @@ async fn execute_tool_with_context_inner(
         {
             let path = args["path"].as_str().unwrap_or("");
             let resolved = resolve_path(path, &context.cwd.to_string_lossy());
+            let (start_line, end_line) = match read_file_range_from_args(args) {
+                Ok(range) => range,
+                Err(error) => return ToolExecutionResult::Failure(error),
+            };
             return match read_private_file_range(
                 privacy,
                 &resolved,
                 path,
-                args["start_line"].as_u64().map(|value| value as usize),
-                args["end_line"].as_u64().map(|value| value as usize),
+                start_line,
+                end_line,
                 args["include_line_hashes"].as_bool().unwrap_or(false),
             )
             .await
@@ -2023,11 +2059,17 @@ async fn execute_builtin(
                 format!("Error reading {resolved}: {error}{hint}")
             } else {
                 let opened = located.path.to_string_lossy().into_owned();
+                let (start_line, end_line) = match read_file_range_from_args(args) {
+                    Ok(range) => range,
+                    Err(error) => {
+                        return format!("Error reading {opened}: {error}");
+                    }
+                };
                 let mut text = read_file_range(
                     &opened,
                     path,
-                    args["start_line"].as_u64().map(|value| value as usize),
-                    args["end_line"].as_u64().map(|value| value as usize),
+                    start_line,
+                    end_line,
                     args["include_line_hashes"].as_bool().unwrap_or(false),
                 )
                 .await
@@ -6716,6 +6758,19 @@ mod job_tool_tests {
             read.function.parameters["properties"]["include_line_hashes"]["type"],
             "boolean"
         );
+        assert_eq!(
+            read.function.parameters["properties"]["around_line"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            read.function.parameters["properties"]["context"]["type"],
+            "integer"
+        );
+        assert!(
+            read.function.description.contains("around_line"),
+            "{}",
+            read.function.description
+        );
 
         let anchored = tools
             .iter()
@@ -7073,6 +7128,59 @@ mod job_tool_tests {
             .model_text()
             .contains("Showing lines 1-200 of 205"));
         assert!(defaulted.model_text().contains("\"start_line\":201"));
+    }
+
+    #[tokio::test]
+    async fn read_file_around_line_opens_a_window_without_a_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("window.txt");
+        let content = (1..=80)
+            .map(|line| format!("line-{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, content).unwrap();
+
+        let around = execute_tool(
+            "read_file",
+            &json!({"path": path, "around_line": 40, "context": 2}),
+            temp.path().to_str().unwrap(),
+            2,
+        )
+        .await;
+        assert!(around.is_success(), "{around:?}");
+        let output = around.model_text();
+        assert!(
+            output.starts_with("line-38\nline-39\nline-40\nline-41\nline-42\n"),
+            "{output}"
+        );
+        assert!(output.contains("Showing lines 38-42 of 80"), "{output}");
+        assert!(!output.contains("line-37\n"), "{output}");
+        assert!(!output.contains("line-43\n"), "{output}");
+
+        let near_start = execute_tool(
+            "read_file",
+            &json!({"path": path, "around_line": 1, "context": 2}),
+            temp.path().to_str().unwrap(),
+            2,
+        )
+        .await;
+        assert!(near_start.model_text().contains("Showing lines 1-3 of 80"));
+
+        let conflict = execute_tool(
+            "read_file",
+            &json!({"path": path, "around_line": 10, "start_line": 1}),
+            temp.path().to_str().unwrap(),
+            2,
+        )
+        .await;
+        assert!(!conflict.is_success(), "{conflict:?}");
+        assert!(
+            conflict
+                .model_text()
+                .contains("around_line cannot be combined"),
+            "{}",
+            conflict.model_text()
+        );
     }
 
     #[tokio::test]

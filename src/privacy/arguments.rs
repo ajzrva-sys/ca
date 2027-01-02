@@ -209,11 +209,15 @@ fn builtin_schema(name: Option<&str>) -> Option<Schema<'static>> {
 
 // These are public controls only when declared at this exact location by a
 // builtin schema. The same spelling in a data map grants no exemption.
-fn scalar_control(key: &str) -> bool {
+fn scalar_control(tool: &str, key: &str) -> bool {
+    if tool == "read_file" && key == "context" {
+        return true;
+    }
     matches!(
         key,
         "start_line"
             | "end_line"
+            | "around_line"
             | "start_page"
             | "end_page"
             | "limit"
@@ -336,7 +340,7 @@ fn project_node(
                         || (!matches!(
                             schema.tool,
                             "infer" | crate::headless_contract::STRUCTURED_OUTPUT_TOOL
-                        ) && scalar_control(key))
+                        ) && scalar_control(schema.tool, key))
                 });
                 project_node(context, next, value, control, depth + 1)?;
             }
@@ -434,7 +438,7 @@ fn validate_node(
                         || (!matches!(
                             schema.tool,
                             "infer" | crate::headless_contract::STRUCTURED_OUTPUT_TOOL
-                        ) && scalar_control(key))
+                        ) && scalar_control(schema.tool, key))
                 });
                 validate_node(context, next, value, control, depth + 1)?;
             }
