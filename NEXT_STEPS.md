@@ -5,6 +5,36 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## Long-session retained memory
+
+Status: Done
+Resuming a long saved session keeps conversation payloads on `AppState.messages` and length stubs on `current_session`. Bundle load attaches log records without a JSON round-trip of message bodies. Save metadata serializes session fields without history. Provider request bytes and the pinned TUI screen stayed the same on the 1,100-turn fixture. The plan is [MEM-long-session-rss](docs/exec-plans/completed/MEM-long-session-rss.md). This is not the queue.
+
+## Parser fuzz tests for untrusted input
+
+Status: Done
+Deterministic property tests cover provider SSE chunk splits, tool-argument JSON repair, edit/patch round-trips, config TOML, and TUI diagnostic/link parsing. `summarize_git_status` no longer panics on a status line that starts with a multi-byte UTF-8 character. The plan is [TEST-parser-fuzz](docs/exec-plans/completed/TEST-parser-fuzz.md). This is not the queue.
+
+## TUI pinned-prompt frame cost
+
+Status: Done
+Warm frames reuse a cached pinned-prompt index instead of rebuilding conversation content on every paint. The plan is [TUI-pinned-prompt-frame-cost](docs/exec-plans/completed/TUI-pinned-prompt-frame-cost.md). This is not the queue.
+
+## Memory ablation trial
+
+Status: Done
+`ca memory trial <memory-id> --task <fixture>` reruns one task with and without one saved memory. The with lane injects that record; the without lane does not. The report uses the existing paired bootstrap interval and McNemar check, then classifies the note as helps, no effect, ignored, or hurts. It also reports whether the with-memory replies referenced the record. The command never edits or deletes memories. This is not the queue.
+
+## Memory search rank comparison
+
+Status: Done
+`/memory search <query> --compare` and `ca memory search --compare` show BM25, semantic, and hybrid top-k ranks, scores, and drop-off without changing memories or ranking config. Semantic is unavailable when embeddings are not configured. The plan is [MEM-search-compare](docs/exec-plans/completed/MEM-search-compare.md). This is not the queue.
+
+## Raw config API key warning and migration
+
+Status: Done
+`ca --doctor` warns when a provider `api_key` is stored as a raw string and names the provider and config file without printing the key. TUI and headless launches print the same warning once to stderr. `ca config migrate-secrets` moves those keys into the provider secret store after `--yes` or an interactive confirm, keeps a `0600` backup, and `--dry-run` changes nothing. The plan is [SEC-raw-api-key-migration](docs/exec-plans/completed/SEC-raw-api-key-migration.md). This is not the queue.
+
 ## TUI activity-row cache and off-tick undo I/O
 
 Status: Done
@@ -169,6 +199,11 @@ Status: Done
 
 Status: Done
 Default-thread `cargo test --bin ca` no longer fails the jobs, recovery, sidecar, skill-directory reminder, identity-probe mtime, background-job reminder, turn-journal resume, or fake-tmux tests that passed in isolation. The plan is [TEST-parallel-bin-ca-flakes](docs/exec-plans/completed/TEST-parallel-bin-ca-flakes.md). This is not the queue.
+
+## HTTP fallback 429 classification test isolation
+
+Status: Done
+`tests::http_fallback_allows_429_but_not_auth_route_or_protocol_failures` uses unique provider and model names per case so a process-global 429 cooldown cannot follow an ephemeral loopback port onto a later 401, 403, 404, or protocol-failure case. `http_fallback_401_ignores_a_foreign_429_cooldown_on_a_reused_loopback_port` covers that reuse. This is not the queue.
 
 ## Hermetic TUI color tests
 
@@ -517,10 +552,10 @@ Acceptance criteria:
 
 ## MAIN-SPLIT: Move seams out of main.rs
 
-Status: Stopped
+Status: Active
 Priority: Low
 
-The tool-dispatch and turn functions call the private functions that fill `src/main.rs`. Moving one of them does not compile unless those functions move with it or gain a new interface. That is not a straight move. AGT-271 M5 is finished. This stays stopped. The host command step is in ca 0.1.223. verify-drive is complete at M3.
+The crate-root `mod tests` body now lives in `src/main_tests.rs` and is loaded from `src/main.rs` with `#[cfg(test)] #[path = "main_tests.rs"] mod tests;`. Test names stay `tests::<name>`. Later crate-root test modules remain in `src/main.rs`. Production function moves still need a shared interface: the tool-dispatch and turn functions call private functions that fill `src/main.rs`. The plan is [MAIN-SPLIT-tests-module](docs/exec-plans/active/MAIN-SPLIT-tests-module.md). Proposed next cuts, not started: extract `TurnCx`/`ApprovalCx`, move `execute_pending_tools*` into `src/turn/`, move `run_tui` into `src/tui/session.rs`.
 
 ## GRD-010: Check new ExecPlans for required sections
 

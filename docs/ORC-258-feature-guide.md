@@ -124,6 +124,7 @@ No model downloads or remote embeddings are automatic. Native memory indexes
 prepare off the input loop and freeze selection for a logical turn. An
 unavailable/stale index or query over 200 ms falls back to the lexical result.
 Evaluate fixtures with `ca memory benchmark tests/fixtures/memory_recall/ranking.json`.
+Classify one saved memory with `ca memory trial <memory-id> --task tests/fixtures/memory_trial/helps.json --memory-file <path>`. The trial injects that record on the with side only, reports helps / no effect / ignored / hurts, and does not edit or delete the memory.
 Use `--embedding-runtime ID --embedding-model ID` for an explicitly selected
 real model; synthetic-score fixtures are separately labeled.
 

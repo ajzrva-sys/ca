@@ -624,7 +624,8 @@ fn prepare_execution(
                 .load(&expected.id.to_string())
                 .ok()
                 .filter(|actual| crate::automatic_tasks::same_saved_state(actual, &expected));
-            if let Some(actual) = committed {
+            if let Some(mut actual) = committed {
+                actual.release_history_payloads();
                 state.current_session = Some(actual);
             } else {
                 *state.work_state.lock().unwrap_or_else(|p| p.into_inner()) = before;

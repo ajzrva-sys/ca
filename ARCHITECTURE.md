@@ -8,13 +8,15 @@ Module ownership for the current tree. The previous long map is archived at
 | Area | Owner |
 |---|---|
 | CLI and turn loop | `src/main.rs` |
+| Crate-root unit tests | `src/main_tests.rs`. Child module `tests` of the crate root, loaded with `#[path]` so `use super::*` still reaches private `src/main.rs` items. |
+| Raw config API-key warning and migration | `src/config.rs` scan/migrate helpers and `src/config_secrets.rs`. `ca --doctor` and a rate-limited startup warning name the provider and config file without printing the key. `ca config migrate-secrets` moves raw keys into the provider secret store. |
 | Parallel multi-model drafts | `src/multi_run.rs`. `/multi-run` is opt-in. Human pick applies one isolated worktree into the parent review loop. Candidate rows keep the pre-run estimate and show recorded actual cost; after apply the overlay shows cost per accepted draft. |
 | In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt, steer, and workflow pause fence late approvals and write a `Cancelled` marker for every unfinished call. A live card is bound to the stream generation. `src/turn_recovery.rs` stays process-local. |
 | In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt fences late approvals and writes a `Cancelled` marker for every unfinished call. The journal lock is exclusive on every platform; cancel and close persist failures are returned and shown on TUI status and stderr. `src/turn_recovery.rs` stays process-local. |
 | Finished-turn receipt | `src/turn_receipt.rs`. Idle host card. Not a session field and not a model message. An unbacked completed-change claim in the final reply adds one advisory note. |
 | Test integrity | `src/test_integrity.rs`. Turn-start git baseline plus receipts. Deleted tests, deleted or relaxed assertions, and new skips hold Done with file and line details. |
 | Mutation sensitivity | `src/mutation_sensitivity.rs`. When a turn changes both source and tests, an isolated worktree reverts the source and reruns the changed tests. Tests that still pass hold Done. Skips record a reason and are never reported as passed. |
-| Conversation and UI state | `src/app.rs`, `src/tui/` |
+| Conversation and UI state | `src/app.rs`, `src/tui/`. Live history stays on `AppState.messages`. After load, save, or owned reload, `current_session` keeps identity, `storage_binding`, and message-count stubs rather than a second copy of tool output. Snapshots copy messages from `state.messages` before save or branch. |
 | TUI job control | `src/tui/event.rs`. Ctrl+Z restores the terminal through the existing lifecycle, raises `SIGTSTP` for the process group on Unix, and re-enters with a full redraw. Windows shows a status hint. Approvals, jobs, and the agent turn stay untouched. |
 | Loop-guard shadow log | `src/stuck_shadow.rs`. Append-only digest JSONL under the session state directory. `[agent] stuck_shadow` stays off. The dialog and approvals stay on the existing path. |
 | LSP lookup shadow log | `src/lsp_nudge_shadow.rs`. Append-only digest JSONL of repeated symbol lookups while a matching language server is running. `[agent] lsp_nudge_shadow` stays off. Messages, tools, and approvals stay on the existing path. |
@@ -24,7 +26,8 @@ Module ownership for the current tree. The previous long map is archived at
 | Request-only tool noise reduction | `src/tool_noise.rs`, called from `src/context_pruning.rs` `project_request`. Canonical history is not edited. |
 | Prompt-cache temperature and warm offload cutoff | `src/prompt_cache_warm.rs` prices keep-alives and the rent-or-buy cutoff. `src/context_pruning.rs` offloads stale tool bodies on a cold cache, and on a warm cache only when that cutoff pays. The TUI identity line reads `cache_life` for warm/cold and remaining TTL. |
 | Auto-compact countdown | `src/context.rs` `auto_compact_threshold` and `auto_compact_tokens_remaining`. Occupancy publish stores the threshold on `AppState`; the identity line shows tokens remaining. |
-| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Default Bounded shortens passing recognized verification summaries when they are shorter than the bounded text. Failures and unrecognized output stay on the bounded text. |
+| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Default Bounded shortens passing recognized verification summaries when they are shorter than the bounded text. Failures and unrecognized output stay on the bounded text. Short `git status` lines are parsed only when the first two bytes are a character boundary. |
+| Untrusted-input parser tests | `src/parser_fuzz_tests.rs`. Deterministic chunk-split, garbage, repair, patch, TOML, and TUI diagnostic/link cases. `CA_PARSER_FUZZ_CASES` raises the counts. |
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
@@ -52,6 +55,8 @@ Module ownership for the current tree. The previous long map is archived at
 | Skills and learning | `src/skills.rs`, `src/skill_cli.rs`, `src/learning.rs`, `src/learning_journey.rs` |
 | Harness audit and lint | `src/security_audit.rs`, `src/harness_lint.rs`. `ca audit` scans harness security surfaces and lints `AGENTS.md` plus skill bundles without executing scripts. |
 | Memory recall manifest | `src/memory.rs` `recall_manifest`. `/memory recall [query]` is a read-only pager view of prompt recall inclusion, exclusion reasons, and token estimates. |
+| Memory ablation trial | `src/memory_trial.rs`. `ca memory trial <memory-id> --task <fixture>` runs paired with/without trials for one saved record, reuses eval-matrix bootstrap CI and McNemar thresholds, and only recommends. |
+| Memory search compare | `src/memory.rs` `compare_memory_search`. `/memory search <query> --compare` and `ca memory search --compare` show BM25, semantic, and hybrid top-k ranks, scores, and drop-off. Read-only. |
 | Checkpoints | `src/context.rs`, checkpoint functions in `src/main.rs`. Local continuation fallback `compact_tool_continuation` seeds `parity_backend::local_compaction_summary_with_calls`, which keeps topic lines and a host-recorded dropped-call breadcrumb. |
 | Harness evaluation | `crates/ca-automation/src/self_improvement/harness.rs` |
 | Failed-session offline replay | `src/eval_matrix.rs`. Capture rebuilds outbound requests from a failed session and replays recorded replies without a live model. |

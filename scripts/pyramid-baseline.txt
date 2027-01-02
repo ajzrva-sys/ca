@@ -156,7 +156,8 @@ comment src/keymap.rs 5
 comment src/learning.rs 21
 comment src/learning_automation.rs 2
 comment src/local_models.rs 7
-comment src/main.rs 184
+comment src/main.rs 162
+comment src/main_tests.rs 22
 comment src/markdown.rs 1
 comment src/mcp.rs 4
 comment src/mcp_oauth.rs 1
