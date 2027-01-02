@@ -93,12 +93,14 @@ fn write_state() -> std::sync::RwLockWriteGuard<'static, State> {
 }
 
 pub fn install(config: &ProviderFilterConfig) {
-    let engine = compile(config);
-    let mut state = write_state();
-    if state.tripped {
-        return;
-    }
-    state.engine = engine;
+    crate::provider_filter::with_process_filter(|| {
+        let engine = compile(config);
+        let mut state = write_state();
+        if state.tripped {
+            return;
+        }
+        state.engine = engine;
+    });
 }
 
 pub fn active() -> bool {
@@ -784,10 +786,12 @@ fn poll_trip_file() -> bool {
 
 #[cfg(test)]
 pub fn reset_for_test(config: &ProviderFilterConfig) {
-    let mut state = write_state();
-    state.tripped = false;
-    state.reason = None;
-    state.engine = compile(config);
+    crate::provider_filter::with_process_filter(|| {
+        let mut state = write_state();
+        state.tripped = false;
+        state.reason = None;
+        state.engine = compile(config);
+    });
 }
 
 #[cfg(test)]
@@ -802,57 +806,71 @@ mod tests {
         }
     }
 
+    fn with_filter(config: &ProviderFilterConfig, body: impl FnOnce()) {
+        crate::provider_filter::with_test_filter(config, || {
+            reset_for_test(config);
+            body();
+        });
+    }
+
     #[test]
     fn stop_phrase_blocks_and_names_the_rule_id() {
-        reset_for_test(&config_with_phrase("stop-phrase-sample"));
-        let error = scan_request_text("please stop-phrase-sample now").unwrap_err();
-        assert!(error.contains("phrase-1"), "{error}");
-        assert!(!error.contains("stop-phrase-sample"), "{error}");
+        with_filter(&config_with_phrase("stop-phrase-sample"), || {
+            let error = scan_request_text("please stop-phrase-sample now").unwrap_err();
+            assert!(error.contains("phrase-1"), "{error}");
+            assert!(!error.contains("stop-phrase-sample"), "{error}");
+        });
     }
 
     #[test]
     fn url_rule_ignores_lookalike_hosts() {
-        reset_for_test(&ProviderFilterConfig {
+        let config = ProviderFilterConfig {
             enabled: true,
             urls: vec!["http://stop.com".into()],
             ..ProviderFilterConfig::default()
+        };
+        with_filter(&config, || {
+            assert!(scan_request_text("see http://stop.com.evil/path").is_ok());
+            assert!(scan_request_text("see http://notstop.com").is_ok());
+            let error = scan_request_text("see http://stop.com/").unwrap_err();
+            assert!(error.contains("url-1"), "{error}");
+            assert!(!error.contains("stop.com"), "{error}");
         });
-        assert!(scan_request_text("see http://stop.com.evil/path").is_ok());
-        assert!(scan_request_text("see http://notstop.com").is_ok());
-        let error = scan_request_text("see http://stop.com/").unwrap_err();
-        assert!(error.contains("url-1"), "{error}");
-        assert!(!error.contains("stop.com"), "{error}");
     }
 
     #[test]
     fn obfuscation_round_trip_and_unicode_evasion() {
-        reset_for_test(&ProviderFilterConfig {
+        let config = ProviderFilterConfig {
             enabled: true,
             obfuscate: true,
             phrases: vec!["secret".into()],
             ..ProviderFilterConfig::default()
+        };
+        with_filter(&config, || {
+            let rewritten = rewrite_text("keep SECRET and ｓｅｃｒｅｔ and se\u{200d}cret");
+            assert!(!fold(&rewritten).contains("secret"), "{rewritten}");
+            assert!(rewritten.contains("ca-kw-01"), "{rewritten}");
+            let restored = restore_text(&rewritten.replace("ca-kw-01", "ca-kw-01"));
+            assert!(fold(&restored).contains("secret"), "{restored}");
+            assert!(scan_request_text(&rewritten).is_ok());
         });
-        let rewritten = rewrite_text("keep SECRET and ｓｅｃｒｅｔ and se\u{200d}cret");
-        assert!(!fold(&rewritten).contains("secret"), "{rewritten}");
-        assert!(rewritten.contains("ca-kw-01"), "{rewritten}");
-        let restored = restore_text(&rewritten.replace("ca-kw-01", "ca-kw-01"));
-        assert!(fold(&restored).contains("secret"), "{restored}");
-        assert!(scan_request_text(&rewritten).is_ok());
     }
 
     #[test]
     fn response_trip_stops_on_a_split_phrase() {
-        reset_for_test(&config_with_phrase("halt-now"));
-        let mut carry = Vec::new();
-        scan_response_chunk(&mut carry, b"please halt-").unwrap();
-        let error = scan_response_chunk(&mut carry, b"now please").unwrap_err();
-        assert!(error.contains("phrase-1"), "{error}");
+        with_filter(&config_with_phrase("halt-now"), || {
+            let mut carry = Vec::new();
+            scan_response_chunk(&mut carry, b"please halt-").unwrap();
+            let error = scan_response_chunk(&mut carry, b"now please").unwrap_err();
+            assert!(error.contains("phrase-1"), "{error}");
+        });
     }
 
     #[test]
     fn word_boundary_leaves_embedded_letters() {
-        reset_for_test(&config_with_phrase("cat"));
-        assert!(scan_request_text("category").is_ok());
-        assert!(scan_request_text("a cat!").is_err());
+        with_filter(&config_with_phrase("cat"), || {
+            assert!(scan_request_text("category").is_ok());
+            assert!(scan_request_text("a cat!").is_err());
+        });
     }
 }

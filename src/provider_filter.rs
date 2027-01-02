@@ -4732,7 +4732,7 @@ fn process_filter_lock() -> &'static Mutex<()> {
 
 /// Serialize process-slot changes with reads of the force flag. The same
 /// thread may re-enter. A test holds this lock until it restores the slot.
-fn with_process_filter<T>(body: impl FnOnce() -> T) -> T {
+pub(crate) fn with_process_filter<T>(body: impl FnOnce() -> T) -> T {
     if PROCESS_FILTER_LOCK_HELD.with(Cell::get) {
         return body();
     }
