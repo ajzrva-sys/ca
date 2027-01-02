@@ -356,6 +356,7 @@ fn help_is_local_and_names_script_file_contract() {
     assert!(stdout.contains("--test <SCRIPT_FILE>"));
     assert!(stdout.contains("--skill <ID>"));
     assert!(stdout.contains("--doctor"));
+    assert!(stdout.contains("--startup"));
     assert!(stdout.contains("--connect"));
     assert!(stdout.contains("--profile <NAME>"));
     assert!(stdout.contains("--tools <TOOL[,TOOL]>"));
@@ -2541,5 +2542,87 @@ fn invalid_literal_tool_call_does_not_execute() {
         .unwrap();
     assert_ne!(output.status.code(), Some(0));
     assert!(!blocked.exists());
+    server.join().unwrap();
+}
+
+#[test]
+fn doctor_startup_reports_phase_breakdown_without_rewriting_config() {
+    let home = tempfile::tempdir().unwrap();
+    install_fake_config(home.path(), "http://127.0.0.1:9/v1", 2);
+    enable_policy_only_sandbox(home.path());
+    let config_path = home.path().join(".config/ca/config.toml");
+    let before = std::fs::read(&config_path).unwrap();
+
+    let output = ca_command(home.path())
+        .args(["--doctor", "--startup"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("ca doctor · startup"), "{stdout}");
+    for phase in [
+        "config_load",
+        "plugin_mcp_discovery",
+        "skill_agents_scan",
+        "memory_index_load",
+        "workspace_scan",
+        "session_load",
+        "terminal_setup",
+    ] {
+        assert!(stdout.contains(phase), "missing {phase} in {stdout}");
+    }
+    assert_eq!(std::fs::read(&config_path).unwrap(), before);
+
+    let rewritten = ca_command(home.path())
+        .args(["doctor", "--startup"])
+        .output()
+        .unwrap();
+    assert_eq!(rewritten.status.code(), Some(0), "{:?}", rewritten);
+    assert!(String::from_utf8(rewritten.stdout)
+        .unwrap()
+        .contains("config_load"));
+
+    let missing = tempfile::tempdir().unwrap();
+    let missing_output = ca_command(missing.path())
+        .args(["--doctor", "--startup"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing_output.stderr).contains("config.toml is missing"));
+    assert!(!missing.path().join(".config/ca/config.toml").exists());
+}
+
+#[test]
+fn headless_ping_records_deferred_repo_probe_before_first_request() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (base_url, server) = start_fake_provider(vec![text_sse("ok")]);
+    install_fake_config(home.path(), &base_url, 2);
+    enable_policy_only_sandbox(home.path());
+    let timing_path = home.path().join("startup-timing.json");
+
+    let output = ca_command(home.path())
+        .current_dir(workspace.path())
+        .env("CA_STARTUP_TIMING", "1")
+        .env("CA_STARTUP_TIMING_FILE", &timing_path)
+        .args(["--trust", "--sandbox", "policy-only", "-p", "ping"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&timing_path).unwrap()).unwrap();
+    assert_eq!(report["schema"], "ca.startup-timing.v1");
+    assert_eq!(report["mode"], "headless");
+    let phases = report["phases"].as_array().unwrap();
+    let phase = |name: &str| {
+        phases
+            .iter()
+            .find(|phase| phase["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {report}"))
+    };
+    assert_eq!(phase("native_revision")["deferred"], true);
+    assert_eq!(phase("git_baseline")["deferred"], true);
+    assert_eq!(phase("first_request")["deferred"], false);
+    assert!(phase("first_request")["duration_us"].as_u64().unwrap() > 0);
     server.join().unwrap();
 }

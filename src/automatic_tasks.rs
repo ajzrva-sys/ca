@@ -218,6 +218,8 @@ pub fn adopt_save_baseline(
             }
     });
     if adopt {
+        let mut saved = saved;
+        saved.release_history_payloads();
         *current = Some(saved);
     }
     adopt

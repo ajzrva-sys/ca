@@ -261,9 +261,20 @@ impl ReviewTracker {
     }
 
     pub fn capture_git_baseline(&mut self, root: &Path) {
-        self.git_baseline = crate::test_integrity::capture_git_baseline(root);
+        self.install_captured_baselines(
+            crate::test_integrity::capture_git_baseline(root),
+            crate::mutation_sensitivity::capture_git_baseline(root),
+        );
+    }
+
+    pub(crate) fn install_captured_baselines(
+        &mut self,
+        git_baseline: Option<crate::test_integrity::GitBaseline>,
+        mutation_baseline: Option<crate::mutation_sensitivity::GitBaseline>,
+    ) {
+        self.git_baseline = git_baseline;
         self.git_report = crate::test_integrity::Report::default();
-        self.mutation_baseline = crate::mutation_sensitivity::capture_git_baseline(root);
+        self.mutation_baseline = mutation_baseline;
         self.mutation_report = crate::mutation_sensitivity::Report::default();
         self.mutation_pending = false;
         self.mutation_ready = false;

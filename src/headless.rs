@@ -2160,12 +2160,30 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
         .mcp
         .as_ref()
         .is_some_and(|manager| crate::mechanistic_delegation::external_backend_selected(manager));
-    let native_repository_available = config.native_mechanistic
-        && !external_mechanistic
-        && crate::mechanistic_delegation::native_repository_revision(&config.workspace)
-            .await
-            .is_ok();
-    let automatic_mechanistic_enabled = !is_role_run(&config)
+    let defer_repo_probe = !external_mechanistic
+        && crate::mechanistic_delegation::plan_automatic_preflight(&config.original_request)
+            .into_iter()
+            .all(|action| !action.is_query());
+    let mut deferred_revision = if defer_repo_probe && config.native_mechanistic {
+        crate::startup_timing::record("native_revision", 0, true);
+        let workspace = config.workspace.clone();
+        Some(tokio::spawn(async move {
+            crate::mechanistic_delegation::native_repository_revision(&workspace).await
+        }))
+    } else {
+        None
+    };
+    let mut native_repository_available = if deferred_revision.is_some() {
+        false
+    } else {
+        let _span = crate::startup_timing::span("native_revision");
+        config.native_mechanistic
+            && !external_mechanistic
+            && crate::mechanistic_delegation::native_repository_revision(&config.workspace)
+                .await
+                .is_ok()
+    };
+    let mut automatic_mechanistic_enabled = !is_role_run(&config)
         && config.automation_policy.is_none()
         && ((external_mechanistic && config.tool_constraints.mechanistic_delegation_enabled)
             || native_repository_available);
@@ -2205,9 +2223,24 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
     let mut review_tracker = crate::automatic_review::ReviewTracker::default();
     review_tracker.begin(review_turn);
     review_tracker.set_mutation_options(headless_mutation_options(&config));
-    if let Some(root) = config.workspace.primary() {
-        review_tracker.capture_git_baseline(&root.path);
-    }
+    let mut deferred_baseline = if defer_repo_probe {
+        crate::startup_timing::record("git_baseline", 0, true);
+        config.workspace.primary().map(|root| {
+            let path = root.path.clone();
+            tokio::task::spawn_blocking(move || {
+                (
+                    crate::test_integrity::capture_git_baseline(&path),
+                    crate::mutation_sensitivity::capture_git_baseline(&path),
+                )
+            })
+        })
+    } else {
+        if let Some(root) = config.workspace.primary() {
+            let _span = crate::startup_timing::span("git_baseline");
+            review_tracker.capture_git_baseline(&root.path);
+        }
+        None
+    };
     let proactive_tracker = crate::proactive_delegation::ProactiveTracker::default();
     proactive_tracker.begin(review_turn);
     if let Some(manager) = &config.agents {
@@ -2288,10 +2321,13 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                 .collect();
             tools.clone()
         } else {
-            let catalog_registry = if let Some(manager) = &config.mcp {
-                manager.active_catalog().await.registry
-            } else {
-                None
+            let catalog_registry = {
+                let _span = crate::startup_timing::span("mcp_catalog");
+                if let Some(manager) = &config.mcp {
+                    manager.active_catalog().await.registry
+                } else {
+                    None
+                }
             };
             let registry = catalog_registry
                 .as_ref()
@@ -2509,6 +2545,14 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
         if let Some(tracker) = &mut emitter.outcome {
             tracker.set_runtime_harness(crate::harness_registry::capture_prepared(&prepared));
         }
+        if turn_number == 1 {
+            crate::startup_timing::record(
+                "first_request",
+                crate::startup_timing::elapsed_us(),
+                false,
+            );
+            crate::startup_timing::publish("headless");
+        }
         let stream_result = tokio::select! {
             result = backend.stream_prepared(&prepared) => Some(result),
             _ = wait_for_interruption(role_run_cancellation) => None,
@@ -2525,7 +2569,36 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                 });
                 return finish_with_code(emitter, 130);
             }
-            Some(Ok(stream)) => stream,
+            Some(Ok(stream)) => {
+                if turn_number == 1 {
+                    if let Some(task) = deferred_revision.take() {
+                        let _span = crate::startup_timing::span("native_revision");
+                        native_repository_available = config.native_mechanistic
+                            && !external_mechanistic
+                            && task.await.ok().is_some_and(|result| result.is_ok());
+                        automatic_mechanistic_enabled = !is_role_run(&config)
+                            && config.automation_policy.is_none()
+                            && ((external_mechanistic
+                                && config.tool_constraints.mechanistic_delegation_enabled)
+                                || native_repository_available);
+                    }
+                    if let Some(task) = deferred_baseline.take() {
+                        let _span = crate::startup_timing::span("git_baseline");
+                        match task.await {
+                            Ok((git_baseline, mutation_baseline)) => {
+                                review_tracker
+                                    .install_captured_baselines(git_baseline, mutation_baseline);
+                            }
+                            Err(_) => {
+                                if let Some(root) = config.workspace.primary() {
+                                    review_tracker.capture_git_baseline(&root.path);
+                                }
+                            }
+                        }
+                    }
+                }
+                stream
+            }
             Some(Err(error)) => {
                 let (code, kind) = provider_failure(&error);
                 emit_or_pipe!(HeadlessEventV1::Failure {

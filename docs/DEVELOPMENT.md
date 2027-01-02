@@ -5,6 +5,7 @@
 | Path | Responsibility |
 |---|---|
 | `src/main.rs` | CLI launch, TUI/headless orchestration, stream/tool coordination |
+| `src/startup_timing.rs` | Cold-start phase timers and `ca --doctor --startup` |
 | `src/app.rs` | Shared conversation and UI state |
 | `src/agent/` | Provider adapters, tools, registry, subagents |
 | `src/tui/` | Input, terminal lifecycle, rendering, transcript caching |

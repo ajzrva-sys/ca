@@ -827,6 +827,16 @@ impl SessionV4 {
         self.outbound_redaction_key = None;
         let _ = self.derive_or_validate_context_checkpoint();
     }
+
+    pub fn release_history_payloads(&mut self) {
+        release_message_payloads(&mut self.messages);
+        for summary in &mut self.transcript_agent_summaries {
+            summary.task.clear();
+            summary.task.shrink_to_fit();
+            summary.summary.clear();
+            summary.summary.shrink_to_fit();
+        }
+    }
 }
 
 fn persist_message_secrets(message: &mut Message) {
@@ -906,6 +916,60 @@ fn persist_work_state_secrets(work: &mut crate::work::WorkState) {
     }
     for todo in &mut work.session_todos {
         todo.content = crate::outbound_redaction::persist_text(&todo.content);
+    }
+}
+
+pub fn history_len_stubs(len: usize) -> Vec<Message> {
+    let timestamp = DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now);
+    (0..len)
+        .map(|_| Message {
+            retrieved_spans: None,
+            role: Role::System,
+            content: String::new(),
+            tool_calls: None,
+            thinking: None,
+            response_items: Vec::new(),
+            timestamp,
+        })
+        .collect()
+}
+
+fn release_message_payloads(messages: &mut [Message]) {
+    for message in messages {
+        message.content.clear();
+        message.content.shrink_to_fit();
+        message.thinking = None;
+        message.tool_calls = None;
+        message.response_items.clear();
+        message.response_items.shrink_to_fit();
+        message.retrieved_spans = None;
+    }
+}
+
+fn shrink_message_payloads(messages: &mut [Message]) {
+    for message in messages {
+        message.content.shrink_to_fit();
+        if let Some(thinking) = message.thinking.as_mut() {
+            thinking.shrink_to_fit();
+        }
+        if let Some(calls) = message.tool_calls.as_mut() {
+            calls.shrink_to_fit();
+            for call in calls {
+                call.id.shrink_to_fit();
+                call.name.shrink_to_fit();
+                call.arguments.shrink_to_fit();
+                if let Some(output) = call.output.as_mut() {
+                    output.shrink_to_fit();
+                }
+            }
+        }
+        message.response_items.shrink_to_fit();
+        for item in &mut message.response_items {
+            if let crate::agent::stream::ProviderResponseItem::ChatReasoning { content, .. } = item
+            {
+                content.shrink_to_fit();
+            }
+        }
     }
 }
 
@@ -2999,11 +3063,10 @@ fn metadata_session(
                 "session metadata is not an object",
             )
         })?
-        .insert(
-            "messages".into(),
-            serde_json::to_value(messages).map_err(io::Error::other)?,
-        );
+        .insert("messages".into(), serde_json::Value::Array(Vec::new()));
     let mut session: SessionV2 = serde_json::from_value(value).map_err(io::Error::other)?;
+    session.messages = messages;
+    shrink_message_payloads(&mut session.messages);
     if session.id != metadata.id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3126,12 +3189,189 @@ fn validate_import_provenance(session: &SessionV2) -> io::Result<()> {
 }
 
 fn session_metadata_value(session: &SessionV2) -> io::Result<serde_json::Value> {
-    let mut value = serde_json::to_value(session).map_err(io::Error::other)?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "session is not an object"))?;
-    object.remove("messages");
-    Ok(value)
+    let mut object = serde_json::Map::new();
+    let mut insert = |key: &str, value: serde_json::Value| {
+        object.insert(key.into(), value);
+    };
+    if let Some(privacy) = &session.privacy {
+        insert(
+            "privacy",
+            serde_json::to_value(privacy).map_err(io::Error::other)?,
+        );
+    }
+    insert(
+        "version",
+        serde_json::to_value(session.version).map_err(io::Error::other)?,
+    );
+    insert(
+        "id",
+        serde_json::to_value(session.id).map_err(io::Error::other)?,
+    );
+    insert(
+        "title",
+        serde_json::to_value(&session.title).map_err(io::Error::other)?,
+    );
+    insert(
+        "pinned",
+        serde_json::to_value(session.pinned).map_err(io::Error::other)?,
+    );
+    insert(
+        "workspace",
+        serde_json::to_value(&session.workspace).map_err(io::Error::other)?,
+    );
+    insert(
+        "workspace_roots",
+        serde_json::to_value(&session.workspace_roots).map_err(io::Error::other)?,
+    );
+    insert(
+        "manual_rule_ids",
+        serde_json::to_value(&session.manual_rule_ids).map_err(io::Error::other)?,
+    );
+    insert(
+        "active_skills",
+        serde_json::to_value(&session.active_skills).map_err(io::Error::other)?,
+    );
+    insert(
+        "persistent_skill_refs",
+        serde_json::to_value(&session.persistent_skill_refs).map_err(io::Error::other)?,
+    );
+    insert(
+        "work_state",
+        serde_json::to_value(&session.work_state).map_err(io::Error::other)?,
+    );
+    insert(
+        "review_records",
+        serde_json::to_value(&session.review_records).map_err(io::Error::other)?,
+    );
+    insert(
+        "agent_summaries",
+        serde_json::to_value(&session.agent_summaries).map_err(io::Error::other)?,
+    );
+    insert(
+        "transcript_annotations",
+        serde_json::to_value(&session.transcript_annotations).map_err(io::Error::other)?,
+    );
+    insert(
+        "transcript_agent_summaries",
+        serde_json::to_value(&session.transcript_agent_summaries).map_err(io::Error::other)?,
+    );
+    if !session.agent_groups.is_empty() {
+        insert(
+            "agent_groups",
+            serde_json::to_value(&session.agent_groups).map_err(io::Error::other)?,
+        );
+    }
+    insert(
+        "created_at",
+        serde_json::to_value(session.created_at).map_err(io::Error::other)?,
+    );
+    insert(
+        "updated_at",
+        serde_json::to_value(session.updated_at).map_err(io::Error::other)?,
+    );
+    insert(
+        "provider",
+        serde_json::to_value(&session.provider).map_err(io::Error::other)?,
+    );
+    insert(
+        "model",
+        serde_json::to_value(&session.model).map_err(io::Error::other)?,
+    );
+    insert(
+        "reasoning_effort",
+        serde_json::to_value(session.reasoning_effort).map_err(io::Error::other)?,
+    );
+    if let Some(provenance) = &session.automation_provenance {
+        insert(
+            "automation_provenance",
+            serde_json::to_value(provenance).map_err(io::Error::other)?,
+        );
+    }
+    if !session.automation_deliveries.is_empty() {
+        insert(
+            "automation_deliveries",
+            serde_json::to_value(&session.automation_deliveries).map_err(io::Error::other)?,
+        );
+    }
+    insert(
+        "parent",
+        serde_json::to_value(&session.parent).map_err(io::Error::other)?,
+    );
+    if !session.bookmarks.is_empty() {
+        insert(
+            "bookmarks",
+            serde_json::to_value(&session.bookmarks).map_err(io::Error::other)?,
+        );
+    }
+    if !session.branch_handoffs.is_empty() {
+        insert(
+            "branch_handoffs",
+            serde_json::to_value(&session.branch_handoffs).map_err(io::Error::other)?,
+        );
+    }
+    insert(
+        "context_checkpoint",
+        serde_json::to_value(&session.context_checkpoint).map_err(io::Error::other)?,
+    );
+    if !session.host_contexts.is_empty() {
+        insert(
+            "host_contexts",
+            serde_json::to_value(&session.host_contexts).map_err(io::Error::other)?,
+        );
+    }
+    insert(
+        "queued_inputs",
+        serde_json::to_value(&session.queued_inputs).map_err(io::Error::other)?,
+    );
+    if let Some(inbox) = &session.service_inbox {
+        insert(
+            "service_inbox",
+            serde_json::to_value(inbox).map_err(io::Error::other)?,
+        );
+    }
+    insert(
+        "fallback_provenance",
+        serde_json::to_value(&session.fallback_provenance).map_err(io::Error::other)?,
+    );
+    insert(
+        "import_provenance",
+        serde_json::to_value(&session.import_provenance).map_err(io::Error::other)?,
+    );
+    insert(
+        "goal_state",
+        serde_json::to_value(&session.goal_state).map_err(io::Error::other)?,
+    );
+    insert(
+        "workflow_run",
+        serde_json::to_value(&session.workflow_run).map_err(io::Error::other)?,
+    );
+    insert(
+        "attached_worktree",
+        serde_json::to_value(&session.attached_worktree).map_err(io::Error::other)?,
+    );
+    insert(
+        "mechanistic_checkpoint",
+        serde_json::to_value(&session.mechanistic_checkpoint).map_err(io::Error::other)?,
+    );
+    if !session.mechanistic_capsules.is_empty() {
+        insert(
+            "mechanistic_capsules",
+            serde_json::to_value(&session.mechanistic_capsules).map_err(io::Error::other)?,
+        );
+    }
+    if !session.artifacts.is_empty() {
+        insert(
+            "artifacts",
+            serde_json::to_value(&session.artifacts).map_err(io::Error::other)?,
+        );
+    }
+    if let Some(anchor) = &session.context_usage_anchor {
+        insert(
+            "context_usage_anchor",
+            serde_json::to_value(anchor).map_err(io::Error::other)?,
+        );
+    }
+    Ok(serde_json::Value::Object(object))
 }
 
 fn serialize_log_record(index: usize, message: &Message) -> io::Result<Vec<u8>> {
@@ -6782,5 +7022,58 @@ mod tests {
             .unwrap()
             .file_type()
             .is_fifo());
+    }
+
+    #[test]
+    fn session_metadata_value_omits_messages_without_changing_other_fields() {
+        let mut session = SessionV2::new(
+            "Metadata",
+            "/workspace",
+            "provider",
+            "model",
+            vec![message(Role::User, "keep this body out of metadata", 1)],
+        );
+        session.pinned = true;
+        let mut expected = serde_json::to_value(&session).unwrap();
+        expected.as_object_mut().unwrap().remove("messages");
+        assert_eq!(session_metadata_value(&session).unwrap(), expected);
+        assert!(session_metadata_value(&session)
+            .unwrap()
+            .get("messages")
+            .is_none());
+    }
+
+    #[test]
+    fn release_history_payloads_keeps_message_count_and_drops_tool_output() {
+        let mut session = SessionV2::new(
+            "Release",
+            "/workspace",
+            "provider",
+            "model",
+            vec![Message {
+                retrieved_spans: Some(Vec::new()),
+                role: Role::Assistant,
+                content: "done".into(),
+                tool_calls: Some(vec![ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: ToolStatus::Done,
+                    output: Some("x".repeat(4096)),
+                    started_at: None,
+                }]),
+                thinking: Some("think".into()),
+                timestamp: DateTime::from_timestamp(1, 0).unwrap(),
+                response_items: Vec::new(),
+            }],
+        );
+        session.release_history_payloads();
+        assert_eq!(session.messages.len(), 1);
+        assert!(session.messages[0].content.is_empty());
+        assert!(session.messages[0].tool_calls.is_none());
+        assert!(session.messages[0].thinking.is_none());
     }
 }
