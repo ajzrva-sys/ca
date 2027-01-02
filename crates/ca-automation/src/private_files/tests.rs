@@ -386,7 +386,23 @@ fn private_batch_actual_cross_filesystem_metadata_and_faults() {
         });
     let right = std::env::var_os("CA_TEST_MOVE_RIGHT")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(|| {
+            let temp = std::env::temp_dir();
+            if fs::metadata(&left).ok().map(|meta| meta.dev())
+                != fs::metadata(&temp).ok().map(|meta| meta.dev())
+            {
+                return temp;
+            }
+            let shm = PathBuf::from("/dev/shm");
+            if shm.is_dir()
+                && fs::metadata(&left).ok().map(|meta| meta.dev())
+                    != fs::metadata(&shm).ok().map(|meta| meta.dev())
+            {
+                shm
+            } else {
+                temp
+            }
+        });
     assert_ne!(
         fs::metadata(&left).unwrap().dev(),
         fs::metadata(&right).unwrap().dev(),

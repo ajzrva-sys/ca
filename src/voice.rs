@@ -365,6 +365,7 @@ async fn transcribe_local(
                 temporary_directory: canonical_temporary,
                 network_allowed: false,
                 host_credentials: true,
+                host_credentials_writable: true,
                 proxy_port: None,
                 hide_other_processes: false,
             },

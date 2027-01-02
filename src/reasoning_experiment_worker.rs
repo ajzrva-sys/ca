@@ -203,6 +203,7 @@ async fn preflight_required_tool_sandbox_in(experiment_dir: &Path) -> Result<(),
         temporary_directory: temporary_directory.clone(),
         network_allowed: false,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };
@@ -316,6 +317,7 @@ pub(crate) async fn execute_tool_call(
         temporary_directory: temporary_directory.clone(),
         network_allowed: false,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };

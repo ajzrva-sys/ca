@@ -322,10 +322,25 @@ pub fn evaluate_explained(
     // A path-specific allow must cover both the removal and publication roots.
     // Deny/Ask and exact batch approvals retain their existing precedence.
     if let Some(batch) = arguments.get("_ca_private_batch") {
+        if !arguments.is_object() || !batch.is_object() {
+            return PermissionEvaluation {
+                outcome: PermissionOutcome::Ask,
+                source: PolicySource::NoMatch,
+                index: None,
+                matcher: None,
+            };
+        }
         for field in ["source", "destination"] {
             if let Some(path) = batch.get(field) {
                 let mut one = arguments.clone();
-                let object = one.as_object_mut().expect("validated batch arguments");
+                let Some(object) = one.as_object_mut() else {
+                    return PermissionEvaluation {
+                        outcome: PermissionOutcome::Ask,
+                        source: PolicySource::NoMatch,
+                        index: None,
+                        matcher: None,
+                    };
+                };
                 object.remove("_ca_private_batch");
                 object.remove("dest");
                 object.insert("path".into(), path.clone());
@@ -352,9 +367,24 @@ pub(crate) fn evaluate_private_batch(
     if batch.outcome == PermissionOutcome::Deny {
         return batch;
     }
+    if !arguments.is_object() {
+        return PermissionEvaluation {
+            outcome: PermissionOutcome::Ask,
+            source: PolicySource::NoMatch,
+            index: None,
+            matcher: None,
+        };
+    }
     for path in paths {
         let mut member = arguments.clone();
-        let object = member.as_object_mut().expect("validated private batch");
+        let Some(object) = member.as_object_mut() else {
+            return PermissionEvaluation {
+                outcome: PermissionOutcome::Ask,
+                source: PolicySource::NoMatch,
+                index: None,
+                matcher: None,
+            };
+        };
         object.remove("_ca_private_batch");
         object.remove("dest");
         object.insert(
@@ -2311,5 +2341,22 @@ mod private_batch_tests {
             PermissionOutcome::NoMatch,
             "a root-only path grant cannot authorize unlisted member paths"
         );
+    }
+
+    #[test]
+    fn model_supplied_non_object_private_batch_does_not_panic() {
+        let args = serde_json::json!({
+            "selection": "files_fixture",
+            "destination": "folder_fixture",
+            "_ca_private_batch": "not-an-object"
+        });
+        let explained = evaluate_explained("move_files", &args, &[], &[], &[]);
+        assert_ne!(explained.outcome, PermissionOutcome::Allow);
+        let paths = vec![std::path::PathBuf::from("/source/protected/private.pdf")];
+        let batch = evaluate_private_batch(&args, &paths, &[], &[], &[]);
+        assert_ne!(batch.outcome, PermissionOutcome::Allow);
+        let non_object = serde_json::json!("not-an-object");
+        let malformed = evaluate_private_batch(&non_object, &paths, &[], &[], &[]);
+        assert_ne!(malformed.outcome, PermissionOutcome::Allow);
     }
 }
