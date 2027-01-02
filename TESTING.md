@@ -37,7 +37,7 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
-Hermetic `ca-automation` lib selectors: `local_sync`, `isolated_cargo_keeps_proxy_argv0_and_host_rustup_home`, `automation_workflow`, `changed_file_selection_is_focused_except_for_cross_cutting_inputs`, `private_body_keeps_rmeta_while_public_signature_changes_it`, `private_batch_actual_cross_filesystem_metadata_and_faults`. Run `cargo test --locked --offline -p ca-automation --lib` with `< /dev/null`.
+Hermetic `ca-automation` lib selectors: `local_sync`, `isolated_cargo_keeps_proxy_argv0_and_host_rustup_home`, `isolated_grants_omit_cargo_credentials_and_sibling_toolchains`, `trusted_proxy_rejects_symlink_to_non_executable_outside_trusted_dirs`, `automation_workflow`, `changed_file_selection_is_focused_except_for_cross_cutting_inputs`, `private_body_keeps_rmeta_while_public_signature_changes_it`, `private_batch_actual_cross_filesystem_metadata_and_faults`. Run `cargo test --locked --offline -p ca-automation --lib` with `< /dev/null`.
 
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
