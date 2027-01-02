@@ -6865,6 +6865,12 @@ fn key_line(state: &AppState) -> String {
         };
     }
     if state.approval_queue.current().is_some() {
+        if state
+            .approval_queue
+            .yolo_confirm_pending(std::time::Instant::now())
+        {
+            return crate::app::YOLO_CONFIRM_PROMPT.into();
+        }
         let rows = crate::app::approval_rows(state);
         if let Some(action) = rows
             .get(state.approval_queue.selected_index(&rows))
@@ -9434,6 +9440,15 @@ fn approval_row_lines(state: &AppState, width: u16, scope: &str) -> Vec<Line<'st
         fit_approval_row("", &hint, width),
         Style::default().fg(theme.muted),
     )));
+    if state
+        .approval_queue
+        .yolo_confirm_pending(std::time::Instant::now())
+    {
+        lines.push(Line::from(Span::styled(
+            fit_approval_row("    ", crate::app::YOLO_CONFIRM_PROMPT, width),
+            Style::default().fg(theme.approval_pending),
+        )));
+    }
     lines
 }
 

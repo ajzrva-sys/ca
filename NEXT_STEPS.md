@@ -5,6 +5,16 @@
 Status: Done
 TUI first frame no longer waits on identity-inventory warmup or unheld lock sweeps. Headless `ping` sends the first provider request before the native repository revision and git baseline finish, then joins that work before tools. `ca --doctor --startup` prints the phase breakdown. MCP catalogs are still resolved before tools are offered. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged. This is not the queue.
 
+## TUI tool-batch loop freeze
+
+Status: Done
+The interactive loop no longer joins the tool-batch worker, so ticks, redraws, and Esc stay live while tools run. The batch still uses the 32 MiB `ca-tool-batch` stack and boxed futures. `StreamMsg::ToolBatch` resumes the turn, stale generations after cancel are ignored, and one batch runs at a time. The plan is [TUI-tool-batch-unjoin](docs/exec-plans/completed/TUI-tool-batch-unjoin.md). This is not the queue.
+
+## Auto-review honesty and card yolo confirm
+
+Status: Done
+`--auto-review` help, CLI_REFERENCE, USER_GUIDE, GETTING_STARTED, doctor, and TUI labels describe auto-review as auto-running local tools, including file writes and shell commands, inside the sandbox, while named gates still ask. TUI sessions default to auto-review; headless runs default to require-approval unless `--auto-review` or `--yolo` is set. Approval-card `a` asks for a second `a` within 3 seconds before switching the session to yolo. `auto_review_safe_invocation` is unchanged. The plan is [SEC-auto-review-honesty](docs/exec-plans/completed/SEC-auto-review-honesty.md). This is not the queue.
+
 ## Incomplete streamed tool-call finalize
 
 Status: Done
