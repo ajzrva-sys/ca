@@ -1,6 +1,6 @@
 use crate::config::CaConfig;
 use crate::runtime::{ActiveProfile, RuntimePaths};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Take};
@@ -14,7 +14,8 @@ const MAX_SCAN_DEPTH: usize = 8;
 const MAX_FINDINGS: usize = 128;
 const MAX_REPORT_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AuditSeverity {
     Info,
     Low,
@@ -23,7 +24,7 @@ pub enum AuditSeverity {
     Critical,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuditFinding {
     pub severity: AuditSeverity,
     pub rule_id: &'static str,
@@ -32,7 +33,7 @@ pub struct AuditFinding {
     pub remediation: &'static str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuditReport {
     pub workspace: String,
     pub profile: String,
@@ -50,6 +51,63 @@ impl AuditReport {
                 AuditSeverity::High | AuditSeverity::Critical
             )
         })
+    }
+
+    pub fn has_warning(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|finding| matches!(finding.severity, AuditSeverity::Low | AuditSeverity::Medium))
+    }
+
+    pub fn render_json(&self) -> String {
+        let errors = self
+            .findings
+            .iter()
+            .filter(|finding| {
+                matches!(
+                    finding.severity,
+                    AuditSeverity::High | AuditSeverity::Critical
+                )
+            })
+            .count();
+        let warnings = self
+            .findings
+            .iter()
+            .filter(|finding| {
+                matches!(finding.severity, AuditSeverity::Low | AuditSeverity::Medium)
+            })
+            .count();
+        let findings = self
+            .findings
+            .iter()
+            .map(|finding| {
+                serde_json::json!({
+                    "severity": finding.severity,
+                    "level": match finding.severity {
+                        AuditSeverity::High | AuditSeverity::Critical => "error",
+                        AuditSeverity::Low | AuditSeverity::Medium => "warning",
+                        AuditSeverity::Info => "info",
+                    },
+                    "rule_id": finding.rule_id,
+                    "path": finding.path,
+                    "evidence": finding.evidence,
+                    "remediation": finding.remediation,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "ca.audit.v1",
+            "workspace": self.workspace,
+            "profile": self.profile,
+            "status": if self.partial { "PARTIAL" } else { "COMPLETE" },
+            "scanned_files": self.scanned_files,
+            "scanned_bytes": self.scanned_bytes,
+            "partial": self.partial,
+            "errors": errors,
+            "warnings": warnings,
+            "findings": findings,
+        }))
+        .unwrap_or_else(|_| "{\"schema\":\"ca.audit.v1\",\"status\":\"PARTIAL\"}".into())
     }
 
     pub fn render_text(&self) -> String {
@@ -119,6 +177,8 @@ pub enum AuditError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditCliArgs {
     pub active_profile: ActiveProfile,
+    pub json: bool,
+    pub strict: bool,
 }
 
 pub fn run_cli(cli: AuditCliArgs) -> i32 {
@@ -162,14 +222,19 @@ pub fn run_cli(cli: AuditCliArgs) -> i32 {
     };
     use std::io::Write as _;
     let mut stdout = std::io::stdout().lock();
-    if let Err(error) = writeln!(stdout, "{}", report.render_text()) {
+    let rendered = if cli.json {
+        format!("{}\n", report.render_json())
+    } else {
+        format!("{}\n", report.render_text())
+    };
+    if let Err(error) = stdout.write_all(rendered.as_bytes()) {
         return if error.kind() == std::io::ErrorKind::BrokenPipe {
             0
         } else {
             2
         };
     }
-    i32::from(report.has_high_or_critical())
+    i32::from(report.has_high_or_critical() || (cli.strict && report.has_warning()))
 }
 
 pub fn run(request: AuditRequest) -> Result<AuditReport, AuditError> {
@@ -246,6 +311,29 @@ impl Scanner {
         self.scan_skills(&config);
         self.scan_configured_surfaces(&config);
         self.scan_project_mcp_config();
+        self.scan_harness_lint(&config);
+    }
+
+    fn scan_harness_lint(&mut self, config: &CaConfig) {
+        for finding in crate::harness_lint::lint(crate::harness_lint::LintRequest {
+            workspace: &self.workspace,
+            cwd: &self.cwd,
+            runtime_paths: &self.base_paths,
+            profile: &self.profile,
+            config,
+        }) {
+            self.add(
+                if finding.error {
+                    AuditSeverity::High
+                } else {
+                    AuditSeverity::Low
+                },
+                finding.rule_id,
+                finding.path,
+                finding.evidence,
+                finding.remediation,
+            );
+        }
     }
 
     fn finish(mut self) -> AuditReport {
@@ -1788,5 +1876,47 @@ mod tests {
         let audit = audit_mcp_config_secrets(Some(&profile), Some(&workspace));
         assert!(audit.findings.is_empty(), "{}", audit.render_text());
         assert!(!audit.render_text().contains("API_TOKEN"));
+    }
+
+    #[test]
+    fn security_audit_includes_agents_and_skill_lint_findings() {
+        let (_fixture, workspace, home) = audit_workspace();
+        fs::write(
+            workspace.join("AGENTS.md"),
+            "See [missing](docs/missing.md).\n",
+        )
+        .unwrap();
+        let skill = workspace.join(".ca/skills/broken");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "no frontmatter\n").unwrap();
+        let report = run(request(&workspace, &home, CaConfig::default())).unwrap();
+        let rendered = report.render_text();
+        assert!(rendered.contains("LINT-AGENTS-LINK"), "{rendered}");
+        assert!(rendered.contains("LINT-SKILL-FRONTMATTER"), "{rendered}");
+        assert!(report.has_high_or_critical());
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema"], "ca.audit.v1");
+        assert!(json["errors"].as_u64().unwrap() >= 2);
+    }
+
+    #[test]
+    fn security_audit_lint_warnings_are_not_errors_unless_strict() {
+        let (_fixture, workspace, home) = audit_workspace();
+        fs::write(
+            workspace.join("AGENTS.md"),
+            "Open `docs/absent.md` before editing.\n",
+        )
+        .unwrap();
+        let report = run(request(&workspace, &home, CaConfig::default())).unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "LINT-AGENTS-FILE"),
+            "{}",
+            report.render_text()
+        );
+        assert!(!report.has_high_or_critical());
+        assert!(report.has_warning());
     }
 }

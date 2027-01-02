@@ -776,6 +776,7 @@ async fn execute_single_hook_async(
             temporary_directory: temporary_directory.clone(),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         },

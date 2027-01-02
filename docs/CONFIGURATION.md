@@ -136,7 +136,10 @@ ca --add-dir /path/to/another/root
 `--sandbox required|policy-only|off` selects the configured execution boundary
 for this process. Workspace trust, tool authorization, network grants, and the
 sandbox remain distinct decisions. `--trust` is an explicit headless launch
-choice; it does not configure a permanent universal grant.
+choice; it does not configure a permanent universal grant. `execute_code` uses
+that same sandbox for the compiled program and for nested `ca_tool` calls.
+Nested network stays off. Compile ignores `RUSTC` and uses a resolved host
+`rustc`.
 
 ## Extensions and setting provenance
 
@@ -167,7 +170,10 @@ stay exempt unless they are at least 512 bytes. Loss must be strictly greater
 than the percent. An existing file whose current bytes cannot be read for
 measurement still asks; a missing file does not.
 `mcp.pinned_manifests` stores the last human-accepted SHA-256 of each MCP server's advertised tool names, descriptions, and input schemas. The first successful discovery of a trusted server writes that pin. A later mismatch is drift and is not rewritten until `/mcp trust-manifest <server> <sha256>`. Project `.ca/mcp.toml` trust remains `mcp.trusted_projects`.
+than the percent.
+`mcp.pinned_manifests` stores the last human-accepted SHA-256 of each MCP server's advertised tool names, descriptions, and input schemas. The first successful discovery of a trusted server writes that pin. A later mismatch is drift and is not rewritten until `/mcp trust-manifest <server> <sha256>`. `/mcp trust-manifest <server>` without the hash reprints the live drift and does not change the pin. Project `.ca/mcp.toml` trust remains `mcp.trusted_projects`.
 `mcp.idle_timeout_secs` defaults to `0`, which keeps started stdio servers alive. A positive value stops an idle stdio server after that many seconds and keeps its last advertised tools in the prompt catalog. A per-server `idle_timeout_secs` overrides the global value. HTTP, OAuth, and the mechanistic delegation server are not stopped this way. The next tool call restarts the server through the same trust, network, and manifest-pin checks.
+A networked stdio MCP server can read host Git, SSH, and GitHub credential files and cannot write them. Set per-server `host_credentials = "read-write"` only when that server must update those files; the write grant is a credential risk. The default is read-only. Project `.ca/mcp.toml` cannot use the write grant until the existing project trust gate accepts that file.
 
 `[mcp.mechanistic] automatic_verification` defaults on; a headless workspace
 with no recognized project verifier skips that check instead of failing.

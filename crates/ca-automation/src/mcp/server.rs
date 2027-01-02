@@ -3365,7 +3365,6 @@ fn next_nul(bytes: &[u8], start: usize) -> Result<usize> {
 
 #[cfg(target_os = "linux")]
 fn inspect_live_process(process_id: i32) -> Result<LiveProcessSnapshot> {
-    use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
     if process_id <= 0 {
@@ -4314,7 +4313,7 @@ mod tests {
         fs::write(
             &fake,
             format!(
-                "#!{}\nprintf '%s\\n' '{{\"protocol_version\":1,\"outcome\":\"no_work\"}}'\n",
+                "#!{}\nfd=\"${{CODEX_TEAM_MCP_STEP_BARRIER_FD}}\"\nIFS= read -r -n 1 -u \"$fd\" _ || exit 1\nprintf '%s\\n' '{{\"protocol_version\":1,\"outcome\":\"no_work\"}}'\n",
                 test_shell()
             ),
         )?;
