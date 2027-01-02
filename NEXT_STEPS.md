@@ -345,8 +345,8 @@ The plan is [BUG-mid-turn-auto-compaction](docs/exec-plans/active/BUG-mid-turn-a
 
 ## MCP advertised tool-manifest pinning
 
-Status: Active
-The plan is [MCP-manifest-pinning](docs/exec-plans/active/MCP-manifest-pinning.md). This pins each trusted MCP server's advertised tool names, descriptions, and input schemas. Drift requires `/mcp trust-manifest`. It does not replace SES-292.
+Status: Done
+Trusted MCP servers pin a canonical SHA-256 of advertised tool names, descriptions, and input schemas. A later drift, including after restart or `tools/list_changed`, hides those tools and refuses tool and resource calls until `/mcp trust-manifest <server> <sha256>`. `/mcp trust-manifest <server>` without the hash reprints the live drift and leaves the pin unchanged. Headless runs stay fail-closed. The plan is [MCP-manifest-pinning](docs/exec-plans/completed/MCP-manifest-pinning.md). This is not the queue.
 
 ## Hold allow while a command preview is hidden
 
