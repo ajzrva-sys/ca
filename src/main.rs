@@ -117,6 +117,8 @@ mod headless_contract;
 mod hooks;
 mod host_evidence;
 mod host_instructions;
+#[cfg(test)]
+mod http_fallback_isolation_tests;
 mod idle_learning;
 mod image_content;
 #[allow(dead_code)]
@@ -61747,6 +61749,11 @@ model = "base"
             ),
         ];
         for (status, body, attempts, expected) in cases {
+            let case_id = uuid::Uuid::new_v4();
+            let primary_provider = format!("http-fallback-primary-{case_id}");
+            let fallback_provider = format!("http-fallback-backup-{case_id}");
+            let primary_model = format!("http-fallback-one-{case_id}");
+            let fallback_model = format!("http-fallback-two-{case_id}");
             let (primary_url, primary_server) = test_provider_sequence(
                 (0..attempts)
                     .map(|_| (status, body.clone()))
@@ -61758,7 +61765,7 @@ model = "base"
             let mut config = CaConfig::default();
             config.providers = std::collections::HashMap::from([
                 (
-                    "primary".into(),
+                    primary_provider.clone(),
                     config::ProviderConfig {
                         google: None,
                         tool_schema_policy: Default::default(),
@@ -61766,12 +61773,12 @@ model = "base"
                         api_key: String::new(),
                         protocol: agent::ProviderProtocol::default(),
                         prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
-                        models: vec!["one".into()],
+                        models: vec![primary_model.clone()],
                         timeout: config::ProviderTimeoutConfig::default(),
                     },
                 ),
                 (
-                    "backup".into(),
+                    fallback_provider.clone(),
                     config::ProviderConfig {
                         google: None,
                         tool_schema_policy: Default::default(),
@@ -61779,26 +61786,26 @@ model = "base"
                         api_key: String::new(),
                         protocol: agent::ProviderProtocol::default(),
                         prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
-                        models: vec!["two".into()],
+                        models: vec![fallback_model.clone()],
                         timeout: config::ProviderTimeoutConfig::default(),
                     },
                 ),
             ]);
-            config.defaults.provider = "primary".into();
-            config.defaults.model = "one".into();
+            config.defaults.provider = primary_provider.clone();
+            config.defaults.model = primary_model.clone();
             config.fallbacks = vec![fallback::ProviderFallbackRule {
-                provider: "primary".into(),
-                model: "one".into(),
-                fallback_provider: "backup".into(),
-                fallback_model: "two".into(),
+                provider: primary_provider.clone(),
+                model: primary_model.clone(),
+                fallback_provider: fallback_provider.clone(),
+                fallback_model: fallback_model.clone(),
                 causes: fallback::default_fallback_causes(),
             }];
             let mut state = AppState::new(context::ShellHistory::in_memory());
             state.cwd = ".".into();
             state.current_model = Some(ModelInfo {
-                provider: "primary".into(),
-                id: "one".into(),
-                display_name: "one".into(),
+                provider: primary_provider.clone(),
+                id: primary_model.clone(),
+                display_name: primary_model.clone(),
             });
             state.messages.push(Message {
                 retrieved_spans: Some(Vec::new()),
@@ -61835,9 +61842,8 @@ model = "base"
                         ..
                     }
                 )));
-                assert!(
-                    String::from_utf8_lossy(&server.await.unwrap()).contains("\"model\":\"two\"")
-                );
+                assert!(String::from_utf8_lossy(&server.await.unwrap())
+                    .contains(&format!("\"model\":\"{fallback_model}\"")));
             } else {
                 start_llm_turn(&mut state, &config, &tx, &mut handle);
                 handle.take().unwrap().await.unwrap();
@@ -61846,7 +61852,7 @@ model = "base"
                     .iter()
                     .any(|event| matches!(event, StreamMsg::FallbackActivated { .. })));
                 assert!(events.iter().any(
-                    |event| matches!(event, StreamMsg::Error { provider, .. } if provider == "primary")
+                    |event| matches!(event, StreamMsg::Error { provider, .. } if provider == &primary_provider)
                 ));
                 assert!(tokio::time::timeout(
                     std::time::Duration::from_millis(75),
