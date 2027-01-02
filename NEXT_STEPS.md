@@ -7,6 +7,11 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## Session temporary directory cleanup
+
+Status: Done
+Session commands still share `$TMPDIR/ca-session-{session_id}`. Closing a TUI, headless, or service session removes that directory after its jobs stop. Startup sweeps stale `ca-session-{uuid}` directories owned by the current user when the session is not live, without following symlinks. This is not the queue.
+
 ## Prefix-grant approval fast path
 
 Status: Done
