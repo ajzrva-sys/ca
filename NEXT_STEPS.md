@@ -90,6 +90,11 @@ Before enable, plugin show/enable lists declared programs, write paths, network 
 Status: Done
 An edit or write that would delete more than half of a non-trivial existing file asks again even under `/yolo`, auto-review, or an allow rule. The card names the loss. Headless yolo fails the call. The plan is [SEC-destructive-edit-approval](docs/exec-plans/completed/SEC-destructive-edit-approval.md). This is not the queue.
 
+## Destructive edit hold gaps
+
+Status: Done
+A generic service approval no longer satisfies the destructive-edit hold. The dedicated service approval event includes the loss summary and a bounded preview of the real proposed change. An existing file that cannot be measured also requires approval. The plan is [SEC-destructive-edit-hold-gaps](docs/exec-plans/completed/SEC-destructive-edit-hold-gaps.md). This is not the queue.
+
 ## Linux confinement helper for `--bin ca` tests
 
 Status: Done
