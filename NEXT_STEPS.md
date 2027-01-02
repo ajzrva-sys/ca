@@ -5,6 +5,11 @@
 Status: Done
 Resuming a long saved session keeps conversation payloads on `AppState.messages` and length stubs on `current_session`. Bundle load attaches log records without a JSON round-trip of message bodies. Save metadata serializes session fields without history. Provider request bytes and the pinned TUI screen stayed the same on the 1,100-turn fixture. The plan is [MEM-long-session-rss](docs/exec-plans/completed/MEM-long-session-rss.md). This is not the queue.
 
+## check-change Clippy without `--no-deps`
+
+Status: Done
+`python3 scripts/check-change.py` lints `ca` without `--no-deps`, so pre-existing `crates/ca-automation` Clippy findings failed the lint stage. Those findings are fixed in the crate. `evaluate_harness` is unchanged. This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done

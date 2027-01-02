@@ -1389,7 +1389,7 @@ fn trusted_path_value(program: &Path, physical_compiler_bin: Option<&Path>) -> S
     directories.join(":")
 }
 
-#[cfg(any(not(target_os = "freebsd"), test))]
+#[cfg(any(target_os = "macos", test))]
 fn isolation_profile(
     scratch: &Path,
     workspace: &Path,
