@@ -7,6 +7,11 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## Raw config API key warning and migration
+
+Status: Done
+`ca --doctor` warns when a provider `api_key` is stored as a raw string and names the provider and config file without printing the key. TUI and headless launches print the same warning once to stderr. `ca config migrate-secrets` moves those keys into the provider secret store after `--yes` or an interactive confirm, keeps a `0600` backup, and `--dry-run` changes nothing. The plan is [SEC-raw-api-key-migration](docs/exec-plans/completed/SEC-raw-api-key-migration.md). This is not the queue.
+
 ## TUI activity-row cache and off-tick undo I/O
 
 Status: Done

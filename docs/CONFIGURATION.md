@@ -7,11 +7,27 @@ configuration and storage; `ca --profile NAME` selects one. Names start with a
 lowercase letter and contain lowercase letters, digits, `-`, or `_` (at most 64
 characters). Runtime files and credentials belong outside the source repository.
 
-Provider `api_key` fields can reference an environment variable, such as
+Prefer an environment variable or the provider secret store for credentials.
+A provider `api_key` field can reference an environment variable, such as
 `${CA_PROVIDER_API_KEY}`. Populate that variable through your shell or secret
-manager. Do not paste its value into documentation, issue reports, or source.
-The application also has provider secret-store integration; use its provider
-management flow when that is appropriate for your installation.
+manager. The provider management flow can also save a key in the secret store
+and write a `credential://` reference into config. Do not paste a raw key into
+documentation, issue reports, source, or `config.toml`.
+
+A raw `api_key` string in the config file still loads, but `ca --doctor` warns
+and names the provider and config file without printing the key. Interactive
+and headless launches print the same warning once to stderr until the finding
+changes. Move existing raw keys with:
+
+```sh
+ca config migrate-secrets --dry-run
+ca config migrate-secrets --yes
+```
+
+The command needs `--yes` or an interactive confirm. It writes a mode `0600`
+backup beside the config file and prints the undo copy step. `--dry-run`
+reports the providers and changes nothing. `${ENV}` references and existing
+credential references stay unchanged.
 
 ## Minimal provider example
 
