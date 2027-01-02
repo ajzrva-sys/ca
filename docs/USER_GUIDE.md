@@ -35,7 +35,7 @@ Agent work can use authorized tools. Ask and Plan provide narrower workflows;
 plan and feedback before execution. Changing mode affects the next request's
 catalog; an already-frozen retry retains its original authority.
 
-During active work, new input can steer or interrupt a turn. Ordinary leading
+During active work, new input can steer or interrupt a turn. If a `run_command` is still running, `[agent] steer_running_command` chooses whether that steer cancels the command, waits for it, or moves it to a background job. The default is cancel. Ordinary leading
 slash paths are accepted as prompt text when they do not match a real command.
 Cancellation, transport errors, and partial output are preserved rather than
 silently treated as a successful task. Inspect `/errors` for bounded local

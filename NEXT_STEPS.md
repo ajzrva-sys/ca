@@ -1,5 +1,10 @@
 # Next steps
 
+## Steer a running command into the background
+
+Status: Done
+When the user steers during a foreground `run_command`, `[agent] steer_running_command` can wait, cancel, or move that process into a managed job. Default `cancel` keeps the current interrupt. The plan is [STEER-running-command-background](docs/exec-plans/completed/STEER-running-command-background.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done

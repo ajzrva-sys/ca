@@ -8364,6 +8364,37 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 );
                                             }
                                             tui::commands::InputAction::Steer { text, queued_id } => {
+                                                if crate::steer::hold_running_command_for_steer(
+                                                    &job_manager,
+                                                    config.agent.steer_running_command,
+                                                    state.job_owner,
+                                                )
+                                                .await
+                                                {
+                                                    if let Some(id) = queued_id {
+                                                        state.input_queue.remove_by_id(id);
+                                                        state.restored_queue_ids.remove(&id);
+                                                    }
+                                                    state.input_queue.enqueue_with_delivery(
+                                                        text,
+                                                        queue::QueueDelivery::Steer,
+                                                    );
+                                                    pause_active_goal(
+                                                        &mut state,
+                                                        crate::goal::GoalPauseReason::UserInput,
+                                                    );
+                                                    if let Err(error) =
+                                                        save_current_session(&mut state, &session_store)
+                                                    {
+                                                        state.status_message = Some(format!(
+                                                            "Steered for the next tool boundary · session save failed: {error}"
+                                                        ));
+                                                    } else {
+                                                        state.status_message = Some(
+                                                            "Steered for the next tool boundary".into(),
+                                                        );
+                                                    }
+                                                } else {
                                                 let text = steer_model_text(&text, true);
                                                 if let Some(expanded) = prepare_interrupt_submission(
                                                     &mut state,
@@ -8387,6 +8418,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                             text, expanded,
                                                         );
                                                     }
+                                                }
                                                 }
                                             }
                                             tui::commands::InputAction::PersistSessionQueue => {

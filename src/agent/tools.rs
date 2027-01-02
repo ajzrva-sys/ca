@@ -823,7 +823,10 @@ fn reencode_view_image(bytes: Vec<u8>) -> Vec<u8> {
 }
 
 fn job_handle_receipt(text: &str) -> bool {
-    text.strip_prefix("Started background job ")
+    let first = text.lines().next().unwrap_or(text);
+    first
+        .strip_prefix("Started background job ")
+        .or_else(|| first.strip_prefix("Moved running command to job "))
         .is_some_and(|id| id.parse::<crate::jobs::JobId>().is_ok())
 }
 
@@ -2834,29 +2837,48 @@ async fn execute_job_tool_with_policy(
                 Ok(id) if background => {
                     ToolExecutionResult::Success(format!("Started background job {id}"))
                 }
-                Ok(id) => match manager
-                    .await_foreground_job_owned(id, context.job_owner)
-                    .await
-                {
-                    Ok(crate::jobs::ForegroundJobOutcome::Finished(job)) => {
-                        if matches!(
-                            job.status,
-                            crate::jobs::JobStatus::Completed { exit_code: 0 }
-                        ) {
-                            crate::publish_receipt::note_command(
+                Ok(id) => {
+                    let _ = manager.mark_run_command_owned(id, context.job_owner).await;
+                    match manager
+                        .await_foreground_job_owned(id, context.job_owner)
+                        .await
+                    {
+                        Ok(crate::jobs::ForegroundJobOutcome::Finished(job)) => {
+                            if matches!(
+                                job.status,
+                                crate::jobs::JobStatus::Completed { exit_code: 0 }
+                            ) {
+                                crate::publish_receipt::note_command(
+                                    context.job_owner,
+                                    raw_command,
+                                    &dir,
+                                );
+                            }
+                            classify_job_result_owned(
+                                job,
+                                effective_network_allowed,
                                 context.job_owner,
-                                raw_command,
-                                &dir,
-                            );
-                        }
-                        classify_job_result_owned(job, effective_network_allowed, context.job_owner)
+                            )
                             .await
+                        }
+                        Ok(crate::jobs::ForegroundJobOutcome::Promoted(job)) => {
+                            if manager
+                                .steer_detached_owned(job.id, context.job_owner)
+                                .await
+                            {
+                                ToolExecutionResult::Success(crate::steer::moved_to_job_result(
+                                    job.id,
+                                ))
+                            } else {
+                                ToolExecutionResult::Success(format!(
+                                    "Started background job {}",
+                                    job.id
+                                ))
+                            }
+                        }
+                        Err(error) => ToolExecutionResult::Failure(error),
                     }
-                    Ok(crate::jobs::ForegroundJobOutcome::Promoted(job)) => {
-                        ToolExecutionResult::Success(format!("Started background job {}", job.id))
-                    }
-                    Err(error) => ToolExecutionResult::Failure(error),
-                },
+                }
                 Err(error) => ToolExecutionResult::Failure(error),
             }
         }
@@ -7803,6 +7825,81 @@ mod job_tool_tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn steer_background_run_command_returns_await_job_usage_and_keeps_output() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = crate::workspace::WorkspaceContext::discover(root.path()).unwrap();
+        let owner = crate::jobs::JobOwner::new(None);
+        let run = tokio::spawn({
+            let workspace = workspace.clone();
+            async move {
+                execute_tool_in_workspace_policy_owned(
+                    "run_command",
+                    &json!({"command": "printf before; sleep 0.4; printf after"}),
+                    &workspace,
+                    8,
+                    crate::sandbox::SandboxMode::PolicyOnly,
+                    false,
+                    owner,
+                )
+                .await
+            }
+        });
+        let manager = crate::jobs::JobManager::process();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let id = loop {
+            if let Some(id) = manager
+                .running_run_commands_owned(owner)
+                .await
+                .into_iter()
+                .next()
+            {
+                let job = manager.get_owned(id, owner).await.unwrap();
+                if job.stdout.contains("before") {
+                    break id;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("run_command did not start a marked foreground job");
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(
+            crate::steer::hold_running_command_for_steer(
+                &manager,
+                crate::config::SteerRunningCommand::Background,
+                owner,
+            )
+            .await
+        );
+        let output = run.await.unwrap();
+        assert!(output.is_success(), "{}", output.model_text());
+        assert!(
+            output
+                .model_text()
+                .contains(&format!("Moved running command to job {id}")),
+            "{}",
+            output.model_text()
+        );
+        assert!(
+            output.model_text().contains("await_job"),
+            "{}",
+            output.model_text()
+        );
+        let job = manager.get_owned(id, owner).await.unwrap();
+        assert!(job.background);
+        assert_eq!(job.status, crate::jobs::JobStatus::Running);
+        let finished = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            manager.await_job_owned(id, owner),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(finished.stdout, "beforeafter");
+        let _ = crate::command_mutations::finish(owner).await;
     }
 
     #[tokio::test]

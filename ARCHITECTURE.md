@@ -32,7 +32,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Literal tool-call repair | `src/prose_recovery.rs`, `src/agent/literal_repair.rs`. Conservative schema-checked recovery of a malformed or textual tool frame before the existing anomaly or retry path. Repaired calls keep the normal approval path. |
 | Host-mediated HTTP, Git, and SSH | `src/mediated_ops.rs`. `ssh_operation` batches related remote commands and reuses a private ControlMaster connection when available. |
 | Child admission | `src/agent/subagent.rs`, `src/execution_grant.rs` |
-| Jobs and environment | `src/jobs.rs` |
+| Jobs and environment | `src/jobs.rs`. Ctrl+B can promote a foreground job. `[agent] steer_running_command` can wait, cancel, or promote a running `run_command` when the user steers. |
 | OS sandbox | `src/sandbox.rs`, `crates/ca-automation/src/freebsd_sandbox.rs` |
 | Destinations | `src/network_broker.rs` |
 | Worker launch | `src/isolated_worker.rs` |
