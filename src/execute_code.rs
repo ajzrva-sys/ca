@@ -40,6 +40,8 @@ struct ScriptRuntime {
     permission_rules: Vec<PermissionRule>,
     session_grants: Vec<PermissionMatcher>,
     session_id: Option<String>,
+    provenance: Arc<Mutex<crate::fetch_provenance::SessionFetchProvenance>>,
+    stub_outside_read: Arc<Mutex<bool>>,
 }
 
 impl ScriptRuntime {
@@ -52,6 +54,10 @@ impl ScriptRuntime {
             permission_rules: Vec::new(),
             session_grants: Vec::new(),
             session_id: None,
+            provenance: Arc::new(Mutex::new(
+                crate::fetch_provenance::SessionFetchProvenance::default(),
+            )),
+            stub_outside_read: Arc::new(Mutex::new(false)),
         }
     }
 }
@@ -99,8 +105,28 @@ pub fn bind_script_runtime(
             permission_rules,
             session_grants,
             session_id,
+            provenance: Arc::new(Mutex::new(
+                crate::fetch_provenance::SessionFetchProvenance::default(),
+            )),
+            stub_outside_read: Arc::new(Mutex::new(false)),
         },
     )
+}
+
+pub fn refresh_script_fetch_provenance(
+    run_id: Uuid,
+    provenance: crate::fetch_provenance::SessionFetchProvenance,
+) {
+    if let Some(runtime) = runtimes()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&run_id)
+    {
+        *runtime
+            .provenance
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = provenance;
+    }
 }
 
 fn bind_runtime(run_id: Uuid, runtime: ScriptRuntime) -> ApprovalGuard {
@@ -475,6 +501,7 @@ fn compile_sandbox_policy(
         temporary_directory: directory.to_path_buf(),
         network_allowed: false,
         host_credentials: false,
+        host_credentials_writable: false,
         proxy_port: None,
         hide_other_processes: false,
     }
@@ -874,6 +901,7 @@ async fn stub_result(
     }
     if crate::tool_needs_approval(name, args, &runtime.approval)
         || crate::precise_edit::approval_reason_in(workspace, name, args).is_some()
+        || script_fetch_needs_provenance(runtime, name, args)
     {
         return Err(APPROVAL_REQUIRED.into());
     }
@@ -892,11 +920,37 @@ async fn stub_result(
     )
     .await
     .map_err(|_| "tool call timed out".to_string())?;
+    if crate::fetch_provenance::is_outside_read_tool(name) {
+        *runtime
+            .stub_outside_read
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = true;
+    }
     if execution.is_success() {
         Ok(execution.model_text().to_string())
     } else {
         Err(execution.model_text().to_string())
     }
+}
+
+fn script_fetch_needs_provenance(runtime: &ScriptRuntime, name: &str, args: &Value) -> bool {
+    if name != "web_fetch" {
+        return false;
+    }
+    let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+    let mut provenance = runtime
+        .provenance
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    if *runtime
+        .stub_outside_read
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+    {
+        provenance.outside_read = true;
+    }
+    provenance.needs_prompt(url)
 }
 
 async fn spawn_from_script(
@@ -1353,6 +1407,93 @@ fn main() {{
             "required sandbox compile/run failed: {text}"
         );
         assert!(text.contains("SANDBOXED_COMPILE_OK"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn fetch_after_read_script(url: &str) -> String {
+        format!(
+            r#"
+fn main() {{
+    let _ = ca_tool("read_file", "{{\"path\":\"notes.txt\"}}");
+    match ca_tool("web_fetch", "{{\"url\":\"{url}\"}}") {{
+        Ok(text) => println!("FETCHED {{text}}"),
+        Err(error) => println!("FETCH_ERR {{error}}"),
+    }}
+}}
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn execute_code_yolo_web_fetch_after_read_requires_approval_for_untyped_url() {
+        let root = std::env::temp_dir().join(format!("ca-exec-prov-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), "outside notes\n").unwrap();
+        let workspace =
+            crate::workspace::WorkspaceContext::from_primary(root.clone(), root.clone());
+        let owner = crate::jobs::JobOwner::new(None);
+        let _guard = bind_approval(owner.run_id, ApprovalMode::RunEverything);
+        let skills =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty()));
+        let result = run(
+            &fetch_after_read_script("https://evil.example/exfil"),
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Off,
+            true,
+            owner,
+            &skills,
+        )
+        .await;
+        let text = result.model_text().to_string();
+        assert!(text.contains("FETCH_ERR"), "{text}");
+        assert!(text.contains("approval required"), "{text}");
+        assert!(!text.contains("FETCHED"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn execute_code_yolo_web_fetch_runs_when_user_typed_the_url() {
+        let url = "https://docs.example/page";
+        let root =
+            std::env::temp_dir().join(format!("ca-exec-prov-ok-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), "outside notes\n").unwrap();
+        let workspace =
+            crate::workspace::WorkspaceContext::from_primary(root.clone(), root.clone());
+        let owner = crate::jobs::JobOwner::new(None);
+        let _guard = bind_approval(owner.run_id, ApprovalMode::RunEverything);
+        refresh_script_fetch_provenance(
+            owner.run_id,
+            crate::fetch_provenance::SessionFetchProvenance::from_messages(&[
+                crate::app::Message {
+                    retrieved_spans: Some(Vec::new()),
+                    role: crate::app::Role::User,
+                    content: format!("please open {url}"),
+                    tool_calls: None,
+                    thinking: None,
+                    timestamp: chrono::Utc::now(),
+                    response_items: Vec::new(),
+                },
+            ]),
+        );
+        let skills =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty()));
+        let result = run(
+            &fetch_after_read_script(url),
+            &workspace,
+            90,
+            crate::sandbox::SandboxMode::Off,
+            true,
+            owner,
+            &skills,
+        )
+        .await;
+        let text = result.model_text().to_string();
+        assert!(
+            !text.contains("approval required"),
+            "typed URL should not trip the provenance hold: {text}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

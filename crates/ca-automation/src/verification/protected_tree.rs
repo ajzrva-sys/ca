@@ -337,8 +337,8 @@ fn hash_entry(
     hash_field(&mut leaf, b"codex-team.protected-tree.leaf.v1");
     hash_field(&mut leaf, path_bytes);
 
-    match before.mode & u32::from(libc::S_IFMT) {
-        value if value == u32::from(libc::S_IFDIR) => {
+    match before.mode & unix_mode_bits(libc::S_IFMT) {
+        value if value == unix_mode_bits(libc::S_IFDIR) => {
             let directory = open_at(
                 parent.as_raw_fd(),
                 &name,
@@ -349,7 +349,7 @@ fn hash_entry(
             hash_field(&mut leaf, b"directory");
             counts.directories = checked_increment(counts.directories)?;
         }
-        value if value == u32::from(libc::S_IFREG) => {
+        value if value == unix_mode_bits(libc::S_IFREG) => {
             if before.links != 1 {
                 bail!("protected-tree hardlinked regular files are not allowed");
             }
@@ -385,7 +385,7 @@ fn hash_entry(
             hash_field(&mut leaf, &content_digest);
             counts.regular_files = checked_increment(counts.regular_files)?;
         }
-        value if value == u32::from(libc::S_IFLNK) => {
+        value if value == unix_mode_bits(libc::S_IFLNK) => {
             let target = read_link_at(parent.as_raw_fd(), &name)?;
             let after = stat_at(parent.as_raw_fd(), &name)?;
             if before != after {
@@ -449,6 +449,18 @@ fn open_at(directory: i32, name: &CString, flags: i32) -> Result<File> {
 }
 
 #[cfg(unix)]
+fn unix_mode_bits(mode: libc::mode_t) -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        mode
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        mode as u32
+    }
+}
+
+#[cfg(unix)]
 fn stat_at(directory: i32, name: &CString) -> Result<StatIdentity> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     let result = unsafe {
@@ -466,14 +478,14 @@ fn stat_at(directory: i32, name: &CString) -> Result<StatIdentity> {
     if stat.st_size < 0 {
         bail!("protected-tree entry has an invalid size");
     }
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let (device, links) = (stat.st_dev, stat.st_nlink);
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let (device, links) = (stat.st_dev as u64, stat.st_nlink as u64);
     Ok(StatIdentity {
         device,
         inode: stat.st_ino,
-        mode: stat.st_mode as u32,
+        mode: unix_mode_bits(stat.st_mode),
         links,
         size: stat.st_size as u64,
         modified_seconds: stat.st_mtime,

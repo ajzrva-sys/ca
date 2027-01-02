@@ -1740,6 +1740,7 @@ fn background_sandbox_policy(
         temporary_directory: state_root,
         network_allowed: false,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     })

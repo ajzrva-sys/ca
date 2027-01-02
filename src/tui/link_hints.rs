@@ -44,7 +44,7 @@ pub(crate) fn matched_safe_links(
     links: &[MarkdownLink],
     workspace: &WorkspaceContext,
 ) -> Vec<MatchedTranscriptLink> {
-    if area.is_empty() {
+    if area.is_empty() || links.is_empty() {
         return Vec::new();
     }
     let mut destinations = std::collections::HashMap::new();
