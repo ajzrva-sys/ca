@@ -23,6 +23,7 @@ async fn identity(path: &Path, temporary: &Path) -> Result<String> {
         temporary_directory: temporary.into(),
         network_allowed: false,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };
@@ -185,6 +186,7 @@ pub(crate) async fn smoke(path: &Path, temporary: &Path) -> Result<Vec<String>> 
         temporary_directory: temporary.into(),
         network_allowed: false,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };
