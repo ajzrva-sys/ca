@@ -571,7 +571,7 @@ Acceptance criteria:
 Status: Active
 Priority: Low
 
-The crate-root `mod tests` body now lives in `src/main_tests.rs` and is loaded from `src/main.rs` with `#[cfg(test)] #[path = "main_tests.rs"] mod tests;`. Test names stay `tests::<name>`. Later crate-root test modules remain in `src/main.rs`. Production function moves still need a shared interface: the tool-dispatch and turn functions call private functions that fill `src/main.rs`. The plan is [MAIN-SPLIT-tests-module](docs/exec-plans/active/MAIN-SPLIT-tests-module.md). Proposed next cuts, not started: extract `TurnCx`/`ApprovalCx`, move `execute_pending_tools*` into `src/turn/`, move `run_tui` into `src/tui/session.rs`.
+The crate-root `mod tests` body now lives in `src/main_tests.rs` and is loaded from `src/main.rs` with `#[cfg(test)] #[path = "main_tests.rs"] mod tests;`. Test names stay `tests::<name>`. Later crate-root test modules remain in `src/main.rs`. `run_tui` now keeps stream/tools/approval/goal handles on `TurnCx`. `ApprovalCx` binds a live card to the current stream generation. `interrupt_active_turn`, `apply_requested_workflow_pause`, and tool-batch finish live in `src/turn/`. The tests-module plan is [MAIN-SPLIT-tests-module](docs/exec-plans/active/MAIN-SPLIT-tests-module.md). The turn-context plan is [MAIN-SPLIT-turn-cx](docs/exec-plans/active/MAIN-SPLIT-turn-cx.md). Remaining cuts, not started: move `execute_pending_tools*` into `src/turn/`, move `run_tui` into `src/tui/session.rs`.
 
 ## GRD-010: Check new ExecPlans for required sections
 

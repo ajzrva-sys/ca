@@ -296,6 +296,7 @@ mod tool_noise;
 mod tool_schema;
 mod tool_selection;
 mod tui;
+mod turn;
 mod turn_choice;
 mod turn_journal;
 #[cfg(test)]
@@ -332,6 +333,11 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use sha2::Digest;
 use std::io::Read;
 use tokio::sync::mpsc;
+use turn::{
+    apply_requested_workflow_pause, interrupt_active_turn, ApprovalCx, TurnCx, TurnTaskHandles,
+};
+#[cfg(test)]
+use turn::{approval_answer_is_live, reject_stale_approval_answer};
 
 fn main() {
     startup_timing::begin();
@@ -5938,9 +5944,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         std::collections::BTreeMap::from([(state.pane_id, stream_tx.clone())]);
     let mut pane_stream_forwarders =
         std::collections::BTreeMap::from([(state.pane_id, first_stream_forwarder)]);
-    let mut cancel_handle: Option<tokio::task::JoinHandle<()>> = None;
-    let mut approval_task_handle: Option<tokio::task::JoinHandle<()>> = None;
-    let mut tool_task_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut turn = TurnCx::new();
     let mut checkpoint_task_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut project_init_task_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut audit_task_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -5985,7 +5989,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     let mut memory_task_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut worktree_task_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut worktree_setup_task_handle: Option<tokio::task::JoinHandle<()>> = None;
-    let mut goal_task_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut inactive_pane_core_tasks =
         std::collections::BTreeMap::<panes::PaneId, PaneCoreTasks>::new();
     let mut image_attachment_task_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -6192,7 +6195,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                     &config,
                     &session_store,
                     &stream_tx,
-                    &mut cancel_handle,
+                    &mut turn.stream,
                     Some(batch_id),
                 );
             }
@@ -6208,7 +6211,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                 annotation_changed,
                 completion.outcome,
                 &stream_tx,
-                &mut cancel_handle,
+                &mut turn.stream,
             );
             if completion.should_notify()
                 && completion_notifications_enabled(
@@ -6228,10 +6231,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
             if let Err(error) = materialize_pane_runtime(
                 &mut state,
                 focused_pane,
-                &mut cancel_handle,
-                &mut approval_task_handle,
-                &mut tool_task_handle,
-                &mut goal_task_handle,
+                &mut turn.stream,
+                &mut turn.approval,
+                &mut turn.tools,
+                &mut turn.goal,
                 &mut inactive_pane_core_tasks,
                 false,
             ) {
@@ -6253,7 +6256,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                     &config,
                     &session_store,
                     &stream_tx,
-                    &mut cancel_handle,
+                    &mut turn.stream,
                     Some(id),
                 );
             } else {
@@ -6262,7 +6265,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                     &config,
                     &session_store,
                     &stream_tx,
-                    &mut cancel_handle,
+                    &mut turn.stream,
                     &hook_runner,
                     &mut hook_generation,
                     &mut hook_task_handle,
@@ -6295,10 +6298,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                 match materialize_pane_runtime(
                     &mut state,
                     target.pane_id,
-                    &mut cancel_handle,
-                    &mut approval_task_handle,
-                    &mut tool_task_handle,
-                    &mut goal_task_handle,
+                    &mut turn.stream,
+                    &mut turn.approval,
+                    &mut turn.tools,
+                    &mut turn.goal,
                     &mut inactive_pane_core_tasks,
                     true,
                 ) {
@@ -6430,10 +6433,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                             if let Err(error) = materialize_pane_runtime(
                                 &mut state,
                                 id,
-                                &mut cancel_handle,
-                                &mut approval_task_handle,
-                                &mut tool_task_handle,
-                                &mut goal_task_handle,
+                                &mut turn.stream,
+                                &mut turn.approval,
+                                &mut turn.tools,
+                                &mut turn.goal,
                                 &mut inactive_pane_core_tasks,
                                 true,
                             ) {
@@ -6459,10 +6462,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                     if let Err(error) = materialize_pane_runtime(
                         &mut state,
                         target,
-                        &mut cancel_handle,
-                        &mut approval_task_handle,
-                        &mut tool_task_handle,
-                        &mut goal_task_handle,
+                        &mut turn.stream,
+                        &mut turn.approval,
+                        &mut turn.tools,
+                        &mut turn.goal,
                         &mut inactive_pane_core_tasks,
                         true,
                     ) {
@@ -6480,10 +6483,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                     if let Err(error) = materialize_pane_runtime(
                         &mut state,
                         target,
-                        &mut cancel_handle,
-                        &mut approval_task_handle,
-                        &mut tool_task_handle,
-                        &mut goal_task_handle,
+                        &mut turn.stream,
+                        &mut turn.approval,
+                        &mut turn.tools,
+                        &mut turn.goal,
                         &mut inactive_pane_core_tasks,
                         true,
                     ) {
@@ -6496,10 +6499,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                     if let Err(error) = materialize_pane_runtime(
                         &mut state,
                         target,
-                        &mut cancel_handle,
-                        &mut approval_task_handle,
-                        &mut tool_task_handle,
-                        &mut goal_task_handle,
+                        &mut turn.stream,
+                        &mut turn.approval,
+                        &mut turn.tools,
+                        &mut turn.goal,
                         &mut inactive_pane_core_tasks,
                         true,
                     ) {
@@ -6520,10 +6523,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                             cancel_loop_guard_turn(
                                 &mut state,
                                 &session_store,
-                                &mut cancel_handle,
-                                &mut approval_task_handle,
-                                &mut tool_task_handle,
-                                &mut goal_task_handle,
+                                &mut turn.stream,
+                                &mut turn.approval,
+                                &mut turn.tools,
+                                &mut turn.goal,
                             );
                             state.stream_generation = state.stream_generation.wrapping_add(1);
                         }
@@ -6557,10 +6560,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     discard_active_hook_lifecycle(&mut closed, &runner);
                                 }
                                 let mut closed_tasks = take_pane_core_tasks(
-                                    &mut cancel_handle,
-                                    &mut approval_task_handle,
-                                    &mut tool_task_handle,
-                                    &mut goal_task_handle,
+                                    &mut turn.stream,
+                                    &mut turn.approval,
+                                    &mut turn.tools,
+                                    &mut turn.goal,
                                 );
                                 for handle in [
                                     closed_tasks.stream.take(),
@@ -6578,10 +6581,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     inactive_pane_core_tasks
                                         .remove(&focused)
                                         .unwrap_or_default(),
-                                    &mut cancel_handle,
-                                    &mut approval_task_handle,
-                                    &mut tool_task_handle,
-                                    &mut goal_task_handle,
+                                    &mut turn.stream,
+                                    &mut turn.approval,
+                                    &mut turn.tools,
+                                    &mut turn.goal,
                                 );
                                 pane_stream_senders.remove(&closing);
                                 if let Some(handle) = pane_stream_forwarders.remove(&closing) {
@@ -6838,16 +6841,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         }
 
         if plan_workflow_runtime::foreground_stop_requested(&state) {
-            stop_active_turn(
-                &mut state,
-                &session_store,
-                TurnTaskHandles {
-                    stream: &mut cancel_handle,
-                    tools: &mut tool_task_handle,
-                    approval: &mut approval_task_handle,
-                    goal: &mut goal_task_handle,
-                },
-            );
+            stop_active_turn(&mut state, &session_store, turn.handles());
         }
         plan_workflow_runtime::poll(
             &mut state,
@@ -6862,7 +6856,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
             &config,
             &session_store,
             &stream_tx,
-            &mut cancel_handle,
+            &mut turn.stream,
         );
 
         if let Some(message) = harness_idle
@@ -6959,7 +6953,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                 if state.turn_recovery.pending
                                     && matches!(&event, tui::Event::Key(..) | tui::Event::Paste(_))
                                 {
-                                    if let Some(handle) = cancel_handle.take() { handle.abort(); }
+                                    if let Some(handle) = turn.stream.take() { handle.abort(); }
                                     state.stream_generation = state.stream_generation.wrapping_add(1);
                                     state.turn_recovery.cancel();
                                     state.runtime_diagnostics.provider_event(runtime_diagnostics::RuntimeEvent::RecoveryCancelled, None);
@@ -6969,10 +6963,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     && state.streaming.is_some()
                                     && matches!(&event, tui::Event::Paste(_) | tui::Event::Key(KeyCode::Char(_), KeyModifiers::NONE | KeyModifiers::SHIFT))
                                 {
-                                    let journal_warning = interrupt_active_turn(&mut state, TurnTaskHandles {
-                                        stream: &mut cancel_handle, tools: &mut tool_task_handle,
-                                        approval: &mut approval_task_handle, goal: &mut goal_task_handle,
-                                    });
+                                    let journal_warning = interrupt_active_turn(&mut state, turn.handles());
                                     state.turn_recovery.notice = None;
                                     state.status_message = Some("Automatic replacement cancelled for your new draft".into());
                                     if let Some(warning) = journal_warning {
@@ -6996,10 +6987,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             if let Err(error) = materialize_pane_runtime(
                                                 &mut state,
                                                 target,
-                                                &mut cancel_handle,
-                                                &mut approval_task_handle,
-                                                &mut tool_task_handle,
-                                                &mut goal_task_handle,
+                                                &mut turn.stream,
+                                                &mut turn.approval,
+                                                &mut turn.tools,
+                                                &mut turn.goal,
                                                 &mut inactive_pane_core_tasks,
                                                 true,
                                             ) {
@@ -7092,12 +7083,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     stop_active_turn(
                                         &mut state,
                                         &session_store,
-                                        TurnTaskHandles {
-                                            stream: &mut cancel_handle,
-                                            tools: &mut tool_task_handle,
-                                            approval: &mut approval_task_handle,
-                                            goal: &mut goal_task_handle,
-                                        },
+                                        turn.handles(),
                                     );
                                     tui.draw(&state)?;
                                     continue;
@@ -7524,7 +7510,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 .map(|session| session.id.to_string());
                                             let timeout = config.agent.command_timeout_secs;
                                             let job_owner = state.job_owner;
-                                            approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
+                                            turn.approval = Some(owned_tools::spawn_owned(owned_tools, async move {
                                                 let execution = if !binding_matches {
                                                     crate::agent::registry::ToolExecutionResult::Failure(
                                                         "The approved privilege request became stale".into(),
@@ -7601,12 +7587,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             {
                                                 interrupt_active_turn(
                                                     &mut state,
-                                                    TurnTaskHandles {
-                                                        stream: &mut cancel_handle,
-                                                        tools: &mut tool_task_handle,
-                                                        approval: &mut approval_task_handle,
-                                                        goal: &mut goal_task_handle,
-                                                    },
+                                                    turn.handles(),
                                                 );
                                                 state.status_message =
                                                     Some("Workflow paused after input was cancelled".into());
@@ -7616,7 +7597,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     &mut state,
                                                     &config,
                                                     &stream_tx,
-                                                    &mut cancel_handle,
+                                                    &mut turn.stream,
                                                 );
                                             }
                                         }
@@ -7645,8 +7626,8 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                 }
                                 if let tui::Event::Key(code, modifiers) = &event {
                                     if tui::input::approval_card_owns_key(&state, *code, *modifiers) {
-                                        if !approval_answer_is_live(&state) {
-                                            reject_stale_approval_answer(&mut state);
+                                        if !ApprovalCx::answer_is_live(&state) {
+                                            ApprovalCx::reject_stale_answer(&mut state);
                                             tui.draw(&state)?;
                                             continue;
                                         }
@@ -7799,7 +7780,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                 .map(|session| session.id.to_string());
                                                             let timeout = config.agent.command_timeout_secs;
                                                             let job_owner = state.job_owner;
-                                                            approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
+                                                            turn.approval = Some(owned_tools::spawn_owned(owned_tools, async move {
                                                                 let arguments = serde_json::from_str(&pa.tool_args)
                                                                     .unwrap_or(serde_json::json!({}));
                                                                 let gate = journal_before(
@@ -7897,7 +7878,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                             });
                                                         let timeout = config.agent.command_timeout_secs;
                                                         let source_call = canonical_tool_call(&state.messages, &pa.tool_id);
-                                                        approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
+                                                        turn.approval = Some(owned_tools::spawn_owned(owned_tools, async move {
                                                             let args: serde_json::Value = serde_json::from_str(&pa.tool_args)
                                                                 .unwrap_or(serde_json::json!({}));
                                                             let output = if let Some(draft_ref) = pa.email_draft_ref.as_deref() {
@@ -7955,7 +7936,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     observe_other_for_loop_guard(&mut state);
                                                     apply_tool_result(&mut state, &pa.tool_id, "Denied", ToolStatus::Error);
                                                     state.status_message = Some("Denied".into());
-                                                    handle_resolution(&mut state, &config, &stream_tx, &mut cancel_handle);
+                                                    handle_resolution(&mut state, &config, &stream_tx, &mut turn.stream);
                                                 }
                                             }
                                             KeyCode::Char('g') => {
@@ -8005,7 +7986,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                     .map(|session| session.id.to_string());
                                                                 let timeout = config.agent.command_timeout_secs;
                                                                 let source_call = canonical_tool_call(&state.messages, &pa.tool_id);
-                                                                approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
+                                                                turn.approval = Some(owned_tools::spawn_owned(owned_tools, async move {
                                                                     let output = journaled_tool(
                                                                         session_id.as_deref(),
                                                                         &pa.tool_id,
@@ -8085,7 +8066,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                             .map(|session| session.id.to_string());
                                                         let timeout = config.agent.command_timeout_secs;
                                                         let source_call = canonical_tool_call(&state.messages, &pa.tool_id);
-                                                        approval_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
+                                                        turn.approval = Some(owned_tools::spawn_owned(owned_tools, async move {
                                                             let args: serde_json::Value = serde_json::from_str(&pa.tool_args)
                                                                 .unwrap_or(serde_json::json!({}));
                                                             let output = journaled_tool(session_id.as_deref(), &pa.tool_id, &pa.tool_name, &args, turn_journal::ApprovalDecision::UserApproved, pin_execute_tool_dispatch_with_email(&pa.tool_name, &args, source_call.as_ref(), &workspace, timeout, sandbox_mode, network_allowed, job_owner, &skills, &work_state, agents.as_ref(), mcp_manager.as_ref(), lsp_manager.as_ref(), email_manager.as_ref(), &hook_runner, session_id.as_deref(), incoming_goal)).await;
@@ -8102,7 +8083,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                             tool: pa.tool_name,
                                                         },
                                                     };
-                                                    approval_task_handle = start_permission_rule_save(
+                                                    turn.approval = start_permission_rule_save(
                                                         &mut state,
                                                         &config,
                                                         &config_store,
@@ -8121,7 +8102,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                             tool: pa.tool_name,
                                                         },
                                                     };
-                                                    approval_task_handle = start_permission_rule_save(
+                                                    turn.approval = start_permission_rule_save(
                                                         &mut state,
                                                         &config,
                                                         &config_store,
@@ -8176,7 +8157,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                 path_pattern: pattern,
                                                             },
                                                         };
-                                                        approval_task_handle = start_permission_rule_save(
+                                                        turn.approval = start_permission_rule_save(
                                                             &mut state,
                                                             &config,
                                                             &config_store,
@@ -8339,7 +8320,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     }
 
                                     if state.streaming.is_some() {
-                                        if let Some(h) = cancel_handle.take() {
+                                        if let Some(h) = turn.stream.take() {
                                             h.abort();
                                         }
                                         observe_goal_turn_usage(&mut state);
@@ -8389,7 +8370,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         &config,
                                         &session_store,
                                         &stream_tx,
-                                        &mut cancel_handle,
+                                        &mut turn.stream,
                                         &hook_runner,
                                         &mut hook_generation,
                                         &mut hook_task_handle,
@@ -8585,10 +8566,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 cancel_loop_guard_turn(
                                                     &mut state,
                                                     &session_store,
-                                                    &mut cancel_handle,
-                                                    &mut approval_task_handle,
-                                                    &mut tool_task_handle,
-                                                    &mut goal_task_handle,
+                                                    &mut turn.stream,
+                                                    &mut turn.approval,
+                                                    &mut turn.tools,
+                                                    &mut turn.goal,
                                                 );
                                             }
                                             tui::commands::InputAction::Steer { text, queued_id } => {
@@ -8629,19 +8610,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &text,
                                                         queued_id,
                                                         &session_store,
-                                                        TurnTaskHandles {
-                                                            stream: &mut cancel_handle,
-                                                            tools: &mut tool_task_handle,
-                                                            approval: &mut approval_task_handle,
-                                                            goal: &mut goal_task_handle,
-                                                        },
+                                                        turn.handles(),
                                                     ) {
                                                         if !start_composer_attachment_resolution(
                                                             &mut state, text.clone(), expanded.clone(), &stream_tx,
                                                         ) {
                                                             continue_tui_submission(
                                                                 &mut state, &config, &session_store, &stream_tx,
-                                                                &mut cancel_handle, &hook_runner, &mut hook_generation,
+                                                                &mut turn.stream, &hook_runner, &mut hook_generation,
                                                                 &mut hook_task_handle, &mut pending_hook_submission,
                                                                 text, expanded,
                                                             );
@@ -10698,8 +10674,8 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 },
                                             );
                                         }
-                                        if goal_task_handle.is_some() && !state.goal_evaluating {
-                                            if let Some(handle) = goal_task_handle.take() {
+                                        if turn.goal.is_some() && !state.goal_evaluating {
+                                            if let Some(handle) = turn.goal.take() {
                                                 handle.abort();
                                             }
                                         }
@@ -10707,13 +10683,13 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             match boundary {
                                                 activity::SoftPauseBoundary::Tools => {
                                                     if !state.tool_batch_in_flight {
-                                                        tool_task_handle = start_completed_tool_batch(
+                                                        turn.tools = start_completed_tool_batch(
                                                             &mut state,
                                                             &config,
                                                             &stream_tx,
                                                             &hook_runner,
                                                         );
-                                                        if tool_task_handle.is_none() {
+                                                        if turn.tools.is_none() {
                                                             state.turn_lifecycle.fail();
                                                             state.outcome_tracker.record_failure();
                                                             state.status_message = Some(
@@ -10727,7 +10703,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                     );
                                                 }
                                                 activity::SoftPauseBoundary::Finalization => {
@@ -10736,9 +10712,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &config,
                                                         &session_store,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                         &mut checkpoint_task_handle,
-                                                        &mut goal_task_handle,
+                                                        &mut turn.goal,
                                                     );
                                                 }
                                             }
@@ -11299,7 +11275,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 &mut state,
                                                 &config,
                                                 &stream_tx,
-                                                &mut cancel_handle,
+                                                &mut turn.stream,
                                             );
                                             if state.goal_state.as_ref().is_some_and(|goal| {
                                                 goal.status == crate::goal::GoalStatus::Paused
@@ -11335,12 +11311,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         apply_requested_workflow_pause(
                                             &mut state,
                                             &session_store,
-                                            TurnTaskHandles {
-                                                stream: &mut cancel_handle,
-                                                tools: &mut tool_task_handle,
-                                                approval: &mut approval_task_handle,
-                                                goal: &mut goal_task_handle,
-                                            },
+                                            turn.handles(),
                                         );
                                     }
                                     if state.workflow_start_requested {
@@ -11362,7 +11333,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             &config,
                                             &session_store,
                                             &stream_tx,
-                                            &mut cancel_handle,
+                                            &mut turn.stream,
                                         ) {
                                             record_workflow_scheduler_error(
                                                 &mut state,
@@ -11385,7 +11356,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 &mut state,
                                                 &config,
                                                 &stream_tx,
-                                                &mut cancel_handle,
+                                                &mut turn.stream,
                                             ),
                                             Err(error) => {
                                                 state.status_message = Some(format!("Retry failed: {error}"));
@@ -11605,7 +11576,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             let _ = tx.send(StreamMsg::LearnedRecipeReady(result, generation));
                                         }));
                                     }
-                                    if state.mechanistic_resume_requested && cancel_handle.is_none() {
+                                    if state.mechanistic_resume_requested && turn.stream.is_none() {
                                         state.mechanistic_resume_requested = false;
                                         if let (Some(manager), Some(checkpoint)) =
                                             (state.mcp.clone(), state.mechanistic_checkpoint.clone())
@@ -11639,7 +11610,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             );
                                             let generation = state.stream_generation;
                                             let tx = stream_tx.clone();
-                                            cancel_handle = Some(tokio::spawn(async move {
+                                            turn.stream = Some(tokio::spawn(async move {
                                                 let outcome =
                                                     mechanistic_delegation::resume_automatic_verification(
                                                         manager,
@@ -12004,12 +11975,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     enforce_provider_filter_stop(
                                         &mut state,
                                         &session_store,
-                                        TurnTaskHandles {
-                                            stream: &mut cancel_handle,
-                                            tools: &mut tool_task_handle,
-                                            approval: &mut approval_task_handle,
-                                            goal: &mut goal_task_handle,
-                                        },
+                                        turn.handles(),
                                     )
                                     .await;
                                     let provider_filter_stopped = provider_filter::is_tripped();
@@ -12030,7 +11996,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             &mut state,
                                             &config,
                                             &stream_tx,
-                                            &mut cancel_handle,
+                                            &mut turn.stream,
                                         ) {
                                             state.status_message =
                                                 Some("Continuing with completed background jobs…".into());
@@ -12056,7 +12022,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             &mut state,
                                             &config,
                                             &stream_tx,
-                                            &mut cancel_handle,
+                                            &mut turn.stream,
                                         ) {
                                             state.status_message = Some(
                                                 "Continuing with completed child results…".into(),
@@ -12299,10 +12265,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     && materialize_pane_runtime(
                                         &mut state,
                                         target,
-                                        &mut cancel_handle,
-                                        &mut approval_task_handle,
-                                        &mut tool_task_handle,
-                                        &mut goal_task_handle,
+                                        &mut turn.stream,
+                                        &mut turn.approval,
+                                        &mut turn.tools,
+                                        &mut turn.goal,
                                         &mut inactive_pane_core_tasks,
                                         false,
                                     )
@@ -12437,7 +12403,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                 match msg {
                                     StreamMsg::PrivacyBound { session_id, generation, source_count, result } => {
                                         if apply_privacy_binding_result(&mut state, session_id, generation, source_count, result) {
-                                            start_llm_turn(&mut state, &config, &stream_tx, &mut cancel_handle);
+                                            start_llm_turn(&mut state, &config, &stream_tx, &mut turn.stream);
                                         }
                                     }
                                     StreamMsg::PrivacyEditorFinished { session_id, generation, result } => {
@@ -12507,14 +12473,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     if generation != state.session_access_generation || !state.session_access_in_flight { continue; }
                                     state.session_access_in_flight = false;
                                     state.session_load_busy = false;
-                                    start_llm_turn(&mut state, &config, &stream_tx, &mut cancel_handle);
+                                    start_llm_turn(&mut state, &config, &stream_tx, &mut turn.stream);
                                 }
                                     StreamMsg::WorkspaceTurnReady { generation, result } => {
                                         if generation != state.session_access_generation || !state.session_access_in_flight { continue; }
                                         state.session_access_in_flight = false;
                                         state.session_load_busy = false;
                                         match result {
-                                            Ok(activity) => { state.workspace_activity = Some(activity); start_llm_turn(&mut state, &config, &stream_tx, &mut cancel_handle); },
+                                            Ok(activity) => { state.workspace_activity = Some(activity); start_llm_turn(&mut state, &config, &stream_tx, &mut turn.stream); },
                                             Err(error) => { state.turn_lifecycle.fail(); state.status_message = Some(format!("Request kept; workspace ownership failed: {error}")); },
                                         }
                                     }
@@ -12534,7 +12500,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         state.status_message = Some(format!("Recovery needs attention: {warning} · /recover lists recorded coverage."));
                                                     }
                                                 } else {
-                                                    start_llm_turn(&mut state, &config, &stream_tx, &mut cancel_handle);
+                                                    start_llm_turn(&mut state, &config, &stream_tx, &mut turn.stream);
                                                     if let Some(warning) = warning {
                                                         state.status_message = Some(format!("Recovery needs attention: {warning} · /recover lists recorded coverage."));
                                                     }
@@ -12818,7 +12784,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             &config,
                                             &session_store,
                                             &stream_tx,
-                                            &mut cancel_handle,
+                                            &mut turn.stream,
                                             &hook_runner,
                                             &mut hook_generation,
                                             &mut hook_task_handle,
@@ -12914,7 +12880,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                     );
                                                 } else if state.hook_blocked && state.hook_manager.is_none() {
                                                     open_hook_manager(&mut state, String::new());
@@ -12956,7 +12922,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     }
                                                 } else if has_tools {
                                                     if !state.tool_batch_in_flight {
-                                                        tool_task_handle = start_completed_tool_batch_or_pause(
+                                                        turn.tools = start_completed_tool_batch_or_pause(
                                                             &mut state,
                                                             &config,
                                                             &stream_tx,
@@ -12971,9 +12937,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &config,
                                                         &session_store,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                         &mut checkpoint_task_handle,
-                                                        &mut goal_task_handle,
+                                                        &mut turn.goal,
                                                     );
                                                 }
                                             }
@@ -13129,7 +13095,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         generation,
                                         result,
                                     } => {
-                                        goal_task_handle = None;
+                                        turn.goal = None;
                                         if generation != state.goal_generation
                                             || state.goal_state.as_ref().map(|goal| goal.id) != Some(goal_id)
                                         {
@@ -13216,7 +13182,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                                 &mut state,
                                                                 &config,
                                                                 &stream_tx,
-                                                                &mut cancel_handle,
+                                                                &mut turn.stream,
                                                             );
                                                             if state.goal_state.as_ref().is_some_and(|goal| {
                                                                 goal.status == crate::goal::GoalStatus::Paused
@@ -13364,21 +13330,21 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         capture_recovery_request(&mut state, *frozen, generation);
                                     }
                                     StreamMsg::ContinuationRetryReady(request,_)=>{
-                                        cancel_handle=None;
-                                        start_continuation_retry(&mut state,*request,&stream_tx,&mut cancel_handle);
+                                        turn.stream=None;
+                                        start_continuation_retry(&mut state,*request,&stream_tx,&mut turn.stream);
                                         tui.draw(&state)?;
                                     },
                                     StreamMsg::RecoveryBranchReady(result, _) => {
                                         if !state.turn_recovery.pending { continue; }
-                                        cancel_handle = None;
+                                        turn.stream = None;
                                         match *result {
-                                            Ok(branch) => start_frozen_replacement(&mut state, branch, &session_store, &stream_tx, &mut cancel_handle),
+                                            Ok(branch) => start_frozen_replacement(&mut state, branch, &session_store, &stream_tx, &mut turn.stream),
                                             Err(error) => state.turn_recovery.save_failed(&error),
                                         }
                                         tui.draw(&state)?;
                                     }
                                     StreamMsg::FrozenReplacementReady { session_id, generation, result } => {
-                                        apply_frozen_replacement_ready(&mut state, session_id, generation, *result, &stream_tx, &mut cancel_handle);
+                                        apply_frozen_replacement_ready(&mut state, session_id, generation, *result, &stream_tx, &mut turn.stream);
                                         tui.draw(&state)?;
                                     }
                                     StreamMsg::Delta(delta, _) => {
@@ -13402,7 +13368,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         if state.repetition_generation == Some(state.stream_generation)
                                             && state.streaming.is_some()
                                         {
-                                            if let Some(handle) = cancel_handle.take() {
+                                            if let Some(handle) = turn.stream.take() {
                                                 handle.abort();
                                             }
                                             store_repetition_marker(&mut state);
@@ -13411,17 +13377,17 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     }
                                     StreamMsg::Finish(generation) => {
                                         if state.repetition_generation == Some(generation) {
-                                            cancel_handle = None;
+                                            turn.stream = None;
                                             tui.draw(&state)?;
                                             continue;
                                         }
                                         if !state.turn_lifecycle.is_active() {
-                                            cancel_handle = None;
+                                            turn.stream = None;
                                             tui.draw(&state)?;
                                             continue;
                                         }
                                         state.server_loop_resamples = 0;
-                                        cancel_handle = None;
+                                        turn.stream = None;
                                         if state.turn_recovery.context.as_ref().is_some_and(|context| context.attempt == 1) {
                                             state.turn_recovery.notice = None;
                                             state.turn_recovery.resolve("replacement completed");
@@ -13453,7 +13419,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 &config,
                                                 &session_store,
                                                 &stream_tx,
-                                                &mut cancel_handle,
+                                                &mut turn.stream,
                                                 crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL,
                                                 true,
                                             );
@@ -13483,7 +13449,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 &config,
                                                 &session_store,
                                                 &stream_tx,
-                                                &mut cancel_handle,
+                                                &mut turn.stream,
                                                 &format!("provider attempted unavailable tool: {name}"),
                                                 true,
                                             );
@@ -13527,7 +13493,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     &config,
                                                     &session_store,
                                                     &stream_tx,
-                                                    &mut cancel_handle,
+                                                    &mut turn.stream,
                                                     crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL,
                                                     true,
                                                 );
@@ -13709,7 +13675,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 state.active_hook_abort = hook_task_handle.as_ref().map(tokio::task::JoinHandle::abort_handle);
                                             } else if has_tools {
                                                 if !state.tool_batch_in_flight {
-                                                    tool_task_handle = start_completed_tool_batch_or_pause(
+                                                    turn.tools = start_completed_tool_batch_or_pause(
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
@@ -13724,9 +13690,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     &config,
                                                     &session_store,
                                                     &stream_tx,
-                                                    &mut cancel_handle,
+                                                    &mut turn.stream,
                                                     &mut checkpoint_task_handle,
-                                                    &mut goal_task_handle,
+                                                    &mut turn.goal,
                                                 );
                                             }
                                         }
@@ -13738,11 +13704,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         generation,
                                     } => {
                                         if state.repetition_generation == Some(generation) {
-                                            cancel_handle = None;
+                                            turn.stream = None;
                                             tui.draw(&state)?;
                                             continue;
                                         }
-                                        cancel_handle = None;
+                                        turn.stream = None;
                                         observe_goal_turn_usage(&mut state);
                                         finish_active_usage(&state, usage::UsageOutcome::Failed);
                                         if matches!(
@@ -13756,7 +13722,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 &mut state,
                                                 &config,
                                                 &stream_tx,
-                                                &mut cancel_handle,
+                                                &mut turn.stream,
                                             );
                                             tui.draw(&state)?;
                                             continue;
@@ -13767,7 +13733,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             continue;
                                         }
                                         if let Some(request)=reserve_continuation_retry(&mut state,&error){
-                                            schedule_continuation_retry(&mut state,request,&stream_tx,&mut cancel_handle);
+                                            schedule_continuation_retry(&mut state,request,&stream_tx,&mut turn.stream);
                                             tui.draw(&state)?;
                                             continue;
                                         }
@@ -13779,7 +13745,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             &config,
                                             &session_store,
                                             &stream_tx,
-                                            &mut cancel_handle,
+                                            &mut turn.stream,
                                             &safe_error,
                                             false,
                                         ) {
@@ -13796,7 +13762,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     }
                                     StreamMsg::ToolSelectionFailed(error, _) => {
                                         plan_workflow_runtime::finish_implementation(&mut state, false, &error);
-                                        cancel_handle = None;
+                                        turn.stream = None;
                                         finish_active_usage(&state, usage::UsageOutcome::Failed);
                                         preserve_failed_assistant(&mut state);
                                         state.active_turn_route = None;
@@ -13813,7 +13779,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             &config,
                                             &session_store,
                                             &stream_tx,
-                                            &mut cancel_handle,
+                                            &mut turn.stream,
                                             &format!("tool selection failed: {error}"),
                                             true,
                                         );
@@ -13857,7 +13823,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             .map(|session| session.id.to_string());
                                         let timeout = config.agent.command_timeout_secs;
                                         let source_call = canonical_tool_call(&state.messages, &execution.tool_id);
-                                        tool_task_handle = Some(owned_tools::spawn_owned(owned_tools, async move {
+                                        turn.tools = Some(owned_tools::spawn_owned(owned_tools, async move {
                                             let arguments = serde_json::from_str(&execution.tool_args)
                                                 .unwrap_or_else(|_| serde_json::json!({}));
                                             let result = journaled_tool(
@@ -13895,7 +13861,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         }));
                                     }
                                     StreamMsg::OrderedToolFinished(tool_id, result, _) => {
-                                        tool_task_handle = None;
+                                        turn.tools = None;
                                         state.hook_context.extend(hook_runner.take_contexts(&interactive_hook_owner(&state)));
                                         if state.manual_resolutions.resolve_tool(&tool_id) {
                                             observe_execution_for_loop_guard(&mut state, &tool_id, &result);
@@ -13928,13 +13894,13 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     &mut state,
                                                     &config,
                                                     &stream_tx,
-                                                    &mut cancel_handle,
+                                                    &mut turn.stream,
                                                 );
                                             }
                                         }
                                     }
                                     StreamMsg::PrivilegePasswordRequired(tool_id, invocation, generation) => {
-                                        approval_task_handle = None;
+                                        turn.approval = None;
                                         let current_matches = state
                                             .approval_queue
                                             .current()
@@ -13984,7 +13950,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         tui.draw(&state)?;
                                     }
                                     StreamMsg::ToolApproved(tool_id, execution, _) => {
-                                        approval_task_handle = None;
+                                        turn.approval = None;
                                         if state
                                             .pending_privilege_secret
                                             .as_ref()
@@ -14094,14 +14060,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                     );
                                                 } else if !state.manual_resolutions.is_active() {
                                                     continue_after_tool_resolutions(
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                     );
                                                 }
                                             }
@@ -14113,7 +14079,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         tui.draw(&state)?;
                                     }
                                     StreamMsg::PermissionRuleSaved(result) => {
-                                        approval_task_handle = None;
+                                        turn.approval = None;
                                         match result.result {
                                             Err(error) => {
                                                 state.approval_queue.clear_in_flight();
@@ -14143,138 +14109,26 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     &mut state,
                                                     &config,
                                                     &stream_tx,
-                                                    &mut cancel_handle,
+                                                    &mut turn.stream,
                                                 );
                                             }
                                         }
                                         tui.draw(&state)?;
                                     }
                                     StreamMsg::ToolBatch(outcome, _) => {
-                                        tool_task_handle = None;
-                                        state.tool_batch_in_flight = false;
-                                        state.tool_batch_cancel = None;
-                                        if !state.turn_lifecycle.is_active() {
-                                            tui.draw(&state)?;
+                                        let active = crate::turn::finish_tool_batch(
+                                            &mut state,
+                                            &config,
+                                            &session_store,
+                                            &stream_tx,
+                                            &hook_runner,
+                                            &mut turn,
+                                            outcome,
+                                        );
+                                        tui.draw(&state)?;
+                                        if !active {
                                             continue;
                                         }
-                                        if let Some(routed) = outcome.routed_capsule.as_ref() {
-                                            state.mechanistic_capsules.entries.push(
-                                                session::MechanisticCapsuleIndexEntryV1 {
-                                                    capsule_digest: routed.capsule.digest.clone(),
-                                                    revision: routed.capsule.revision.clone(),
-                                                    call_ids: routed.call_ids.clone(),
-                                                    action_mapping: routed.action_mapping.clone(),
-                                                    consumption_boundary: None,
-                                                },
-                                            );
-                                            state.mechanistic_pending_capsule = Some(routed.capsule.clone());
-                                            if state.mechanistic_capsules.entries.len() > 100 {
-                                                let excess = state.mechanistic_capsules.entries.len() - 100;
-                                                state.mechanistic_capsules.entries.drain(..excess);
-                                            }
-                                            let mut evidence = mechanistic_delegation::EvidenceLedgerEntry::simple(
-                                                "transparent_route",
-                                                "completed",
-                                                "ordinary_tools_shared_one_evidence_capsule",
-                                            );
-                                            evidence.repository_revision = Some(routed.capsule.revision.clone());
-                                            evidence.receipt_digest =
-                                                Some(routed.capsule.source_receipt_digest.clone());
-                                            evidence.action_digest = Some(routed.capsule.action_digest.clone());
-                                            evidence.selected_paths = routed.capsule.selected_paths.clone();
-                                            evidence.selected_recipes = routed.capsule.selected_recipes.clone();
-                                            record_mechanistic_evidence(&mut state, evidence);
-                                        }
-                                        if state.mechanistic_preflight_pending_assessment {
-                                            let repeated = outcome.results.iter().any(|result| {
-                                                resolved_tool_name(&state.messages, &result.tool_id)
-                                                    .is_some_and(is_mechanical_exploration_tool)
-                                            });
-                                            state.mechanistic_preflight_pending_assessment = false;
-                                            let mut evidence = mechanistic_delegation::EvidenceLedgerEntry::simple(
-                                                "preflight_quality",
-                                                if repeated { "repeated" } else { "useful" },
-                                                if repeated {
-                                                    "model_repeated_normalized_mechanical_category"
-                                                } else {
-                                                    "model_advanced_without_repeated_exploration"
-                                                },
-                                            );
-                                            evidence.avoided_provider_calls = u16::from(!repeated);
-                                            record_mechanistic_evidence(&mut state, evidence);
-                                        }
-                                        if state.mechanistic_repository_revision_before.is_none() {
-                                            state.mechanistic_repository_revision_before =
-                                                outcome.repository_revision_before.clone();
-                                        }
-                                        state.hook_context.extend(hook_runner.take_contexts(&interactive_hook_owner(&state)));
-                                        let hook_failure = hook_runner.take_blocking_failure(&interactive_hook_owner(&state));
-                                        for result in &outcome.results {
-                                            observe_resolved_for_loop_guard(&mut state, result);
-                                            retain_command_presentation(
-                                                &mut state,
-                                                &result.tool_id,
-                                                result.command_observation.as_ref(),
-                                            );
-                                            if let Some(mutation) = &result.mutation {
-                                                retain_file_mutation_receipt(
-                                                    &mut state,
-                                                    &result.tool_id,
-                                                    mutation,
-                                                );
-                                            }
-                                            retain_successful_file_read(
-                                                &mut state,
-                                                &result.tool_id,
-                                                matches!(result.status, crate::app::ResolvedToolStatus::Done),
-                                                config.sessions.track_reads,
-                                            );
-                                            if let Some(proposal) = &result.memory_proposal {
-                                                if !state
-                                                    .memory_proposals
-                                                    .iter()
-                                                    .any(|existing| existing.id == proposal.id)
-                                                {
-                                                    state.memory_proposals.push(proposal.clone());
-                                                    state.status_message = Some(
-                                                        "Memory proposal queued; review it in /memory".into(),
-                                                    );
-                                                }
-                                            }
-                                            if let Some(image) = &result.image {
-                                                state
-                                                    .transient_tool_images
-                                                    .insert(result.tool_id.clone(), image.clone());
-                                            }
-                                            let status = match result.status {
-                                                crate::app::ResolvedToolStatus::Done => ToolStatus::Done,
-                                                crate::app::ResolvedToolStatus::Error => ToolStatus::Error,
-                                            };
-                                            apply_tool_result(
-                                                &mut state,
-                                                &result.tool_id,
-                                                &result.output,
-                                                status,
-                                            );
-                                            set_tool_output_source(&mut state, &result.tool_id, result.output_source.clone());
-                                        }
-                                        if settle_goal_after_tool_batch(&mut state, &outcome.pending) {
-                                            let _ = save_current_session(&mut state, &session_store);
-                                        }
-                                        if let Some((event, reason)) = hook_failure {
-                                            if apply_tool_hook_block(&mut state, event, reason) {
-                                                let _ = save_current_session(&mut state, &session_store);
-                                            }
-                                        } else {
-                                            state.manual_resolutions.begin(outcome.pending);
-                                            activate_next_manual_resolution(
-                                                &mut state,
-                                                &config,
-                                                &stream_tx,
-                                                &mut cancel_handle,
-                                            );
-                                        }
-                                        tui.draw(&state)?;
                                     }
                                     StreamMsg::AutomaticVerificationStarted(started, _) => {
                                         let remaining_repair_passes = config
@@ -14301,7 +14155,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         if !state.automatic_review.mutation_pending {
                                             continue;
                                         }
-                                        cancel_handle = None;
+                                        turn.stream = None;
                                         state.automatic_review = *tracker;
                                         state.automatic_review.mutation_pending = false;
                                         note_mutation_sensitivity(&mut state);
@@ -14317,9 +14171,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 &config,
                                                 &session_store,
                                                 &stream_tx,
-                                                &mut cancel_handle,
+                                                &mut turn.stream,
                                                 &mut checkpoint_task_handle,
-                                                &mut goal_task_handle,
+                                                &mut turn.goal,
                                             );
                                         }
                                         let _ = save_current_session(&mut state, &session_store);
@@ -14329,22 +14183,22 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         if !state.automatic_review.pending || state.active_agent_turn_id != Some(result.outcome.turn) {
                                             continue;
                                         }
-                                        cancel_handle = None;
+                                        turn.stream = None;
                                         match apply_interactive_final_review(&mut state, *result) {
                                             InteractiveReviewDisposition::Continue => start_llm_turn(
-                                                &mut state, &config, &stream_tx, &mut cancel_handle,
+                                                &mut state, &config, &stream_tx, &mut turn.stream,
                                             ),
                                             InteractiveReviewDisposition::WaitForUser => {
                                                 finalize_completed_plain_response_or_pause(
                                                     &mut state, &config, &session_store, &stream_tx,
-                                                    &mut cancel_handle, &mut checkpoint_task_handle, &mut goal_task_handle,
+                                                    &mut turn.stream, &mut checkpoint_task_handle, &mut turn.goal,
                                                 );
                                                 state.status_message = Some("Waiting for your choice.".into());
                                                 let _ = save_current_session(&mut state, &session_store);
                                             }
                                             InteractiveReviewDisposition::Finalize => finalize_completed_plain_response_or_pause(
                                                 &mut state, &config, &session_store, &stream_tx,
-                                                &mut cancel_handle, &mut checkpoint_task_handle, &mut goal_task_handle,
+                                                &mut turn.stream, &mut checkpoint_task_handle, &mut turn.goal,
                                             ),
                                             InteractiveReviewDisposition::Blocked => {
                                                 let _ = save_current_session(&mut state, &session_store);
@@ -14424,7 +14278,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                     );
                                                 } else {
                                                     state.status_message = Some(
@@ -14444,7 +14298,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                     );
                                                 } else {
                                                     state.status_message = Some(
@@ -14487,13 +14341,13 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                             generation,
                                                         ));
                                                     });
-                                                    cancel_handle = Some(handle);
+                                                    turn.stream = Some(handle);
                                                 } else {
                                                     continue_after_failed_mechanistic_verification(
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                     );
                                                 }
                                             }
@@ -14545,7 +14399,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             &mut state,
                                             &config,
                                             &stream_tx,
-                                            &mut cancel_handle,
+                                            &mut turn.stream,
                                         );
                                         let _ = save_current_session(&mut state, &session_store);
                                         tui.draw(&state)?;
@@ -14627,7 +14481,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                     );
                                                 } else if accept_ready_context_checkpoint(&mut state, checkpoint)
                                                     == CheckpointReadyDisposition::Pending
@@ -14680,7 +14534,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         &mut state,
                                                         &config,
                                                         &stream_tx,
-                                                        &mut cancel_handle,
+                                                        &mut turn.stream,
                                                     );
                                                 }
                                             }
@@ -16395,10 +16249,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     && materialize_pane_runtime(
                                         &mut state,
                                         owner_pane,
-                                        &mut cancel_handle,
-                                        &mut approval_task_handle,
-                                        &mut tool_task_handle,
-                                        &mut goal_task_handle,
+                                        &mut turn.stream,
+                                        &mut turn.approval,
+                                        &mut turn.tools,
+                                        &mut turn.goal,
                                         &mut inactive_pane_core_tasks,
                                         false,
                                     )
@@ -16435,7 +16289,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         &mut state,
                                         &config,
                                         &stream_tx,
-                                        &mut cancel_handle,
+                                        &mut turn.stream,
                                     ) {
                                         state.status_message =
                                             Some("Continuing with completed background jobs…".into());
@@ -16477,10 +16331,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         && materialize_pane_runtime(
                                             &mut state,
                                             owner_pane,
-                                            &mut cancel_handle,
-                                            &mut approval_task_handle,
-                                            &mut tool_task_handle,
-                                            &mut goal_task_handle,
+                                            &mut turn.stream,
+                                            &mut turn.approval,
+                                            &mut turn.tools,
+                                            &mut turn.goal,
                                             &mut inactive_pane_core_tasks,
                                             false,
                                         )
@@ -16531,10 +16385,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     }
     let mut pane_tasks = inactive_pane_core_tasks.into_values().collect::<Vec<_>>();
     pane_tasks.push(take_pane_core_tasks(
-        &mut cancel_handle,
-        &mut approval_task_handle,
-        &mut tool_task_handle,
-        &mut goal_task_handle,
+        &mut turn.stream,
+        &mut turn.approval,
+        &mut turn.tools,
+        &mut turn.goal,
     ));
     for mut tasks in pane_tasks {
         for handle in [
@@ -16695,7 +16549,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         handle.abort();
         let _ = handle.await;
     }
-    if let Some(handle) = goal_task_handle.take() {
+    if let Some(handle) = turn.goal.take() {
         handle.abort();
         let _ = handle.await;
     }
@@ -34448,13 +34302,6 @@ fn prune_restored_queue_ids(state: &mut AppState) {
         .retain(|input_id| queued_ids.contains(input_id));
 }
 
-struct TurnTaskHandles<'a> {
-    stream: &'a mut Option<tokio::task::JoinHandle<()>>,
-    tools: &'a mut Option<tokio::task::JoinHandle<()>>,
-    approval: &'a mut Option<tokio::task::JoinHandle<()>>,
-    goal: &'a mut Option<tokio::task::JoinHandle<()>>,
-}
-
 fn is_turn_stop_event(state: &AppState, event: &tui::Event) -> bool {
     use crossterm::event::{KeyCode, KeyModifiers};
     (state.turn_lifecycle.is_active() || state.goal_evaluating)
@@ -34488,163 +34335,6 @@ fn append_turn_journal_persist_warning(state: &mut AppState, warning: &str) {
         }
         _ => warning.to_string(),
     });
-}
-
-/// Cancel the old turn before validating or starting a replacement. Already
-/// queued stream/tool events are invalid as soon as the user interrupts.
-fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) -> Option<String> {
-    let mut journal_warning = None;
-    state.task_filter_send_authorized = false;
-    state
-        .work_state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .cancel_automatic_task_execution();
-    state.automatic_review.pending = false;
-    state.automatic_review.finalization_ready = false;
-    plan_workflow_runtime::finish_implementation(
-        state,
-        false,
-        "Implementation was interrupted; completed work was retained.",
-    );
-    {
-        let mut work = state
-            .work_state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if !work
-            .pending_plan_workflow
-            .as_ref()
-            .is_some_and(|pending| matches!(pending.args, plan_workflow::PlanWorkflowArgs::Cancel))
-        {
-            work.pending_plan_workflow = None;
-        }
-    }
-    cancel_context_checkpoint(state);
-    // Retire the pane-owned hook before invalidating its response. A stale
-    // completion cannot clear submission's busy flag after the generation changes.
-    if let Some(runner) = state.hook_runner.clone() {
-        discard_active_hook_lifecycle(state, &runner);
-        runner.discard_owner(&interactive_hook_owner(state));
-    } else {
-        if let Some(abort) = state.active_hook_abort.take() {
-            abort.abort();
-        }
-        state.active_hook_lifecycle = None;
-    }
-    state.hook_running = false;
-    state.session_access_generation = state.session_access_generation.wrapping_add(1);
-    state.session_access_in_flight = false;
-    state.session_load_busy = false;
-    state.memory_turn_generation = state.memory_turn_generation.wrapping_add(1);
-    state.memory_turn_in_flight = false;
-    if let Some(task) = state.memory_turn_abort.take() {
-        task.abort();
-    }
-    state.prepared_memory_query = None;
-    state.discovery_batch = None;
-    state.tool_batch_in_flight = false;
-    if let Some(cancel) = state.tool_batch_cancel.take() {
-        let _ = cancel.send(true);
-    }
-    if state
-        .turn_recovery
-        .context
-        .as_ref()
-        .is_some_and(|context| context.attempt == 1)
-    {
-        state
-            .runtime_diagnostics
-            .provider_event(runtime_diagnostics::RuntimeEvent::RecoveryCancelled, None);
-    }
-    state.turn_recovery.cancel();
-    for handle in [tasks.stream, tasks.tools, tasks.approval, tasks.goal] {
-        if let Some(handle) = handle.take() {
-            handle.abort();
-        }
-    }
-    if let Some(session_id) = state.current_session.as_ref().map(|session| session.id) {
-        let pending = interrupted_unfinished_tools(state);
-        let pending_refs = pending
-            .iter()
-            .map(|(id, name, arguments)| (id.as_str(), name.as_str(), arguments.as_str()))
-            .collect::<Vec<_>>();
-        if let Err(error) = turn_journal::cancel_unfinished_tools(session_id, &pending_refs) {
-            let warning = turn_journal_persist_warning("cancel", &error);
-            eprintln!("ca: {warning}");
-            state.status_message = Some(warning.clone());
-            journal_warning = Some(warning);
-        }
-    }
-    state.plan_execute_requested = None;
-    state.plan_execute_route = None;
-    state.plan_proposal = None;
-    state.plan_turn_start_revision = None;
-    state.stream_generation = state.stream_generation.wrapping_add(1);
-    observe_goal_turn_usage(state);
-    finish_active_usage(state, usage::UsageOutcome::Cancelled);
-    record_active_skill_outcome(state, learning_journey::SkillOutcome::Cancelled);
-    preserve_interrupted_assistant(state);
-    state.active_turn_route = None;
-    state.approval_queue.clear();
-    state.manual_resolutions.clear();
-    state.interaction = None;
-    state.pending_privilege_secret = None;
-    state.pending_key_chord = None;
-    state.soft_pause.clear();
-    reset_loop_guard_state(state);
-    state.turn_lifecycle.cancel();
-    state.outcome_tracker.record_interrupt();
-    finish_active_prompt_epoch(state);
-    state.active_attachment_context = None;
-    state.active_turn_start_message_count = None;
-    state.turn_start = None;
-    state.active_tool_names.clear();
-    pause_active_goal(state, crate::goal::GoalPauseReason::UserInput);
-    state.goal_generation = state.goal_generation.wrapping_add(1);
-    state.goal_evaluating = false;
-    state.goal_continuation_prompt = None;
-    state.goal_resume_requested = false;
-    pause_active_workflow(state, crate::workflow::WorkflowPauseReason::Interrupted);
-    // Queueing may already have paused the workflow while its tool was running.
-    state.workflow_execution = None;
-    state.workflow_next_requested = false;
-    state.workflow_start_requested = false;
-    state.workflow_control_prompt = None;
-    state.workflow_pause_requested = false;
-    // Retain pending drafts, but do not replay them after a replacement turn.
-    state
-        .restored_queue_ids
-        .extend(state.input_queue.items().map(|item| item.id));
-    journal_warning
-}
-
-fn apply_requested_workflow_pause(
-    state: &mut AppState,
-    session_store: &session::SessionStore,
-    tasks: TurnTaskHandles<'_>,
-) {
-    if !state.workflow_pause_requested {
-        return;
-    }
-    interrupt_active_turn(state, tasks);
-    state.status_message = Some("Workflow paused".into());
-    let _ = save_current_session(state, session_store);
-}
-
-fn approval_answer_is_live(state: &AppState) -> bool {
-    state
-        .approval_queue
-        .accepts_answer_for_turn(state.stream_generation)
-}
-
-fn reject_stale_approval_answer(state: &mut AppState) {
-    if let Some(approval) = state.approval_queue.current().cloned() {
-        apply_tool_result(state, &approval.tool_id, "Cancelled", ToolStatus::Error);
-    }
-    state.approval_queue.clear();
-    state.manual_resolutions.clear();
-    state.status_message = Some("Late approval rejected; the turn is no longer active".into());
 }
 
 fn stop_active_turn(
@@ -44570,7 +44260,7 @@ fn activate_next_manual_resolution(
                     .turn_lifecycle
                     .set_phase(activity::ActivityPhase::Interaction);
                 state.approval_queue.begin_batch(vec![approval]);
-                state.approval_queue.bind_turn(state.stream_generation);
+                ApprovalCx::bind_to_current_turn(state);
                 let (resolved, total) = state.manual_resolutions.progress();
                 state.status_message = Some(format!(
                     "Tool needs approval [{}/{}] (y/n/a/g/s/x/p)",
@@ -44592,7 +44282,7 @@ fn activate_next_manual_resolution(
                     email_preview: None,
                     email_draft_ref: None,
                 }]);
-                state.approval_queue.bind_turn(state.stream_generation);
+                ApprovalCx::bind_to_current_turn(state);
                 let (resolved, total) = state.manual_resolutions.progress();
                 state.status_message = Some(format!(
                     "Administrator approval required [{}/{}] (y/n)",
@@ -45706,7 +45396,7 @@ fn present_turn_checkpoint(state: &mut AppState, stop: checkpoint::TurnStop) {
         email_preview: None,
         email_draft_ref: None,
     }]);
-    state.approval_queue.bind_turn(state.stream_generation);
+    ApprovalCx::bind_to_current_turn(state);
     state.status_message = Some(format!(
         "Checkpoint {} · answer the card to finish the turn",
         stop.kind.as_str()

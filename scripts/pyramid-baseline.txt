@@ -156,7 +156,7 @@ comment src/keymap.rs 5
 comment src/learning.rs 21
 comment src/learning_automation.rs 2
 comment src/local_models.rs 7
-comment src/main.rs 162
+comment src/main.rs 158
 comment src/main_tests.rs 22
 comment src/markdown.rs 1
 comment src/mcp.rs 4
@@ -242,6 +242,7 @@ comment src/tui/render.rs 26
 comment src/tui/render_tests.rs 19
 comment src/tui/test_support.rs 3
 comment src/tui/transcript_cache.rs 4
+comment src/turn/mod.rs 4
 comment src/turn_recovery.rs 1
 comment src/usage.rs 1
 comment src/web_fetch.rs 1
