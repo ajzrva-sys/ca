@@ -37,6 +37,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+Transcript markdown memo selectors: `conversation_content_reuses_markdown_for_unchanged_messages`, `conversation_content_markdown_invalidates_on_content_width_theme_and_color`, `conversation_content_markdown_invalidates_when_thinking_expands`, `streaming_markdown_stays_uncached_and_follows_new_content`, `markdown_memo_stays_within_payload_budget`, `conversation_content_long_transcript_markdown_timing`. Snapshot identity uses `tui::render` with `NO_COLOR` unset and `NO_COLOR=1`.
+
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
 Auto-compact countdown and prompt-cache statusline selectors: `automatic_threshold_defaults_to_eighty_percent_only_for_known_windows`, `cache_life_counts_remaining_ttl_and_omits_unknown_routes`, `auto_compact_countdown_uses_the_published_threshold`, `prompt_cache_indicator_shows_warm_expiry_and_cold`.

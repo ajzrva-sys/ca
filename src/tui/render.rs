@@ -673,7 +673,7 @@ fn no_color_from_env() -> bool {
     std::env::var_os("NO_COLOR").is_some()
 }
 
-fn no_color_enabled() -> bool {
+pub(super) fn no_color_enabled() -> bool {
     #[cfg(test)]
     match TEST_COLOR.with(|cell| cell.get()) {
         TestColorMode::Color => return false,
@@ -8512,6 +8512,7 @@ fn conversation_content(
     group_activity: bool,
     message_window: Option<std::ops::Range<usize>>,
 ) -> ConversationContent {
+    let _memo = transcript_cache::bind_memo_if_needed(&state.transcript_cache);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut blocks = Vec::new();
     let mut activity_headers = Vec::new();
@@ -8683,13 +8684,23 @@ fn conversation_content(
                                 message_index: msg_idx,
                             },
                         );
-                    render_reasoning_block(
-                        &mut lines,
-                        thinking,
-                        expanded,
-                        duration_ms,
-                        width,
-                        palette(state),
+                    transcript_cache::with_markdown_hint(
+                        transcript_cache::MarkdownCacheHint::message(
+                            msg.timestamp.timestamp_millis(),
+                            3,
+                            transcript_cache::MARKDOWN_KIND_THINKING,
+                            !expanded,
+                        ),
+                        || {
+                            render_reasoning_block(
+                                &mut lines,
+                                thinking,
+                                expanded,
+                                duration_ms,
+                                width,
+                                palette(state),
+                            );
+                        },
                     );
                     remember_block(
                         &mut blocks,
@@ -8701,13 +8712,23 @@ fn conversation_content(
                 }
                 if !msg.content.is_empty() {
                     let start = lines.len();
-                    let rendered = render_safe_markdown_document(
-                        &msg.content,
-                        width.saturating_sub(2),
-                        state.show_line_numbers,
-                        palette(state),
-                        !state.screen_reader,
-                        state.max_prose_width,
+                    let rendered = transcript_cache::with_markdown_hint(
+                        transcript_cache::MarkdownCacheHint::message(
+                            msg.timestamp.timestamp_millis(),
+                            3,
+                            transcript_cache::MARKDOWN_KIND_BODY,
+                            false,
+                        ),
+                        || {
+                            render_safe_markdown_document(
+                                &msg.content,
+                                width.saturating_sub(2),
+                                state.show_line_numbers,
+                                palette(state),
+                                !state.screen_reader,
+                                state.max_prose_width,
+                            )
+                        },
                     );
                     links.extend(rendered.links);
                     lines.extend(rendered.lines);
@@ -8885,13 +8906,18 @@ fn conversation_content(
                 || state
                     .expanded_blocks
                     .contains(&crate::app::TranscriptBlockKey::Thinking { message_index });
-            render_reasoning_block(
-                &mut lines,
-                thinking,
-                expanded,
-                duration_ms,
-                width,
-                palette(state),
+            transcript_cache::with_markdown_hint(
+                transcript_cache::MarkdownCacheHint::streaming(),
+                || {
+                    render_reasoning_block(
+                        &mut lines,
+                        thinking,
+                        expanded,
+                        duration_ms,
+                        width,
+                        palette(state),
+                    );
+                },
             );
             remember_block(
                 &mut blocks,
@@ -8903,13 +8929,18 @@ fn conversation_content(
         }
         if !streaming.content.is_empty() {
             let start = lines.len();
-            let rendered = render_safe_markdown_document(
-                &streaming.content,
-                width.saturating_sub(2),
-                state.show_line_numbers,
-                palette(state),
-                !state.screen_reader,
-                state.max_prose_width,
+            let rendered = transcript_cache::with_markdown_hint(
+                transcript_cache::MarkdownCacheHint::streaming(),
+                || {
+                    render_safe_markdown_document(
+                        &streaming.content,
+                        width.saturating_sub(2),
+                        state.show_line_numbers,
+                        palette(state),
+                        !state.screen_reader,
+                        state.max_prose_width,
+                    )
+                },
             );
             links.extend(rendered.links);
             let mut rendered = rendered.lines;

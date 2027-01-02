@@ -552,6 +552,30 @@ impl TranscriptCache {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn markdown_hits(&self) -> u64 {
+        self.memo.lock().unwrap_or_else(|p| p.into_inner()).hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn markdown_misses(&self) -> u64 {
+        self.memo.lock().unwrap_or_else(|p| p.into_inner()).misses
+    }
+
+    #[cfg(test)]
+    pub(crate) fn markdown_memo_bytes(&self) -> usize {
+        self.memo.lock().unwrap_or_else(|p| p.into_inner()).bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn markdown_memo_entries(&self) -> usize {
+        self.memo
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .documents
+            .len()
+    }
+
     pub(super) fn render(
         &self,
         frame: &mut ratatui::Frame,
@@ -874,6 +898,52 @@ fn snapshot(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MarkdownCacheHint {
+    stamp: i64,
+    role: u8,
+    kind: u8,
+    collapsed: bool,
+    cacheable: bool,
+}
+
+impl MarkdownCacheHint {
+    pub(super) fn message(stamp: i64, role: u8, kind: u8, collapsed: bool) -> Self {
+        Self {
+            stamp,
+            role,
+            kind,
+            collapsed,
+            cacheable: true,
+        }
+    }
+
+    pub(super) fn streaming() -> Self {
+        Self {
+            stamp: 0,
+            role: 0,
+            kind: 0,
+            collapsed: false,
+            cacheable: false,
+        }
+    }
+}
+
+impl Default for MarkdownCacheHint {
+    fn default() -> Self {
+        Self {
+            stamp: 0,
+            role: 0,
+            kind: 0,
+            collapsed: false,
+            cacheable: true,
+        }
+    }
+}
+
+pub(super) const MARKDOWN_KIND_BODY: u8 = 1;
+pub(super) const MARKDOWN_KIND_THINKING: u8 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MemoKey {
     text: [u8; 32],
@@ -882,6 +952,11 @@ struct MemoKey {
     syntax: bool,
     theme: ThemePalette,
     prose_width: Option<u16>,
+    stamp: i64,
+    role: u8,
+    kind: u8,
+    collapsed: bool,
+    no_color: bool,
 }
 
 #[derive(Debug, Default)]
@@ -897,6 +972,10 @@ struct MarkdownMemo {
     >,
     bytes: usize,
     clock: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
 }
 
 impl MarkdownMemo {
@@ -916,7 +995,17 @@ impl MemoContext {
         self.epoch.load(std::sync::atomic::Ordering::Relaxed) == self.expected
     }
 }
-thread_local! { static ACTIVE_MEMO: RefCell<Option<MemoContext>> = const { RefCell::new(None) }; }
+thread_local! {
+    static ACTIVE_MEMO: RefCell<Option<MemoContext>> = const { RefCell::new(None) };
+    static MARKDOWN_HINT: Cell<MarkdownCacheHint> =
+        const { Cell::new(MarkdownCacheHint {
+            stamp: 0,
+            role: 0,
+            kind: 0,
+            collapsed: false,
+            cacheable: true,
+        }) };
+}
 
 fn with_memo<T>(memo: MemoContext, operation: impl FnOnce() -> T) -> T {
     struct Restore(Option<MemoContext>);
@@ -929,6 +1018,47 @@ fn with_memo<T>(memo: MemoContext, operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
+pub(super) struct MemoBind {
+    owned: bool,
+}
+
+impl Drop for MemoBind {
+    fn drop(&mut self) {
+        if self.owned {
+            ACTIVE_MEMO.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+}
+
+pub(super) fn bind_memo_if_needed(cache: &TranscriptCache) -> MemoBind {
+    if ACTIVE_MEMO.with(|slot| slot.borrow().is_some()) {
+        return MemoBind { owned: false };
+    }
+    let memo = MemoContext {
+        memo: cache.memo.clone(),
+        epoch: cache.epoch.clone(),
+        expected: cache.epoch.load(std::sync::atomic::Ordering::Relaxed),
+    };
+    ACTIVE_MEMO.with(|slot| *slot.borrow_mut() = Some(memo));
+    MemoBind { owned: true }
+}
+
+pub(super) fn with_markdown_hint<T>(hint: MarkdownCacheHint, operation: impl FnOnce() -> T) -> T {
+    struct Restore(MarkdownCacheHint);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MARKDOWN_HINT.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = MARKDOWN_HINT.with(|slot| slot.replace(hint));
+    let _restore = Restore(previous);
+    operation()
+}
+
+fn current_markdown_hint() -> MarkdownCacheHint {
+    MARKDOWN_HINT.with(Cell::get)
+}
+
 fn memo_key(
     input: &str,
     width: u16,
@@ -938,6 +1068,7 @@ fn memo_key(
     prose_width: Option<u16>,
 ) -> MemoKey {
     use sha2::{Digest, Sha256};
+    let hint = current_markdown_hint();
     MemoKey {
         text: Sha256::digest(input.as_bytes()).into(),
         width,
@@ -945,6 +1076,33 @@ fn memo_key(
         syntax,
         theme,
         prose_width,
+        stamp: hint.stamp,
+        role: hint.role,
+        kind: hint.kind,
+        collapsed: hint.collapsed,
+        no_color: no_color_enabled(),
+    }
+}
+
+fn forget_stale_message_entries(memo: &mut MarkdownMemo, key: &MemoKey) {
+    if key.stamp == 0 && key.role == 0 && key.kind == 0 {
+        return;
+    }
+    let stale = memo
+        .documents
+        .keys()
+        .filter(|existing| {
+            existing.stamp == key.stamp
+                && existing.role == key.role
+                && existing.kind == key.kind
+                && existing.text != key.text
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for old in stale {
+        if let Some((_, bytes, _, _)) = memo.documents.remove(&old) {
+            memo.bytes = memo.bytes.saturating_sub(bytes);
+        }
     }
 }
 
@@ -956,6 +1114,9 @@ pub(super) fn memo_document(
     theme: ThemePalette,
     prose_width: Option<u16>,
 ) -> Option<crate::markdown::MarkdownDocument> {
+    if !current_markdown_hint().cacheable {
+        return None;
+    }
     let memo = ACTIVE_MEMO.with(|slot| slot.borrow().clone())?;
     if !memo.valid() {
         return None;
@@ -965,11 +1126,18 @@ pub(super) fn memo_document(
     memo.reclaim();
     memo.clock = memo.clock.saturating_add(1);
     let clock = memo.clock;
-    memo.documents.get_mut(&key).map(|(doc, _, age, ticket)| {
+    let cached = memo.documents.get_mut(&key).map(|(doc, _, age, ticket)| {
         ticket.touch();
         *age = clock;
         doc.clone()
-    })
+    });
+    #[cfg(test)]
+    if cached.is_some() {
+        memo.hits = memo.hits.saturating_add(1);
+    } else {
+        memo.misses = memo.misses.saturating_add(1);
+    }
+    cached
 }
 
 pub(super) fn memo_insert(
@@ -981,6 +1149,9 @@ pub(super) fn memo_insert(
     prose_width: Option<u16>,
     doc: &crate::markdown::MarkdownDocument,
 ) {
+    if !current_markdown_hint().cacheable {
+        return;
+    }
     let Some(memo) = ACTIVE_MEMO.with(|slot| slot.borrow().clone()) else {
         return;
     };
@@ -1005,6 +1176,7 @@ pub(super) fn memo_insert(
     }
     let memo = &mut *guard;
     memo.reclaim();
+    forget_stale_message_entries(memo, &key);
     if let Some((_, previous, _, _)) = memo.documents.remove(&key) {
         memo.bytes -= previous;
     }
@@ -1586,5 +1758,242 @@ mod tests {
                 .any(|line| line.contains("alpha") && line.contains("juliet")),
             "{screen}"
         );
+    }
+
+    fn markdown_assistant(content: &str, stamp: i64) -> crate::app::Message {
+        crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::Assistant,
+            content: content.into(),
+            thinking: None,
+            tool_calls: None,
+            response_items: Vec::new(),
+            timestamp: chrono::DateTime::from_timestamp(stamp, 0).unwrap(),
+        }
+    }
+
+    fn conversation_lines(state: &AppState, width: u16) -> Vec<String> {
+        conversation_lines_at(state, width, false)
+    }
+
+    fn conversation_lines_at(state: &AppState, width: u16, include_transient: bool) -> Vec<String> {
+        super::conversation_content(state, width, include_transient, false, None)
+            .lines
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .into_iter()
+                    .map(|span| span.content.into_owned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn conversation_content_reuses_markdown_for_unchanged_messages() {
+        let mut state = crate::tui::test_support::test_state();
+        state.messages.push(markdown_assistant(
+            "## Notes\n\nInspected `src/module.rs`.\n\n```rust\nfn helper() {}\n```\n",
+            1_700_000_000,
+        ));
+        let first = conversation_lines(&state, 80);
+        assert!(
+            !state
+                .transcript_cache
+                .memo
+                .lock()
+                .unwrap()
+                .documents
+                .is_empty(),
+            "unchanged transcript markdown should be stored in the transcript cache"
+        );
+        let misses = state.transcript_cache.markdown_misses();
+        let hits = state.transcript_cache.markdown_hits();
+        let second = conversation_lines(&state, 80);
+        assert_eq!(first, second);
+        assert_eq!(state.transcript_cache.markdown_misses(), misses);
+        assert!(state.transcript_cache.markdown_hits() > hits);
+    }
+
+    #[test]
+    fn conversation_content_markdown_invalidates_on_content_width_theme_and_color() {
+        let mut state = crate::tui::test_support::test_state();
+        state.messages.push(markdown_assistant(
+            "## Notes\n\nInspected `src/module.rs`.\n\n```rust\nfn helper() {}\n```\n",
+            1_700_000_000,
+        ));
+        let original = conversation_lines(&state, 80);
+        let misses = state.transcript_cache.markdown_misses();
+        state.messages[0].content =
+            "## Notes\n\nInspected `src/other.rs`.\n\n```rust\nfn helper() {}\n```\n".into();
+        let changed = conversation_lines(&state, 80);
+        assert_ne!(original, changed);
+        assert!(state.transcript_cache.markdown_misses() > misses);
+
+        let misses = state.transcript_cache.markdown_misses();
+        let narrowed = conversation_lines(&state, 40);
+        assert_ne!(changed, narrowed);
+        assert!(state.transcript_cache.markdown_misses() > misses);
+
+        let misses = state.transcript_cache.markdown_misses();
+        state.ui_theme = crate::ui_settings::UiTheme::Ocean;
+        let themed = conversation_lines(&state, 40);
+        assert_eq!(
+            narrowed
+                .iter()
+                .map(|line| line.trim_end())
+                .collect::<Vec<_>>(),
+            themed
+                .iter()
+                .map(|line| line.trim_end())
+                .collect::<Vec<_>>()
+        );
+        assert!(state.transcript_cache.markdown_misses() > misses);
+
+        let misses = state.transcript_cache.markdown_misses();
+        let _guard = ForceColorGuard::no_color();
+        let mono = conversation_lines(&state, 40);
+        assert_eq!(
+            themed
+                .iter()
+                .map(|line| line.trim_end())
+                .collect::<Vec<_>>(),
+            mono.iter().map(|line| line.trim_end()).collect::<Vec<_>>()
+        );
+        assert!(state.transcript_cache.markdown_misses() > misses);
+    }
+
+    #[test]
+    fn conversation_content_markdown_invalidates_when_thinking_expands() {
+        let mut state = crate::tui::test_support::test_state();
+        let mut message = markdown_assistant("Visible answer with `code`.", 1_700_000_000);
+        message.thinking = Some("Need to inspect `src/module.rs` before answering.".into());
+        state.messages.push(message);
+        state.show_thinking = false;
+        let collapsed = conversation_lines(&state, 80);
+        assert!(!collapsed.iter().any(|line| line.contains("src/module.rs")));
+        let misses = state.transcript_cache.markdown_misses();
+        state.show_thinking = true;
+        let expanded = conversation_lines(&state, 80);
+        assert!(expanded.iter().any(|line| line.contains("src/module.rs")));
+        assert!(state.transcript_cache.markdown_misses() > misses);
+        let hits = state.transcript_cache.markdown_hits();
+        let again = conversation_lines(&state, 80);
+        assert_eq!(expanded, again);
+        assert!(state.transcript_cache.markdown_hits() > hits);
+    }
+
+    #[test]
+    fn streaming_markdown_stays_uncached_and_follows_new_content() {
+        let mut state = crate::tui::test_support::test_state();
+        state.messages.push(markdown_assistant(
+            "## Notes\n\nInspected `src/module.rs`.\n",
+            1_700_000_000,
+        ));
+        let _ = conversation_lines_at(&state, 80, true);
+        let entries = state.transcript_cache.markdown_memo_entries();
+        state.streaming = Some(crate::app::StreamingState {
+            provider_text: Default::default(),
+            content: "Streaming **partial** answer".into(),
+            tool_calls: Vec::new(),
+            thinking: Some("Considering `src/stream.rs`.".into()),
+            response_items: Vec::new(),
+            last_usage: None,
+            usage_handle: crate::usage::UsageHandle::test_handle(),
+            reasoning_started_at: None,
+            reasoning_duration: None,
+            generation_started_at: None,
+        });
+        state.show_thinking = true;
+        let first = conversation_lines_at(&state, 80, true);
+        assert!(first.iter().any(|line| line.contains("partial")));
+        assert_eq!(state.transcript_cache.markdown_memo_entries(), entries);
+        state.streaming.as_mut().unwrap().content = "Streaming **complete** answer".into();
+        let second = conversation_lines_at(&state, 80, true);
+        assert!(second.iter().any(|line| line.contains("complete")));
+        assert!(!second.iter().any(|line| line.contains("partial")));
+        assert_eq!(state.transcript_cache.markdown_memo_entries(), entries);
+    }
+
+    #[test]
+    fn markdown_memo_stays_within_payload_budget() {
+        let mut state = crate::tui::test_support::test_state();
+        for index in 0..48 {
+            state.messages.push(markdown_assistant(
+                &format!(
+                    "## Block {index}\n\n{}\n\n```rust\nfn item_{index}() {{}}\n```\n",
+                    "memoized markdown payload ".repeat(80)
+                ),
+                1_700_000_000 + index,
+            ));
+        }
+        let _ = conversation_lines(&state, 80);
+        assert!(state.transcript_cache.markdown_memo_bytes() <= PAYLOAD_BUDGET);
+        assert!(state.transcript_cache.markdown_memo_entries() > 0);
+    }
+
+    fn long_markdown_body(index: usize) -> String {
+        format!(
+            "## Step {index}\n\nInspected `src/module_{index}.rs` and compared the helper.\n\n```rust\nfn helper_{index}(value: u32) -> u32 {{\n    value.saturating_add({index})\n}}\n```\n\nSee [docs](https://example.com/step/{index}) for the remaining notes.\n"
+        )
+    }
+
+    fn long_transcript_state() -> AppState {
+        let mut state = crate::tui::test_support::test_state();
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        for index in 0..80 {
+            let stamp = now + chrono::Duration::seconds(index as i64 * 2);
+            state.messages.push(crate::app::Message {
+                retrieved_spans: Some(Vec::new()),
+                role: crate::app::Role::User,
+                content: format!("Please inspect module {index} and keep the notes."),
+                tool_calls: None,
+                thinking: None,
+                response_items: Vec::new(),
+                timestamp: stamp,
+            });
+            state.messages.push(crate::app::Message {
+                retrieved_spans: Some(Vec::new()),
+                role: crate::app::Role::Assistant,
+                content: long_markdown_body(index),
+                tool_calls: None,
+                thinking: Some(format!("Need to read module {index} before answering.")),
+                response_items: Vec::new(),
+                timestamp: stamp + chrono::Duration::seconds(1),
+            });
+        }
+        state.show_thinking = true;
+        state
+    }
+
+    #[test]
+    fn conversation_content_long_transcript_markdown_timing() {
+        let state = long_transcript_state();
+        let width = 200;
+        let first_started = std::time::Instant::now();
+        let first = conversation_lines(&state, width);
+        let first_us = first_started.elapsed().as_micros();
+        let mut warm = Vec::new();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let again = conversation_lines(&state, width);
+            warm.push(started.elapsed().as_micros());
+            assert_eq!(first, again);
+        }
+        warm.sort_unstable();
+        let hits = state.transcript_cache.markdown_hits();
+        let misses = state.transcript_cache.markdown_misses();
+        let again = conversation_lines(&state, width);
+        assert_eq!(first, again);
+        assert_eq!(state.transcript_cache.markdown_misses(), misses);
+        assert!(state.transcript_cache.markdown_hits() > hits);
+        eprintln!(
+            "conversation_content_long_transcript messages={} width={} first_us={} warm_median_us={}",
+            state.messages.len(),
+            width,
+            first_us,
+            warm[warm.len() / 2]
+        );
+        assert!(!first.is_empty());
     }
 }
