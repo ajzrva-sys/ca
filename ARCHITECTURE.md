@@ -9,7 +9,7 @@ Module ownership for the current tree. The previous long map is archived at
 |---|---|
 | CLI and turn loop | `src/main.rs` |
 | Parallel multi-model drafts | `src/multi_run.rs`. `/multi-run` is opt-in. Human pick applies one isolated worktree into the parent review loop. Candidate rows keep the pre-run estimate and show recorded actual cost; after apply the overlay shows cost per accepted draft. |
-| In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt fences late approvals and writes a `Cancelled` marker for every unfinished call. `src/turn_recovery.rs` stays process-local. |
+| In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt fences late approvals and writes a `Cancelled` marker for every unfinished call. The journal lock is exclusive on every platform; cancel and close persist failures are returned and shown on TUI status and stderr. `src/turn_recovery.rs` stays process-local. |
 | Finished-turn receipt | `src/turn_receipt.rs`. Idle host card. Not a session field and not a model message. An unbacked completed-change claim in the final reply adds one advisory note. |
 | Test integrity | `src/test_integrity.rs`. Turn-start git baseline plus receipts. Deleted tests, deleted or relaxed assertions, and new skips hold Done with file and line details. |
 | Mutation sensitivity | `src/mutation_sensitivity.rs`. When a turn changes both source and tests, an isolated worktree reverts the source and reruns the changed tests. Tests that still pass hold Done. Skips record a reason and are never reported as passed. |
