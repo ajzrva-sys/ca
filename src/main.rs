@@ -11834,43 +11834,20 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         if let Some(handle) = undo_hunk_read.take() {
                                             if let Ok(reads) = handle.await {
                                                 for read in reads {
-                                                    if let Some(disk) = read.disk {
-                                                        state
-                                                            .undo_stack
-                                                            .apply_external_hunk(&read.path, &disk);
-                                                    }
+                                                    state.undo_stack.apply_external_hunk_read(read);
                                                 }
                                             }
                                         }
                                     }
                                     if state.turn_lifecycle.is_active() && undo_hunk_read.is_none()
                                     {
-                                        let pending = state.undo_stack.schedule_external_hunk_reads();
-                                        if !pending.is_empty() {
+                                        let watches = state.undo_stack.external_hunk_watches();
+                                        if !watches.is_empty() {
                                             undo_hunk_read =
                                                 Some(tokio::task::spawn_blocking(move || {
-                                                    pending
-                                                        .into_iter()
-                                                        .map(|path| {
-                                                            let disk = match std::fs::metadata(&path)
-                                                            {
-                                                                Ok(meta)
-                                                                    if meta.len() > 256 * 1024 =>
-                                                                {
-                                                                    None
-                                                                }
-                                                                Ok(_) => Some(
-                                                                    std::fs::read_to_string(&path)
-                                                                        .unwrap_or_default(),
-                                                                ),
-                                                                Err(_) => Some(String::new()),
-                                                            };
-                                                            crate::undo::ExternalHunkRead {
-                                                                path,
-                                                                disk,
-                                                            }
-                                                        })
-                                                        .collect()
+                                                    crate::undo::UndoStack::read_external_hunks(
+                                                        watches,
+                                                    )
                                                 }));
                                         }
                                     }

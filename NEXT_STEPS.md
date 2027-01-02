@@ -5,6 +5,11 @@
 Status: Done
 Resuming a long saved session keeps conversation payloads on `AppState.messages` and length stubs on `current_session`. Bundle load attaches log records without a JSON round-trip of message bodies. Save metadata serializes session fields without history. Provider request bytes and the pinned TUI screen stayed the same on the 1,100-turn fixture. The plan is [MEM-long-session-rss](docs/exec-plans/completed/MEM-long-session-rss.md). This is not the queue.
 
+## TUI activity-row cache and off-tick undo I/O
+
+Status: Done
+The UI tick collects undo watch paths without stating or reading files. Metadata and changed-file reads run on `spawn_blocking`, and a later tick applies the result. Unchanged transcript activity rows are reused from a cache keyed by the live snapshot `Arc` pointer. The plan is [TUI-activity-undo-tick](docs/exec-plans/completed/TUI-activity-undo-tick.md). This is not the queue.
+
 ## Diagnostic location jump
 
 Status: Done
