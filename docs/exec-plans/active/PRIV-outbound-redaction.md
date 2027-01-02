@@ -146,6 +146,9 @@ Blocked checks:
 - Decision: vendor held-out test strings only from MIT, Apache-2.0, or BSD sources, and leave the held-out files frozen after scoring.
   Evidence: round 4 asked for an independent evaluation. TruffleHog is AGPL-3.0, so its strings were not copied.
   Consequence: held-out recall is reported separately from the round-3 self-graded corpus.
+- Decision: store held-out and round-3 fixture payloads base64-encoded, and decode them in the test loader.
+  Evidence: GitHub push protection rejected the raw held-out strings. The owner asked to encode them and to rewrite only the unpushed commits. The round-3 corpus already on the remote also contains token-shaped strings, so the tip stores that corpus encoded too.
+  Consequence: `heldout/FROZEN.sha256` is the SHA-256 of the decoded content. The decoded cases stay unchanged.
 
 ## Surprises and Discoveries
 

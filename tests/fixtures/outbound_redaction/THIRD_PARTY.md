@@ -7,6 +7,11 @@ fixture files are vendored, and only from licenses that allow that.
 The held-out set is frozen in `heldout/cases.jsonl`, `heldout/documents.jsonl`,
 and `heldout/FROZEN.sha256`. Do not edit a case to make a detector pass.
 
+The fixture payloads are stored XOR-then-base64 encoded so the repository
+does not contain raw token-shaped strings. The test loader decodes them at
+runtime. `heldout/FROZEN.sha256` records the SHA-256 of the decoded content.
+The decoded cases are the published test strings named below.
+
 ## gitleaks
 
 - Project: https://github.com/gitleaks/gitleaks

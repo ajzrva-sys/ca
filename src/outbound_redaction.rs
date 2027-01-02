@@ -2642,11 +2642,33 @@ mod tests {
         assert!(!redacted.contains("envfile-secret-value-99"), "{redacted}");
     }
 
+    const FIXTURE_ENCODING_HEADER: &str = "ca-fixture-encoding: xor-b64\n";
+    const FIXTURE_XOR_KEY: &[u8] = b"ca-outbound-fixture";
+
+    fn decode_fixture_text(raw: &str) -> String {
+        let payload = raw
+            .strip_prefix(FIXTURE_ENCODING_HEADER)
+            .expect("fixture must be stored xor-b64-encoded");
+        use base64::Engine as _;
+        let compact: String = payload.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode(compact)
+            .expect("fixture base64");
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte ^= FIXTURE_XOR_KEY[index % FIXTURE_XOR_KEY.len()];
+        }
+        String::from_utf8(bytes).expect("fixture utf-8")
+    }
+
+    fn read_encoded_fixture(path: &std::path::Path) -> String {
+        decode_fixture_text(&std::fs::read_to_string(path).unwrap())
+    }
+
     fn score_corpus(entropy: bool) -> String {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/outbound_redaction");
-        let corpus = std::fs::read_to_string(root.join("corpus.jsonl")).unwrap();
-        let documents = std::fs::read_to_string(root.join("documents.jsonl")).unwrap();
+        let corpus = read_encoded_fixture(&root.join("corpus.jsonl"));
+        let documents = read_encoded_fixture(&root.join("documents.jsonl"));
         let mut session = test_session();
         session.config.entropy = entropy;
         let mut hits = BTreeMap::<String, usize>::new();
@@ -2758,11 +2780,10 @@ mod tests {
         let off = score_corpus(false);
         let on = score_corpus(true);
         eprintln!("{off}{on}");
-        let rows = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let rows = read_encoded_fixture(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/outbound_redaction/corpus.jsonl"),
         )
-        .unwrap()
         .lines()
         .filter(|line| !line.is_empty())
         .count();
@@ -2789,8 +2810,8 @@ mod tests {
     fn score_heldout(entropy: bool) -> String {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/outbound_redaction/heldout");
-        let cases = std::fs::read_to_string(root.join("cases.jsonl")).unwrap();
-        let documents = std::fs::read_to_string(root.join("documents.jsonl")).unwrap();
+        let cases = read_encoded_fixture(&root.join("cases.jsonl"));
+        let documents = read_encoded_fixture(&root.join("documents.jsonl"));
         let mut session = test_session();
         session.config.entropy = entropy;
         let mut hits = BTreeMap::<String, usize>::new();
@@ -2891,8 +2912,13 @@ mod tests {
         let frozen = std::fs::read_to_string(root.join("FROZEN.sha256")).unwrap();
         for line in frozen.lines().filter(|line| !line.is_empty()) {
             let (expect, name) = line.split_once("  ").unwrap();
-            let bytes = std::fs::read(root.join(name)).unwrap();
-            let digest = sha256_hex(&bytes);
+            let stored = std::fs::read_to_string(root.join(name)).unwrap();
+            assert!(
+                stored.starts_with(FIXTURE_ENCODING_HEADER),
+                "{name} is not stored encoded"
+            );
+            let decoded = decode_fixture_text(&stored);
+            let digest = sha256_hex(decoded.as_bytes());
             assert_eq!(digest, expect, "{name}");
         }
         let off = score_heldout(false);
