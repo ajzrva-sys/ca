@@ -8395,30 +8395,30 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         );
                                                     }
                                                 } else {
-                                                let text = steer_model_text(&text, true);
-                                                if let Some(expanded) = prepare_interrupt_submission(
-                                                    &mut state,
-                                                    &text,
-                                                    queued_id,
-                                                    &session_store,
-                                                    TurnTaskHandles {
-                                                        stream: &mut cancel_handle,
-                                                        tools: &mut tool_task_handle,
-                                                        approval: &mut approval_task_handle,
-                                                        goal: &mut goal_task_handle,
-                                                    },
-                                                ) {
-                                                    if !start_composer_attachment_resolution(
-                                                        &mut state, text.clone(), expanded.clone(), &stream_tx,
+                                                    let text = steer_model_text(&text, true);
+                                                    if let Some(expanded) = prepare_interrupt_submission(
+                                                        &mut state,
+                                                        &text,
+                                                        queued_id,
+                                                        &session_store,
+                                                        TurnTaskHandles {
+                                                            stream: &mut cancel_handle,
+                                                            tools: &mut tool_task_handle,
+                                                            approval: &mut approval_task_handle,
+                                                            goal: &mut goal_task_handle,
+                                                        },
                                                     ) {
-                                                        continue_tui_submission(
-                                                            &mut state, &config, &session_store, &stream_tx,
-                                                            &mut cancel_handle, &hook_runner, &mut hook_generation,
-                                                            &mut hook_task_handle, &mut pending_hook_submission,
-                                                            text, expanded,
-                                                        );
+                                                        if !start_composer_attachment_resolution(
+                                                            &mut state, text.clone(), expanded.clone(), &stream_tx,
+                                                        ) {
+                                                            continue_tui_submission(
+                                                                &mut state, &config, &session_store, &stream_tx,
+                                                                &mut cancel_handle, &hook_runner, &mut hook_generation,
+                                                                &mut hook_task_handle, &mut pending_hook_submission,
+                                                                text, expanded,
+                                                            );
+                                                        }
                                                     }
-                                                }
                                                 }
                                             }
                                             tui::commands::InputAction::PersistSessionQueue => {
