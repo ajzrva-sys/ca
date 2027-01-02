@@ -5,6 +5,11 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## Incomplete streamed tool-call finalize
+
+Status: Done
+Interactive streamed tool finalize fails closed with `provider sent an incomplete tool call` when a call is missing id, name, or arguments, or when Finish sees a finalize mismatch. The plan is [BUG-incomplete-streamed-tool-call](docs/exec-plans/completed/BUG-incomplete-streamed-tool-call.md). This is not the queue.
+
 ## Durable turn-journal lock and persist errors
 
 Status: Done

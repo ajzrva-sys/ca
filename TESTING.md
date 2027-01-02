@@ -39,6 +39,7 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 Transcript markdown memo selectors: `conversation_content_reuses_markdown_for_unchanged_messages`, `conversation_content_markdown_invalidates_on_content_width_theme_and_color`, `conversation_content_markdown_invalidates_when_thinking_expands`, `streaming_markdown_stays_uncached_and_follows_new_content`, `markdown_memo_stays_within_payload_budget`, `conversation_content_long_transcript_markdown_timing`. Snapshot identity uses `tui::render` with `NO_COLOR` unset and `NO_COLOR=1`.
 
+Incomplete streamed tool-call selectors: `incomplete_tool_call`, `shared_scripted_incomplete_tool_call`, `headless_incomplete_tool_call`, `repeated_unavailable_tool_call_fails_closed`, `provider_failure_preserves_partial_text_without_unresolved_tools`.
 Turn-journal lock and persist selectors: `cancel_persist_failure_is_reported`, `close_persist_failure_is_reported_and_keeps_the_journal`, `portable_exclusive_file_lock_fails_closed_when_held`, `interrupt_reports_turn_journal_cancel_persist_failure`, `close_persist_warning_is_appended_to_status`, `resume_waits_out_a_brief_foreign_lock_holder`, `turn_journal`.
 Isolated-worker handshake selectors: `release_worker_runs_one_command_only_after_confinement_and_acceptance`, `empty_ready_file_is_not_a_complete_handshake`, `published_handshake_file_is_complete_when_visible`, `mismatched_ready_identity_runs_no_command`.
 
