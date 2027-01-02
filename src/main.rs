@@ -6757,6 +6757,23 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                             }
                             event_result = tui.next_event_async() => {
                                 let event = event_result?;
+                                if let tui::Event::Key(code, modifiers) = &event {
+                                    if tui::event::is_terminal_suspend_key(*code, *modifiers) {
+                                        #[cfg(unix)]
+                                        {
+                                            tui.suspend_for_job_control().await?;
+                                            tui.draw(&state)?;
+                                        }
+                                        #[cfg(not(unix))]
+                                        {
+                                            state.status_message = Some(
+                                                tui::event::WINDOWS_JOB_CONTROL_HINT.into(),
+                                            );
+                                            tui.draw(&state)?;
+                                        }
+                                        continue;
+                                    }
+                                }
                                 if state.checkpoint_in_flight && matches!(&event,
                                     tui::Event::Key(KeyCode::Char('c'), KeyModifiers::CONTROL)
                                     | tui::Event::Key(KeyCode::Esc, KeyModifiers::NONE))
