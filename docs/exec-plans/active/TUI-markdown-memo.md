@@ -96,7 +96,7 @@ Blocked checks:
 - [x] Confirmed main does not memoize direct `conversation_content` markdown.
 - [x] Recorded baseline timing.
 - [x] Focused tests pass after the memo bind.
-- [ ] Merge latest main and rerun checks.
+- [x] Merge latest main and rerun checks.
 - [ ] Open the PR.
 
 ## Decisions
@@ -112,6 +112,7 @@ Blocked checks:
 ## Surprises and Discoveries
 
 - Layout builds already memoized markdown. Direct `conversation_content` callers did not, which is why the reuse test failed on main.
+- `cache_memory::reserve` uses `try_lock` and returns `None` on contention. Parallel tests then skipped storing transcript layout blocks. Transcript layout and markdown memo inserts now wait for that lock.
 
 ## Recovery and Rollback
 
@@ -120,8 +121,8 @@ Recovery: revert this branch. No session or config migration.
 
 ## Completion Record
 
-Changed files: `src/tui/transcript_cache.rs`, `src/tui/render.rs`, harness docs.
-Commands and results: recorded in `CONTINUITY.md` for the pre-merge tree.
+Changed files: `src/tui/transcript_cache.rs`, `src/tui/render.rs`, `src/cache_memory.rs`, harness docs.
+Commands and results: after merging `origin/main` at `ea5d52d`, required checks passed. `tui::render` 415 passed, 0 failed, 1 ignored with `NO_COLOR` unset and `=1`. `cargo test --locked --offline --bin ca` 5174 passed, 0 failed, 44 ignored. Warm `conversation_content` median was 11157 µs versus 40514 µs on `daa47b3` before the memo.
 Artifacts (receipt paths, logs): debug timing lines from `conversation_content_long_transcript_markdown_timing`.
 Remaining risks: PR #128 may still land and rebuild pinned-prompt content on a miss; streaming tails still re-render every frame.
 Harness updates: `CONTINUITY.md`, `NEXT_STEPS.md`, `TESTING.md`, `docs/.INDEX.md`.
