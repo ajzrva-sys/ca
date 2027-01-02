@@ -5,6 +5,11 @@
 Status: Done
 Resuming a long saved session keeps conversation payloads on `AppState.messages` and length stubs on `current_session`. Bundle load attaches log records without a JSON round-trip of message bodies. Save metadata serializes session fields without history. Provider request bytes and the pinned TUI screen stayed the same on the 1,100-turn fixture. The plan is [MEM-long-session-rss](docs/exec-plans/completed/MEM-long-session-rss.md). This is not the queue.
 
+## Raw config API key warning and migration
+
+Status: Done
+`ca --doctor` warns when a provider `api_key` is stored as a raw string and names the provider and config file without printing the key. TUI and headless launches print the same warning once to stderr. `ca config migrate-secrets` moves those keys into the provider secret store after `--yes` or an interactive confirm, keeps a `0600` backup, and `--dry-run` changes nothing. The plan is [SEC-raw-api-key-migration](docs/exec-plans/completed/SEC-raw-api-key-migration.md). This is not the queue.
+
 ## TUI activity-row cache and off-tick undo I/O
 
 Status: Done

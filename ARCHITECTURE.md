@@ -8,6 +8,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Area | Owner |
 |---|---|
 | CLI and turn loop | `src/main.rs` |
+| Raw config API-key warning and migration | `src/config.rs` scan/migrate helpers and `src/config_secrets.rs`. `ca --doctor` and a rate-limited startup warning name the provider and config file without printing the key. `ca config migrate-secrets` moves raw keys into the provider secret store. |
 | Parallel multi-model drafts | `src/multi_run.rs`. `/multi-run` is opt-in. Human pick applies one isolated worktree into the parent review loop. Candidate rows keep the pre-run estimate and show recorded actual cost; after apply the overlay shows cost per accepted draft. |
 | In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt, steer, and workflow pause fence late approvals and write a `Cancelled` marker for every unfinished call. A live card is bound to the stream generation. `src/turn_recovery.rs` stays process-local. |
 | In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt fences late approvals and writes a `Cancelled` marker for every unfinished call. The journal lock is exclusive on every platform; cancel and close persist failures are returned and shown on TUI status and stderr. `src/turn_recovery.rs` stays process-local. |

@@ -1510,6 +1510,27 @@ pub struct ProviderConfig {
     pub timeout: ProviderTimeoutConfig,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawApiKeyFinding {
+    pub provider: String,
+    pub config_path: PathBuf,
+    pub migratable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrateRawApiKeysReport {
+    pub config_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub migrated_providers: Vec<String>,
+    pub skipped_providers: Vec<String>,
+}
+
+struct RawApiKeyRecord {
+    provider: String,
+    value: String,
+    migratable: bool,
+}
+
 /// Secret-free model metadata read directly from one named profile.
 ///
 /// This DTO deliberately does not contain provider endpoints, credential
@@ -2867,6 +2888,132 @@ impl ConfigStore {
 
     pub fn creates_on_load(&self) -> bool {
         self.create_on_load
+    }
+
+    pub fn raw_api_key_findings(&self) -> anyhow::Result<Vec<RawApiKeyFinding>> {
+        Ok(self
+            .raw_api_key_records()?
+            .into_iter()
+            .map(|record| RawApiKeyFinding {
+                provider: record.provider,
+                config_path: self.path.clone(),
+                migratable: record.migratable,
+            })
+            .collect())
+    }
+
+    pub fn migrate_raw_api_keys(&self) -> anyhow::Result<MigrateRawApiKeysReport> {
+        if !self.writes_enabled {
+            anyhow::bail!(
+                "Persistent configuration changes are unavailable in bare mode; rerun without --profile bare"
+            );
+        }
+        let records = self.raw_api_key_records()?;
+        let skipped_providers = records
+            .iter()
+            .filter(|record| !record.migratable)
+            .map(|record| record.provider.clone())
+            .collect::<Vec<_>>();
+        let migratable = records
+            .into_iter()
+            .filter(|record| record.migratable)
+            .collect::<Vec<_>>();
+        if migratable.is_empty() {
+            return Ok(MigrateRawApiKeysReport {
+                config_path: self.path.clone(),
+                backup_path: None,
+                migrated_providers: Vec::new(),
+                skipped_providers,
+            });
+        }
+        if !self.path.is_file() {
+            anyhow::bail!("config.toml is missing");
+        }
+        let original = std::fs::read(&self.path)?;
+        let original_text = String::from_utf8(original.clone())
+            .map_err(|_| anyhow::anyhow!("config.toml is not valid UTF-8"))?;
+        let mut pending_stores = Vec::new();
+        for record in &migratable {
+            let account = self.secret_account(&record.provider);
+            match self.provider_secrets.load(&account)? {
+                Some(mut existing) => {
+                    let same = existing == record.value.as_bytes();
+                    existing.fill(0);
+                    if !same {
+                        anyhow::bail!(
+                            "saved credential for provider {} already exists and differs from the config value",
+                            record.provider
+                        );
+                    }
+                }
+                None => pending_stores.push((account, record.value.as_bytes().to_vec())),
+            }
+        }
+        let backup_path = write_private_config_backup(&self.path, &original)?;
+        let mut stored_accounts = Vec::new();
+        for (account, secret) in &pending_stores {
+            if let Err(error) = self.provider_secrets.store(account, secret) {
+                rollback_migrated_secrets(self, &stored_accounts);
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(error);
+            }
+            stored_accounts.push(account.clone());
+        }
+        let rewritten = match rewrite_raw_api_keys(&original_text, self, &migratable) {
+            Ok(rewritten) => rewritten,
+            Err(error) => {
+                rollback_migrated_secrets(self, &stored_accounts);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.atomic_write(&rewritten) {
+            let _ = self.atomic_write(&original_text);
+            rollback_migrated_secrets(self, &stored_accounts);
+            return Err(error);
+        }
+        if let Err(error) = verify_migrated_config(&rewritten, self, &migratable) {
+            let _ = self.atomic_write(&original_text);
+            rollback_migrated_secrets(self, &stored_accounts);
+            return Err(error);
+        }
+        Ok(MigrateRawApiKeysReport {
+            config_path: self.path.clone(),
+            backup_path: Some(backup_path),
+            migrated_providers: migratable
+                .into_iter()
+                .map(|record| record.provider)
+                .collect(),
+            skipped_providers,
+        })
+    }
+
+    fn raw_api_key_records(&self) -> anyhow::Result<Vec<RawApiKeyRecord>> {
+        if !self.path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&self.path)?;
+        let config: CaConfig = toml::from_str(&raw)?;
+        let mut records = Vec::new();
+        for (provider, settings) in config.providers {
+            if crate::google_auth::is_vertex(&settings) {
+                continue;
+            }
+            let value = settings.api_key.trim();
+            if value.is_empty()
+                || exact_environment_reference(value).is_some()
+                || self.keychain_reference_provider(value) == Some(provider.as_str())
+                || crate::provider_secrets::resembles_saved_reference(value)
+            {
+                continue;
+            }
+            records.push(RawApiKeyRecord {
+                provider,
+                value: value.to_string(),
+                migratable: !value.contains("${"),
+            });
+        }
+        records.sort_by(|left, right| left.provider.cmp(&right.provider));
+        Ok(records)
     }
 
     /// Read the bounded, secret-free shape of one strict named profile.
@@ -5604,6 +5751,88 @@ fn validate_api_key_update(api_key: &ProviderApiKeyUpdate) -> anyhow::Result<()>
         }
     }
     Ok(())
+}
+
+fn write_private_config_backup(config_path: &Path, contents: &[u8]) -> anyhow::Result<PathBuf> {
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("config path has no parent"))?;
+    let backup_path = parent.join(format!(
+        "{}.migrate-secrets.{}.bak",
+        config_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.toml"),
+        Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&backup_path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(backup_path)
+}
+
+fn rewrite_raw_api_keys(
+    raw: &str,
+    store: &ConfigStore,
+    records: &[RawApiKeyRecord],
+) -> anyhow::Result<String> {
+    let mut document = raw.parse::<toml_edit::DocumentMut>()?;
+    let providers = document
+        .get_mut("providers")
+        .and_then(toml_edit::Item::as_table_mut)
+        .ok_or_else(|| anyhow::anyhow!("providers table is missing"))?;
+    for record in records {
+        let table = providers
+            .get_mut(&record.provider)
+            .and_then(toml_edit::Item::as_table_mut)
+            .ok_or_else(|| {
+                anyhow::anyhow!("provider {} is no longer configured", record.provider)
+            })?;
+        table["api_key"] = toml_edit::value(store.keychain_reference(&record.provider));
+    }
+    let updated = document.to_string();
+    let _: CaConfig = toml::from_str(&updated)?;
+    Ok(updated)
+}
+
+fn verify_migrated_config(
+    raw: &str,
+    store: &ConfigStore,
+    records: &[RawApiKeyRecord],
+) -> anyhow::Result<()> {
+    let config: CaConfig = toml::from_str(raw)?;
+    for record in records {
+        let Some(provider) = config.providers.get(&record.provider) else {
+            anyhow::bail!("provider {} is no longer configured", record.provider);
+        };
+        if provider.api_key.trim() != store.keychain_reference(&record.provider) {
+            anyhow::bail!(
+                "provider {} config was not rewritten to a credential reference",
+                record.provider
+            );
+        }
+    }
+    Ok(())
+}
+
+fn rollback_migrated_secrets(store: &ConfigStore, accounts: &[String]) {
+    for account in accounts {
+        let _ = store.provider_secrets.delete(account);
+    }
 }
 
 fn exact_environment_reference(value: &str) -> Option<&str> {

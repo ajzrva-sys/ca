@@ -44,6 +44,7 @@ mod command_mutations;
 mod command_output;
 mod config;
 mod config_provenance;
+mod config_secrets;
 mod context;
 mod context_observation;
 mod context_pruning;
@@ -387,6 +388,7 @@ async fn tokio_main() {
         LaunchArgs::SupportBundle(cli) => support_bundle::run_support_bundle_cli(cli),
         LaunchArgs::EvalMatrix(cli) => eval_matrix::run_eval_matrix_cli(cli),
         LaunchArgs::ConfigExplain(cli) => support_bundle::run_config_explain_cli(cli),
+        LaunchArgs::ConfigMigrateSecrets(cli) => config_secrets::run_migrate_secrets_cli(cli),
         LaunchArgs::FilterCheck(cli) => run_filter_check(cli),
         LaunchArgs::SetupImport(cli) => setup_import::run_cli(cli),
         LaunchArgs::HarnessWorker => harness_worker::run_stdio().await,
@@ -502,6 +504,7 @@ async fn run_standard(cli: CliArgs) -> i32 {
             }
         }
     } else {
+        config_secrets::warn_raw_api_keys_at_startup(&cli.active_profile);
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
         if cli.one_shot_prompt.is_some()
             || !is_tty
@@ -1554,6 +1557,7 @@ enum LaunchArgs {
     SupportBundle(support_bundle::SupportBundleCliArgs),
     EvalMatrix(eval_matrix::EvalMatrixCliArgs),
     ConfigExplain(support_bundle::ConfigExplainCliArgs),
+    ConfigMigrateSecrets(config_secrets::MigrateSecretsCliArgs),
     FilterCheck(FilterCheckCliArgs),
     SetupImport(setup_import::SetupImportCliArgs),
     Harness(Vec<std::ffi::OsString>),
@@ -1797,6 +1801,10 @@ where
         return eval_matrix::parse_eval_matrix_cli(eval_args).map(LaunchArgs::EvalMatrix);
     }
     if command.as_deref() == Some("config") {
+        if service_args.get(1).and_then(|arg| arg.to_str()) == Some("migrate-secrets") {
+            return config_secrets::parse_migrate_secrets_args(service_args)
+                .map(LaunchArgs::ConfigMigrateSecrets);
+        }
         return support_bundle::parse_config_args(service_args).map(LaunchArgs::ConfigExplain);
     }
     if command.as_deref() == Some("filter") {
