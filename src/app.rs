@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+pub const YOLO_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
+pub const YOLO_CONFIRM_PROMPT: &str = "Switch to yolo for this session? a again to confirm";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YoloCardPress {
+    Armed,
+    Confirmed,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentMode {
@@ -1255,6 +1265,7 @@ pub struct ApprovalQueue {
     /// The allow row the user picked last. Survives batches so the next card
     /// can preselect it; persistent rows are never preselected.
     last_action: Option<ApprovalAction>,
+    yolo_confirm_until: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1299,7 +1310,7 @@ impl ApprovalAction {
             Self::ToolAlways => "this tool always",
             Self::PathAlways => "this path always",
             Self::EditCommand => "edit the command",
-            Self::Yolo => "yolo, stop asking",
+            Self::Yolo => "yolo, a again confirms",
             Self::AlwaysDeny => "always deny",
             Self::Deny => "deny",
         }
@@ -1475,6 +1486,25 @@ impl ApprovalQueue {
             selection_explicit: None,
             preview_expanded: false,
             last_action: None,
+            yolo_confirm_until: None,
+        }
+    }
+
+    pub fn yolo_confirm_pending(&self, now: Instant) -> bool {
+        self.yolo_confirm_until.is_some_and(|until| now < until)
+    }
+
+    pub fn clear_yolo_confirm(&mut self) {
+        self.yolo_confirm_until = None;
+    }
+
+    pub fn press_yolo_card_key(&mut self, now: Instant) -> YoloCardPress {
+        if self.yolo_confirm_pending(now) {
+            self.yolo_confirm_until = None;
+            YoloCardPress::Confirmed
+        } else {
+            self.yolo_confirm_until = Some(now + YOLO_CONFIRM_WINDOW);
+            YoloCardPress::Armed
         }
     }
 
@@ -1598,6 +1628,7 @@ impl ApprovalQueue {
         self.selection = 0;
         self.selection_explicit = None;
         self.preview_expanded = false;
+        self.yolo_confirm_until = None;
         self.remaining = approvals.into();
         self.advance();
     }
@@ -1696,6 +1727,7 @@ impl ApprovalQueue {
         self.selection = 0;
         self.selection_explicit = None;
         self.preview_expanded = false;
+        self.yolo_confirm_until = None;
         self.current.is_some()
     }
 
@@ -1807,6 +1839,7 @@ impl ApprovalQueue {
         self.total = 0;
         self.resolved = 0;
         self.card_id = None;
+        self.yolo_confirm_until = None;
     }
 }
 
@@ -4244,6 +4277,65 @@ mod tui127_tests {
         assert_eq!(state.reasoning_duration, None);
         assert_eq!(state.generation_started_at, None);
         assert_eq!(state.visible_reasoning_duration(), None);
+    }
+}
+
+#[cfg(test)]
+mod yolo_card_confirm_tests {
+    use super::*;
+
+    fn approval(id: &str) -> PendingApproval {
+        PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: serde_json::json!({"command": "true"}).to_string(),
+            tool_id: id.into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }
+    }
+
+    #[test]
+    fn yolo_card_first_a_arms_confirm_without_switching() {
+        let mut queue = ApprovalQueue::new();
+        queue.begin_batch(vec![approval("call-yolo")]);
+        let now = Instant::now();
+        assert_eq!(queue.press_yolo_card_key(now), YoloCardPress::Armed);
+        assert!(queue.yolo_confirm_pending(now));
+        assert!(queue.is_active());
+        assert!(!queue.is_in_flight());
+    }
+
+    #[test]
+    fn yolo_card_second_a_confirms_within_the_window() {
+        let mut queue = ApprovalQueue::new();
+        queue.begin_batch(vec![approval("call-yolo")]);
+        let now = Instant::now();
+        assert_eq!(queue.press_yolo_card_key(now), YoloCardPress::Armed);
+        assert_eq!(
+            queue.press_yolo_card_key(now + Duration::from_secs(1)),
+            YoloCardPress::Confirmed
+        );
+        assert!(!queue.yolo_confirm_pending(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn yolo_card_confirm_expires_and_other_keys_cancel() {
+        let mut queue = ApprovalQueue::new();
+        queue.begin_batch(vec![approval("call-yolo")]);
+        let now = Instant::now();
+        assert_eq!(queue.press_yolo_card_key(now), YoloCardPress::Armed);
+        assert!(!queue.yolo_confirm_pending(now + YOLO_CONFIRM_WINDOW));
+        assert_eq!(
+            queue.press_yolo_card_key(now + YOLO_CONFIRM_WINDOW),
+            YoloCardPress::Armed
+        );
+        queue.clear_yolo_confirm();
+        assert!(!queue.yolo_confirm_pending(now + YOLO_CONFIRM_WINDOW));
+        assert_eq!(
+            queue.press_yolo_card_key(now + YOLO_CONFIRM_WINDOW),
+            YoloCardPress::Armed
+        );
     }
 }
 
