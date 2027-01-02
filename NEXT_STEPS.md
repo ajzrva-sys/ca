@@ -7,6 +7,50 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 3 adds a 564-row corpus, a private 0600 HMAC key file, a disk grep for vault originals, a bounded ignore-aware resume scan, and a release overhead table. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5037 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## MCP concurrent start serialization
+
+Status: Done
+Concurrent `ensure_started` and tool calls for the same MCP server share one start. A per-server lifecycle lock serializes start, refresh, idle park, close, and reconnect for that server; different servers still start in parallel. If `start_server` finds an existing running entry, it closes and kills the extra child through the discovery-failure path. Trust, network approval, and manifest pinning are unchanged. This is not the queue.
+
+## Isolated worker handshake publication
+
+Status: Done
+The isolated worker publishes `ready.json`, `dispatch.json`, and `result.json` by writing a sibling temp file and renaming it into place. Host and worker wait for a complete JSON handshake instead of treating a newly created empty file as ready. `release_worker_runs_one_command_only_after_confinement_and_acceptance` still requires `process-protection` before the command and still refuses a mismatched grant or a missing capability. The plan is [TEST-isolated-worker-handshake-race](docs/exec-plans/completed/TEST-isolated-worker-handshake-race.md). This is not the queue.
+
+## TUI transcript paint cost
+
+Status: Done
+Transcript paint no longer walks every conversation cell to apply the theme fallback. Fallback colors are applied when transcript lines, empty-session guidance, and control lines are built, and unused fallback-buffer cells are prefilled with the theme surface. Cursor blink scans only rows painted this frame. Link matching skips an empty link list. Rendered snapshots stay byte-identical. This is not the queue.
+
+## Partial search results on timeout
+
+Status: Done
+When `search_files` or `glob` hits its time or size budget, the tool returns the matches found so far plus `partial: searched N of M files; K skipped (timeout)`, the top skipped directories, and a path-filter retry hint. A timeout is not a bare error. Existing query limits stay the same. This is not the queue.
+
+## web_fetch SSRF hardening
+
+Status: Done
+Production `web_fetch` refuses loopback on every hop, including the first. Each hop resolves once, checks every address, pins the HTTP client to those checked addresses, and verifies the connected peer when it is available. Mixed public and private answers are refused. CGNAT, IPv4-mapped IPv6, unspecified, and metadata ranges stay blocked. Local fetch tests still reach a temporary loopback server through the `cfg(test)` policy. This is not the queue.
+
+## Formatter stdin close race
+
+Status: Done
+`formatting::run` classifies formatter stdout even when the child closes stdin before the parent write. A broken pipe on stdin is ignored, and `tokio::join!` keeps UTF-8 and size-bound errors instead of `formatter stdin failed`. `orc290_formatter_classifies_stdout_after_child_closes_stdin` delays the stdin write so `/usr/bin/printf` exits first. This is not the queue.
+
+## Cold identity inventory delivery flake
+
+Status: Done
+A warmed identity scan no longer spends the 25 ms owned-write budget on cache SHA-256 verification or probe-cache lock wait. Recorded automation delivery can finish after preparing a cold inventory that includes a large unrelated legacy history. SHA-256 verification stays on when `max_uncached_bytes > 0`. Budget 0 stays stamp-only. This is not the queue.
+
+## Hermetic ca-automation lib tests
+
+Status: Done
+`cargo test --locked --offline -p ca-automation --lib` no longer needs host `rsync` or a networked Cargo registry. Local controller sync copies with `crates/ca-automation/src/local_sync.rs` and keeps archive semantics for permissions, symlinks, delete, keep-both backups, and file lists. Isolated cargo and rustc keep the rustup proxy name. Isolated rustup reads are limited to `settings.toml` and the active toolchain, and isolated Cargo still sees only the sanitized registry. Cross-filesystem private-move fixtures use `/dev/shm` when `/tmp` shares the build device. This is not the queue.
+
+## check-change Clippy without `--no-deps`
+
+Status: Done
+`python3 scripts/check-change.py` lints `ca` without `--no-deps`, so pre-existing `crates/ca-automation` Clippy findings failed the lint stage. Those findings are fixed in the crate. `evaluate_harness` is unchanged. This is not the queue.
 
 ## TUI transcript multi-click selection
 
@@ -122,6 +166,11 @@ When local continuation compaction drops old steps, the fallback summary keeps a
 
 Status: Done
 `ca eval-matrix compare --input <path>` compares harness variants on one shared sampled task set. The seed is fixed, every variant runs the identical task IDs, and the report is stratified by difficulty from task metadata or historical pass-rate buckets. Each stratum shows pass rates, paired deltas, a paired-bootstrap confidence interval, and a McNemar check. The output says when the difference is not significant. This is measurement only and does not change `evaluate_harness`. This is not the queue.
+
+## Reviewed-session regression fixtures
+
+Status: Done
+`ca eval-matrix capture --session <id> --reviewed` writes a redacted regression fixture from any reviewed session, plus an editable expectations file for the tool sequence, forbidden tools, tool results, and final-file assertions. `ca eval-matrix replay --fixture <path> --mutate` requires drop, reorder, alter-args, and swap-results mutants to fail that fixture and reports a surviving mutant as weak. Failed-session export without `--reviewed` is unchanged. The plan is [EVAL-reviewed-session-regression](docs/exec-plans/completed/EVAL-reviewed-session-regression.md). This is not the queue.
 
 ## Failed-session offline regression replay
 
@@ -256,7 +305,7 @@ The agent dashboard puts approvals, then questions, then failed runs first. `Ctr
 ## OBS-339: Finished-turn receipt
 
 Status: Done
-The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, and `ca audit` lint for AGENTS.md and skill bundles. The harness-config eval matrix is the offline `eval-matrix` proposal on the ca-automation CLI. It does not promote, activate, or write config.
+The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison and a new one-command worktree implementer/reviewer. `ca audit` lint for AGENTS.md and skill bundles is [OBS-339-audit-agents-skills-lint](docs/exec-plans/completed/OBS-339-audit-agents-skills-lint.md). The harness-config eval matrix is the offline `eval-matrix` proposal on the ca-automation CLI. It does not promote, activate, or write config.
 
 ## TUI-AX8: Screen-reader mode
 

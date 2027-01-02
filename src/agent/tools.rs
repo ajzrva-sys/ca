@@ -137,13 +137,25 @@ pub async fn execute_native_read_run(
     };
     let _holds = NativeReadHolds(&paths);
     let results = futures::future::join_all(calls.iter().map(|call| async {
+        let budget = Duration::from_secs(context.timeout_secs.clamp(1, 30));
+        let budget = if call.name == "search_files" || call.name == "glob" {
+            budget + Duration::from_secs(1)
+        } else {
+            budget
+        };
         match tokio::time::timeout(
-            Duration::from_secs(context.timeout_secs.clamp(1, 30)),
+            budget,
             execute_tool_with_context(&call.name, &call.args, context),
         )
         .await
         {
             Ok(result) => result,
+            Err(_) if call.name == "search_files" || call.name == "glob" => {
+                ToolExecutionResult::Success(partial_query_without_walk(
+                    "timeout",
+                    std::path::Path::new(call.args["path"].as_str().unwrap_or(".")),
+                ))
+            }
             Err(_) => ToolExecutionResult::Failure("Error: native read timed out".into()),
         }
     }))
@@ -4167,6 +4179,211 @@ const QUERY_MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 const QUERY_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const QUERY_MAX_RESULTS: usize = 100;
 const QUERY_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const QUERY_PARTIAL_DIR_LIMIT: usize = 8;
+const QUERY_OUTPUT_TRAILER_RESERVE: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    static QUERY_STOP_AFTER_FILES: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct QueryStopAfterFilesGuard(Option<usize>);
+
+#[cfg(test)]
+impl QueryStopAfterFilesGuard {
+    fn install(limit: usize) -> Self {
+        let previous = QUERY_STOP_AFTER_FILES.with(|slot| slot.replace(Some(limit)));
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for QueryStopAfterFilesGuard {
+    fn drop(&mut self) {
+        QUERY_STOP_AFTER_FILES.with(|slot| slot.set(self.0));
+    }
+}
+
+fn query_deadline_reached(deadline: std::time::Instant, files_searched: usize) -> bool {
+    #[cfg(test)]
+    {
+        if QUERY_STOP_AFTER_FILES
+            .with(|slot| slot.get().is_some_and(|limit| files_searched >= limit))
+        {
+            return true;
+        }
+    }
+    let _ = files_searched;
+    std::time::Instant::now() >= deadline
+}
+
+#[derive(Default)]
+struct QueryCoverage {
+    files_searched: usize,
+    unread_files: usize,
+    skipped_dirs: Vec<std::path::PathBuf>,
+}
+
+impl QueryCoverage {
+    fn total_files(&self) -> usize {
+        self.files_searched.saturating_add(self.unread_files)
+    }
+
+    fn push_skipped_dir(&mut self, path: std::path::PathBuf) {
+        if !self.skipped_dirs.iter().any(|seen| seen == &path) {
+            self.skipped_dirs.push(path);
+        }
+    }
+}
+
+fn query_remaining_kind(path: &std::path::Path) -> Option<bool> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() {
+        return None;
+    }
+    if metadata.is_dir() {
+        Some(true)
+    } else if metadata.is_file()
+        && !is_hidden_or_skippable_file(path)
+        && crate::credential_paths::refusal(path).is_none()
+        && crate::device_paths::refusal(path).is_none()
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn count_unread_under_dir(dir: &std::path::Path, coverage: &mut QueryCoverage, budget: &mut usize) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        let path = entry.path();
+        if is_hidden_or_skippable_file(&path) || query_skips_directory_name(&entry.file_name()) {
+            continue;
+        }
+        match query_remaining_kind(&path) {
+            Some(true) => count_unread_under_dir(&path, coverage, budget),
+            Some(false) => coverage.unread_files += 1,
+            None => {}
+        }
+    }
+}
+
+fn absorb_unread_query_paths(
+    current: Option<&std::path::Path>,
+    stack: &[std::path::PathBuf],
+    coverage: &mut QueryCoverage,
+) {
+    let mut pending_dirs = Vec::new();
+    let mut consider =
+        |path: &std::path::Path, coverage: &mut QueryCoverage| match query_remaining_kind(path) {
+            Some(true) => {
+                coverage.push_skipped_dir(path.to_path_buf());
+                pending_dirs.push(path.to_path_buf());
+            }
+            Some(false) => coverage.unread_files += 1,
+            None => {}
+        };
+    if let Some(path) = current {
+        consider(path, coverage);
+    }
+    for path in stack {
+        consider(path, coverage);
+    }
+    let mut budget = QUERY_MAX_ENTRIES;
+    for dir in pending_dirs {
+        count_unread_under_dir(&dir, coverage, &mut budget);
+    }
+}
+
+fn query_limit_reason(limited: &str) -> &str {
+    if limited == "deadline" || limited == "deadline or cancellation" {
+        "timeout"
+    } else {
+        limited
+    }
+}
+
+fn display_query_path(
+    path: &std::path::Path,
+    base: &std::path::Path,
+    projection: Option<&crate::privacy::Context>,
+) -> String {
+    let shown = projection
+        .and_then(|context| context.project_filename_path(path).ok())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let base_shown = projection
+        .and_then(|context| context.project_filename_path(base).ok())
+        .unwrap_or_else(|| base.to_string_lossy().into_owned());
+    shown
+        .strip_prefix(&(base_shown.clone() + "/"))
+        .filter(|relative| !relative.is_empty())
+        .unwrap_or(shown.as_str())
+        .to_string()
+}
+
+fn append_partial_query_trailer(
+    output: &mut String,
+    limited: &str,
+    coverage: &QueryCoverage,
+    base: &std::path::Path,
+    projection: Option<&crate::privacy::Context>,
+) {
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str(&format!(
+        "partial: searched {} of {} files; {} skipped ({})",
+        coverage.files_searched,
+        coverage.total_files(),
+        coverage.unread_files,
+        query_limit_reason(limited)
+    ));
+    let shown = coverage
+        .skipped_dirs
+        .iter()
+        .take(QUERY_PARTIAL_DIR_LIMIT)
+        .map(|path| display_query_path(path, base, projection))
+        .collect::<Vec<_>>();
+    if !shown.is_empty() {
+        output.push_str("\nskipped directories: ");
+        output.push_str(&shown.join(", "));
+        if coverage.skipped_dirs.len() > shown.len() {
+            output.push_str(&format!(
+                " +{} more",
+                coverage.skipped_dirs.len() - shown.len()
+            ));
+        }
+    }
+    let hint = shown
+        .first()
+        .cloned()
+        .unwrap_or_else(|| display_query_path(base, base, projection));
+    output.push_str(&format!(
+        "\nRetry with a narrower path filter, for example path={hint}"
+    ));
+}
+
+fn partial_query_without_walk(reason: &str, path: &std::path::Path) -> String {
+    let mut coverage = QueryCoverage::default();
+    if path.is_dir() {
+        coverage.push_skipped_dir(path.to_path_buf());
+        let mut budget = QUERY_MAX_ENTRIES;
+        count_unread_under_dir(path, &mut coverage, &mut budget);
+    }
+    let mut output = String::new();
+    append_partial_query_trailer(&mut output, reason, &coverage, path, None);
+    output
+}
 
 struct QueryCancellation(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -4231,7 +4448,7 @@ async fn execute_bounded_file_query(
     .await
     {
         Ok(Ok(permit)) => permit,
-        _ => return "Error: file query worker admission timed out".into(),
+        _ => return partial_query_without_walk("timeout", &base),
     };
     let projection = pattern
         .contains("__CA_PRIVATE_")
@@ -4314,8 +4531,8 @@ fn bounded_file_query_projected(
             if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 return "Error: file query cancelled".into();
             }
-            if std::time::Instant::now() >= deadline {
-                return "No files matched\n[Query limited: deadline; skipped 0 unreadable, excluded or oversized candidates]".into();
+            if query_deadline_reached(deadline, 0) {
+                return partial_query_without_walk("timeout", &base);
             }
             // A literal issued reference identifies one target. Walking the base
             // would allocate private aliases for unrelated files before matching.
@@ -4370,17 +4587,20 @@ fn bounded_file_query_projected(
     let mut skipped = 0;
     let mut cloud_skipped = 0;
     let mut limited = None;
+    let mut coverage = QueryCoverage::default();
     while let Some(path) = stack.pop() {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return "Error: file query cancelled".into();
         }
-        if std::time::Instant::now() >= deadline {
+        if query_deadline_reached(deadline, coverage.files_searched) {
             limited = Some("deadline");
+            absorb_unread_query_paths(Some(&path), &stack, &mut coverage);
             break;
         }
         visited += 1;
         if visited > QUERY_MAX_ENTRIES {
             limited = Some("entry budget");
+            absorb_unread_query_paths(Some(&path), &stack, &mut coverage);
             break;
         }
         let metadata = match std::fs::symlink_metadata(&path) {
@@ -4417,16 +4637,21 @@ fn bounded_file_query_projected(
             let remaining = QUERY_MAX_ENTRIES.saturating_sub(visited + stack.len());
             let mut children = Vec::new();
             let mut scanned = 0;
-            for entry in entries {
-                if cancelled.load(std::sync::atomic::Ordering::Acquire)
-                    || std::time::Instant::now() >= deadline
-                {
-                    limited = Some("deadline or cancellation");
+            let mut listing_complete = true;
+            let mut entries = entries;
+            for entry in entries.by_ref() {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return "Error: file query cancelled".into();
+                }
+                if query_deadline_reached(deadline, coverage.files_searched) {
+                    limited = Some("deadline");
+                    listing_complete = false;
                     break;
                 }
                 scanned += 1;
                 if scanned > remaining {
                     limited = Some("entry budget");
+                    listing_complete = false;
                     break;
                 }
                 match entry {
@@ -4442,7 +4667,30 @@ fn bounded_file_query_projected(
             }
             children.sort();
             stack.extend(children.into_iter().rev());
-            if limited.is_some() {
+            if !listing_complete {
+                coverage.push_skipped_dir(canonical.clone());
+                let mut budget = QUERY_MAX_ENTRIES;
+                for entry in entries.flatten() {
+                    if budget == 0 {
+                        break;
+                    }
+                    budget -= 1;
+                    let child = entry.path();
+                    if is_hidden_or_skippable_file(&child)
+                        || query_skips_directory_name(&entry.file_name())
+                    {
+                        continue;
+                    }
+                    match query_remaining_kind(&child) {
+                        Some(true) => {
+                            coverage.push_skipped_dir(child.clone());
+                            count_unread_under_dir(&child, &mut coverage, &mut budget);
+                        }
+                        Some(false) => coverage.unread_files += 1,
+                        None => {}
+                    }
+                }
+                absorb_unread_query_paths(None, &stack, &mut coverage);
                 break;
             }
             continue;
@@ -4463,7 +4711,9 @@ fn bounded_file_query_projected(
             continue;
         }
         let mut append = |line: String| -> Option<usize> {
-            if output.len() + line.len() + 1 > QUERY_MAX_OUTPUT_BYTES.saturating_sub(256) {
+            if output.len() + line.len() + 1
+                > QUERY_MAX_OUTPUT_BYTES.saturating_sub(QUERY_OUTPUT_TRAILER_RESERVE)
+            {
                 return None;
             }
             if !output.is_empty() {
@@ -4509,8 +4759,11 @@ fn bounded_file_query_projected(
                     && append(canonical.to_string_lossy().into_owned()).is_none()
                 {
                     limited = Some("output budget");
+                    coverage.files_searched += 1;
+                    absorb_unread_query_paths(None, &stack, &mut coverage);
                     break;
                 }
+                coverage.files_searched += 1;
             }
             FileQuery::Search(pattern) => {
                 if metadata.len() > QUERY_MAX_FILE_BYTES as u64 {
@@ -4519,6 +4772,7 @@ fn bounded_file_query_projected(
                 }
                 if total_bytes + metadata.len() as usize > QUERY_MAX_TOTAL_BYTES {
                     limited = Some("byte budget");
+                    absorb_unread_query_paths(Some(&canonical), &stack, &mut coverage);
                     break;
                 }
                 let mut options = std::fs::OpenOptions::new();
@@ -4542,8 +4796,9 @@ fn bounded_file_query_projected(
                     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                         return "Error: file query cancelled".into();
                     }
-                    if std::time::Instant::now() >= deadline {
+                    if query_deadline_reached(deadline, coverage.files_searched) {
                         limited = Some("deadline");
+                        absorb_unread_query_paths(Some(&canonical), &stack, &mut coverage);
                         break;
                     }
                     let count = match file.read(&mut buffer) {
@@ -4571,6 +4826,7 @@ fn bounded_file_query_projected(
                         || total_bytes > QUERY_MAX_TOTAL_BYTES
                     {
                         limited = Some("byte budget");
+                        absorb_unread_query_paths(Some(&canonical), &stack, &mut coverage);
                         break;
                     }
                     bytes.extend_from_slice(&buffer[..count]);
@@ -4612,6 +4868,10 @@ fn bounded_file_query_projected(
                         }
                     }
                 }
+                coverage.files_searched += 1;
+                if limited.is_some() {
+                    absorb_unread_query_paths(None, &stack, &mut coverage);
+                }
             }
         }
         if limited.is_some() {
@@ -4619,11 +4879,23 @@ fn bounded_file_query_projected(
         }
         if matches >= QUERY_MAX_RESULTS {
             limited = Some("result budget");
+            absorb_unread_query_paths(None, &stack, &mut coverage);
             break;
         }
     }
+    if limited.is_some() && coverage.unread_files == 0 && coverage.skipped_dirs.is_empty() {
+        absorb_unread_query_paths(None, &stack, &mut coverage);
+    }
     let search = matches!(query, FileQuery::Search(_));
-    output = finish_search_output(output, search, limited, skipped);
+    output = finish_search_output(
+        output,
+        search,
+        limited,
+        skipped,
+        &coverage,
+        &base,
+        projection.as_deref(),
+    );
     crate::cloud_files::append_skip_note(&mut output, cloud_skipped);
     append_lookup_note(&mut output, lookup_note);
     output
@@ -4634,36 +4906,35 @@ fn finish_search_output(
     search: bool,
     limited: Option<&str>,
     skipped: usize,
+    coverage: &QueryCoverage,
+    base: &std::path::Path,
+    projection: Option<&crate::privacy::Context>,
 ) -> String {
-    let deadline = limited == Some("deadline") || limited == Some("deadline or cancellation");
-    if search && deadline && output.is_empty() {
-        return "Search did not finish. Narrow the path.".into();
-    }
-    if output.is_empty() {
-        let mut output = if search {
-            "No matches found"
-        } else {
-            "No files matched"
-        }
-        .to_string();
-        append_query_limit(&mut output, limited, skipped);
-        return output;
-    }
-    if !search || output.starts_with("Error:") {
+    if output.starts_with("Error:") {
         let mut output = output;
         append_query_limit(&mut output, limited, skipped);
         return output;
     }
-    let mut card = crate::search_card::card_for_query_lines(&output);
-    if deadline {
-        if !card.ends_with('\n') {
-            card.push('\n');
+    let mut rendered = if output.is_empty() {
+        if limited.is_some() {
+            String::new()
+        } else if search {
+            "No matches found".to_string()
+        } else {
+            "No files matched".to_string()
         }
-        card.push_str("Search stopped before it finished. Narrow the path.");
-        return card;
+    } else if search {
+        crate::search_card::card_for_query_lines(&output)
+    } else {
+        output
+    };
+    if let Some(limited) = limited {
+        append_query_limit(&mut rendered, Some(limited), skipped);
+        append_partial_query_trailer(&mut rendered, limited, coverage, base, projection);
+        return rendered;
     }
-    append_query_limit(&mut card, limited, skipped);
-    card
+    append_query_limit(&mut rendered, limited, skipped);
+    rendered
 }
 
 fn append_query_limit(output: &mut String, limited: Option<&str>, skipped: usize) {
@@ -5953,6 +6224,9 @@ mod job_tool_tests {
             QUERY_MAX_RESULTS
         );
         assert!(output.contains("Query limited: result budget"));
+        assert!(output.contains("partial: searched "));
+        assert!(output.contains("skipped (result budget)"));
+        assert!(output.contains("narrower path filter"));
         assert!(output.len() <= QUERY_MAX_OUTPUT_BYTES);
         let large = query_fixture(&temp.path().join("large.txt"), "x", false);
         assert!(large.contains("skipped 1"));
@@ -5974,42 +6248,137 @@ mod job_tool_tests {
         assert!(
             call(true, std::time::Instant::now() + Duration::from_secs(1)).contains("cancelled")
         );
-        assert_eq!(
-            call(false, std::time::Instant::now()),
-            "Search did not finish. Narrow the path."
+        let timed_out = call(false, std::time::Instant::now());
+        assert!(timed_out.contains("partial: searched "), "{timed_out}");
+        assert!(timed_out.contains("skipped (timeout)"), "{timed_out}");
+        assert!(timed_out.contains("narrower path filter"), "{timed_out}");
+        assert!(!timed_out.starts_with("Error"), "{timed_out}");
+        assert!(!timed_out.contains("No matches found"), "{timed_out}");
+    }
+
+    fn write_partial_query_tree(root: &std::path::Path) {
+        std::fs::write(root.join("a-hit.txt"), "partial-needle first\n").unwrap();
+        std::fs::write(root.join("later-hit.txt"), "partial-needle later\n").unwrap();
+        for dir in ["unread-a", "unread-b"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            for index in 0..40 {
+                std::fs::write(
+                    root.join(dir).join(format!("slow-{index:02}.txt")),
+                    "partial-needle nested\n".repeat(32),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn query_with_file_deadline(
+        root: &std::path::Path,
+        pattern: &str,
+        glob_query: bool,
+        stop_after_files: usize,
+    ) -> String {
+        let _guard = QueryStopAfterFilesGuard::install(stop_after_files);
+        bounded_file_query(
+            root.to_path_buf(),
+            vec![root.to_path_buf()],
+            if glob_query {
+                FileQuery::Glob(glob::Pattern::new(pattern).unwrap())
+            } else {
+                FileQuery::Search(regex::Regex::new(pattern).unwrap())
+            },
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::time::Instant::now() + Duration::from_secs(5),
+            root.to_path_buf(),
+        )
+    }
+
+    #[test]
+    fn search_timeout_returns_partial_matches_skipped_directories_and_path_filter() {
+        let temp = tempfile::tempdir().unwrap();
+        write_partial_query_tree(temp.path());
+        let output = query_with_file_deadline(temp.path(), "partial-needle", false, 1);
+        assert!(output.contains("a-hit.txt"), "{output}");
+        assert!(output.contains("partial-needle first"), "{output}");
+        assert!(!output.contains("later-hit.txt"), "{output}");
+        assert!(output.contains("partial: searched 1 of "), "{output}");
+        assert!(output.contains("skipped (timeout)"), "{output}");
+        assert!(output.contains("skipped directories:"), "{output}");
+        assert!(
+            output.contains("unread-a") || output.contains("unread-b"),
+            "{output}"
+        );
+        assert!(
+            output.contains("Retry with a narrower path filter, for example path="),
+            "{output}"
+        );
+        assert!(!output.starts_with("Error"), "{output}");
+        assert!(!output.contains("Search did not finish"), "{output}");
+        assert!(
+            !output.contains("Search stopped before it finished"),
+            "{output}"
         );
     }
 
     #[test]
+    fn glob_timeout_returns_partial_matches_skipped_directories_and_path_filter() {
+        let temp = tempfile::tempdir().unwrap();
+        write_partial_query_tree(temp.path());
+        let output = query_with_file_deadline(temp.path(), "**/*.txt", true, 1);
+        assert!(output.contains("a-hit.txt"), "{output}");
+        assert!(!output.contains("later-hit.txt"), "{output}");
+        assert!(output.contains("partial: searched 1 of "), "{output}");
+        assert!(output.contains("skipped (timeout)"), "{output}");
+        assert!(output.contains("skipped directories:"), "{output}");
+        assert!(
+            output.contains("Retry with a narrower path filter, for example path="),
+            "{output}"
+        );
+        assert!(!output.starts_with("Error"), "{output}");
+    }
+
+    #[test]
     fn search_card_counts_hits_caps_lines_and_names_a_deadline() {
+        let coverage = QueryCoverage::default();
+        let base = std::path::Path::new(".");
         let hit = "src/lib.rs: 1: alpha".to_string();
-        let card = finish_search_output(hit.clone(), true, None, 0);
+        let card = finish_search_output(hit.clone(), true, None, 0, &coverage, base, None);
         assert!(card.starts_with("Found 1\n"));
         assert!(card.contains("src/lib.rs:1:alpha"));
 
         let long = format!("src/lib.rs: 2: {}", "m".repeat(200));
-        let capped = finish_search_output(long, true, None, 0);
+        let capped = finish_search_output(long, true, None, 0, &coverage, base, None);
         assert!(capped.contains('…'));
         assert!(!capped.contains(&"m".repeat(200)));
 
-        let stopped = finish_search_output(hit, true, Some("deadline"), 0);
+        let stopped = finish_search_output(hit, true, Some("deadline"), 0, &coverage, base, None);
         assert!(stopped.contains("Found 1"));
-        assert!(stopped.contains("Search stopped before it finished. Narrow the path."));
-        assert!(!stopped.contains("Query limited"));
+        assert!(stopped.contains("partial: searched 0 of 0 files; 0 skipped (timeout)"));
+        assert!(stopped.contains("narrower path filter"));
+        assert!(stopped.contains("Query limited: deadline"));
 
-        assert_eq!(
-            finish_search_output(String::new(), true, Some("deadline"), 0),
-            "Search did not finish. Narrow the path."
+        let empty = finish_search_output(
+            String::new(),
+            true,
+            Some("deadline"),
+            0,
+            &coverage,
+            base,
+            None,
         );
+        assert!(empty.contains("partial: searched 0 of 0 files; 0 skipped (timeout)"));
+        assert!(!empty.contains("No matches found"));
         let budget = finish_search_output(
             "src/lib.rs: 1: alpha".into(),
             true,
             Some("result budget"),
             0,
+            &coverage,
+            base,
+            None,
         );
-        assert!(budget.contains("Query limited: result budget"));
+        assert!(budget.contains("partial: searched 0 of 0 files; 0 skipped (result budget)"));
         assert_eq!(
-            finish_search_output(String::new(), false, None, 0),
+            finish_search_output(String::new(), false, None, 0, &coverage, base, None),
             "No files matched"
         );
     }
