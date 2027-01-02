@@ -121,7 +121,7 @@ Blocked checks:
 - [x] Hooks, UX, docs.
 - [x] Validation.
 - [x] Round 3: larger corpus, key file, disk grep, scan bounds, performance table.
-- [x] Round 4: frozen held-out evaluation, cheap miss fixes, narrow split-word join, merge of `origin/main`.
+- [x] Round 4: frozen held-out evaluation, cheap miss fixes, narrow split-word join, merge of `origin/main`, encoded fixture storage.
 
 ## Decisions
 
@@ -146,8 +146,8 @@ Blocked checks:
 - Decision: vendor held-out test strings only from MIT, Apache-2.0, or BSD sources, and leave the held-out files frozen after scoring.
   Evidence: round 4 asked for an independent evaluation. TruffleHog is AGPL-3.0, so its strings were not copied.
   Consequence: held-out recall is reported separately from the round-3 self-graded corpus.
-- Decision: store held-out and round-3 fixture payloads base64-encoded, and decode them in the test loader.
-  Evidence: GitHub push protection rejected the raw held-out strings. The owner asked to encode them and to rewrite only the unpushed commits. The round-3 corpus already on the remote also contains token-shaped strings, so the tip stores that corpus encoded too.
+- Decision: store held-out and round-3 fixture payloads XOR-then-base64 encoded, and decode them in the test loader.
+  Evidence: GitHub push protection rejected the raw held-out strings. The owner asked to encode them and to rewrite only the unpushed commits. Plain base64 left two raw Stripe-shaped needles inside the encoded corpus, so the stored form is XOR then base64. The round-3 corpus already on the remote also contains token-shaped strings, so the tip stores that corpus encoded too.
   Consequence: `heldout/FROZEN.sha256` is the SHA-256 of the decoded content. The decoded cases stay unchanged.
 
 ## Surprises and Discoveries
@@ -166,7 +166,7 @@ Recovery: leave the branch unmerged. Do not install from this branch unless sepa
 ## Completion Record
 
 Changed files: `src/outbound_redaction.rs`, `src/keyword_filter.rs`, `src/session.rs`, `src/request.rs`, `src/main.rs`, `src/service.rs`, `tests/fixtures/outbound_redaction/`, and the docs named in Scope.
-Commands and results: Round 4 `cargo build --locked --offline --bin ca` finished after merging `origin/main` at `aa5a4f9`. `cargo fmt --all -- --check` passed. `python3 scripts/check-pyramid.py` passed. `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed. `cargo test --locked --offline --bin ca` finished 5234 passed, 0 failed, 44 ignored. Held-out entropy-off leak rate: 0.476 before detector changes, 0.238 after. Round-3 corpus leak rate is now 0.000. Release overhead from round 3: 10 KB 0.291 ms, 200 KB 3.705 ms, 2 MB 40.615 ms.
+Commands and results: Round 4 `cargo build --locked --offline --bin ca` finished after merging `origin/main` at `75137fd` and rewriting unpushed commits so fixture payloads stay XOR-then-base64 encoded. `cargo fmt --all -- --check` passed. `python3 scripts/check-pyramid.py` passed. `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed. `cargo test --locked --offline --bin ca` finished 5258 passed, 0 failed, 44 ignored. Held-out entropy-off leak rate: 0.476 before detector changes, 0.238 after. Round-3 corpus leak rate is now 0.000. Release overhead from round 3: 10 KB 0.291 ms, 200 KB 3.705 ms, 2 MB 40.615 ms.
 Artifacts (receipt paths, logs): none. `./scripts/verify.sh` was not run.
 Remaining risks: detection and keyword matching are best-effort. A broader intervening-word split is still a documented miss. Held-out entropy-off leak rate remains 0.238. A phrase glued to letters does not match. Filename aliases stay off. The removal archive directory is absent.
 Harness updates: `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/USER_GUIDE.md`, `docs/CONFIGURATION.md`.
