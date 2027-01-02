@@ -11,6 +11,8 @@ mod approval;
 mod approval_amend;
 mod approval_display;
 mod attachments;
+#[cfg(test)]
+mod audit_cli_tests;
 mod automatic_review;
 mod automatic_tasks;
 mod automation;
@@ -52,6 +54,7 @@ mod dashboard_presence;
 mod dashboard_snapshot;
 mod decision_graph;
 mod device_paths;
+mod diagnostic_location;
 mod direct_check;
 mod doctor;
 #[allow(dead_code)]
@@ -91,6 +94,7 @@ mod harness_generation;
 mod harness_guidance;
 mod harness_hints;
 mod harness_idle;
+mod harness_lint;
 mod harness_manifest;
 mod harness_personality;
 mod harness_promotion;
@@ -116,6 +120,8 @@ mod idle_learning;
 mod image_content;
 #[allow(dead_code)]
 mod image_reencode;
+#[cfg(test)]
+mod incomplete_tool_call_tests;
 mod inference;
 mod inference_artifacts;
 mod instruction_proximity;
@@ -258,6 +264,8 @@ mod skill_curator;
 #[allow(dead_code)]
 mod skill_proximity;
 mod skills;
+#[cfg(test)]
+mod stale_approval_tests;
 #[allow(dead_code)]
 mod steer;
 mod stuck_shadow;
@@ -280,6 +288,8 @@ mod tool_selection;
 mod tui;
 mod turn_choice;
 mod turn_journal;
+#[cfg(test)]
+mod turn_journal_persist_tests;
 mod turn_ledger;
 mod turn_receipt;
 mod turn_recovery;
@@ -366,6 +376,7 @@ async fn tokio_main() {
         LaunchArgs::Memory(cli) => memory_benchmark_cli::run(cli).await,
         LaunchArgs::Learn(cli) => codex_learning::run_cli(cli).await,
         LaunchArgs::Audit(cli) => security_audit::run_cli(cli),
+        LaunchArgs::Jobs(cli) => jobs::run_jobs_cli(cli),
         LaunchArgs::Runtime(cli) => external_runtime::run_cli(cli).await,
         LaunchArgs::Local(cli) => local_models::run_cli(cli).await,
         LaunchArgs::Update(cli) => self_update::run_cli(cli).await,
@@ -448,6 +459,9 @@ async fn run_standard(cli: CliArgs) -> i32 {
     };
     provider_trace::install_process_hub(trace_hub.clone());
     let agent_launch = !cli.list_models && !cli.doctor && cli.test_script.is_none();
+    if agent_launch {
+        jobs::sweep_stale_session_temporary_directories();
+    }
     let headless_no_session = agent_launch
         && cli.no_session
         && (cli.one_shot_prompt.is_some()
@@ -1105,7 +1119,7 @@ mod session_retention_orchestration_tests {
     name = "ca",
     version,
     about = "Cursor-compatible terminal coding agent",
-    after_help = "Commands:\n  dashboard                           Open the agent dashboard\n  serve [--stdio | --listen IP:PORT]  Run the versioned JSONL service\n  acp                                 Run the stable ACP v1 stdio agent\n  attach ws://IP:PORT                 Bridge JSONL to an authenticated loopback service\n  schedule <COMMAND>                  Manage explicit profile-scoped scheduled runs\n  automation <COMMAND>                Manage confirmed local automations and results\n  automation-engine <COMMAND>         Operate durable typed automations without a provider\n  role-run --profile NAME             Run one restricted orchestrator role\n  learning-bridge <COMMAND>           Exchange sanitized enrolled learning evidence\n  email <COMMAND>                     Manage the dedicated draft-only email gateway\n  skill <COMMAND>                     Inspect and manage portable Agent Skills\n  learn <COMMAND>                     Operate continuous local Dream/Distill learning\n  audit                               Audit the local agent harness without execution\n  support-bundle                      Create a private metadata-only support archive\n  config explain [SELECTOR]           Explain setting origins without showing values\n  filter check [--text TEXT|--file PATH] [--hide WORD] [--hide-urls] [--filenames --workspace PATH] [--pages SPEC]  Print the armed provider filter without contacting a provider\n  import setup claude                 Preview/apply inert Claude setup assets\n  plugin <COMMAND>                    Manage explicit local plugin bundles\n  pricing <COMMAND>                   Inspect or refresh official route pricing\n  runtime <COMMAND>                   Manage explicitly selected signed runtimes\n  local <COMMAND>                     Manage explicit GGUF models and local runs\n  update <COMMAND>                    Explicitly verify and install signed ca releases\n  repo info|status|worktree-setup     Inspect local repository state and setup\n  shell-integration zsh               Print zsh completion and terminal-key setup\n  install-shell-integration           Install the managed zsh integration block\n  uninstall-shell-integration         Remove only the managed zsh integration block\n\nAttachments may be supplied as @path positional arguments."
+    after_help = "Commands:\n  dashboard                           Open the agent dashboard\n  serve [--stdio | --listen IP:PORT]  Run the versioned JSONL service\n  acp                                 Run the stable ACP v1 stdio agent\n  attach ws://IP:PORT                 Bridge JSONL to an authenticated loopback service\n  schedule <COMMAND>                  Manage explicit profile-scoped scheduled runs\n  automation <COMMAND>                Manage confirmed local automations and results\n  automation-engine <COMMAND>         Operate durable typed automations without a provider\n  role-run --profile NAME             Run one restricted orchestrator role\n  learning-bridge <COMMAND>           Exchange sanitized enrolled learning evidence\n  email <COMMAND>                     Manage the dedicated draft-only email gateway\n  skill <COMMAND>                     Inspect and manage portable Agent Skills\n  learn <COMMAND>                     Operate continuous local Dream/Distill learning\n  audit                               Audit the local agent harness without execution\n  jobs history [--clear]              Inspect or clear opt-in job timing history\n  support-bundle                      Create a private metadata-only support archive\n  config explain [SELECTOR]           Explain setting origins without showing values\n  filter check [--text TEXT|--file PATH] [--hide WORD] [--hide-urls] [--filenames --workspace PATH] [--pages SPEC]  Print the armed provider filter without contacting a provider\n  import setup claude                 Preview/apply inert Claude setup assets\n  plugin <COMMAND>                    Manage explicit local plugin bundles\n  pricing <COMMAND>                   Inspect or refresh official route pricing\n  runtime <COMMAND>                   Manage explicitly selected signed runtimes\n  local <COMMAND>                     Manage explicit GGUF models and local runs\n  update <COMMAND>                    Explicitly verify and install signed ca releases\n  repo info|status|worktree-setup     Inspect local repository state and setup\n  shell-integration zsh               Print zsh completion and terminal-key setup\n  install-shell-integration           Install the managed zsh integration block\n  uninstall-shell-integration         Remove only the managed zsh integration block\n\nAttachments may be supplied as @path positional arguments."
 )]
 struct RawCliArgs {
     /// Fail before initialization unless this CA version satisfies the strict SemVer minimum
@@ -1148,7 +1162,7 @@ struct RawCliArgs {
     #[arg(long)]
     show_thinking: bool,
 
-    /// Automatically execute read-only tools in headless mode using CA-local safe-tool evaluation (not a remote classifier)
+    /// Auto-run local tools, including file writes and shell commands, inside the sandbox. Still asks for network, privilege, external communication, destructive edits, provenance-held fetches, checkpoints, and deny/ask rules. Headless defaults to require-approval unless this flag or --yolo is set. CA-local evaluation, not a remote classifier
     #[arg(long, conflicts_with = "yolo")]
     auto_review: bool,
 
@@ -1445,6 +1459,14 @@ struct RawAuditArgs {
     /// Select the active profile whose configured harness surfaces are audited
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
+
+    /// Print the audit report as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Treat lint warnings as errors
+    #[arg(long)]
+    strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1521,6 +1543,7 @@ enum LaunchArgs {
     Memory(memory_benchmark_cli::MemoryCli),
     Learn(codex_learning::LearnCliArgs),
     Audit(security_audit::AuditCliArgs),
+    Jobs(jobs::JobsCliArgs),
     Runtime(external_runtime::RuntimeCliArgs),
     Local(local_models::LocalCliArgs),
     Update(self_update::UpdateCliArgs),
@@ -1663,6 +1686,7 @@ where
                 | "memory"
                 | "learn"
                 | "audit"
+                | "jobs"
                 | "runtime"
                 | "local"
                 | "update"
@@ -1722,6 +1746,11 @@ where
     if command.as_deref() == Some("learn") {
         return codex_learning::parse_args(service_args).map(LaunchArgs::Learn);
     }
+    if command.as_deref() == Some("jobs") {
+        let mut jobs_args = service_args;
+        jobs_args[0] = std::ffi::OsString::from("ca jobs");
+        return jobs::parse_jobs_cli(jobs_args).map(LaunchArgs::Jobs);
+    }
     if command.as_deref() == Some("audit") {
         let raw = RawAuditArgs::try_parse_from(service_args)?;
         let active_profile =
@@ -1731,6 +1760,8 @@ where
             })?;
         return Ok(LaunchArgs::Audit(security_audit::AuditCliArgs {
             active_profile,
+            json: raw.json,
+            strict: raw.strict,
         }));
     }
     if command.as_deref() == Some("runtime") {
@@ -2953,6 +2984,12 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
             );
         }
     };
+    jobs::arm_timing_history(
+        config.jobs.timing_history,
+        runtime_paths
+            .profile_data_dir(&cli.active_profile)
+            .join("jobs"),
+    );
     cache_memory::configure(config.memory.cache_budget_mib);
     if let Some(notice) = provider_filter::take_process_notice() {
         let _ = std::io::Write::write_all(&mut stderr, format!("{notice}\n").as_bytes());
@@ -4086,6 +4123,10 @@ async fn run_headless(cli: CliArgs) -> headless::HeadlessExit {
     if let Some(server) = local_server.as_mut() {
         server.shutdown().await;
     }
+    if let Some(manager) = jobs::JobManager::process_started() {
+        manager.shutdown().await;
+    }
+    jobs::close_session_temporary_directory(run_id);
     exit
 }
 
@@ -5013,6 +5054,12 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     };
     let _ = cli.filter;
     let mut config = config_store.load()?;
+    jobs::arm_timing_history(
+        config.jobs.timing_history,
+        runtime_paths
+            .profile_data_dir(&cli.active_profile)
+            .join("jobs"),
+    );
     cache_memory::configure(config.memory.cache_budget_mib);
     let filter_notice = provider_filter::take_process_notice();
     let keep_awake_availability = configure_keep_awake_for_launch(&cli, &config);
@@ -5713,7 +5760,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         }
     }
 
-    let mut tui = tui::event::Tui::new(state.mouse_mode)?;
+    let mut tui = tui::event::Tui::new_with_screen_reader(state.mouse_mode, state.screen_reader)?;
     if let Some(picker) = tui.take_image_picker() {
         state.image_preview.borrow_mut().install(picker);
     }
@@ -6397,6 +6444,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     stream_tx = sender.clone();
                                 }
                                 watch_manager.shutdown_owner(closed.job_owner).await;
+                                job_manager.shutdown_owned(closed.job_owner).await;
+                                if let Some(session_id) =
+                                    closed.job_owner.session_id.or_else(|| {
+                                        closed.current_session.as_ref().map(|session| session.id)
+                                    })
+                                {
+                                    jobs::close_session_temporary_directory(session_id);
+                                }
                                 if let Some(manager) = closed.agents.take() {
                                     manager.shutdown().await;
                                 }
@@ -6703,6 +6758,23 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                             }
                             event_result = tui.next_event_async() => {
                                 let event = event_result?;
+                                if let tui::Event::Key(code, modifiers) = &event {
+                                    if tui::event::is_terminal_suspend_key(*code, *modifiers) {
+                                        #[cfg(unix)]
+                                        {
+                                            tui.suspend_for_job_control().await?;
+                                            tui.draw(&state)?;
+                                        }
+                                        #[cfg(not(unix))]
+                                        {
+                                            state.status_message = Some(
+                                                tui::event::WINDOWS_JOB_CONTROL_HINT.into(),
+                                            );
+                                            tui.draw(&state)?;
+                                        }
+                                        continue;
+                                    }
+                                }
                                 if state.checkpoint_in_flight && matches!(&event,
                                     tui::Event::Key(KeyCode::Char('c'), KeyModifiers::CONTROL)
                                     | tui::Event::Key(KeyCode::Esc, KeyModifiers::NONE))
@@ -6750,12 +6822,15 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     && state.streaming.is_some()
                                     && matches!(&event, tui::Event::Paste(_) | tui::Event::Key(KeyCode::Char(_), KeyModifiers::NONE | KeyModifiers::SHIFT))
                                 {
-                                    interrupt_active_turn(&mut state, TurnTaskHandles {
+                                    let journal_warning = interrupt_active_turn(&mut state, TurnTaskHandles {
                                         stream: &mut cancel_handle, tools: &mut tool_task_handle,
                                         approval: &mut approval_task_handle, goal: &mut goal_task_handle,
                                     });
                                     state.turn_recovery.notice = None;
                                     state.status_message = Some("Automatic replacement cancelled for your new draft".into());
+                                    if let Some(warning) = journal_warning {
+                                        append_turn_journal_persist_warning(&mut state, &warning);
+                                    }
                                 }
                                 if !matches!(event, tui::Event::Tick) { harness_idle.user_activity(); }
                                 let cursor_before_tick = state.cursor_blink_visible;
@@ -7377,11 +7452,15 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     crate::workflow::WorkflowPauseReason::InteractionCancelled,
                                                 )
                                             {
-                                                state.manual_resolutions.clear();
-                                                state.approval_queue.clear();
-                                                state.active_turn_route = None;
-                                                state.turn_lifecycle.cancel();
-                                                state.outcome_tracker.record_interrupt();
+                                                interrupt_active_turn(
+                                                    &mut state,
+                                                    TurnTaskHandles {
+                                                        stream: &mut cancel_handle,
+                                                        tools: &mut tool_task_handle,
+                                                        approval: &mut approval_task_handle,
+                                                        goal: &mut goal_task_handle,
+                                                    },
+                                                );
                                                 state.status_message =
                                                     Some("Workflow paused after input was cancelled".into());
                                                 let _ = save_current_session(&mut state, &session_store);
@@ -7419,6 +7498,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                 }
                                 if let tui::Event::Key(code, modifiers) = &event {
                                     if tui::input::approval_card_owns_key(&state, *code, *modifiers) {
+                                        if !approval_answer_is_live(&state) {
+                                            reject_stale_approval_answer(&mut state);
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
                                         let rows = crate::app::approval_rows(&state);
                                         let selected = state.approval_queue.selected_index(&rows);
                                         let resolved = match *code {
@@ -7477,6 +7561,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 other
                                             }
                                         };
+                                        if !matches!(resolved, KeyCode::Char('a')) {
+                                            state.approval_queue.clear_yolo_confirm();
+                                        }
                                         if hold_allow_when_hidden_command(
                                             &mut state,
                                             resolved,
@@ -7701,21 +7788,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     }
                                                 }
                                             }
-                                            KeyCode::Char('A') => {
-                                                let card_id = state.approval_queue.current_card_id();
-                                                if let Some(id) = card_id {
-                                                    if state.approval_queue.bind_answer(
-                                                        id,
-                                                        crate::app::CardAnswer::Always,
-                                                    ) {
-                                                        let mut grants = state
-                                                            .session_grants
-                                                            .lock()
-                                                            .unwrap_or_else(|poison| poison.into_inner());
-                                                        state.approval_queue.remember_always_grant(&mut grants);
-                                                    }
-                                                }
-                                            }
                                             KeyCode::Char('n') | KeyCode::Esc => {
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     if checkpoint::is_turn_card(&pa.tool_id) {
@@ -7831,10 +7903,19 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }
                                             }
                                             KeyCode::Char('a') => {
-                                                state.approval = ApprovalMode::RunEverything;
+                                                if !apply_approval_yolo_press(
+                                                    &mut state,
+                                                    std::time::Instant::now(),
+                                                ) {
+                                                    tui.draw(&state)?;
+                                                    continue;
+                                                }
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     if state.approval_queue.mark_in_flight() {
-                                                        state.status_message = Some(format!("Executing {} (YOLO)…", pa.tool_name));
+                                                        state.status_message = Some(format!(
+                                                            "Yolo on for this session · executing {}…",
+                                                            pa.tool_name
+                                                        ));
                                                         let tx = stream_tx.clone();
                                                         let gen = state.stream_generation;
                                                         let workspace = state.workspace.clone();
@@ -8364,28 +8445,60 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 );
                                             }
                                             tui::commands::InputAction::Steer { text, queued_id } => {
-                                                let text = steer_model_text(&text, true);
-                                                if let Some(expanded) = prepare_interrupt_submission(
-                                                    &mut state,
-                                                    &text,
-                                                    queued_id,
-                                                    &session_store,
-                                                    TurnTaskHandles {
-                                                        stream: &mut cancel_handle,
-                                                        tools: &mut tool_task_handle,
-                                                        approval: &mut approval_task_handle,
-                                                        goal: &mut goal_task_handle,
-                                                    },
-                                                ) {
-                                                    if !start_composer_attachment_resolution(
-                                                        &mut state, text.clone(), expanded.clone(), &stream_tx,
-                                                    ) {
-                                                        continue_tui_submission(
-                                                            &mut state, &config, &session_store, &stream_tx,
-                                                            &mut cancel_handle, &hook_runner, &mut hook_generation,
-                                                            &mut hook_task_handle, &mut pending_hook_submission,
-                                                            text, expanded,
+                                                if crate::steer::hold_running_command_for_steer(
+                                                    &job_manager,
+                                                    config.agent.steer_running_command,
+                                                    state.job_owner,
+                                                )
+                                                .await
+                                                {
+                                                    if let Some(id) = queued_id {
+                                                        state.input_queue.remove_by_id(id);
+                                                        state.restored_queue_ids.remove(&id);
+                                                    }
+                                                    state.input_queue.enqueue_with_delivery(
+                                                        text,
+                                                        queue::QueueDelivery::Steer,
+                                                    );
+                                                    pause_active_goal(
+                                                        &mut state,
+                                                        crate::goal::GoalPauseReason::UserInput,
+                                                    );
+                                                    if let Err(error) =
+                                                        save_current_session(&mut state, &session_store)
+                                                    {
+                                                        state.status_message = Some(format!(
+                                                            "Steered for the next tool boundary · session save failed: {error}"
+                                                        ));
+                                                    } else {
+                                                        state.status_message = Some(
+                                                            "Steered for the next tool boundary".into(),
                                                         );
+                                                    }
+                                                } else {
+                                                    let text = steer_model_text(&text, true);
+                                                    if let Some(expanded) = prepare_interrupt_submission(
+                                                        &mut state,
+                                                        &text,
+                                                        queued_id,
+                                                        &session_store,
+                                                        TurnTaskHandles {
+                                                            stream: &mut cancel_handle,
+                                                            tools: &mut tool_task_handle,
+                                                            approval: &mut approval_task_handle,
+                                                            goal: &mut goal_task_handle,
+                                                        },
+                                                    ) {
+                                                        if !start_composer_attachment_resolution(
+                                                            &mut state, text.clone(), expanded.clone(), &stream_tx,
+                                                        ) {
+                                                            continue_tui_submission(
+                                                                &mut state, &config, &session_store, &stream_tx,
+                                                                &mut cancel_handle, &hook_runner, &mut hook_generation,
+                                                                &mut hook_task_handle, &mut pending_hook_submission,
+                                                                text, expanded,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -10446,18 +10559,20 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         if let Some(boundary) = state.soft_pause.take_resume() {
                                             match boundary {
                                                 activity::SoftPauseBoundary::Tools => {
-                                                    tool_task_handle = start_completed_tool_batch(
-                                                        &mut state,
-                                                        &config,
-                                                        &stream_tx,
-                                                        &hook_runner,
-                                                    );
-                                                    if tool_task_handle.is_none() {
-                                                        state.turn_lifecycle.fail();
-                                                        state.outcome_tracker.record_failure();
-                                                        state.status_message = Some(
-                                                            "Could not resume tools; use /retry to branch".into(),
+                                                    if !state.tool_batch_in_flight {
+                                                        tool_task_handle = start_completed_tool_batch(
+                                                            &mut state,
+                                                            &config,
+                                                            &stream_tx,
+                                                            &hook_runner,
                                                         );
+                                                        if tool_task_handle.is_none() {
+                                                            state.turn_lifecycle.fail();
+                                                            state.outcome_tracker.record_failure();
+                                                            state.status_message = Some(
+                                                                "Could not resume tools; use /retry to branch".into(),
+                                                            );
+                                                        }
                                                     }
                                                 }
                                                 activity::SoftPauseBoundary::Provider => {
@@ -11070,25 +11185,16 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         let _ = save_current_session(&mut state, &session_store);
                                     }
                                     if state.workflow_pause_requested {
-                                        state.workflow_pause_requested = false;
-                                        if let Some(handle) = cancel_handle.take() {
-                                            handle.abort();
-                                        }
-                                        if state.streaming.is_some() {
-                                            finish_active_usage(&state, usage::UsageOutcome::Cancelled);
-                                            preserve_interrupted_assistant(&mut state);
-                                        }
-                                        state.workflow_execution = None;
-                                        state.workflow_control_prompt = None;
-                                        state.workflow_next_requested = false;
-                                        state.workflow_usable_output = false;
-                                        state.workflow_tool_started = false;
-                                        state.active_turn_route = None;
-                                        state.active_turn_start_message_count = None;
-                                        state.turn_lifecycle.cancel();
-                                        state.outcome_tracker.record_interrupt();
-                                        state.status_message = Some("Workflow paused".into());
-                                        let _ = save_current_session(&mut state, &session_store);
+                                        apply_requested_workflow_pause(
+                                            &mut state,
+                                            &session_store,
+                                            TurnTaskHandles {
+                                                stream: &mut cancel_handle,
+                                                tools: &mut tool_task_handle,
+                                                approval: &mut approval_task_handle,
+                                                goal: &mut goal_task_handle,
+                                            },
+                                        );
                                     }
                                     if state.workflow_start_requested {
                                         state.workflow_start_requested = false;
@@ -11224,21 +11330,26 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         let _ = manager.catalog().await;
                                                         Ok(())
                                                     } else if let Some(rest) = request.strip_prefix("trust-manifest ") {
-                                                        let mut parts = rest.split_whitespace();
-                                                        let server = parts.next().unwrap_or("");
-                                                        let sha256 = parts.next().unwrap_or("");
-                                                        if server.is_empty() || sha256.is_empty() || parts.next().is_some() {
-                                                            Err("Usage: /mcp trust-manifest <server> <sha256>".into())
-                                                        } else {
-                                                            manager
-                                                                .trust_manifest(server, sha256)
-                                                                .await
-                                                                .map_err(|error| error.to_string())?;
-                                                            let _ = manager.catalog().await;
-                                                            Ok(())
+                                                        match mcp::parse_trust_manifest_command(rest) {
+                                                            Ok(mcp::TrustManifestCommand::Reprint { server }) => {
+                                                                manager
+                                                                    .manifest_reapproval_text(&server)
+                                                                    .await
+                                                                    .map_err(|error| error.to_string())?;
+                                                                Ok(())
+                                                            }
+                                                            Ok(mcp::TrustManifestCommand::Confirm { server, sha256 }) => {
+                                                                manager
+                                                                    .trust_manifest(&server, &sha256)
+                                                                    .await
+                                                                    .map_err(|error| error.to_string())?;
+                                                                let _ = manager.catalog().await;
+                                                                Ok(())
+                                                            }
+                                                            Err(usage) => Err(usage.into()),
                                                         }
                                                     } else {
-                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]".into())
+                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> [<sha256>]]".into())
                                                     }
                                                 }
                                                 .await;
@@ -12697,12 +12808,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         open_hook_manager(&mut state, String::new());
                                                     }
                                                 } else if has_tools {
-                                                    tool_task_handle = start_completed_tool_batch_or_pause(
-                                                        &mut state,
-                                                        &config,
-                                                        &stream_tx,
-                                                        &hook_runner,
-                                                    );
+                                                    if !state.tool_batch_in_flight {
+                                                        tool_task_handle = start_completed_tool_batch_or_pause(
+                                                            &mut state,
+                                                            &config,
+                                                            &stream_tx,
+                                                            &hook_runner,
+                                                        );
+                                                    }
                                                 } else if state.mechanistic_verification_failed {
                                                     block_unresolved_mechanistic_verification(&mut state);
                                                 } else {
@@ -13155,6 +13268,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             tui.draw(&state)?;
                                             continue;
                                         }
+                                        if !state.turn_lifecycle.is_active() {
+                                            cancel_handle = None;
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
                                         state.server_loop_resamples = 0;
                                         cancel_handle = None;
                                         if state.turn_recovery.context.as_ref().is_some_and(|context| context.attempt == 1) {
@@ -13178,10 +13296,29 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     || state.workflow_execution.is_some(),
                                             )
                                         });
-                                        let repeated_unavailable = finalized_tool_calls
-                                            .as_ref()
-                                            .and_then(|result| result.as_ref().err())
-                                            .cloned();
+                                        if streamed_tool_finalize_is_incomplete(
+                                            state.streaming.is_some(),
+                                            finalized_tool_calls.as_ref(),
+                                        ) {
+                                            fail_interactive_incomplete_tool_call(&mut state);
+                                            let _ = fail_active_workflow_step(
+                                                &mut state,
+                                                &config,
+                                                &session_store,
+                                                &stream_tx,
+                                                &mut cancel_handle,
+                                                crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL,
+                                                true,
+                                            );
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
+                                        let repeated_unavailable = match finalized_tool_calls.as_ref() {
+                                            Some(Err(
+                                                FinalizeStreamedToolCallsError::RepeatedUnavailable(name),
+                                            )) => Some(name.clone()),
+                                            _ => None,
+                                        };
                                         if let Some(name) = repeated_unavailable {
                                             finish_active_usage(&state, usage::UsageOutcome::Failed);
                                             preserve_failed_assistant(&mut state);
@@ -13233,9 +13370,23 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             streaming.generation_duration_at(std::time::Instant::now())
                                         });
                                         if let Some(streaming) = state.streaming.take() {
-                                            let (tool_calls, recovered_unavailable) = finalized_tool_calls
-                                                .expect("streaming tool calls were finalized above")
-                                                .expect("repeated unavailable calls returned before completion");
+                                            let Some(Ok((tool_calls, recovered_unavailable))) =
+                                                finalized_tool_calls
+                                            else {
+                                                state.streaming = Some(streaming);
+                                                fail_interactive_incomplete_tool_call(&mut state);
+                                                let _ = fail_active_workflow_step(
+                                                    &mut state,
+                                                    &config,
+                                                    &session_store,
+                                                    &stream_tx,
+                                                    &mut cancel_handle,
+                                                    crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL,
+                                                    true,
+                                                );
+                                                tui.draw(&state)?;
+                                                continue;
+                                            };
                                             let has_tools = !tool_calls.is_empty();
                                             if state.mechanistic_preflight_pending_assessment && !has_tools {
                                                 state.mechanistic_preflight_pending_assessment = false;
@@ -13410,12 +13561,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }));
                                                 state.active_hook_abort = hook_task_handle.as_ref().map(tokio::task::JoinHandle::abort_handle);
                                             } else if has_tools {
-                                                tool_task_handle = start_completed_tool_batch_or_pause(
-                                                    &mut state,
-                                                    &config,
-                                                    &stream_tx,
-                                                    &hook_runner,
-                                                );
+                                                if !state.tool_batch_in_flight {
+                                                    tool_task_handle = start_completed_tool_batch_or_pause(
+                                                        &mut state,
+                                                        &config,
+                                                        &stream_tx,
+                                                        &hook_runner,
+                                                    );
+                                                }
                                             } else if state.mechanistic_verification_failed {
                                                 block_unresolved_mechanistic_verification(&mut state);
                                             } else {
@@ -13851,6 +14004,12 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     }
                                     StreamMsg::ToolBatch(outcome, _) => {
                                         tool_task_handle = None;
+                                        state.tool_batch_in_flight = false;
+                                        state.tool_batch_cancel = None;
+                                        if !state.turn_lifecycle.is_active() {
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
                                         if let Some(routed) = outcome.routed_capsule.as_ref() {
                                             state.mechanistic_capsules.entries.push(
                                                 session::MechanisticCapsuleIndexEntryV1 {
@@ -16492,11 +16651,39 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
     }
     watch_manager.shutdown_owner(state.job_owner).await;
     job_manager.shutdown().await;
+    close_interactive_session_temporary_directories(&state);
     state.outcome_tracker.persist();
     if let Some(sink) = state.outcome_tracker.sink() {
         sink.flush_async().await;
     }
     Ok(session_exit_handoff(&state))
+}
+
+fn close_interactive_session_temporary_directories(state: &AppState) {
+    let mut session_ids = Vec::new();
+    if let Some(session_id) = state.job_owner.session_id {
+        session_ids.push(session_id);
+    }
+    if let Some(session) = state.current_session.as_ref() {
+        session_ids.push(session.id);
+    }
+    if let Some(deck) = state.pane_deck.as_ref() {
+        for pane_id in deck.ids() {
+            if let Some(pane) = deck.pane(state, pane_id) {
+                if let Some(session_id) = pane.job_owner.session_id {
+                    session_ids.push(session_id);
+                }
+                if let Some(session) = pane.current_session.as_ref() {
+                    session_ids.push(session.id);
+                }
+            }
+        }
+    }
+    session_ids.sort();
+    session_ids.dedup();
+    for session_id in session_ids {
+        jobs::close_session_temporary_directory(session_id);
+    }
 }
 
 fn completion_notifications_enabled(
@@ -19474,6 +19661,23 @@ struct ApprovalAmendmentResult {
     prepared: Result<workspace::PreparedToolInvocation, String>,
 }
 
+fn apply_approval_yolo_press(state: &mut AppState, now: std::time::Instant) -> bool {
+    if state.approval == ApprovalMode::RunEverything {
+        return true;
+    }
+    match state.approval_queue.press_yolo_card_key(now) {
+        crate::app::YoloCardPress::Armed => {
+            state.status_message = Some(crate::app::YOLO_CONFIRM_PROMPT.into());
+            false
+        }
+        crate::app::YoloCardPress::Confirmed => {
+            state.approval = ApprovalMode::RunEverything;
+            state.status_message = Some("Yolo on for this session".into());
+            true
+        }
+    }
+}
+
 fn hold_allow_when_hidden_command(
     state: &mut AppState,
     resolved: KeyCode,
@@ -20605,7 +20809,7 @@ fn open_config_hub(
                 ),
                 setting_choice(
                     "Auto-review",
-                    "Allow the local safe-tool check",
+                    "Auto-run local tools inside the sandbox",
                     crate::app::ConfigHubAction::ApprovalSave(true),
                     None,
                 ),
@@ -23313,7 +23517,7 @@ fn execute_command_action(
                 (
                     ApprovalMode::AutoReview,
                     "auto-review",
-                    "Auto-review on · CA-local safe-tool/command evaluation (not a remote classifier)",
+                    "Auto-review on · local tools including writes and commands run inside the sandbox; network, privilege, and other gates still ask (not a remote classifier)",
                 )
             };
             if !state.run_capabilities.config_writes {
@@ -31271,6 +31475,11 @@ fn apply_session_state(
     mut loaded: session::SessionV2,
     restore_workspace: bool,
 ) {
+    let previous_session_id = state
+        .current_session
+        .as_ref()
+        .map(|session| session.id)
+        .or(state.job_owner.session_id);
     if let Err(error) = state
         .request_store
         .restore_host_contexts(loaded.id, loaded.host_contexts.clone())
@@ -31365,6 +31574,11 @@ fn apply_session_state(
         .work_state
         .pause_agent_graph_after_restore(chrono::Utc::now());
     state.job_owner.session_id = Some(loaded.id);
+    if previous_session_id.is_some_and(|previous| previous != loaded.id) {
+        if let Some(previous) = previous_session_id {
+            jobs::close_session_temporary_directory(previous);
+        }
+    }
     state.checkpoint_generation = state.checkpoint_generation.wrapping_add(1);
     state.checkpoint_in_flight = false;
     state.messages = loaded.messages.clone();
@@ -33765,6 +33979,9 @@ fn apply_stream_failure(
             || !streaming.tool_calls.is_empty()
     });
     preserve_failed_assistant(state);
+    if error.is_incomplete_tool_call() {
+        record_incomplete_tool_call_in_transcript(state);
+    }
     state.active_turn_route = None;
     state.turn_start = None;
     state.soft_pause.clear();
@@ -33778,45 +33995,59 @@ fn apply_stream_failure(
     state.retry_boundary = retry_boundary;
     state.active_turn_start_message_count = None;
     let paused = pause_active_goal(state, crate::goal::GoalPauseReason::EvaluationFailed);
-    let mut message = match error {
-        agent::stream::ProviderError::Http { status: 401, .. } => format!(
-            "Authentication rejected for {provider} (HTTP 401). Run /provider setup {provider}, then /retry"
-        ),
-        agent::stream::ProviderError::Http { status: 403, .. } => format!(
-            "Access denied for {provider} (HTTP 403). Check the key or account permissions in /provider setup {provider}, then /retry"
-        ),
-        agent::stream::ProviderError::MissingEnvironment(variable) => format!(
-            "Environment variable {variable} is not set for {provider}. Run /provider setup {provider}, then /retry"
-        ),
-        _ if output_started => format!("Output interrupted ({provider} · {}). /errors · /retry", category.label()),
-        agent::stream::ProviderError::Http {
-            status: 400,
-            body_excerpt,
-        } if dangling_failed_user_turn(state).is_some() => {
-            if let Some(excerpt) = body_excerpt
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-            {
-                let excerpt: String = excerpt.chars().take(96).collect();
-                format!("Request rejected (400) by {provider}: {excerpt}")
-            } else {
-                format!("Request rejected (400) by {provider}. Resend for a clean branch.")
+    let mut message = if error.is_incomplete_tool_call() {
+        crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL.to_string()
+    } else {
+        match error {
+            agent::stream::ProviderError::Http { status: 401, .. } => format!(
+                "Authentication rejected for {provider} (HTTP 401). Run /provider setup {provider}, then /retry"
+            ),
+            agent::stream::ProviderError::Http { status: 403, .. } => format!(
+                "Access denied for {provider} (HTTP 403). Check the key or account permissions in /provider setup {provider}, then /retry"
+            ),
+            agent::stream::ProviderError::MissingEnvironment(variable) => format!(
+                "Environment variable {variable} is not set for {provider}. Run /provider setup {provider}, then /retry"
+            ),
+            _ if output_started => format!(
+                "Output interrupted ({provider} · {}). /errors · /retry",
+                category.label()
+            ),
+            agent::stream::ProviderError::Http {
+                status: 400,
+                body_excerpt,
+            } if dangling_failed_user_turn(state).is_some() => {
+                if let Some(excerpt) = body_excerpt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    let excerpt: String = excerpt.chars().take(96).collect();
+                    format!("Request rejected (400) by {provider}: {excerpt}")
+                } else {
+                    format!("Request rejected (400) by {provider}. Resend for a clean branch.")
+                }
             }
+            agent::stream::ProviderError::Transport(_)
+            | agent::stream::ProviderError::Http {
+                status: 429 | 500 | 502 | 503 | 504,
+                ..
+            } if dangling_failed_user_turn(state).is_some() => {
+                format!(
+                    "No reply ({provider} · {}). /errors · /retry",
+                    category.label()
+                )
+            }
+            _ if dangling_failed_user_turn(state).is_some() => {
+                format!(
+                    "Request failed ({provider} · {}). /errors · /retry",
+                    category.label()
+                )
+            }
+            _ => format!(
+                "Continuation failed ({provider} · {}). /errors · /retry",
+                category.label()
+            ),
         }
-        agent::stream::ProviderError::Transport(_)
-        | agent::stream::ProviderError::Http {
-            status: 429 | 500 | 502 | 503 | 504,
-            ..
-        } if dangling_failed_user_turn(state).is_some() => {
-            format!(
-                "No reply ({provider} · {}). /errors · /retry", category.label()
-            )
-        }
-        _ if dangling_failed_user_turn(state).is_some() => {
-            format!("Request failed ({provider} · {}). /errors · /retry", category.label())
-        }
-        _ => format!("Continuation failed ({provider} · {}). /errors · /retry", category.label()),
     };
     if paused {
         message.push_str(". Goal paused; run /goal resume after repairing the failure");
@@ -33841,6 +34072,9 @@ fn safe_provider_failure(provider: &str, error: &agent::stream::ProviderError) -
             if detail.starts_with("Primary sign-in failed") =>
         {
             detail.clone()
+        }
+        error if error.is_incomplete_tool_call() => {
+            crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL.to_string()
         }
         _ => format!(
             "provider {provider} failed: {}",
@@ -34058,9 +34292,23 @@ fn is_composer_stop_key(state: &AppState, event: &tui::Event) -> bool {
         && !any_overlay_open(state))
 }
 
+fn turn_journal_persist_warning(action: &str, error: &dyn std::fmt::Display) -> String {
+    format!("In-flight turn journal {action} failed: {error}")
+}
+
+fn append_turn_journal_persist_warning(state: &mut AppState, warning: &str) {
+    state.status_message = Some(match state.status_message.as_deref() {
+        Some(existing) if !existing.is_empty() && existing != warning => {
+            format!("{existing} · {warning}")
+        }
+        _ => warning.to_string(),
+    });
+}
+
 /// Cancel the old turn before validating or starting a replacement. Already
 /// queued stream/tool events are invalid as soon as the user interrupts.
-fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
+fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) -> Option<String> {
+    let mut journal_warning = None;
     state.task_filter_send_authorized = false;
     state
         .work_state
@@ -34110,6 +34358,10 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
     }
     state.prepared_memory_query = None;
     state.discovery_batch = None;
+    state.tool_batch_in_flight = false;
+    if let Some(cancel) = state.tool_batch_cancel.take() {
+        let _ = cancel.send(true);
+    }
     if state
         .turn_recovery
         .context
@@ -34132,7 +34384,12 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
             .iter()
             .map(|(id, name, arguments)| (id.as_str(), name.as_str(), arguments.as_str()))
             .collect::<Vec<_>>();
-        let _ = turn_journal::cancel_unfinished_tools(session_id, &pending_refs);
+        if let Err(error) = turn_journal::cancel_unfinished_tools(session_id, &pending_refs) {
+            let warning = turn_journal_persist_warning("cancel", &error);
+            eprintln!("ca: {warning}");
+            state.status_message = Some(warning.clone());
+            journal_warning = Some(warning);
+        }
     }
     state.plan_execute_requested = None;
     state.plan_execute_route = None;
@@ -34174,6 +34431,35 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
     state
         .restored_queue_ids
         .extend(state.input_queue.items().map(|item| item.id));
+    journal_warning
+}
+
+fn apply_requested_workflow_pause(
+    state: &mut AppState,
+    session_store: &session::SessionStore,
+    tasks: TurnTaskHandles<'_>,
+) {
+    if !state.workflow_pause_requested {
+        return;
+    }
+    interrupt_active_turn(state, tasks);
+    state.status_message = Some("Workflow paused".into());
+    let _ = save_current_session(state, session_store);
+}
+
+fn approval_answer_is_live(state: &AppState) -> bool {
+    state
+        .approval_queue
+        .accepts_answer_for_turn(state.stream_generation)
+}
+
+fn reject_stale_approval_answer(state: &mut AppState) {
+    if let Some(approval) = state.approval_queue.current().cloned() {
+        apply_tool_result(state, &approval.tool_id, "Cancelled", ToolStatus::Error);
+    }
+    state.approval_queue.clear();
+    state.manual_resolutions.clear();
+    state.status_message = Some("Late approval rejected; the turn is no longer active".into());
 }
 
 fn stop_active_turn(
@@ -34190,7 +34476,7 @@ fn stop_active_turn(
             .workflow_run
             .as_ref()
             .is_some_and(|run| !run.status.is_terminal());
-    interrupt_active_turn(state, tasks);
+    let journal_warning = interrupt_active_turn(state, tasks);
     if let Some(goal) = state.goal_state.as_mut().filter(|_| active_goal) {
         let _ = goal.stop(crate::goal::GoalStatus::Interrupted, chrono::Utc::now());
     }
@@ -34211,6 +34497,9 @@ fn stop_active_turn(
             state.status_message = Some(format!("Stopped · session save failed: {error}"));
         }
     }
+    if let Some(warning) = journal_warning {
+        append_turn_journal_persist_warning(state, &warning);
+    }
 }
 
 fn prepare_interrupt_submission(
@@ -34220,7 +34509,7 @@ fn prepare_interrupt_submission(
     session_store: &session::SessionStore,
     tasks: TurnTaskHandles<'_>,
 ) -> Option<String> {
-    interrupt_active_turn(state, tasks);
+    let journal_warning = interrupt_active_turn(state, tasks);
     // Keep a recoverable draft if validation, persistence, or a prompt hook fails.
     state.input = text.to_string();
     state.input_cursor = state.input.len();
@@ -34228,6 +34517,9 @@ fn prepare_interrupt_submission(
         Ok(expanded) => expanded,
         Err(error) => {
             state.status_message = Some(format!("Stopped · attachment validation failed: {error}"));
+            if let Some(warning) = journal_warning.as_deref() {
+                append_turn_journal_persist_warning(state, warning);
+            }
             return None;
         }
     };
@@ -34237,7 +34529,13 @@ fn prepare_interrupt_submission(
     }
     if let Err(error) = save_current_session(state, session_store) {
         state.status_message = Some(format!("Stopped · queue save failed: {error} · draft kept"));
+        if let Some(warning) = journal_warning.as_deref() {
+            append_turn_journal_persist_warning(state, warning);
+        }
         return None;
+    }
+    if let Some(warning) = journal_warning {
+        append_turn_journal_persist_warning(state, &warning);
     }
     state.input_history.push(text.to_string());
     if state.input_history.len() > 100 {
@@ -36906,11 +37204,76 @@ fn streamed_tool_calls_for_finalization(streaming: &StreamingState) -> Vec<Parti
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FinalizeStreamedToolCallsError {
+    Incomplete,
+    RepeatedUnavailable(String),
+}
+
+fn streamed_partial_tool_call_complete(call: &PartialToolCall) -> bool {
+    call.id.as_deref().is_some_and(|id| !id.is_empty())
+        && call.name.as_deref().is_some_and(|name| !name.is_empty())
+        && agent::stream::normalized_tool_arguments(&call.arguments).is_ok()
+}
+
+fn streamed_tool_finalize_is_incomplete(
+    streaming_present: bool,
+    finalized: Option<&Result<(Vec<ToolCall>, bool), FinalizeStreamedToolCallsError>>,
+) -> bool {
+    matches!(
+        (streaming_present, finalized),
+        (true, Some(Err(FinalizeStreamedToolCallsError::Incomplete)))
+            | (true, None)
+            | (false, Some(_))
+    )
+}
+
+fn record_incomplete_tool_call_in_transcript(state: &mut AppState) {
+    let message = crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL;
+    if state
+        .messages
+        .last()
+        .is_some_and(|last| last.content == message)
+    {
+        return;
+    }
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: message.into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: chrono::Utc::now(),
+        response_items: Vec::new(),
+    });
+}
+
+fn fail_interactive_incomplete_tool_call(state: &mut AppState) {
+    finish_active_usage(state, usage::UsageOutcome::Failed);
+    preserve_failed_assistant(state);
+    record_incomplete_tool_call_in_transcript(state);
+    state.active_turn_route = None;
+    state.turn_start = None;
+    state.soft_pause.clear();
+    reset_loop_guard_state(state);
+    state.turn_lifecycle.fail();
+    state.outcome_tracker.record_failure();
+    state.retry_boundary = replay_retry_boundary(state);
+    state.active_turn_start_message_count = None;
+    state.status_message = Some(crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL.into());
+}
+
 fn finalize_streamed_tool_calls(
     partial: Vec<PartialToolCall>,
     advertised: &std::collections::HashSet<String>,
     recovery_already_used: bool,
-) -> Result<(Vec<ToolCall>, bool), String> {
+) -> Result<(Vec<ToolCall>, bool), FinalizeStreamedToolCallsError> {
+    if partial
+        .iter()
+        .any(|call| !streamed_partial_tool_call_complete(call))
+    {
+        return Err(FinalizeStreamedToolCallsError::Incomplete);
+    }
     let first_unavailable = partial.iter().find_map(|call| {
         call.name
             .as_ref()
@@ -36918,39 +37281,47 @@ fn finalize_streamed_tool_calls(
     });
     if recovery_already_used {
         if let Some(name) = first_unavailable {
-            return Err(name.clone());
+            return Err(FinalizeStreamedToolCallsError::RepeatedUnavailable(
+                name.clone(),
+            ));
         }
     }
     let recovered = first_unavailable.is_some();
     let rejection = recovered.then(|| unavailable_tool_result(advertised));
-    let calls = partial
-        .into_iter()
-        .map(|partial| {
-            let name = partial.name.unwrap_or_default();
-            let available = advertised.contains(name.as_str());
-            let (arguments, arguments_retrieved_spans) =
-                agent::stream::restored_tool_arguments_with_spans(&partial.arguments);
-            ToolCall {
-                observation: None,
-                output_source: None,
-                arguments_retrieved_spans,
-                id: partial.id.unwrap_or_default(),
-                name,
-                arguments,
-                status: if available {
-                    ToolStatus::Running
-                } else {
-                    ToolStatus::Error
-                },
-                output: (!available).then(|| {
-                    rejection
-                        .clone()
-                        .unwrap_or_else(|| unavailable_tool_result(advertised))
-                }),
-                started_at: Some(chrono::Utc::now()),
-            }
-        })
-        .collect();
+    let mut calls = Vec::with_capacity(partial.len());
+    for partial in partial {
+        let Some(id) = partial.id.filter(|id| !id.is_empty()) else {
+            return Err(FinalizeStreamedToolCallsError::Incomplete);
+        };
+        let Some(name) = partial.name.filter(|name| !name.is_empty()) else {
+            return Err(FinalizeStreamedToolCallsError::Incomplete);
+        };
+        let Ok(normalized) = agent::stream::normalized_tool_arguments(&partial.arguments) else {
+            return Err(FinalizeStreamedToolCallsError::Incomplete);
+        };
+        let available = advertised.contains(name.as_str());
+        let (arguments, arguments_retrieved_spans) =
+            agent::stream::restored_tool_arguments_with_spans(&normalized);
+        calls.push(ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans,
+            id,
+            name,
+            arguments,
+            status: if available {
+                ToolStatus::Running
+            } else {
+                ToolStatus::Error
+            },
+            output: (!available).then(|| {
+                rejection
+                    .clone()
+                    .unwrap_or_else(|| unavailable_tool_result(advertised))
+            }),
+            started_at: Some(chrono::Utc::now()),
+        });
+    }
     Ok((calls, recovered))
 }
 
@@ -39132,12 +39503,115 @@ fn update_agent_request_options(state: &AppState, config: &CaConfig) {
     }
 }
 
+#[cfg(test)]
+struct ToolBatchTestGate {
+    entered: tokio::sync::watch::Sender<bool>,
+    release: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+struct ToolBatchTestGateHandle {
+    call_id: String,
+    entered: tokio::sync::watch::Receiver<bool>,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(test)]
+impl ToolBatchTestGateHandle {
+    async fn wait_until_entered(&mut self) {
+        while !*self.entered.borrow() {
+            if self.entered.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn release(&self) {
+        let _ = self.release.send(true);
+    }
+}
+
+#[cfg(test)]
+impl Drop for ToolBatchTestGateHandle {
+    fn drop(&mut self) {
+        self.release();
+        tool_batch_test_gates()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&self.call_id);
+    }
+}
+
+#[cfg(test)]
+fn tool_batch_test_gates(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ToolBatchTestGate>>>
+{
+    static GATES: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ToolBatchTestGate>>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    &GATES
+}
+
+#[cfg(test)]
+fn install_tool_batch_test_gate(call_id: &str) -> ToolBatchTestGateHandle {
+    let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    tool_batch_test_gates()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(
+            call_id.to_string(),
+            std::sync::Arc::new(ToolBatchTestGate {
+                entered: entered_tx,
+                release: release_rx,
+            }),
+        );
+    ToolBatchTestGateHandle {
+        call_id: call_id.to_string(),
+        entered: entered_rx,
+        release: release_tx,
+    }
+}
+
+#[cfg(test)]
+async fn wait_for_tool_batch_test_gate(tool_calls: &[ToolCall]) {
+    let Some(call_id) = tool_calls.first().map(|call| call.id.clone()) else {
+        return;
+    };
+    let gate = tool_batch_test_gates()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&call_id)
+        .cloned();
+    let Some(gate) = gate else {
+        return;
+    };
+    let _ = gate.entered.send(true);
+    let mut release = gate.release.clone();
+    while !*release.borrow() {
+        if release.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+struct ToolBatchCancelOnDrop(tokio::sync::watch::Sender<bool>);
+
+impl Drop for ToolBatchCancelOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 fn start_completed_tool_batch(
     state: &mut AppState,
     config: &CaConfig,
     stream_tx: &mpsc::UnboundedSender<StreamMsg>,
     hook_runner: &hooks::HookRunner,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    if state.tool_batch_in_flight {
+        return None;
+    }
     if state.discovery_batch.is_none() {
         state.discovery_batch = Some(state.owned_tools.discovery.begin_batch());
     }
@@ -39279,56 +39753,87 @@ fn start_completed_tool_batch(
         });
     let finish = state.local_finish.clone();
     let runtime = tokio::runtime::Handle::current();
-    std::thread::Builder::new()
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
         .name("ca-tool-batch".into())
         .stack_size(32 * 1024 * 1024)
         .spawn(move || {
             let _entered = runtime.enter();
             let outcome = owned_tools::run_owned(owned_tools, async move {
-                let run = async move {
-                    pin_execute_pending_tools_async_with_email(
-                        &tool_calls,
-                        &approval,
-                        &workspace,
-                        timeout,
-                        command_output_policy,
-                        &approval_rules,
-                        &permission_rules,
-                        &session_grants,
-                        sandbox_mode,
-                        job_owner,
-                        &skills,
-                        &work_state,
-                        agents.as_ref(),
-                        mcp_manager.as_ref(),
-                        lsp_manager.as_ref(),
-                        email_manager.as_ref(),
-                        privilege_enabled,
-                        &hook_runner,
-                        session_id.as_deref(),
-                        workflow_exact_invocations.as_deref(),
-                        &messages,
-                    )
-                    .await
-                };
-                let outcome = local_finish::scope(finish, async move {
-                    local_copy_span::scope(local_copy, async move {
-                        if let Some(index) = loop_index {
-                            loop_refine::scope_index(index, run).await
-                        } else {
-                            run.await
+                let mut cancel_rx = cancel_rx;
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        loop {
+                            if *cancel_rx.borrow() {
+                                break;
+                            }
+                            if cancel_rx.changed().await.is_err() {
+                                break;
+                            }
                         }
-                    })
-                    .await
-                })
-                .await;
-                outcome
+                    } => None,
+                    outcome = async move {
+                        let run = async move {
+                            #[cfg(test)]
+                            wait_for_tool_batch_test_gate(&tool_calls).await;
+                            pin_execute_pending_tools_async_with_email(
+                                &tool_calls,
+                                &approval,
+                                &workspace,
+                                timeout,
+                                command_output_policy,
+                                &approval_rules,
+                                &permission_rules,
+                                &session_grants,
+                                sandbox_mode,
+                                job_owner,
+                                &skills,
+                                &work_state,
+                                agents.as_ref(),
+                                mcp_manager.as_ref(),
+                                lsp_manager.as_ref(),
+                                email_manager.as_ref(),
+                                privilege_enabled,
+                                &hook_runner,
+                                session_id.as_deref(),
+                                workflow_exact_invocations.as_deref(),
+                                &messages,
+                            )
+                            .await
+                        };
+                        let outcome = local_finish::scope(finish, async move {
+                            local_copy_span::scope(local_copy, async move {
+                                if let Some(index) = loop_index {
+                                    loop_refine::scope_index(index, run).await
+                                } else {
+                                    run.await
+                                }
+                            })
+                            .await
+                        })
+                        .await;
+                        Some(outcome)
+                    } => outcome,
+                }
             });
-            let _ = tx.send(StreamMsg::ToolBatch(outcome, generation));
-            runtime.spawn(async {})
-        })
-        .ok()
-        .and_then(|thread| thread.join().ok())
+            if let Some(outcome) = outcome {
+                let _ = tx.send(StreamMsg::ToolBatch(outcome, generation));
+            }
+            let _ = done_tx.send(());
+        });
+    match spawned {
+        Ok(_thread) => {
+            state.tool_batch_in_flight = true;
+            state.tool_batch_cancel = Some(cancel_tx.clone());
+            Some(tokio::spawn(async move {
+                let _cancel = ToolBatchCancelOnDrop(cancel_tx);
+                let _ = done_rx.await;
+            }))
+        }
+        Err(_) => None,
+    }
 }
 
 fn start_completed_tool_batch_or_pause(
@@ -41164,8 +41669,13 @@ fn finalize_completed_plain_response(
     if let Err(error) = save_current_session(state, session_store) {
         state.status_message = Some(format!("Session save failed: {error}"));
     } else if let Some(session_id) = state.current_session.as_ref().map(|session| session.id) {
-        turn_journal::close(session_id);
-        state.inflight_resume = None;
+        if let Err(error) = turn_journal::close(session_id) {
+            let warning = turn_journal_persist_warning("close", &error);
+            eprintln!("ca: {warning}");
+            append_turn_journal_persist_warning(state, &warning);
+        } else {
+            state.inflight_resume = None;
+        }
     }
     if !state.checkpoint_in_flight {
         *checkpoint_task_handle = start_context_checkpoint(state, config, stream_tx, None);
@@ -42468,6 +42978,15 @@ async fn execute_pending_tools_in_privacy_context(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         let provenance_view = crate::fetch_provenance::with_resolved_batch(messages, tcs, &results);
+        let session_provenance =
+            crate::fetch_provenance::SessionFetchProvenance::from_messages(&provenance_view);
+        crate::execute_code::refresh_script_fetch_provenance(
+            job_owner.run_id,
+            session_provenance.clone(),
+        );
+        if let Some(manager) = agents {
+            manager.set_parent_fetch_provenance(session_provenance);
+        }
         let provenance_hold = tc.name == "web_fetch"
             && crate::fetch_provenance::fetch_needs_provenance_prompt(&provenance_view, fetch_url);
         let destructive_hold =
@@ -43685,6 +44204,12 @@ fn activate_next_manual_resolution(
     stream_tx: &mpsc::UnboundedSender<StreamMsg>,
     cancel_handle: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
+    if !state.turn_lifecycle.is_active() {
+        state.approval_queue.clear();
+        state.manual_resolutions.clear();
+        state.interaction = None;
+        return;
+    }
     loop {
         state.approval_queue.clear();
         state.interaction = None;
@@ -43707,6 +44232,7 @@ fn activate_next_manual_resolution(
                     .turn_lifecycle
                     .set_phase(activity::ActivityPhase::Interaction);
                 state.approval_queue.begin_batch(vec![approval]);
+                state.approval_queue.bind_turn(state.stream_generation);
                 let (resolved, total) = state.manual_resolutions.progress();
                 state.status_message = Some(format!(
                     "Tool needs approval [{}/{}] (y/n/a/g/s/x/p)",
@@ -43728,6 +44254,7 @@ fn activate_next_manual_resolution(
                     email_preview: None,
                     email_draft_ref: None,
                 }]);
+                state.approval_queue.bind_turn(state.stream_generation);
                 let (resolved, total) = state.manual_resolutions.progress();
                 state.status_message = Some(format!(
                     "Administrator approval required [{}/{}] (y/n)",
@@ -43998,13 +44525,6 @@ fn reclassify_pending_approval(
         .primary()
         .map(|root| root.path.as_path())
         .unwrap_or(std::path::Path::new("."));
-    let prefix_granted = state.approval_queue.granted_prefix().is_some_and(|prefix| {
-        approval.tool_name == "run_command"
-            && arguments
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|command| command.split_whitespace().next() == Some(prefix))
-    });
     let yolo = state.approval == crate::app::ApprovalMode::RunEverything;
     let hold_auto_review_command = state.approval == crate::app::ApprovalMode::AutoReview
         && approval.tool_name == "run_command"
@@ -44035,15 +44555,6 @@ fn reclassify_pending_approval(
             .and_then(serde_json::Value::as_str)
             .is_some_and(|command| command.split_whitespace().any(|word| word == "rm"))
         && !yolo_workspace_rm(&approval.tool_name, &arguments, workspace_root);
-    if prefix_granted && !hold_auto_review_command {
-        return Some(crate::interaction::PendingExecution {
-            tool_name: approval.tool_name.clone(),
-            tool_args: approval.tool_args.clone(),
-            tool_id: approval.tool_id.clone(),
-            network_allowed: approval.network_requested,
-            pre_resolved: None,
-        });
-    }
     let pre_resolved = match decision {
         crate::approval::BrokerDecision::DeniedByRule => {
             Some(crate::agent::registry::ToolExecutionResult::Denied(
@@ -44371,7 +44882,9 @@ fn try_certified_reuse(
         .tool_calls
         .get_or_insert_with(Vec::new)
         .push(tool_call);
-    let _ = start_completed_tool_batch(state, config, stream_tx, &runner);
+    if !state.tool_batch_in_flight {
+        let _ = start_completed_tool_batch(state, config, stream_tx, &runner);
+    }
     true
 }
 
@@ -44824,6 +45337,7 @@ fn present_turn_checkpoint(state: &mut AppState, stop: checkpoint::TurnStop) {
         email_preview: None,
         email_draft_ref: None,
     }]);
+    state.approval_queue.bind_turn(state.stream_generation);
     state.status_message = Some(format!(
         "Checkpoint {} · answer the card to finish the turn",
         stop.kind.as_str()
@@ -48264,6 +48778,7 @@ async fn run_graph_verifier_command(
         temporary_directory,
         network_allowed: definition.grant.network,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };
@@ -58622,7 +59137,9 @@ model = "base"
 
         assert_eq!(
             finalize_streamed_tool_calls(partial, &advertised, true),
-            Err("search_files".to_string())
+            Err(FinalizeStreamedToolCallsError::RepeatedUnavailable(
+                "search_files".to_string()
+            ))
         );
     }
 
@@ -62682,6 +63199,257 @@ model = "base"
             Some("Waiting for managed job…")
         );
         assert!(handle.is_some());
+        if let Some(handle) = handle {
+            handle.await.unwrap();
+        }
+    }
+
+    fn gated_tool_batch_state(call_id: &str) -> AppState {
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.cwd = "/workspace/ca".into();
+        state.turn_lifecycle.begin();
+        state.stream_generation = 7;
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![ToolCall {
+                observation: None,
+                output_source: None,
+                arguments_retrieved_spans: Vec::new(),
+                id: call_id.into(),
+                name: "await_job".into(),
+                arguments: r#"{"job_id":"00000000-0000-0000-0000-000000000001"}"#.into(),
+                status: ToolStatus::Running,
+                output: None,
+                started_at: Some(chrono::Utc::now()),
+            }]),
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        });
+        state
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_batch_loop_handles_tick_and_esc_while_batch_runs() {
+        let call_id = "tool-batch-loop-tick-esc";
+        let mut gate = install_tool_batch_test_gate(call_id);
+        let mut state = gated_tool_batch_state(call_id);
+        let config = CaConfig::default_config();
+        let runner = test_hook_runner();
+        let (tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let store = session::SessionStore::new(
+            std::env::temp_dir().join(format!("ca-tool-batch-loop-{}", uuid::Uuid::new_v4())),
+        );
+
+        let started = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            start_completed_tool_batch(&mut state, &config, &tx, &runner)
+        })
+        .await
+        .expect("start_completed_tool_batch returned while the batch was held");
+        let mut tool_task_handle = started;
+        assert!(tool_task_handle.is_some());
+        gate.wait_until_entered().await;
+
+        event_tx.send(tui::Event::Tick).unwrap();
+        event_tx
+            .send(tui::Event::Key(
+                KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            ))
+            .unwrap();
+
+        let mut saw_tick = false;
+        let mut saw_esc = false;
+        let mut redraws = 0usize;
+        let mut cancel_handle = None;
+        let mut approval_task_handle = None;
+        let mut goal_task_handle = None;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !(saw_tick && saw_esc) {
+                tokio::select! {
+                    Some(event) = event_rx.recv() => {
+                        if matches!(event, tui::Event::Tick) {
+                            state.advance_cursor_blink();
+                            let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+                            redraws += 1;
+                            saw_tick = true;
+                        } else {
+                            let cwd = state.cwd.clone();
+                            tui::input::handle_event(&mut state, &event, &cwd);
+                            if matches!(
+                                state.pending_input_action,
+                                Some(tui::commands::InputAction::StopTurn)
+                            ) {
+                                state.pending_input_action = None;
+                                stop_active_turn(
+                                    &mut state,
+                                    &store,
+                                    TurnTaskHandles {
+                                        stream: &mut cancel_handle,
+                                        tools: &mut tool_task_handle,
+                                        approval: &mut approval_task_handle,
+                                        goal: &mut goal_task_handle,
+                                    },
+                                );
+                                saw_esc = true;
+                            }
+                        }
+                    }
+                    Some(msg) = stream_rx.recv() => {
+                        if let StreamMsg::ToolBatch(_, generation) = msg {
+                            if generation == state.stream_generation {
+                                panic!("held batch finished before tick and Esc");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("loop processed tick and Esc while the batch was held");
+
+        assert!(saw_tick);
+        assert_eq!(redraws, 1);
+        assert!(saw_esc);
+        assert_eq!(
+            state.turn_lifecycle.outcome,
+            activity::TurnOutcome::Cancelled
+        );
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Stopped · draft kept")
+        );
+        assert_ne!(state.stream_generation, 7);
+
+        gate.release();
+        let stale = tokio::time::timeout(std::time::Duration::from_secs(2), stream_rx.recv()).await;
+        let applied_status = state.status_message.clone();
+        if let Ok(Some(StreamMsg::ToolBatch(outcome, generation))) = stale {
+            assert_ne!(
+                generation, state.stream_generation,
+                "cancelled batch outcome must stay on the old generation"
+            );
+            if generation == state.stream_generation {
+                for result in &outcome.results {
+                    apply_tool_result(
+                        &mut state,
+                        &result.tool_id,
+                        &result.output,
+                        ToolStatus::Done,
+                    );
+                }
+            }
+        }
+        assert_eq!(state.status_message, applied_status);
+        assert_eq!(
+            state.messages[0].tool_calls.as_ref().unwrap()[0].status,
+            ToolStatus::Running
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_batch_loop_ignores_stale_outcome_after_cancel() {
+        let call_id = "tool-batch-loop-stale-cancel";
+        let mut gate = install_tool_batch_test_gate(call_id);
+        let mut state = gated_tool_batch_state(call_id);
+        let config = CaConfig::default_config();
+        let runner = test_hook_runner();
+        let (tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let store = session::SessionStore::new(
+            std::env::temp_dir().join(format!("ca-tool-batch-stale-{}", uuid::Uuid::new_v4())),
+        );
+        let started_generation = state.stream_generation;
+
+        let mut tool_task_handle = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            start_completed_tool_batch(&mut state, &config, &tx, &runner)
+        })
+        .await
+        .expect("start_completed_tool_batch returned while the batch was held");
+        gate.wait_until_entered().await;
+
+        let mut cancel_handle = None;
+        let mut approval_task_handle = None;
+        let mut goal_task_handle = None;
+        stop_active_turn(
+            &mut state,
+            &store,
+            TurnTaskHandles {
+                stream: &mut cancel_handle,
+                tools: &mut tool_task_handle,
+                approval: &mut approval_task_handle,
+                goal: &mut goal_task_handle,
+            },
+        );
+        assert_ne!(state.stream_generation, started_generation);
+        assert_eq!(
+            state.turn_lifecycle.outcome,
+            activity::TurnOutcome::Cancelled
+        );
+
+        gate.release();
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream_rx.recv()).await;
+        match received {
+            Ok(Some(StreamMsg::ToolBatch(outcome, generation))) => {
+                assert_eq!(generation, started_generation);
+                assert_ne!(generation, state.stream_generation);
+                if generation == state.stream_generation {
+                    for result in &outcome.results {
+                        apply_tool_result(
+                            &mut state,
+                            &result.tool_id,
+                            &result.output,
+                            ToolStatus::Error,
+                        );
+                    }
+                }
+            }
+            Ok(None) | Err(_) => {}
+            Ok(Some(_)) => panic!("expected a tool-batch outcome or a cancelled worker"),
+        }
+        let _ = tx.send(StreamMsg::ToolBatch(
+            crate::interaction::ToolBatchOutcome {
+                results: vec![crate::app::ResolvedToolResult {
+                    output_source: None,
+                    tool_id: call_id.into(),
+                    output: "late cancelled batch".into(),
+                    status: crate::app::ResolvedToolStatus::Done,
+                    image: None,
+                    memory_proposal: None,
+                    mutation: None,
+                    command_observation: None,
+                }],
+                pending: Vec::new(),
+                repository_revision_before: None,
+                routed_capsule: None,
+            },
+            started_generation,
+        ));
+        let StreamMsg::ToolBatch(outcome, generation) = stream_rx.recv().await.unwrap() else {
+            panic!("expected injected stale tool batch");
+        };
+        assert_ne!(generation, state.stream_generation);
+        if generation == state.stream_generation {
+            apply_tool_result(
+                &mut state,
+                &outcome.results[0].tool_id,
+                &outcome.results[0].output,
+                ToolStatus::Done,
+            );
+        }
+        assert_eq!(
+            state.messages[0].tool_calls.as_ref().unwrap()[0]
+                .output
+                .as_deref(),
+            None
+        );
+        assert_eq!(
+            state.messages[0].tool_calls.as_ref().unwrap()[0].status,
+            ToolStatus::Running
+        );
     }
 
     #[test]
@@ -64548,7 +65316,7 @@ tools = ["read_file", "search_files", "list_dir"]
         assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
         assert!(!text.contains("echo"));
         assert!(!state.approval_queue.is_active());
-        turn_journal::close(session_id);
+        turn_journal::close(session_id).unwrap();
     }
 
     #[test]
@@ -64664,7 +65432,7 @@ tools = ["read_file", "search_files", "list_dir"]
             turn_journal::ToolGate::Hold { .. }
         ));
         assert!(!state.approval_queue.is_active());
-        turn_journal::close(session_id);
+        turn_journal::close(session_id).unwrap();
     }
 
     #[test]
@@ -66586,6 +67354,132 @@ tools = ["read_file", "search_files", "list_dir"]
             }
             _ => None,
         }
+    }
+
+    fn destructive_preview_write_call(
+        path: &std::path::Path,
+        content: &str,
+        preview: &str,
+    ) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "write-destructive-preview".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": path,
+                "content": content,
+                "_ca_edit_preview": preview,
+            })
+            .to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }
+    }
+
+    fn destructive_preview_delete_call(path: &std::path::Path, preview: &str) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "delete-destructive-preview".into(),
+            name: "delete_file".into(),
+            arguments: serde_json::json!({
+                "path": path,
+                "_ca_edit_preview": preview,
+            })
+            .to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn yolo_model_preview_cannot_hide_a_destructive_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = destructive_numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = execute_pending_tools_async_with_email(
+            &[destructive_preview_write_call(
+                &path,
+                &destructive_numbered_lines(8),
+                &before,
+            )],
+            &ApprovalMode::RunEverything,
+            &workspace,
+            5,
+            config::CommandOutputPolicy::Bounded,
+            &[],
+            &[],
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            &provenance_stop_hook(),
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(
+            destructive_card_path(&outcome).as_deref(),
+            Some(path.to_str().unwrap())
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn yolo_model_preview_cannot_hide_a_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = destructive_numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = execute_pending_tools_async_with_email(
+            &[destructive_preview_delete_call(&path, &before)],
+            &ApprovalMode::RunEverything,
+            &workspace,
+            5,
+            config::CommandOutputPolicy::Bounded,
+            &[],
+            &[],
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            &provenance_stop_hook(),
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(outcome.pending.len(), 1);
+        match outcome.pending.as_slice() {
+            [crate::interaction::PendingManualResolution::Approval(approval)] => {
+                assert_eq!(approval.tool_name, "delete_file");
+            }
+            other => panic!("expected a delete approval card, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     #[tokio::test]
@@ -74685,10 +75579,159 @@ tools = ["read_file", "search_files", "list_dir"]
     #[test]
     fn interactive_auto_review_label_is_local_not_remote_classifier() {
         // Characterization of CA-owned status copy for /auto-review enable path.
-        let on = "Auto-review on · CA-local safe-tool/command evaluation (not a remote classifier)";
+        let on = "Auto-review on · local tools including writes and commands run inside the sandbox; network, privilege, and other gates still ask (not a remote classifier)";
         let off = "Auto-review off · CA-local ask for unmatched tools";
-        assert!(on.contains("CA-local") && on.contains("not a remote classifier"));
+        let source = include_str!("main.rs");
+        assert!(source.contains(on), "live /auto-review enable copy drifted");
+        assert!(
+            source.contains(off),
+            "live /auto-review disable copy drifted"
+        );
+        assert!(on.contains("writes and commands") && on.contains("not a remote classifier"));
+        assert!(!on.to_ascii_lowercase().contains("read-only"));
         assert!(off.contains("CA-local"));
+    }
+
+    fn auto_review_flag_help(text: &str) -> &str {
+        let after = text
+            .split("--auto-review")
+            .nth(1)
+            .expect("help lists --auto-review");
+        after
+            .split("\n      --yolo")
+            .next()
+            .expect("help lists --yolo after --auto-review")
+    }
+
+    fn assert_honest_auto_review_help(label: &str, auto: &str) {
+        let auto_lower = auto.to_ascii_lowercase();
+        assert!(
+            !auto_lower.contains("read-only"),
+            "{label} auto-review help still says read-only:\n{auto}"
+        );
+        assert!(
+            auto_lower.contains("file writes") && auto_lower.contains("shell commands"),
+            "{label} auto-review help must name local writes and commands:\n{auto}"
+        );
+        assert!(
+            auto_lower.contains("sandbox") && auto_lower.contains("network"),
+            "{label} auto-review help must name the sandbox and remaining asks:\n{auto}"
+        );
+        assert!(
+            auto_lower.contains("destructive") && auto_lower.contains("checkpoint"),
+            "{label} auto-review help must name remaining approval gates:\n{auto}"
+        );
+    }
+
+    fn repo_doc(name: &str) -> Option<String> {
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+        if !docs.is_dir() {
+            return None;
+        }
+        Some(
+            std::fs::read_to_string(docs.join(name))
+                .unwrap_or_else(|error| panic!("read docs/{name}: {error}")),
+        )
+    }
+
+    #[test]
+    fn auto_review_help_does_not_claim_read_only() {
+        use clap::CommandFactory;
+        let help = RawCliArgs::command().render_long_help().to_string();
+        assert_honest_auto_review_help("clap", auto_review_flag_help(&help));
+        if let Some(reference) = repo_doc("CLI_REFERENCE.md") {
+            assert_honest_auto_review_help("CLI_REFERENCE", auto_review_flag_help(&reference));
+        }
+        if let Some(guide) = repo_doc("USER_GUIDE.md") {
+            assert!(
+                guide.contains("TUI sessions default to auto-review"),
+                "USER_GUIDE must document the TUI auto-review default"
+            );
+            assert!(
+                guide.contains("Headless runs default to require-approval"),
+                "USER_GUIDE must document the headless require-approval default"
+            );
+            assert!(
+                guide.contains("press `a` again to confirm"),
+                "USER_GUIDE must document the card a confirm"
+            );
+        }
+        if let Some(started) = repo_doc("GETTING_STARTED.md") {
+            assert!(
+                started.contains("ca --mode ask"),
+                "GETTING_STARTED must keep the read-only example on --mode ask"
+            );
+            let started_auto = started
+                .split("--auto-review")
+                .nth(1)
+                .expect("GETTING_STARTED mentions --auto-review");
+            assert!(
+                !started_auto.to_ascii_lowercase().contains("read-only"),
+                "GETTING_STARTED auto-review copy still says read-only:\n{started_auto}"
+            );
+        }
+    }
+
+    fn yolo_card_state() -> AppState {
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.approval = ApprovalMode::AutoReview;
+        state.approval_queue.begin_batch(vec![PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: r#"{"command":"true"}"#.into(),
+            tool_id: "call-yolo-card".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }]);
+        state
+    }
+
+    #[test]
+    fn yolo_card_first_a_does_not_switch_or_run() {
+        let mut state = yolo_card_state();
+        let pending = state.approval_queue.current().cloned();
+        assert!(!apply_approval_yolo_press(
+            &mut state,
+            std::time::Instant::now()
+        ));
+        assert_eq!(state.approval, ApprovalMode::AutoReview);
+        assert_eq!(state.approval_queue.current().cloned(), pending);
+        assert!(!state.approval_queue.is_in_flight());
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some(crate::app::YOLO_CONFIRM_PROMPT)
+        );
+    }
+
+    #[test]
+    fn yolo_card_second_a_switches_to_yolo_for_this_session() {
+        let mut state = yolo_card_state();
+        let now = std::time::Instant::now();
+        assert!(!apply_approval_yolo_press(&mut state, now));
+        assert!(apply_approval_yolo_press(
+            &mut state,
+            now + std::time::Duration::from_secs(1)
+        ));
+        assert_eq!(state.approval, ApprovalMode::RunEverything);
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Yolo on for this session")
+        );
+        assert!(state.approval_queue.is_active());
+        assert!(!state.approval_queue.is_in_flight());
+    }
+
+    #[test]
+    fn yolo_card_expired_confirm_requires_another_first_press() {
+        let mut state = yolo_card_state();
+        let now = std::time::Instant::now();
+        assert!(!apply_approval_yolo_press(&mut state, now));
+        assert!(!apply_approval_yolo_press(
+            &mut state,
+            now + crate::app::YOLO_CONFIRM_WINDOW
+        ));
+        assert_eq!(state.approval, ApprovalMode::AutoReview);
+        assert!(state.approval_queue.is_active());
     }
 
     #[test]
@@ -76275,5 +77318,145 @@ mod flt300_submission_tests {
             .events
             .iter()
             .any(|event| event.id.0 == event_id && event.succeeded));
+    }
+}
+
+#[cfg(test)]
+mod jobs_history_cli_tests {
+    use super::*;
+
+    #[test]
+    fn jobs_history_clear_parses_as_jobs_launch() {
+        match parse_launch_args(["ca", "jobs", "history", "--clear"]).expect("jobs history parses")
+        {
+            LaunchArgs::Jobs(cli) => {
+                assert!(cli.clear);
+            }
+            other => panic!("expected jobs launch, got {other:?}"),
+        }
+        match parse_launch_args(["ca", "jobs", "history"]).expect("jobs history list parses") {
+            LaunchArgs::Jobs(cli) => {
+                assert!(!cli.clear);
+            }
+            other => panic!("expected jobs launch, got {other:?}"),
+        }
+        assert!(parse_launch_args(["ca", "jobs"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod prefix_grant_approval_tests {
+    use super::*;
+
+    fn command_approval(command: &str, id: &str, cwd: &std::path::Path) -> PendingApproval {
+        PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: serde_json::json!({
+                "command": command,
+                "cwd": cwd,
+                "background": false,
+                "network": false
+            })
+            .to_string(),
+            tool_id: id.into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }
+    }
+
+    fn plant_prefix_grant(state: &mut AppState, command: &str, cwd: &std::path::Path) {
+        state
+            .approval_queue
+            .begin_batch(vec![command_approval(command, "prefix-grant", cwd)]);
+        let card_id = state
+            .approval_queue
+            .current_card_id()
+            .expect("prefix grant card");
+        assert!(state
+            .approval_queue
+            .bind_answer(card_id, crate::app::CardAnswer::Always));
+        assert_eq!(
+            state.approval_queue.granted_prefix(),
+            command.split_whitespace().next()
+        );
+    }
+
+    #[test]
+    fn deny_rule_still_denies_a_prefix_granted_command() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
+        state.approval = ApprovalMode::Allowlist;
+        plant_prefix_grant(&mut state, "echo granted", root.path());
+        let mut config = CaConfig::default();
+        config.permission_rules.push(permission::PermissionRule {
+            decision: permission::PermissionDecision::Deny,
+            matcher: permission::PermissionMatcher::CommandPrefix {
+                prefix: vec!["echo".into()],
+            },
+        });
+        let denied = reclassify_pending_approval(
+            &state,
+            &config,
+            &command_approval("echo later", "deny-later", root.path()),
+        )
+        .expect("deny rule must resolve instead of leaving a card");
+        assert!(
+            matches!(
+                denied.pre_resolved,
+                Some(crate::agent::registry::ToolExecutionResult::Denied(_))
+            ),
+            "prefix grant must not execute a deny-ruled command: {:?}",
+            denied.pre_resolved
+        );
+    }
+
+    #[test]
+    fn residual_command_under_a_prefix_grant_still_asks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
+        state.approval = ApprovalMode::Allowlist;
+        let config = CaConfig::default();
+        let sudo = command_approval("sudo ls", "residual-later", root.path());
+        assert!(
+            reclassify_pending_approval(&state, &config, &sudo).is_none(),
+            "sudo must ask before a prefix grant"
+        );
+        plant_prefix_grant(&mut state, "sudo granted", root.path());
+        assert!(
+            reclassify_pending_approval(&state, &config, &sudo).is_none(),
+            "prefix grant must not skip a residual ask"
+        );
+    }
+
+    #[test]
+    fn live_card_a_does_not_grant_a_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
+        state.cwd = root.path().to_string_lossy().into_owned();
+        let approval = command_approval("echo live", "live-a", root.path());
+        state.approval_queue.begin_batch(vec![approval]);
+        assert!(
+            !tui::input::approval_card_owns_key(&state, KeyCode::Char('A'), KeyModifiers::NONE),
+            "live card must not own A"
+        );
+        assert!(tui::input::handle_event(
+            &mut state,
+            &tui::event::Event::Key(KeyCode::Char('A'), KeyModifiers::NONE),
+            root.path().to_str().unwrap(),
+        ));
+        assert_eq!(state.input, "A");
+        assert!(state.approval_queue.is_active());
+        assert!(!state.approval_queue.is_in_flight());
+        assert_eq!(state.approval_queue.granted_prefix(), None);
+        assert!(state
+            .session_grants
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .grants()
+            .is_empty());
     }
 }

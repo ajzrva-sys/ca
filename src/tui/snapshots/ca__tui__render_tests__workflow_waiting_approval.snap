@@ -22,7 +22,7 @@ The verification needs a command.
 │      3  this tool always  [s]                                                                    │
 │      4  this path always  [p]                                                                    │
 │      5  edit the command  [e]                                                                    │
-│      6  yolo, stop asking  [a]                                                                   │
+│      6  yolo, a again confirms  [a]                                                              │
 │      7  always deny  [x]                                                                         │
 │      8  deny  [n]                                                                                │
 │    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny · v more                                │
@@ -47,7 +47,7 @@ The verification needs a command.
 │      3  this tool always  [s]                            │
 │      4  this path always  [p]                            │
 │      5  edit the command  [e]                            │
-│      6  yolo, stop asking  [a]                           │
+│      6  yolo, a again confirms  [a]                      │
 │      7  always deny  [x]                                 │
 │      8  deny  [n]                                        │
 │    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny…│

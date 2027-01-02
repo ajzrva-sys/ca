@@ -67,6 +67,9 @@ pub struct SandboxPolicy {
     /// Ordinary network jobs may use the host Keychain, SSH agent, and VCS
     /// credential files. Admitted children keep a network allow without them.
     pub host_credentials: bool,
+    /// When `host_credentials` is set, credential files stay writable only if
+    /// this is also set. MCP servers default this off.
+    pub host_credentials_writable: bool,
     /// When set, outbound network is TCP to this localhost proxy port only.
     pub proxy_port: Option<u16>,
     /// Deny process enumeration and sysctl inspection to sandboxed children.
@@ -539,6 +542,7 @@ pub(crate) fn sandbox_profile(policy: &SandboxPolicy) -> Result<String, SandboxE
                 user_keychains_directory(),
                 ssh_agent_socket_directory(),
                 user_home_directory(),
+                policy.host_credentials_writable,
             )?;
         }
     } else {
@@ -552,6 +556,7 @@ fn append_credential_rules(
     keychains_directory: Option<PathBuf>,
     ssh_agent_socket_directory: Option<PathBuf>,
     home: Option<PathBuf>,
+    writable: bool,
 ) -> Result<(), SandboxError> {
     profile.push_str(
         "(allow mach-lookup\n\
@@ -571,16 +576,26 @@ fn append_credential_rules(
         }
     }
     if let Some(home) = home {
-        append_host_vcs_credential_rules(profile, &home)?;
+        append_host_vcs_credential_rules(profile, &home, writable)?;
     }
     Ok(())
 }
 
 /// Git/GitHub/SSH work needs both network and the user's conventional
 /// credential surfaces. Reads of the whole home tree are already covered by
-/// the authorized-command `/` root; these rules add the write side that
-/// `known_hosts`, `gh` config, and git credential helpers require.
-fn append_host_vcs_credential_rules(profile: &mut String, home: &Path) -> Result<(), SandboxError> {
+/// the authorized-command `/` root; ordinary jobs also get the write side that
+/// `known_hosts`, `gh` config, and git credential helpers require. MCP uses
+/// the read-only form unless the user opts in.
+fn append_host_vcs_credential_rules(
+    profile: &mut String,
+    home: &Path,
+    writable: bool,
+) -> Result<(), SandboxError> {
+    let access = if writable {
+        "file-read* file-write*"
+    } else {
+        "file-read*"
+    };
     for relative in [
         ".ssh",
         ".config/gh",
@@ -591,9 +606,7 @@ fn append_host_vcs_credential_rules(profile: &mut String, home: &Path) -> Result
         for alias in sandbox_path_aliases(&path) {
             append_ancestor_metadata_rules(profile, &alias)?;
             let literal = sandbox_literal(&alias)?;
-            profile.push_str(&format!(
-                "(allow file-read* file-write* (subpath \"{literal}\"))\n"
-            ));
+            profile.push_str(&format!("(allow {access} (subpath \"{literal}\"))\n"));
         }
     }
     for relative in [".gitconfig", ".git-credentials"] {
@@ -601,9 +614,7 @@ fn append_host_vcs_credential_rules(profile: &mut String, home: &Path) -> Result
         for alias in sandbox_path_aliases(&path) {
             append_ancestor_metadata_rules(profile, &alias)?;
             let literal = sandbox_literal(&alias)?;
-            profile.push_str(&format!(
-                "(allow file-read* file-write* (literal \"{literal}\"))\n"
-            ));
+            profile.push_str(&format!("(allow {access} (literal \"{literal}\"))\n"));
         }
     }
     Ok(())
@@ -709,6 +720,7 @@ mod tests {
             temporary_directory: temp,
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         };
@@ -734,6 +746,7 @@ mod tests {
             temporary_directory: temp,
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         };
@@ -753,6 +766,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/output"),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         };
@@ -786,6 +800,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: true,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         })
@@ -814,6 +829,7 @@ mod tests {
             temporary_directory: temp,
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         };
@@ -865,6 +881,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         };
@@ -886,6 +903,7 @@ mod tests {
                 temporary_directory: PathBuf::from("/tmp/job"),
                 network_allowed: false,
                 host_credentials: true,
+                host_credentials_writable: true,
                 proxy_port: None,
                 hide_other_processes: true,
             },
@@ -915,6 +933,7 @@ mod tests {
                     temporary_directory: PathBuf::from("/tmp/job"),
                     network_allowed: false,
                     host_credentials: true,
+                    host_credentials_writable: true,
                     proxy_port: None,
                     hide_other_processes: false,
                 },
@@ -936,6 +955,7 @@ mod tests {
                     temporary_directory: PathBuf::from("/tmp/job"),
                     network_allowed: false,
                     host_credentials: true,
+                    host_credentials_writable: true,
                     proxy_port: None,
                     hide_other_processes: false,
                 },
@@ -980,6 +1000,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         })
@@ -1005,6 +1026,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/ca-job-private"),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         })
@@ -1027,6 +1049,7 @@ mod tests {
             temporary_directory: root.path().join("tmp"),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         })
@@ -1063,6 +1086,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: true,
         })
@@ -1088,6 +1112,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         })
@@ -1111,6 +1136,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: true,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: true,
         })
@@ -1132,6 +1158,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: true,
         })
@@ -1149,6 +1176,7 @@ mod tests {
             Some(PathBuf::from("/Users/example/Library/Keychains")),
             Some(PathBuf::from("/private/var/run/com.apple.launchd.abc123")),
             Some(PathBuf::from("/Users/example")),
+            true,
         )
         .unwrap();
         assert!(profile.contains("(global-name \"com.apple.securityd\")"));
@@ -1181,6 +1209,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: false,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         })
@@ -1200,6 +1229,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: true,
             host_credentials: false,
+            host_credentials_writable: false,
             proxy_port: Some(9),
             hide_other_processes: true,
         })
@@ -1223,6 +1253,7 @@ mod tests {
             temporary_directory: PathBuf::from("/tmp/job"),
             network_allowed: true,
             host_credentials: true,
+            host_credentials_writable: true,
             proxy_port: None,
             hide_other_processes: false,
         })
@@ -1230,5 +1261,31 @@ mod tests {
         assert!(profile.contains("(allow network*)"));
         assert!(profile.contains("com.apple.securityd"));
         assert!(profile.contains(".git-credentials"));
+    }
+
+    #[test]
+    fn read_only_host_credentials_omit_vcs_credential_writes() {
+        let mut profile = String::new();
+        append_credential_rules(
+            &mut profile,
+            Some(PathBuf::from("/Users/example/Library/Keychains")),
+            Some(PathBuf::from("/private/var/run/com.apple.launchd.abc123")),
+            Some(PathBuf::from("/Users/example")),
+            false,
+        )
+        .unwrap();
+        assert!(profile.contains("(allow file-read* (subpath \"/Users/example/.ssh\"))"));
+        assert!(
+            profile.contains("(allow file-read* (literal \"/Users/example/.git-credentials\"))")
+        );
+        assert!(
+            !profile.contains("(allow file-read* file-write* (subpath \"/Users/example/.ssh\"))")
+        );
+        assert!(!profile.contains(
+            "(allow file-read* file-write* (literal \"/Users/example/.git-credentials\"))"
+        ));
+        assert!(profile.contains(
+            "(allow file-read* file-write* (subpath \"/private/var/run/com.apple.launchd.abc123\"))"
+        ));
     }
 }

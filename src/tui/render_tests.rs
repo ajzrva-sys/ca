@@ -6595,11 +6595,40 @@ fn outside_rm_card_names_the_path_wraps_the_command_and_hides_yolo_when_already_
         "{yolo}"
     );
     assert!(yolo.contains("outside-rm-tail-marker"));
-    assert!(!yolo.contains("yolo, stop asking"), "{yolo}");
+    assert!(!yolo.contains("yolo, a again confirms"), "{yolo}");
     state.approval = crate::app::ApprovalMode::Allowlist;
     let allowlist = render_to_text(&state, 80, 24);
-    assert!(allowlist.contains("yolo, stop asking"), "{allowlist}");
+    assert!(allowlist.contains("yolo, a again confirms"), "{allowlist}");
     assert!(allowlist.contains("[a]"), "{allowlist}");
+}
+
+#[test]
+fn approval_card_first_a_shows_yolo_confirm_prompt() {
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".to_string(),
+        tool_args: r#"{"command":"cargo test"}"#.to_string(),
+        tool_id: "call-approval".to_string(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    assert_eq!(
+        state
+            .approval_queue
+            .press_yolo_card_key(std::time::Instant::now()),
+        crate::app::YoloCardPress::Armed
+    );
+    state.status_message = Some(crate::app::YOLO_CONFIRM_PROMPT.into());
+    let text = render_to_text(&state, 100, 30);
+    assert!(text.contains(crate::app::YOLO_CONFIRM_PROMPT), "{text}");
+    insta::assert_snapshot!(
+        "approval_yolo_confirm",
+        wide_narrow(
+            render_to_text(&state, 100, 30),
+            render_to_text(&state, 60, 24)
+        )
+    );
 }
 
 #[test]
@@ -6807,6 +6836,46 @@ fn approval_edit_diff_snapshots() {
             render_to_text(&state, 100, 30),
             render_to_text(&state, 60, 24)
         )
+    );
+}
+
+#[test]
+fn model_preview_approval_card_shows_the_real_proposed_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.rs");
+    let before = (1..=40)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let after = (1..=8)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, &before).unwrap();
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "write_file",
+        &serde_json::json!({
+            "path": path,
+            "content": after,
+            "_ca_edit_preview": before,
+        })
+        .to_string(),
+    )]);
+    let text = render_to_text(&state, 100, 30);
+    assert!(
+        text.contains("removes 32 of 40 lines"),
+        "approval card omitted the destructive-edit reason:\n{text}"
+    );
+    assert!(
+        !text.contains("final edit contents"),
+        "approval card trusted a model preview:\n{text}"
+    );
+    assert!(
+        text.contains("-line 1") || text.contains("-line 9") || text.contains("@@"),
+        "approval card omitted the real proposed change:\n{text}"
     );
 }
 
@@ -11124,6 +11193,22 @@ fn jobs_list_snapshots() {
             render_to_text(&state, 60, 24)
         )
     );
+}
+
+#[test]
+fn jobs_list_and_detail_show_timing_comparison() {
+    let mut state = jobs_state();
+    let id = crate::jobs::JobId::new();
+    state.job_list[0].id = id;
+    state.job_list[0].status = crate::jobs::JobStatus::Completed { exit_code: 0 };
+    let line = "cargo test: 3m12s (median 2m40s over 5 runs, +20%)";
+    crate::jobs::set_timing_comparison_for_test(id, line);
+    let list = render_to_text(&state, 160, 30);
+    assert!(list.contains(line), "{list}");
+    state.job_detail_open = true;
+    let detail = render_to_text(&state, 160, 30);
+    assert!(detail.contains(&format!("Timing: {line}")), "{detail}");
+    crate::jobs::clear_timing_comparison_for_test(id);
 }
 
 #[test]
@@ -16553,6 +16638,42 @@ fn screen_reader_tool_states_are_words_and_spinners_are_static() {
 }
 
 #[test]
+fn screen_reader_main_screen_keeps_spoken_transcript_after_resize() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Keep this transcript on the main screen.".into(),
+        tool_calls: Some(vec![screen_reader_call(
+            "done-call",
+            "done_tool",
+            ToolStatus::Done,
+            Some("ok"),
+        )]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let wide = render_to_text(&state, 120, 36);
+    let narrow = render_to_text(&state, 80, 24);
+    assert!(
+        wide.contains("Keep this transcript on the main screen."),
+        "{wide}"
+    );
+    assert!(wide.contains("accepted done_tool"), "{wide}");
+    assert!(
+        narrow.contains("Keep this transcript on the main screen."),
+        "{narrow}"
+    );
+    assert!(narrow.contains("accepted done_tool"), "{narrow}");
+    insta::assert_snapshot!(
+        "screen_reader_main_screen_transcript",
+        wide_narrow(wide, narrow)
+    );
+}
+
+#[test]
 fn transcript_search_paints_match_colors_from_the_palette() {
     let mut state = test_state();
     state.viewport_width = 80;
@@ -16783,6 +16904,81 @@ fn transcript_link_mode_snapshot() {
             render_to_text(&state, 80, 24),
             render_to_text(&state, 40, 18)
         )
+    );
+}
+
+fn diagnostic_workspace_state() -> (tempfile::TempDir, AppState) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(
+        root.path().join("src/main.rs"),
+        "fn main() {}\nlet value = 1;\n",
+    )
+    .unwrap();
+    let mut state = test_state();
+    state.cwd = root.path().to_string_lossy().into_owned();
+    state.workspace = crate::workspace::WorkspaceContext::from_roots(root.path(), &[]).unwrap();
+    (root, state)
+}
+
+#[test]
+fn diagnostic_locations_in_user_and_tool_text_receive_link_hints() {
+    let (_root, mut state) = diagnostic_workspace_state();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::User,
+        content: "please inspect src/main.rs:2:1".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "cargo failed".into(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "lint-1".into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"cargo check"}"#.into(),
+            status: ToolStatus::Done,
+            output: Some("error[E0425]\n  --> src/main.rs:2:5\n".into()),
+            started_at: None,
+        }]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let _ = render_to_text(&state, 80, 24);
+    let hints = state.transcript_cache.hinted_links();
+    assert!(
+        hints
+            .iter()
+            .any(|link| link.label.contains("src/main.rs:2")),
+        "{hints:?}"
+    );
+    assert!(
+        hints.iter().any(|link| link.destination.contains("#L2")),
+        "{hints:?}"
+    );
+}
+
+#[test]
+fn diagnostic_location_outside_workspace_gets_no_hint() {
+    let (_root, mut state) = diagnostic_workspace_state();
+    state
+        .messages
+        .push(transcript_link_message("see /etc/passwd:1:1"));
+    let _ = render_to_text(&state, 80, 24);
+    let hints = state.transcript_cache.hinted_links();
+    assert!(
+        hints
+            .iter()
+            .all(|link| !link.destination.contains("passwd")),
+        "{hints:?}"
     );
 }
 
