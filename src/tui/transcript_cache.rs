@@ -502,6 +502,77 @@ struct Inner {
     builds: u64,
     observed_omitted_earlier: Option<usize>,
     hinted_links: Vec<crate::tui::link_hints::HintedTranscriptLink>,
+    pinned_key: Option<Key>,
+    pinned_window: Option<(usize, usize)>,
+    pinned: Option<PinnedPromptIndex>,
+}
+
+#[derive(Debug)]
+struct PinnedPromptIndex {
+    heights: Vec<u32>,
+    prompts: Vec<usize>,
+    line_texts: Vec<String>,
+    card_heights: Vec<(usize, usize)>,
+}
+
+impl PinnedPromptIndex {
+    fn from_content(content: ConversationContent) -> Self {
+        let mut heights = vec![1_u32; content.lines.len()];
+        let mut card_heights = Vec::new();
+        for card in &content.user_prompt_cards {
+            let start = card.first_line;
+            if start >= heights.len() {
+                continue;
+            }
+            let card_height = u32::try_from(card.height).unwrap_or(1).max(1);
+            heights[start] = card_height;
+            for line in (start + 1)..start.saturating_add(card.height).min(heights.len()) {
+                heights[line] = 0;
+            }
+            card_heights.push((start, card.height));
+        }
+        let prompts = content
+            .user_prompt_cards
+            .iter()
+            .map(|card| card.first_line)
+            .collect();
+        let line_texts = content
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        Self {
+            heights,
+            prompts,
+            line_texts,
+            card_heights,
+        }
+    }
+
+    fn lookup(&self, viewport_top: u32) -> Option<(i32, String)> {
+        let place = crate::tui::transcript::sticky_prompt_placement(
+            &self.heights,
+            &self.prompts,
+            viewport_top,
+        )?;
+        let height = self
+            .card_heights
+            .iter()
+            .find(|(first_line, _)| *first_line == place.prompt_row)
+            .map(|(_, height)| *height)
+            .unwrap_or(1);
+        let end = place
+            .prompt_row
+            .saturating_add(height)
+            .min(self.line_texts.len());
+        let text = self.line_texts[place.prompt_row..end].join("\n");
+        Some((place.offset, text))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -512,6 +583,8 @@ pub(crate) struct TranscriptCache {
     epoch: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     async_build: Cell<bool>,
+    #[cfg(test)]
+    pinned_builds: Cell<u64>,
 }
 
 impl TranscriptCache {
@@ -555,6 +628,63 @@ impl TranscriptCache {
 
     pub(crate) fn hinted_links(&self) -> Vec<crate::tui::link_hints::HintedTranscriptLink> {
         self.inner.borrow().hinted_links.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_builds(&self) -> u64 {
+        self.pinned_builds.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_pinned_build(&self) {
+        self.pinned_builds
+            .set(self.pinned_builds.get().saturating_add(1));
+    }
+
+    pub(super) fn pinned_prompt_text(
+        &self,
+        state: &AppState,
+        width: u16,
+        viewport_top: u32,
+        viewport_rows: Option<u16>,
+    ) -> Option<(i32, String)> {
+        let window = viewport_rows.map(|rows| {
+            transcript_message_window(
+                state.messages.len(),
+                rows,
+                state.transcript_scroll.bottom_offset(),
+                state
+                    .messages
+                    .iter()
+                    .rposition(|message| message.role == Role::User),
+            )
+        });
+        let mut key = Key::for_state(state, width.max(1), viewport_rows.unwrap_or(0), false);
+        let window_key = window
+            .as_ref()
+            .map(|range| (range.start, range.end))
+            .unwrap_or((0, state.messages.len()));
+        key.window_start = window_key.0;
+        let mut inner = self.inner.borrow_mut();
+        if inner.pinned_key.as_ref() != Some(&key) || inner.pinned_window != Some(window_key) {
+            #[cfg(test)]
+            self.note_pinned_build();
+            let memo = MemoContext {
+                memo: self.memo.clone(),
+                epoch: self.epoch.clone(),
+                expected: self.epoch.load(std::sync::atomic::Ordering::Relaxed),
+            };
+            let content = with_memo(memo, || {
+                conversation_content(state, width.max(1), false, false, window)
+            });
+            inner.pinned = Some(PinnedPromptIndex::from_content(content));
+            inner.pinned_key = Some(key);
+            inner.pinned_window = Some(window_key);
+        }
+        inner
+            .pinned
+            .as_ref()
+            .and_then(|index| index.lookup(viewport_top))
     }
 
     pub(crate) fn debug_stats(&self) -> (u64, usize, Option<usize>, bool) {

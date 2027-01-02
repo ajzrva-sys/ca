@@ -5,6 +5,16 @@
 Status: Done
 Resuming a long saved session keeps conversation payloads on `AppState.messages` and length stubs on `current_session`. Bundle load attaches log records without a JSON round-trip of message bodies. Save metadata serializes session fields without history. Provider request bytes and the pinned TUI screen stayed the same on the 1,100-turn fixture. The plan is [MEM-long-session-rss](docs/exec-plans/completed/MEM-long-session-rss.md). This is not the queue.
 
+## Parser fuzz tests for untrusted input
+
+Status: Done
+Deterministic property tests cover provider SSE chunk splits, tool-argument JSON repair, edit/patch round-trips, config TOML, and TUI diagnostic/link parsing. `summarize_git_status` no longer panics on a status line that starts with a multi-byte UTF-8 character. The plan is [TEST-parser-fuzz](docs/exec-plans/completed/TEST-parser-fuzz.md). This is not the queue.
+
+## TUI pinned-prompt frame cost
+
+Status: Done
+Warm frames reuse a cached pinned-prompt index instead of rebuilding conversation content on every paint. The plan is [TUI-pinned-prompt-frame-cost](docs/exec-plans/completed/TUI-pinned-prompt-frame-cost.md). This is not the queue.
+
 ## Memory ablation trial
 
 Status: Done
@@ -134,6 +144,7 @@ A warmed identity scan no longer spends the 25 ms owned-write budget on cache SH
 
 Status: Done
 `cargo test --locked --offline -p ca-automation --lib` no longer needs host `rsync` or a networked Cargo registry. Local controller sync copies with `crates/ca-automation/src/local_sync.rs` and keeps archive semantics for permissions, symlinks, delete, keep-both backups, and file lists. Isolated cargo and rustc keep the rustup proxy name. Isolated rustup reads are limited to `settings.toml` and the active toolchain, and isolated Cargo still sees only the sanitized registry. Cross-filesystem private-move fixtures use `/dev/shm` when `/tmp` shares the build device. This is not the queue.
+
 ## check-change Clippy without `--no-deps`
 
 Status: Done
@@ -536,10 +547,10 @@ Acceptance criteria:
 
 ## MAIN-SPLIT: Move seams out of main.rs
 
-Status: Stopped
+Status: Active
 Priority: Low
 
-The tool-dispatch and turn functions call the private functions that fill `src/main.rs`. Moving one of them does not compile unless those functions move with it or gain a new interface. That is not a straight move. AGT-271 M5 is finished. This stays stopped. The host command step is in ca 0.1.223. verify-drive is complete at M3.
+The crate-root `mod tests` body now lives in `src/main_tests.rs` and is loaded from `src/main.rs` with `#[cfg(test)] #[path = "main_tests.rs"] mod tests;`. Test names stay `tests::<name>`. Later crate-root test modules remain in `src/main.rs`. Production function moves still need a shared interface: the tool-dispatch and turn functions call private functions that fill `src/main.rs`. The plan is [MAIN-SPLIT-tests-module](docs/exec-plans/active/MAIN-SPLIT-tests-module.md). Proposed next cuts, not started: extract `TurnCx`/`ApprovalCx`, move `execute_pending_tools*` into `src/turn/`, move `run_tui` into `src/tui/session.rs`.
 
 ## GRD-010: Check new ExecPlans for required sections
 

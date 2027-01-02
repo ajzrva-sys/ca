@@ -8,6 +8,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Area | Owner |
 |---|---|
 | CLI and turn loop | `src/main.rs` |
+| Crate-root unit tests | `src/main_tests.rs`. Child module `tests` of the crate root, loaded with `#[path]` so `use super::*` still reaches private `src/main.rs` items. |
 | Raw config API-key warning and migration | `src/config.rs` scan/migrate helpers and `src/config_secrets.rs`. `ca --doctor` and a rate-limited startup warning name the provider and config file without printing the key. `ca config migrate-secrets` moves raw keys into the provider secret store. |
 | Parallel multi-model drafts | `src/multi_run.rs`. `/multi-run` is opt-in. Human pick applies one isolated worktree into the parent review loop. Candidate rows keep the pre-run estimate and show recorded actual cost; after apply the overlay shows cost per accepted draft. |
 | In-flight tool batch | `src/turn_journal.rs` beside the session store. Interrupt, steer, and workflow pause fence late approvals and write a `Cancelled` marker for every unfinished call. A live card is bound to the stream generation. `src/turn_recovery.rs` stays process-local. |
@@ -25,7 +26,8 @@ Module ownership for the current tree. The previous long map is archived at
 | Request-only tool noise reduction | `src/tool_noise.rs`, called from `src/context_pruning.rs` `project_request`. Canonical history is not edited. |
 | Prompt-cache temperature and warm offload cutoff | `src/prompt_cache_warm.rs` prices keep-alives and the rent-or-buy cutoff. `src/context_pruning.rs` offloads stale tool bodies on a cold cache, and on a warm cache only when that cutoff pays. The TUI identity line reads `cache_life` for warm/cold and remaining TTL. |
 | Auto-compact countdown | `src/context.rs` `auto_compact_threshold` and `auto_compact_tokens_remaining`. Occupancy publish stores the threshold on `AppState`; the identity line shows tokens remaining. |
-| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Default Bounded shortens passing recognized verification summaries when they are shorter than the bounded text. Failures and unrecognized output stay on the bounded text. |
+| Semantic command-output summaries | `src/command_output.rs`. Presentation only. Default Bounded shortens passing recognized verification summaries when they are shorter than the bounded text. Failures and unrecognized output stay on the bounded text. Short `git status` lines are parsed only when the first two bytes are a character boundary. |
+| Untrusted-input parser tests | `src/parser_fuzz_tests.rs`. Deterministic chunk-split, garbage, repair, patch, TOML, and TUI diagnostic/link cases. `CA_PARSER_FUZZ_CASES` raises the counts. |
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
