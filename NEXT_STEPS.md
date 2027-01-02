@@ -140,6 +140,11 @@ When local continuation compaction drops old steps, the fallback summary keeps a
 Status: Done
 `ca eval-matrix compare --input <path>` compares harness variants on one shared sampled task set. The seed is fixed, every variant runs the identical task IDs, and the report is stratified by difficulty from task metadata or historical pass-rate buckets. Each stratum shows pass rates, paired deltas, a paired-bootstrap confidence interval, and a McNemar check. The output says when the difference is not significant. This is measurement only and does not change `evaluate_harness`. This is not the queue.
 
+## Reviewed-session regression fixtures
+
+Status: Done
+`ca eval-matrix capture --session <id> --reviewed` writes a redacted regression fixture from any reviewed session, plus an editable expectations file for the tool sequence, forbidden tools, tool results, and final-file assertions. `ca eval-matrix replay --fixture <path> --mutate` requires drop, reorder, alter-args, and swap-results mutants to fail that fixture and reports a surviving mutant as weak. Failed-session export without `--reviewed` is unchanged. The plan is [EVAL-reviewed-session-regression](docs/exec-plans/completed/EVAL-reviewed-session-regression.md). This is not the queue.
+
 ## Failed-session offline regression replay
 
 Status: Done
