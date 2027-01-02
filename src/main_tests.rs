@@ -1,4 +1,3 @@
-
 use super::*;
 use app::{ResolvedToolStatus, ToolCall, ToolStatus};
 use base64::Engine as _;
