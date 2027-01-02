@@ -10377,7 +10377,123 @@ fn render_compacted_subagent_results(
     }
 }
 
-fn agent_activity_rows(state: &AppState, turn_id: uuid::Uuid) -> Vec<ActivityDisplayRow> {
+#[derive(Clone)]
+struct CachedActivityRow {
+    key: u64,
+    source: Option<std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot>>,
+    row: std::sync::Arc<ActivityDisplayRow>,
+}
+
+thread_local! {
+    static ACTIVITY_ROW_CACHE: std::cell::RefCell<
+        std::collections::HashMap<crate::agent::subagent::AgentId, CachedActivityRow>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    #[cfg(test)]
+    static ACTIVITY_ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn summary_activity_row_key(summary: &crate::app::TranscriptAgentSummary) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    summary.updated_at.timestamp_nanos_opt().hash(&mut hasher);
+    std::mem::discriminant(&summary.status).hash(&mut hasher);
+    summary.task.hash(&mut hasher);
+    summary.role.hash(&mut hasher);
+    summary.provider.hash(&mut hasher);
+    summary.model.hash(&mut hasher);
+    summary.summary.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn cached_live_activity_row(
+    agent: &std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot>,
+    build: impl FnOnce() -> ActivityDisplayRow,
+) -> std::sync::Arc<ActivityDisplayRow> {
+    ACTIVITY_ROW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.get(&agent.id) {
+            if cached
+                .source
+                .as_ref()
+                .is_some_and(|source| std::sync::Arc::ptr_eq(source, agent))
+            {
+                return std::sync::Arc::clone(&cached.row);
+            }
+        }
+        #[cfg(test)]
+        ACTIVITY_ROW_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+        let row = std::sync::Arc::new(build());
+        cache.insert(
+            agent.id,
+            CachedActivityRow {
+                key: 0,
+                source: Some(std::sync::Arc::clone(agent)),
+                row: std::sync::Arc::clone(&row),
+            },
+        );
+        row
+    })
+}
+
+fn cached_activity_row(
+    id: crate::agent::subagent::AgentId,
+    key: u64,
+    build: impl FnOnce() -> ActivityDisplayRow,
+) -> std::sync::Arc<ActivityDisplayRow> {
+    ACTIVITY_ROW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.get(&id) {
+            if cached.source.is_none() && cached.key == key {
+                return std::sync::Arc::clone(&cached.row);
+            }
+        }
+        #[cfg(test)]
+        ACTIVITY_ROW_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+        let row = std::sync::Arc::new(build());
+        cache.insert(
+            id,
+            CachedActivityRow {
+                key,
+                source: None,
+                row: std::sync::Arc::clone(&row),
+            },
+        );
+        row
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_activity_row_builds() {
+    ACTIVITY_ROW_BUILDS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_activity_row_cache() {
+    ACTIVITY_ROW_CACHE.with(|cache| cache.borrow_mut().clear());
+    reset_activity_row_builds();
+}
+
+#[cfg(test)]
+pub(crate) fn activity_row_builds() -> usize {
+    ACTIVITY_ROW_BUILDS.with(|count| count.get())
+}
+
+#[cfg(test)]
+pub(crate) fn time_agent_activity_rows(
+    state: &AppState,
+    turn_id: uuid::Uuid,
+) -> std::time::Duration {
+    let started = std::time::Instant::now();
+    let rows = agent_activity_rows(state, turn_id);
+    let elapsed = started.elapsed();
+    std::hint::black_box(rows.len());
+    elapsed
+}
+
+fn agent_activity_rows(
+    state: &AppState,
+    turn_id: uuid::Uuid,
+) -> Vec<std::sync::Arc<ActivityDisplayRow>> {
     let mut rows = state
         .live_agent_activity
         .iter()
@@ -10388,21 +10504,23 @@ fn agent_activity_rows(state: &AppState, turn_id: uuid::Uuid) -> Vec<ActivityDis
                     | crate::agent::subagent::AgentRunOrigin::AutomaticReview
             ) && agent.parent_turn == turn_id
         })
-        .map(|agent| ActivityDisplayRow {
-            id: agent.id,
-            status: agent.status.clone(),
-            task: crate::proactive_delegation::visible_task(&agent.task).to_string(),
-            role: agent.role.clone(),
-            provider: agent.provider.clone(),
-            model: agent.model.clone(),
-            phase: agent.phase,
-            created_at: Some(agent.created_at),
-            current_action: agent.current_action.clone(),
-            summary: agent.result_summary.clone(),
-            updated_at: agent.updated_at,
-            events: agent.events.clone(),
-            recent_output: agent.recent_output.clone(),
-            live: true,
+        .map(|agent| {
+            cached_live_activity_row(agent, || ActivityDisplayRow {
+                id: agent.id,
+                status: agent.status.clone(),
+                task: crate::proactive_delegation::visible_task(&agent.task).to_string(),
+                role: agent.role.clone(),
+                provider: agent.provider.clone(),
+                model: agent.model.clone(),
+                phase: agent.phase,
+                created_at: Some(agent.created_at),
+                current_action: agent.current_action.clone(),
+                summary: agent.result_summary.clone(),
+                updated_at: agent.updated_at,
+                events: agent.events.clone(),
+                recent_output: agent.recent_output.clone(),
+                live: true,
+            })
         })
         .collect::<Vec<_>>();
     let live_ids = rows
@@ -10414,21 +10532,25 @@ fn agent_activity_rows(state: &AppState, turn_id: uuid::Uuid) -> Vec<ActivityDis
             .transcript_agent_summaries
             .iter()
             .filter(|summary| summary.turn_id == turn_id && !live_ids.contains(&summary.agent_id))
-            .map(|summary| ActivityDisplayRow {
-                id: summary.agent_id,
-                status: summary.status.clone(),
-                task: crate::proactive_delegation::visible_task(&summary.task).to_string(),
-                role: summary.role.clone(),
-                provider: summary.provider.clone(),
-                model: summary.model.clone(),
-                phase: crate::agent::subagent::AgentExecutionPhase::Finished,
-                created_at: summary.created_at,
-                current_action: None,
-                summary: Some(summary.summary.clone()),
-                updated_at: summary.updated_at,
-                events: Vec::new(),
-                recent_output: String::new(),
-                live: false,
+            .map(|summary| {
+                cached_activity_row(summary.agent_id, summary_activity_row_key(summary), || {
+                    ActivityDisplayRow {
+                        id: summary.agent_id,
+                        status: summary.status.clone(),
+                        task: crate::proactive_delegation::visible_task(&summary.task).to_string(),
+                        role: summary.role.clone(),
+                        provider: summary.provider.clone(),
+                        model: summary.model.clone(),
+                        phase: crate::agent::subagent::AgentExecutionPhase::Finished,
+                        created_at: summary.created_at,
+                        current_action: None,
+                        summary: Some(summary.summary.clone()),
+                        updated_at: summary.updated_at,
+                        events: Vec::new(),
+                        recent_output: String::new(),
+                        live: false,
+                    }
+                })
             }),
     );
     rows.sort_by_key(|row| (row.created_at.unwrap_or(row.updated_at), row.id.0));
@@ -10642,7 +10764,7 @@ fn render_agent_activity_group<'a>(
                 .selected_agent
                 .and_then(|id| rows.iter().find(|row| row.id == id))
             {
-                render_agent_activity_detail(lines, row, focus, width, theme);
+                render_agent_activity_detail(lines, row.as_ref(), focus, width, theme);
             }
         }
         lines.push(Line::from(Span::styled(

@@ -5,6 +5,11 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## TUI activity-row cache and off-tick undo I/O
+
+Status: Done
+The UI tick collects undo watch paths without stating or reading files. Metadata and changed-file reads run on `spawn_blocking`, and a later tick applies the result. Unchanged transcript activity rows are reused from a cache keyed by the live snapshot `Arc` pointer. The plan is [TUI-activity-undo-tick](docs/exec-plans/completed/TUI-activity-undo-tick.md). This is not the queue.
+
 ## Diagnostic location jump
 
 Status: Done
