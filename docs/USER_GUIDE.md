@@ -18,6 +18,13 @@ above the composer. Esc parks a choice there; a second Esc cancels it. On
 macOS, a non-empty draft shows Shift+Enter and Ctrl+J for a newline. Alt+Enter
 still queues the draft. Use the help menu for the rest of the keys.
 
+TUI sessions default to auto-review. Auto-review auto-runs local tools, including
+file writes and shell commands, inside the sandbox. It still asks for network,
+privilege, external communication, destructive edits, provenance-held fetches,
+checkpoints, and deny/ask rules. Headless runs default to require-approval unless
+`--auto-review` or `--yolo` is set. On an approval card, `a` asks to switch the
+session to yolo; press `a` again to confirm.
+
 `/diff` inspects the working tree. In a file diff, `j`/`k` move the row cursor, `v` selects a line range, `c` writes a comment, `x` removes the comment on the cursor row, `i` lists pending comments, `D` discards them, and `S` sends every pending comment as one user message. Each comment includes the file path, line range, quoted diff lines, and the comment text. `m` marks the current file reviewed and marks every hunk in that file; pressing `m` again clears those marks. `R` toggles the reviewed mark on the hunk under the cursor. The file list shows `[ ]` when no hunk is reviewed, `[~]` when some hunks are reviewed, and `[x]` when every hunk is reviewed. A hunk mark stays until that hunk's content changes. Commit review keys stay the same.
 
 `/jobs` lists foreground and background shell jobs. A running job that has produced no output for 10 seconds shows `no output for 42s` on the job card, the background strip, and the jobs list. The notice is informational: the job keeps running. When output resumes, the stall notice clears and the card can show `resumed after 42s`.
@@ -35,7 +42,7 @@ Agent work can use authorized tools. Ask and Plan provide narrower workflows;
 plan and feedback before execution. Changing mode affects the next request's
 catalog; an already-frozen retry retains its original authority.
 
-During active work, new input can steer or interrupt a turn. Ordinary leading
+During active work, new input can steer or interrupt a turn. If a `run_command` is still running, `[agent] steer_running_command` chooses whether that steer cancels the command, waits for it, or moves it to a background job. The default is cancel. Ordinary leading
 slash paths are accepted as prompt text when they do not match a real command.
 Cancellation, transport errors, and partial output are preserved rather than
 silently treated as a successful task. Inspect `/errors` for bounded local
@@ -138,7 +145,9 @@ want for the helper. CA can discover exact configured identities with
 `list_agent_routes` and select a child `route` on `spawn_agent`, each
 `spawn_agent_batch` task, or `task`. Default thin and lazy prompts keep those
 spawn schemas out of the first request; start the helper through `execute_code`
-`ca_tool`. Eager mode still advertises the spawn tools. It then uses the same `list_agents`,
+`ca_tool`. Nested `ca_tool` calls keep the parent `execute_code` sandbox.
+Nested network stays off. Compile-time `include`, `include_str`, `include_bytes`,
+`env`, and `option_env` macros are rejected. Eager mode still advertises the spawn tools. It then uses the same `list_agents`,
 `await_agent`, `send_agent_message`, and `cancel_agent` controls across providers.
 The returned helper snapshots include their provider and model.
 
@@ -352,12 +361,25 @@ Apply them deliberately: a task requiring a hidden tool cannot execute that tool
 and `--yolo` are mutually exclusive; the latter bypasses interactive approval
 prompts while other boundaries still apply.
 
+TUI sessions default to auto-review. Headless runs default to require-approval
+unless `--auto-review` or `--yolo` is set. Auto-review auto-runs local tools,
+including file writes and shell commands, inside the sandbox. It still asks for
+network, privilege, external communication, destructive edits, provenance-held
+fetches, checkpoints, and deny/ask rules. On an approval card, `a` asks to
+switch the session to yolo; press `a` again to confirm.
+
 A write or edit that would delete more than half of a non-trivial existing file
 still asks, including under `/yolo`, auto-review, or an allow rule. The card
-names the loss, for example `removes 412 of 530 lines`. Approving the card
+names the loss, for example `removes 412 of 530 lines`, and shows the real
+proposed diff. Model-supplied `_ca_*` fields are ignored. Approving the card
 applies the rewrite. Files with fewer than 20 lines and fewer than 512 bytes
-keep the previous auto-allow path. Headless runs with no approver fail the call
-instead of rewriting the file. `[agent] destructive_edit_loss_percent` and
+keep the previous auto-allow path. If the current file cannot be measured
+because it is over 1 MiB, not UTF-8, a symlink, or otherwise unreadable, the
+hold still asks and names that reason. Headless runs with no approver fail the
+call instead of rewriting the file. A service client that already allowed a
+generic write still gets a second approval for that destructive edit, with the
+loss summary and a bounded preview of the real proposed change.
+`[agent] destructive_edit_loss_percent` and
 `[agent] destructive_edit_min_lines` change the defaults.
 
 For result validation, `--output-schema FILE` requires a bounded local JSON
@@ -386,9 +408,14 @@ broad walk does not download iCloud, OneDrive, or similar online-only content.
 The tool result reports how many were skipped, for example `skipped 37 cloud-only files`.
 An explicit `read_file` of one named path still reads that file and notes when
 it is cloud-only. On Linux the detector usually finds nothing to skip.
+When `search_files` or `glob` hits its time or size budget, the result keeps the
+matches found so far and ends with `partial: searched N of M files; K skipped (timeout)`,
+the top skipped directories, and a suggestion to retry with a narrower `path`.
 
 Skills, MCP, LSP, hooks, plugins, and managed local runtimes are optional.
 After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin of that canonical tool manifest in the profile config. A later change to tool names, descriptions, or input schemas is reported by `/mcp` and blocks calls until `/mcp trust-manifest <server> <sha256>` confirms the live hash. Key order in a schema does not count as drift.
+Networked stdio MCP servers can read host Git, SSH, and GitHub credential files. Writes stay denied unless the user config sets `host_credentials = "read-write"` for that server. That opt-in is a credential risk. A project `.ca/mcp.toml` write grant still needs the existing project trust gate.
+After a trusted MCP server first advertises its tools, ca stores a SHA-256 pin of that canonical tool manifest in the profile config. A later change to tool names, descriptions, or input schemas is reported by `/mcp` and blocks calls until `/mcp trust-manifest <server> <sha256>` confirms the live hash. `/mcp trust-manifest <server>` without the hash reprints the live drift and leaves the pin unchanged. Key order in a schema does not count as drift. Headless runs have no re-approval command, so a drifted server stays blocked.
 `--skill ID` selects an exact filesystem skill; `--plugin-dir DIR` loads a
 validated plugin for this process. Shell integration is available through
 `ca shell-integration zsh` and explicit install/uninstall commands.
@@ -399,6 +426,18 @@ Use `/skills` to inspect the catalog explicitly. When available, the agent uses
 `skill_search` for bounded matching metadata and `activate_skill` or `skill_view`
 for exact instructions or files. Active skills and explicit skill requests stay
 in context; discovery alone does not activate them.
+
+`ca audit` is a read-only local check. It keeps the existing harness security
+scan and also lints `AGENTS.md` files and skill bundles under `.ca/skills` and
+the user skill directories ca loads. The lint reports instruction files over the
+64 KiB harness-file budget, broken relative links, missing file or command
+references, and cheap contradictory rules between nested `AGENTS.md` files. For
+skills it reports missing or invalid `name`/`description` frontmatter, duplicate
+names, oversize bodies, missing helper files, scripts that are not executable,
+and descriptions longer than the 1024-character catalog limit. It never runs
+skill scripts. Default output is text; `--json` is for CI. Errors exit non-zero.
+Warnings exit 0 unless `--strict` is set. `/audit` shows the same report in the
+pager.
 
 ## Service and editor integration
 

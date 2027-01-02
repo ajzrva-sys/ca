@@ -76,6 +76,145 @@ pub struct SemanticPresentation {
     pub rerun: FullOutputRerun,
 }
 
+pub fn recognized_test_counts(command: &str, stdout: &str, stderr: &str) -> Option<(u32, u32)> {
+    let kind = classify_command(command)?;
+    let combined = format!("{stdout}\n{stderr}");
+    match kind {
+        CommandKind::CargoTest => cargo_test_counts(&combined),
+        CommandKind::Pytest => pytest_counts(&combined),
+        CommandKind::Jest => jest_counts(&combined),
+        CommandKind::Vitest => vitest_counts(&combined),
+        CommandKind::GoTest => go_test_counts(&combined),
+        CommandKind::CargoClippy
+        | CommandKind::Tsc
+        | CommandKind::Gh
+        | CommandKind::GitStatus
+        | CommandKind::GitDiff => None,
+    }
+}
+
+fn cargo_test_counts(combined: &str) -> Option<(u32, u32)> {
+    static RESULT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"test result: (?:ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; ([0-9]+) measured; ([0-9]+) filtered out",
+        )
+        .expect("fixed cargo test summary regex")
+    });
+    let mut passed = 0_u32;
+    let mut failed = 0_u32;
+    let mut suites = 0_u32;
+    for captures in RESULT.captures_iter(combined) {
+        suites = suites.saturating_add(1);
+        passed = passed.saturating_add(captures[1].parse().ok()?);
+        failed = failed.saturating_add(captures[2].parse().ok()?);
+    }
+    (suites > 0).then_some((passed, failed))
+}
+
+fn pytest_counts(combined: &str) -> Option<(u32, u32)> {
+    static SUMMARY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:=+\s*)?(?:no tests ran|(?:\d+ (?:failed|passed|skipped|errors?|xfailed|xpassed|warnings?|deselected)(?:, )?)+) in \d+(?:\.\d+)?s(?:\s*=+)?",
+        )
+        .expect("fixed pytest summary regex")
+    });
+    static COUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(\d+) (failed|passed|skipped|errors?|xfailed|xpassed|warnings?|deselected)",
+        )
+        .expect("fixed pytest count regex")
+    });
+    let summary_line = combined
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| SUMMARY.is_match(line))?;
+    let mut passed = 0_u32;
+    let mut failed = 0_u32;
+    for captures in COUNT.captures_iter(summary_line) {
+        let count = captures[1].parse::<u32>().ok()?;
+        match &captures[2] {
+            "failed" => failed = count,
+            "passed" => passed = count,
+            _ => {}
+        }
+    }
+    Some((passed, failed))
+}
+
+fn jest_counts(combined: &str) -> Option<(u32, u32)> {
+    static TESTS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^Tests:\s+(.+)$").expect("fixed jest tests regex")
+    });
+    static COUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(\d+) (failed|skipped|todo|passed|total)")
+            .expect("fixed jest count regex")
+    });
+    let summary_line = combined.lines().rev().find_map(|line| {
+        TESTS
+            .captures(line.trim())
+            .map(|captures| captures[1].to_string())
+    })?;
+    let mut passed = 0_u32;
+    let mut failed = 0_u32;
+    for captures in COUNT.captures_iter(&summary_line) {
+        let count = captures[1].parse::<u32>().ok()?;
+        match &captures[2] {
+            "failed" => failed = count,
+            "passed" => passed = count,
+            _ => {}
+        }
+    }
+    Some((passed, failed))
+}
+
+fn vitest_counts(combined: &str) -> Option<(u32, u32)> {
+    static TESTS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^\s*Tests\s+(.+)$").expect("fixed vitest tests regex")
+    });
+    static COUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(\d+) (failed|passed|skipped|todo)").expect("fixed vitest count regex")
+    });
+    let summary_line = combined.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Test Files") {
+            return None;
+        }
+        TESTS
+            .captures(trimmed)
+            .map(|captures| captures[1].to_string())
+            .filter(|body| COUNT.is_match(body))
+    })?;
+    let mut passed = 0_u32;
+    let mut failed = 0_u32;
+    for captures in COUNT.captures_iter(&summary_line) {
+        let count = captures[1].parse::<u32>().ok()?;
+        match &captures[2] {
+            "failed" => failed = count,
+            "passed" => passed = count,
+            _ => {}
+        }
+    }
+    Some((passed, failed))
+}
+
+fn go_test_counts(combined: &str) -> Option<(u32, u32)> {
+    let mut passed = 0_u32;
+    let mut failed = 0_u32;
+    let mut saw = false;
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("--- PASS: ") {
+            saw = true;
+            passed = passed.saturating_add(1);
+        } else if trimmed.starts_with("--- FAIL: ") {
+            saw = true;
+            failed = failed.saturating_add(1);
+        }
+    }
+    saw.then_some((passed, failed))
+}
+
 pub fn classify_command(command: &str) -> Option<CommandKind> {
     let words = closed_shell_words(command)?;
     if words.iter().any(|argument| {
@@ -198,15 +337,25 @@ pub fn model_text_for_policy(
                 result.model_text(),
                 &summary.collapsed,
             );
-            return summary.collapsed;
+            return with_timing_comparison(result.model_text(), summary.collapsed);
         }
     }
     if policy == crate::config::CommandOutputPolicy::Bounded {
         if let Some(condensed) = bounded_passing_verification_model_text(result) {
-            return condensed;
+            return with_timing_comparison(result.model_text(), condensed);
         }
     }
     result.model_text().to_string()
+}
+
+fn with_timing_comparison(original: &str, mut text: String) -> String {
+    if let Some(line) = crate::jobs::timing_comparison_line(original) {
+        if !text.contains(line) {
+            text.push('\n');
+            text.push_str(line);
+        }
+    }
+    text
 }
 
 fn bounded_passing_verification_model_text(
@@ -1504,6 +1653,59 @@ pub async fn present_full_rerun(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognized_test_counts_reads_cargo_and_pytest_summaries() {
+        assert_eq!(
+            recognized_test_counts(
+                "cargo test",
+                "test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                "",
+            ),
+            Some((3, 1))
+        );
+        assert_eq!(
+            recognized_test_counts(
+                "pytest",
+                "============================== 12 passed in 0.04s ==============================\n",
+                "",
+            ),
+            Some((12, 0))
+        );
+        assert_eq!(
+            recognized_test_counts("cargo clippy", "Finished\n", ""),
+            None
+        );
+        assert_eq!(
+            recognized_test_counts("cargo build", "Finished\n", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn semantic_policy_keeps_timing_comparison_line() {
+        let line = "cargo test: 3m12s (median 2m40s over 5 runs, +20%)";
+        let observation = observation(
+            "cargo test",
+            "test alpha ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let long_bounded = format!(
+            "exit code: 0\n{line}\nstdout:\n{}bounded raw sentinel\n",
+            "test alpha ... ok\n".repeat(40)
+        );
+        let result = crate::agent::registry::ToolExecutionResult::Command {
+            model_text: long_bounded,
+            observation,
+            success: true,
+            mutation: None,
+        };
+        let semantic = model_text_for_policy(&result, crate::config::CommandOutputPolicy::Semantic);
+        assert!(semantic.contains(line), "{semantic}");
+        let bounded = model_text_for_policy(&result, crate::config::CommandOutputPolicy::Bounded);
+        assert!(bounded.contains(line), "{bounded}");
+    }
 
     #[test]
     fn command_output_classification_is_closed_and_rejects_shell_ambiguity() {

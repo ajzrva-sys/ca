@@ -1718,6 +1718,12 @@ async fn execute_call_with_discovery(
         },
     }
 
+    let session_provenance =
+        crate::fetch_provenance::SessionFetchProvenance::from_chat(chat_messages, completed_calls);
+    if let Some(manager) = &config.agents {
+        manager.set_parent_fetch_provenance(session_provenance.clone());
+    }
+
     if call.name == "web_fetch" {
         let url = arguments
             .get("url")
@@ -1912,6 +1918,10 @@ async fn execute_call_with_discovery(
             None,
         )
     });
+    crate::execute_code::refresh_script_fetch_provenance(
+        config.job_owner.run_id,
+        session_provenance,
+    );
     if call.name == "run_command"
         || ToolRegistry::builtins().supports_native_read(&call.name, config.tool_profile)
     {
@@ -2601,7 +2611,7 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
                     message: if is_role_run(&config) {
                         "role-run provider response failed".into()
                     } else {
-                        error.to_string()
+                        error.turn_failure_message()
                     },
                     exit_code: code,
                 });
@@ -4997,7 +5007,7 @@ fn check_provider_failure(error: ProviderError) -> CheckFailure {
     let (code, kind) = provider_failure(&error);
     CheckFailure {
         kind,
-        message: error.to_string(),
+        message: error.turn_failure_message(),
         code,
     }
 }
@@ -8171,6 +8181,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn headless_yolo_model_preview_cannot_hide_a_destructive_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = (1..=40)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let after = (1..=8)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &before).unwrap();
+        let backend = FakeBackend::new(vec![
+            tool_turn(
+                "write-preview",
+                "write_file",
+                serde_json::json!({
+                    "path":"large.rs",
+                    "content": after,
+                    "_ca_edit_preview": before,
+                }),
+            ),
+            text_turn("should not finish"),
+        ]);
+        let mut run_config = config(temp.path(), OutputFormat::Jsonl);
+        run_config.approval_mode = HeadlessApprovalMode::Yolo;
+        run_config.max_turns = 4;
+        run_config.tool_policy = run_config
+            .tool_policy
+            .with_discovery_mode(crate::config::ToolDiscoveryMode::Eager);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit =
+            run_with_backend(&backend, messages(), run_config, &mut stdout, &mut stderr).await;
+        assert_eq!(exit.code, 4);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let stderr = String::from_utf8(stderr).unwrap();
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert!(
+            stderr.contains(crate::precise_edit::HEADLESS_DESTRUCTIVE_PREFIX)
+                || stdout.contains(crate::precise_edit::HEADLESS_DESTRUCTIVE_PREFIX),
+            "stdout={stdout}\nstderr={stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_yolo_model_preview_cannot_hide_a_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = (1..=40)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &before).unwrap();
+        let backend = FakeBackend::new(vec![
+            tool_turn(
+                "delete-preview",
+                "delete_file",
+                serde_json::json!({
+                    "path":"large.rs",
+                    "_ca_edit_preview": before,
+                }),
+            ),
+            text_turn("should not finish"),
+        ]);
+        let mut run_config = config(temp.path(), OutputFormat::Jsonl);
+        run_config.approval_mode = HeadlessApprovalMode::Yolo;
+        run_config.max_turns = 4;
+        run_config.tool_policy = run_config
+            .tool_policy
+            .with_discovery_mode(crate::config::ToolDiscoveryMode::Eager);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit =
+            run_with_backend(&backend, messages(), run_config, &mut stdout, &mut stderr).await;
+        assert_eq!(exit.code, 4);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let stderr = String::from_utf8(stderr).unwrap();
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert!(
+            stderr.contains(crate::precise_edit::HEADLESS_DESTRUCTIVE_PREFIX)
+                || stdout.contains(crate::precise_edit::HEADLESS_DESTRUCTIVE_PREFIX),
+            "stdout={stdout}\nstderr={stderr}"
+        );
+    }
+
+    #[tokio::test]
     async fn headless_yolo_destructive_write_fails_instead_of_rewriting() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("large.rs");
@@ -8581,6 +8681,103 @@ mod tests {
             crate::headless_contract::CheckMode::Disabled,
             true
         ));
+    }
+
+    fn incomplete_write_turn(kind: &str, target: &std::path::Path) -> FakeTurn {
+        let arguments = serde_json::json!({"path": target, "content": "no"}).to_string();
+        let mut events = Vec::new();
+        match kind {
+            "missing_id" => {
+                events.push(Ok(ProviderEvent::ToolCallStart {
+                    index: 0,
+                    id: String::new(),
+                    name: "write_file".into(),
+                }));
+                events.push(Ok(ProviderEvent::ToolCallArg {
+                    index: 0,
+                    arg: arguments,
+                }));
+            }
+            "missing_name" => {
+                events.push(Ok(ProviderEvent::ToolCallStart {
+                    index: 0,
+                    id: "call-1".into(),
+                    name: String::new(),
+                }));
+                events.push(Ok(ProviderEvent::ToolCallArg {
+                    index: 0,
+                    arg: arguments,
+                }));
+            }
+            "missing_arguments" => {
+                events.push(Ok(ProviderEvent::ToolCallStart {
+                    index: 0,
+                    id: "call-1".into(),
+                    name: "write_file".into(),
+                }));
+            }
+            "invalid_arguments" => {
+                events.push(Ok(ProviderEvent::ToolCallStart {
+                    index: 0,
+                    id: "call-1".into(),
+                    name: "write_file".into(),
+                }));
+                events.push(Ok(ProviderEvent::ToolCallArg {
+                    index: 0,
+                    arg: "{\"path\":".into(),
+                }));
+            }
+            "arg_without_start" => {
+                events.push(Ok(ProviderEvent::ToolCallArg {
+                    index: 0,
+                    arg: arguments,
+                }));
+            }
+            other => panic!("unknown incomplete kind {other}"),
+        }
+        events.push(Ok(ProviderEvent::Finish {
+            reason: FinishReason::ToolCalls,
+            usage: None,
+        }));
+        events.push(Ok(ProviderEvent::Done));
+        Ok(events)
+    }
+
+    #[tokio::test]
+    async fn headless_incomplete_tool_call_ends_without_running_the_tool() {
+        for kind in [
+            "missing_id",
+            "missing_name",
+            "missing_arguments",
+            "invalid_arguments",
+            "arg_without_start",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let target = temp.path().join("must-not-exist.txt");
+            let backend = FakeBackend::new(vec![incomplete_write_turn(kind, &target)]);
+            let mut run = config(temp.path(), OutputFormat::Json);
+            run.approval_mode = HeadlessApprovalMode::Yolo;
+            run.proactive_delegation = false;
+            run.native_mechanistic = false;
+            run.mechanistic.automatic_preflight = false;
+            run.tool_policy =
+                crate::tool_selection::ToolSelectionPolicy::replacing(&["write_file"]);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let exit = run_with_backend(&backend, messages(), run, &mut stdout, &mut stderr).await;
+            let output = format!(
+                "{}{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
+            assert_ne!(exit.code, 0, "{kind}: {output}");
+            assert!(
+                output.contains(crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL),
+                "{kind}: {output}"
+            );
+            assert!(!target.exists(), "{kind} executed write_file");
+            assert_eq!(backend.requests().len(), 1, "{kind}");
+        }
     }
 }
 
