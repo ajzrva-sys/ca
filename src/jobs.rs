@@ -824,6 +824,8 @@ struct JobState {
     protected_sources: bool,
     completion_delivery: CompletionDelivery,
     timeout_forced: bool,
+    run_command: bool,
+    steer_detached: bool,
     keep_awake_lease: Option<crate::keep_awake::KeepAwakeLease>,
     workspace_activity_lease: Option<crate::recovery::WorkspaceActivityLease>,
     /// Immutable snapshot taken once the job is terminal and its readers have
@@ -1338,6 +1340,8 @@ impl JobManager {
                 protected_sources: protected_workspace.is_some(),
                 completion_delivery: CompletionDelivery::Pending,
                 timeout_forced: false,
+                run_command: false,
+                steer_detached: false,
                 keep_awake_lease: (origin == JobOrigin::ModelTool)
                     .then(crate::keep_awake::acquire_process)
                     .flatten(),
@@ -1657,6 +1661,82 @@ impl JobManager {
             }
         }
         selected.map(|(id, _)| id)
+    }
+
+    pub async fn mark_run_command_owned(&self, id: JobId, owner: JobOwner) -> Result<(), String> {
+        let record = self
+            .inner
+            .jobs
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown job: {id}"))?;
+        ensure_owner(&record, owner).await?;
+        let mut state = record.state.lock().await;
+        if state.origin == JobOrigin::ModelTool {
+            state.run_command = true;
+        }
+        Ok(())
+    }
+
+    pub async fn running_run_commands_owned(&self, owner: JobOwner) -> Vec<JobId> {
+        let records = self
+            .inner
+            .jobs
+            .lock()
+            .await
+            .iter()
+            .map(|(id, record)| (*id, record.clone()))
+            .collect::<Vec<_>>();
+        let mut ids = Vec::new();
+        for (id, record) in records {
+            let state = record.state.lock().await;
+            if state.owner == owner
+                && state.run_command
+                && state.status == JobStatus::Running
+                && !state.background
+                && !state.timeout_forced
+            {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    pub async fn promote_for_steer_owned(
+        &self,
+        id: JobId,
+        owner: JobOwner,
+    ) -> Result<JobInfo, String> {
+        let record = self
+            .inner
+            .jobs
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown job: {id}"))?;
+        ensure_owner(&record, owner).await?;
+        record.state.lock().await.steer_detached = true;
+        match self.promote_owned(id, owner).await {
+            Ok(job) => Ok(job),
+            Err(error) => {
+                record.state.lock().await.steer_detached = false;
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn steer_detached_owned(&self, id: JobId, owner: JobOwner) -> bool {
+        let Some(record) = self.inner.jobs.lock().await.get(&id).cloned() else {
+            return false;
+        };
+        if ensure_owner(&record, owner).await.is_err() {
+            return false;
+        }
+        let detached = record.state.lock().await.steer_detached;
+        detached
     }
 
     /// Reserve explicit completion observation before waiting. Automatic
@@ -4512,5 +4592,31 @@ mod tests {
         assert!(finished.status.is_terminal());
         assert_eq!(finished.quiet_for, None);
         assert_eq!(finished.resumed_after, None);
+    }
+
+    #[tokio::test]
+    async fn unmarked_model_jobs_are_not_steer_run_commands() {
+        let job_cwd_dir = isolated_job_cwd();
+        let manager = JobManager::new();
+        let owner = JobOwner::new(None);
+        let id = manager
+            .start_sandboxed_owned_with_origin(
+                "sleep 2",
+                job_cwd(&job_cwd_dir),
+                false,
+                Duration::from_secs(4),
+                job_roots(&job_cwd_dir),
+                false,
+                crate::sandbox::SandboxMode::PolicyOnly,
+                owner,
+                JobOrigin::ModelTool,
+            )
+            .await
+            .unwrap();
+        assert!(manager.running_run_commands_owned(owner).await.is_empty());
+        manager.mark_run_command_owned(id, owner).await.unwrap();
+        assert_eq!(manager.running_run_commands_owned(owner).await, vec![id]);
+        manager.kill_owned(id, owner).await.unwrap();
+        manager.await_job_owned(id, owner).await.unwrap();
     }
 }
