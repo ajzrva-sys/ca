@@ -8712,7 +8712,7 @@ fn conversation_content(
                     transcript_cache::with_markdown_hint(
                         transcript_cache::MarkdownCacheHint::message(
                             msg.timestamp.timestamp_millis(),
-                            3,
+                            transcript_cache::MARKDOWN_ROLE_ASSISTANT,
                             transcript_cache::MARKDOWN_KIND_THINKING,
                             !expanded,
                         ),
@@ -8740,7 +8740,7 @@ fn conversation_content(
                     let rendered = transcript_cache::with_markdown_hint(
                         transcript_cache::MarkdownCacheHint::message(
                             msg.timestamp.timestamp_millis(),
-                            3,
+                            transcript_cache::MARKDOWN_ROLE_ASSISTANT,
                             transcript_cache::MARKDOWN_KIND_BODY,
                             false,
                         ),

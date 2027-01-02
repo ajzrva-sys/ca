@@ -259,7 +259,7 @@ impl Layout {
                         + lines.len() * std::mem::size_of::<u32>();
                     Arc::new(Block {
                         bytes,
-                        ticket: crate::cache_memory::reserve("transcript layout blocks", bytes),
+                        ticket: crate::cache_memory::reserve_wait("transcript layout blocks", bytes),
                         lines: lines.to_vec(),
                         rows,
                         last_used: std::sync::atomic::AtomicU64::new(0),
@@ -994,6 +994,7 @@ impl Default for MarkdownCacheHint {
 
 pub(super) const MARKDOWN_KIND_BODY: u8 = 1;
 pub(super) const MARKDOWN_KIND_THINKING: u8 = 2;
+pub(super) const MARKDOWN_ROLE_ASSISTANT: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MemoKey {
@@ -1219,9 +1220,7 @@ pub(super) fn memo_insert(
         return;
     }
     let key = memo_key(input, width, numbers, syntax, theme, prose_width);
-    let Ok(mut guard) = memo.memo.try_lock() else {
-        return;
-    };
+    let mut guard = memo.memo.lock().unwrap_or_else(|p| p.into_inner());
     if !memo.valid() {
         return;
     }
@@ -1242,7 +1241,7 @@ pub(super) fn memo_insert(
         };
         memo.bytes -= memo.documents.remove(&old).unwrap().1;
     }
-    let Some(ticket) = crate::cache_memory::reserve("Markdown memo entries", bytes) else {
+    let Some(ticket) = crate::cache_memory::reserve_wait("Markdown memo entries", bytes) else {
         return;
     };
     let clock = memo.clock;

@@ -183,10 +183,23 @@ pub(crate) fn configure(mib: u64) {
     }
 }
 
-pub(crate) fn reserve(component: &'static str, bytes: usize) -> Option<Ticket> {
-    let mut b = budget().try_lock().ok()?;
+fn reserve_on(
+    mut b: std::sync::MutexGuard<'static, Budget>,
+    component: &'static str,
+    bytes: usize,
+) -> Option<Ticket> {
     b.limit = LIMIT.load(Ordering::Relaxed);
     b.reserve(component, bytes)
+}
+
+pub(crate) fn reserve(component: &'static str, bytes: usize) -> Option<Ticket> {
+    let b = budget().try_lock().ok()?;
+    reserve_on(b, component, bytes)
+}
+
+pub(crate) fn reserve_wait(component: &'static str, bytes: usize) -> Option<Ticket> {
+    let b = budget().lock().unwrap_or_else(|p| p.into_inner());
+    reserve_on(b, component, bytes)
 }
 
 #[derive(Debug, Default)]

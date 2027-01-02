@@ -28,6 +28,7 @@ Warm TUI frames reuse rendered markdown for unchanged transcript messages, so `c
 Allowed files:
 - `src/tui/transcript_cache.rs`
 - `src/tui/render.rs`
+- `src/cache_memory.rs`
 - `CONTINUITY.md`, `NEXT_STEPS.md`, `TESTING.md`, `docs/.INDEX.md`
 - this plan
 
