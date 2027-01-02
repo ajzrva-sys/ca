@@ -264,6 +264,8 @@ mod skill_curator;
 mod skill_proximity;
 mod skills;
 mod startup_timing;
+#[cfg(test)]
+mod stale_approval_tests;
 #[allow(dead_code)]
 mod steer;
 mod stuck_shadow;
@@ -7542,11 +7544,15 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     crate::workflow::WorkflowPauseReason::InteractionCancelled,
                                                 )
                                             {
-                                                state.manual_resolutions.clear();
-                                                state.approval_queue.clear();
-                                                state.active_turn_route = None;
-                                                state.turn_lifecycle.cancel();
-                                                state.outcome_tracker.record_interrupt();
+                                                interrupt_active_turn(
+                                                    &mut state,
+                                                    TurnTaskHandles {
+                                                        stream: &mut cancel_handle,
+                                                        tools: &mut tool_task_handle,
+                                                        approval: &mut approval_task_handle,
+                                                        goal: &mut goal_task_handle,
+                                                    },
+                                                );
                                                 state.status_message =
                                                     Some("Workflow paused after input was cancelled".into());
                                                 let _ = save_current_session(&mut state, &session_store);
@@ -7584,6 +7590,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                 }
                                 if let tui::Event::Key(code, modifiers) = &event {
                                     if tui::input::approval_card_owns_key(&state, *code, *modifiers) {
+                                        if !approval_answer_is_live(&state) {
+                                            reject_stale_approval_answer(&mut state);
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
                                         let rows = crate::app::approval_rows(&state);
                                         let selected = state.approval_queue.selected_index(&rows);
                                         let resolved = match *code {
@@ -11234,25 +11245,16 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         let _ = save_current_session(&mut state, &session_store);
                                     }
                                     if state.workflow_pause_requested {
-                                        state.workflow_pause_requested = false;
-                                        if let Some(handle) = cancel_handle.take() {
-                                            handle.abort();
-                                        }
-                                        if state.streaming.is_some() {
-                                            finish_active_usage(&state, usage::UsageOutcome::Cancelled);
-                                            preserve_interrupted_assistant(&mut state);
-                                        }
-                                        state.workflow_execution = None;
-                                        state.workflow_control_prompt = None;
-                                        state.workflow_next_requested = false;
-                                        state.workflow_usable_output = false;
-                                        state.workflow_tool_started = false;
-                                        state.active_turn_route = None;
-                                        state.active_turn_start_message_count = None;
-                                        state.turn_lifecycle.cancel();
-                                        state.outcome_tracker.record_interrupt();
-                                        state.status_message = Some("Workflow paused".into());
-                                        let _ = save_current_session(&mut state, &session_store);
+                                        apply_requested_workflow_pause(
+                                            &mut state,
+                                            &session_store,
+                                            TurnTaskHandles {
+                                                stream: &mut cancel_handle,
+                                                tools: &mut tool_task_handle,
+                                                approval: &mut approval_task_handle,
+                                                goal: &mut goal_task_handle,
+                                            },
+                                        );
                                     }
                                     if state.workflow_start_requested {
                                         state.workflow_start_requested = false;
@@ -13349,6 +13351,11 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             tui.draw(&state)?;
                                             continue;
                                         }
+                                        if !state.turn_lifecycle.is_active() {
+                                            cancel_handle = None;
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
                                         state.server_loop_resamples = 0;
                                         cancel_handle = None;
                                         if state.turn_recovery.context.as_ref().is_some_and(|context| context.attempt == 1) {
@@ -14082,6 +14089,10 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         tool_task_handle = None;
                                         state.tool_batch_in_flight = false;
                                         state.tool_batch_cancel = None;
+                                        if !state.turn_lifecycle.is_active() {
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
                                         if let Some(routed) = outcome.routed_capsule.as_ref() {
                                             state.mechanistic_capsules.entries.push(
                                                 session::MechanisticCapsuleIndexEntryV1 {
@@ -34506,6 +34517,34 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) -> Op
     journal_warning
 }
 
+fn apply_requested_workflow_pause(
+    state: &mut AppState,
+    session_store: &session::SessionStore,
+    tasks: TurnTaskHandles<'_>,
+) {
+    if !state.workflow_pause_requested {
+        return;
+    }
+    interrupt_active_turn(state, tasks);
+    state.status_message = Some("Workflow paused".into());
+    let _ = save_current_session(state, session_store);
+}
+
+fn approval_answer_is_live(state: &AppState) -> bool {
+    state
+        .approval_queue
+        .accepts_answer_for_turn(state.stream_generation)
+}
+
+fn reject_stale_approval_answer(state: &mut AppState) {
+    if let Some(approval) = state.approval_queue.current().cloned() {
+        apply_tool_result(state, &approval.tool_id, "Cancelled", ToolStatus::Error);
+    }
+    state.approval_queue.clear();
+    state.manual_resolutions.clear();
+    state.status_message = Some("Late approval rejected; the turn is no longer active".into());
+}
+
 fn stop_active_turn(
     state: &mut AppState,
     session_store: &session::SessionStore,
@@ -44248,6 +44287,12 @@ fn activate_next_manual_resolution(
     stream_tx: &mpsc::UnboundedSender<StreamMsg>,
     cancel_handle: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
+    if !state.turn_lifecycle.is_active() {
+        state.approval_queue.clear();
+        state.manual_resolutions.clear();
+        state.interaction = None;
+        return;
+    }
     loop {
         state.approval_queue.clear();
         state.interaction = None;
@@ -44270,6 +44315,7 @@ fn activate_next_manual_resolution(
                     .turn_lifecycle
                     .set_phase(activity::ActivityPhase::Interaction);
                 state.approval_queue.begin_batch(vec![approval]);
+                state.approval_queue.bind_turn(state.stream_generation);
                 let (resolved, total) = state.manual_resolutions.progress();
                 state.status_message = Some(format!(
                     "Tool needs approval [{}/{}] (y/n/a/g/s/x/p)",
@@ -44291,6 +44337,7 @@ fn activate_next_manual_resolution(
                     email_preview: None,
                     email_draft_ref: None,
                 }]);
+                state.approval_queue.bind_turn(state.stream_generation);
                 let (resolved, total) = state.manual_resolutions.progress();
                 state.status_message = Some(format!(
                     "Administrator approval required [{}/{}] (y/n)",
@@ -45373,6 +45420,7 @@ fn present_turn_checkpoint(state: &mut AppState, stop: checkpoint::TurnStop) {
         email_preview: None,
         email_draft_ref: None,
     }]);
+    state.approval_queue.bind_turn(state.stream_generation);
     state.status_message = Some(format!(
         "Checkpoint {} · answer the card to finish the turn",
         stop.kind.as_str()
