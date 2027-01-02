@@ -18,7 +18,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /bundles	List, inspect, create, delete, or reload task-local skill bundles	[show <name>|create <name> <skill1> <skill2> [...skill5] [--workspace]|delete <name>|reload]	IdleOnly
 /recall	Search privacy-filtered completed CA, Codex, Hermes, and MiMo sessions locally	[query|read <session-ref> [cursor]]	IdleOnly
 /learning	Inspect the metadata-only learning and reusable-asset lifecycle	[skills|memory|runs|graph|suggestions|skill <selector>|<event-id>]	IdleOnly
-/mcp	Inspect, authorize, or reconnect configured MCP servers	[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]	IdleOnly
+/mcp	Inspect, authorize, or reconnect configured MCP servers	[verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> [<sha256>]]	IdleOnly
 /hooks	Inspect, test, and toggle lifecycle hooks	[filter]	IdleOnly
 /permissions	Inspect permission rules and recent decisions	[filter|why]	IdleOnly
 /memory	Inspect and manage opt-in user or workspace memory	[filter|recall [query]|search <query> --compare [--k N]|export <path>]	IdleOnly
@@ -46,7 +46,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /errors	View recent safe provider failure categories	[dismiss]	Always
 /support-bundle	Preview and create a private metadata-only support archive	[since=<duration>]	IdleOnly
 /yolo	Auto-approve all tools		Always
-/auto-review	Toggle safe-tool auto-review		Always
+/auto-review	Toggle local-tool auto-review		Always
 /checkpoint	Arm a checkpoint the approval card must answer	[proceed|ship|off]	Always
 /mode	Switch to a named agent mode	<name>	IdleOnly
 /new	Start a new session; keep the previous one		IdleOnly
