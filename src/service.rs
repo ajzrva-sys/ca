@@ -1868,6 +1868,12 @@ async fn finish_daemon<W: AsyncWrite + Unpin>(
 async fn shutdown_session(session: ServiceSession) {
     let _ = session.run.inbox.lock().await.stop(false).await;
     cleanup_owned_jobs(session.run.job_owner).await;
+    crate::jobs::close_session_temporary_directory(session.id);
+    if let Some(session_id) = session.run.job_owner.session_id {
+        if session_id != session.id {
+            crate::jobs::close_session_temporary_directory(session_id);
+        }
+    }
     if let Some(sink) = session.run.outcome_sink {
         sink.flush_async().await;
     }
@@ -1883,13 +1889,9 @@ async fn cleanup_owned_jobs(owner: crate::jobs::JobOwner) {
     crate::browser::BrowserManager::process()
         .shutdown_owner(owner)
         .await;
-    let manager = crate::jobs::JobManager::process();
-    let jobs = manager.list_owned(owner).await;
-    for job in jobs {
-        if !job.status.is_terminal() {
-            let _ = manager.kill_owned(job.id, owner).await;
-        }
-    }
+    crate::jobs::JobManager::process()
+        .shutdown_owned(owner)
+        .await;
 }
 
 impl ServiceRunConfig {
@@ -3697,7 +3699,7 @@ impl ProductionFactory {
                 },
                 tool_profile: ToolProfile::Main,
                 context_window_tokens,
-                job_owner: crate::jobs::JobOwner::new(None),
+                job_owner: crate::jobs::JobOwner::new(Some(session_id)),
                 redaction_secrets,
                 anthropic_inline_tools,
                 openai_additional_tools,
@@ -4188,6 +4190,7 @@ pub async fn run_production(args: ServiceCliArgs) -> i32 {
         }
     }
     crate::provider_trace::install_process_hub(trace_hub.clone());
+    crate::jobs::sweep_stale_session_temporary_directories();
     let diagnostic_hub = trace_hub.clone();
     let diagnostic_watcher = args.trace.then(|| {
         tokio::spawn(async move {
