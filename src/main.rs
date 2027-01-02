@@ -11,6 +11,8 @@ mod approval;
 mod approval_amend;
 mod approval_display;
 mod attachments;
+#[cfg(test)]
+mod audit_cli_tests;
 mod automatic_review;
 mod automatic_tasks;
 mod automation;
@@ -91,6 +93,7 @@ mod harness_generation;
 mod harness_guidance;
 mod harness_hints;
 mod harness_idle;
+mod harness_lint;
 mod harness_manifest;
 mod harness_personality;
 mod harness_promotion;
@@ -1445,6 +1448,14 @@ struct RawAuditArgs {
     /// Select the active profile whose configured harness surfaces are audited
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
+
+    /// Print the audit report as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Treat lint warnings as errors
+    #[arg(long)]
+    strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1731,6 +1742,8 @@ where
             })?;
         return Ok(LaunchArgs::Audit(security_audit::AuditCliArgs {
             active_profile,
+            json: raw.json,
+            strict: raw.strict,
         }));
     }
     if command.as_deref() == Some("runtime") {
@@ -11209,21 +11222,26 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         let _ = manager.catalog().await;
                                                         Ok(())
                                                     } else if let Some(rest) = request.strip_prefix("trust-manifest ") {
-                                                        let mut parts = rest.split_whitespace();
-                                                        let server = parts.next().unwrap_or("");
-                                                        let sha256 = parts.next().unwrap_or("");
-                                                        if server.is_empty() || sha256.is_empty() || parts.next().is_some() {
-                                                            Err("Usage: /mcp trust-manifest <server> <sha256>".into())
-                                                        } else {
-                                                            manager
-                                                                .trust_manifest(server, sha256)
-                                                                .await
-                                                                .map_err(|error| error.to_string())?;
-                                                            let _ = manager.catalog().await;
-                                                            Ok(())
+                                                        match mcp::parse_trust_manifest_command(rest) {
+                                                            Ok(mcp::TrustManifestCommand::Reprint { server }) => {
+                                                                manager
+                                                                    .manifest_reapproval_text(&server)
+                                                                    .await
+                                                                    .map_err(|error| error.to_string())?;
+                                                                Ok(())
+                                                            }
+                                                            Ok(mcp::TrustManifestCommand::Confirm { server, sha256 }) => {
+                                                                manager
+                                                                    .trust_manifest(&server, &sha256)
+                                                                    .await
+                                                                    .map_err(|error| error.to_string())?;
+                                                                let _ = manager.catalog().await;
+                                                                Ok(())
+                                                            }
+                                                            Err(usage) => Err(usage.into()),
                                                         }
                                                     } else {
-                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]".into())
+                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> [<sha256>]]".into())
                                                     }
                                                 }
                                                 .await;
@@ -42476,6 +42494,15 @@ async fn execute_pending_tools_in_privacy_context(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         let provenance_view = crate::fetch_provenance::with_resolved_batch(messages, tcs, &results);
+        let session_provenance =
+            crate::fetch_provenance::SessionFetchProvenance::from_messages(&provenance_view);
+        crate::execute_code::refresh_script_fetch_provenance(
+            job_owner.run_id,
+            session_provenance.clone(),
+        );
+        if let Some(manager) = agents {
+            manager.set_parent_fetch_provenance(session_provenance);
+        }
         let provenance_hold = tc.name == "web_fetch"
             && crate::fetch_provenance::fetch_needs_provenance_prompt(&provenance_view, fetch_url);
         let destructive_hold =
@@ -48256,6 +48283,7 @@ async fn run_graph_verifier_command(
         temporary_directory,
         network_allowed: definition.grant.network,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };
@@ -66578,6 +66606,132 @@ tools = ["read_file", "search_files", "list_dir"]
             }
             _ => None,
         }
+    }
+
+    fn destructive_preview_write_call(
+        path: &std::path::Path,
+        content: &str,
+        preview: &str,
+    ) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "write-destructive-preview".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": path,
+                "content": content,
+                "_ca_edit_preview": preview,
+            })
+            .to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }
+    }
+
+    fn destructive_preview_delete_call(path: &std::path::Path, preview: &str) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "delete-destructive-preview".into(),
+            name: "delete_file".into(),
+            arguments: serde_json::json!({
+                "path": path,
+                "_ca_edit_preview": preview,
+            })
+            .to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn yolo_model_preview_cannot_hide_a_destructive_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = destructive_numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = execute_pending_tools_async_with_email(
+            &[destructive_preview_write_call(
+                &path,
+                &destructive_numbered_lines(8),
+                &before,
+            )],
+            &ApprovalMode::RunEverything,
+            &workspace,
+            5,
+            config::CommandOutputPolicy::Bounded,
+            &[],
+            &[],
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            &provenance_stop_hook(),
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(
+            destructive_card_path(&outcome).as_deref(),
+            Some(path.to_str().unwrap())
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn yolo_model_preview_cannot_hide_a_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = destructive_numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = execute_pending_tools_async_with_email(
+            &[destructive_preview_delete_call(&path, &before)],
+            &ApprovalMode::RunEverything,
+            &workspace,
+            5,
+            config::CommandOutputPolicy::Bounded,
+            &[],
+            &[],
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            &provenance_stop_hook(),
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(outcome.pending.len(), 1);
+        match outcome.pending.as_slice() {
+            [crate::interaction::PendingManualResolution::Approval(approval)] => {
+                assert_eq!(approval.tool_name, "delete_file");
+            }
+            other => panic!("expected a delete approval card, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     #[tokio::test]

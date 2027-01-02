@@ -6,10 +6,13 @@
 #![allow(dead_code)] // fetch_bounded is the web tool's next entry; not wired yet.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Mutex, OnceLock};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::Url;
 
 const WEB_FETCH_MAX_DECODED_BYTES: usize = 1024 * 1024;
@@ -56,19 +59,70 @@ struct PageCache {
     order: VecDeque<String>,
 }
 
-/// One client for the process. Redirects stay off so each hop can be refused
-/// before its body is read. The per-call timeout is set on the request.
-fn shared_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client);
+type LookupFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send + 'a>>;
+
+trait AddressLookup: Send + Sync {
+    fn lookup<'a>(&'a self, host: &'a str, port: u16) -> LookupFuture<'a>;
+}
+
+struct SystemLookup;
+
+impl AddressLookup for SystemLookup {
+    fn lookup<'a>(&'a self, host: &'a str, port: u16) -> LookupFuture<'a> {
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|_| "could not resolve host".to_string())?;
+            let addresses: Vec<SocketAddr> = resolved.collect();
+            if addresses.is_empty() {
+                Err("could not resolve host".into())
+            } else {
+                Ok(addresses)
+            }
+        })
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "could not initialize the HTTP client".to_string())?;
-    Ok(CLIENT.get_or_init(|| client))
+}
+
+#[derive(Clone, Copy)]
+struct FetchPolicy {
+    allow_loopback: bool,
+}
+
+impl FetchPolicy {
+    fn production() -> Self {
+        Self {
+            allow_loopback: false,
+        }
+    }
+
+    fn live() -> Self {
+        Self {
+            allow_loopback: cfg!(test),
+        }
+    }
+}
+
+struct CheckingResolver {
+    lookup: Arc<dyn AddressLookup>,
+    policy: FetchPolicy,
+}
+
+impl Resolve for CheckingResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let lookup = Arc::clone(&self.lookup);
+        let policy = self.policy;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addresses = lookup
+                .lookup(&host, 0)
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+            let checked = checked_addresses(&addresses, policy)
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+            let addrs: Addrs = Box::new(checked.into_iter());
+            Ok(addrs)
+        })
+    }
 }
 
 /// Fetch `url` within `timeout`. A page larger than
@@ -78,25 +132,51 @@ pub async fn fetch_bounded(
     timeout: Duration,
     context_window: usize,
 ) -> Result<FetchedPage, String> {
+    fetch_bounded_with(
+        url,
+        timeout,
+        context_window,
+        FetchPolicy::live(),
+        system_lookup(),
+    )
+    .await
+}
+
+async fn fetch_bounded_with(
+    url: &str,
+    timeout: Duration,
+    context_window: usize,
+    policy: FetchPolicy,
+    lookup: Arc<dyn AddressLookup>,
+) -> Result<FetchedPage, String> {
     let parsed = parse_fetch_url(url)?;
-    ensure_allowed(&parsed, false).await?;
+    resolve_checked(&parsed, policy, lookup.as_ref()).await?;
     if let Some(hit) = cache_get(url) {
         return Ok(materialize(url, context_window, hit));
     }
-    let raw = fetch_remote(parsed, timeout).await?;
+    let raw = fetch_remote(parsed, timeout, policy, lookup).await?;
     Ok(admit(url, context_window, raw))
 }
 
-/// Loopback, private, link-local, unspecified, and the metadata address.
+/// Loopback, private, CGNAT, link-local, unspecified, and the metadata address.
 pub fn is_blocked_target(address: SocketAddr) -> bool {
-    ip_blocked(address.ip())
+    hop_blocked(address.ip(), FetchPolicy::production())
 }
 
-fn blocked_hop(ip: IpAddr, redirect: bool) -> bool {
-    if !redirect && ip.is_loopback() {
+fn hop_blocked(ip: IpAddr, policy: FetchPolicy) -> bool {
+    if policy.allow_loopback && loopback_ip(ip) {
         return false;
     }
     ip_blocked(ip)
+}
+
+fn loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback(),
+        IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.to_ipv4().is_some_and(|mapped| mapped.is_loopback())
+        }
+    }
 }
 
 fn ip_blocked(ip: IpAddr) -> bool {
@@ -111,17 +191,129 @@ fn ipv4_blocked(ip: Ipv4Addr) -> bool {
         || ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.octets()[0] == 0
+        || ipv4_cgnat(ip)
         || ip == METADATA_IPV4
 }
 
+fn ipv4_cgnat(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0xc0) == 64
+}
+
 fn ipv6_blocked(ip: Ipv6Addr) -> bool {
-    if ip.is_unspecified() || ip.is_loopback() {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
         return true;
     }
-    if let Some(mapped) = ip.to_ipv4_mapped() {
+    if let Some(mapped) = ip.to_ipv4() {
         return ipv4_blocked(mapped);
     }
     ip.is_unique_local() || ip.is_unicast_link_local()
+}
+
+fn system_lookup() -> Arc<dyn AddressLookup> {
+    Arc::new(SystemLookup)
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ip) => ip.to_ipv4().map(IpAddr::V4).unwrap_or(IpAddr::V6(ip)),
+        other => other,
+    }
+}
+
+fn checked_addresses(
+    addresses: &[SocketAddr],
+    policy: FetchPolicy,
+) -> Result<Vec<SocketAddr>, String> {
+    if addresses.is_empty() {
+        return Err("could not resolve host".into());
+    }
+    for address in addresses {
+        if hop_blocked(address.ip(), policy) {
+            return Err("refusing private or metadata address".into());
+        }
+    }
+    Ok(addresses.to_vec())
+}
+
+fn peer_matches_checked(peer: SocketAddr, checked: &[SocketAddr], policy: FetchPolicy) -> bool {
+    if hop_blocked(peer.ip(), policy) {
+        return false;
+    }
+    let peer_ip = canonical_ip(peer.ip());
+    checked
+        .iter()
+        .any(|address| canonical_ip(address.ip()) == peer_ip && address.port() == peer.port())
+}
+
+fn url_host_port(url: &Url) -> Result<(String, u16), String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "invalid URL".to_string())?
+        .trim_matches(|ch| ch == '[' || ch == ']')
+        .to_string();
+    if host.is_empty() {
+        return Err("invalid URL".into());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "invalid URL".to_string())?;
+    Ok((host, port))
+}
+
+async fn resolve_checked(
+    url: &Url,
+    policy: FetchPolicy,
+    lookup: &dyn AddressLookup,
+) -> Result<Vec<SocketAddr>, String> {
+    let (host, port) = url_host_port(url)?;
+    let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        lookup.lookup(&host, port).await?
+    };
+    checked_addresses(&addresses, policy)
+}
+
+fn pinned_client(
+    host: &str,
+    addresses: &[SocketAddr],
+    policy: FetchPolicy,
+    lookup: Arc<dyn AddressLookup>,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(CheckingResolver { lookup, policy }))
+        .resolve_to_addrs(host, addresses)
+        .build()
+        .map_err(|_| "could not initialize the HTTP client".to_string())
+}
+
+async fn send_pinned(
+    url: &Url,
+    timeout: Duration,
+    policy: FetchPolicy,
+    lookup: Arc<dyn AddressLookup>,
+) -> Result<reqwest::Response, String> {
+    let (host, _) = url_host_port(url)?;
+    let addresses = resolve_checked(url, policy, lookup.as_ref()).await?;
+    let client = pinned_client(&host, &addresses, policy, lookup)?;
+    let response = client
+        .get(url.as_str())
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(safe_fetch_error)?;
+    if let Some(peer) = response.remote_addr() {
+        if !peer_matches_checked(peer, &addresses, policy) {
+            return Err("refusing private or metadata address".into());
+        }
+    }
+    Ok(response)
 }
 
 fn parse_fetch_url(value: &str) -> Result<Url, String> {
@@ -137,21 +329,24 @@ fn parse_fetch_url(value: &str) -> Result<Url, String> {
 
 /// Open the final response without reading its body.
 ///
-/// The first hop may be loopback so the local fetch tests can use a temporary
-/// server. A redirect onto loopback, a private network, or the metadata
-/// address is refused before that body is read.
+/// Production refuses loopback, private, CGNAT, link-local, unspecified, and
+/// metadata addresses on every hop, including the first. Each hop resolves
+/// once, pins the checked addresses, and re-checks redirects. Local tests
+/// reach a temporary loopback server through the `cfg(test)` policy.
 pub async fn open_checked(url: &str, timeout: Duration) -> Result<reqwest::Response, String> {
-    let client = shared_client()?;
+    open_checked_with(url, timeout, FetchPolicy::live(), system_lookup()).await
+}
+
+async fn open_checked_with(
+    url: &str,
+    timeout: Duration,
+    policy: FetchPolicy,
+    lookup: Arc<dyn AddressLookup>,
+) -> Result<reqwest::Response, String> {
     let mut current = parse_fetch_url(url)?;
     let mut followed = 0usize;
     loop {
-        ensure_allowed(&current, followed > 0).await?;
-        let response = client
-            .get(current.as_str())
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(safe_fetch_error)?;
+        let response = send_pinned(&current, timeout, policy, Arc::clone(&lookup)).await?;
         if !response.status().is_redirection() {
             return Ok(response);
         }
@@ -173,54 +368,16 @@ pub fn remember_complete(url: &str, text: &str) {
     cache_insert(url, "text", text.to_string());
 }
 
-async fn ensure_allowed(url: &Url, redirect: bool) -> Result<(), String> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| "invalid URL".to_string())?
-        .trim_matches(|ch| ch == '[' || ch == ']');
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return if blocked_hop(ip, redirect) {
-            Err("refusing private or metadata address".into())
-        } else {
-            Ok(())
-        };
-    }
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| "invalid URL".to_string())?;
-    let addresses = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| "could not resolve host".to_string())?;
-    let mut resolved = false;
-    for address in addresses {
-        resolved = true;
-        let blocked = if redirect {
-            is_blocked_target(address)
-        } else {
-            blocked_hop(address.ip(), false)
-        };
-        if blocked {
-            return Err("refusing private or metadata address".into());
-        }
-    }
-    if !resolved {
-        return Err("could not resolve host".into());
-    }
-    Ok(())
-}
-
-async fn fetch_remote(start: Url, timeout: Duration) -> Result<RawPage, String> {
-    let client = shared_client()?;
+async fn fetch_remote(
+    start: Url,
+    timeout: Duration,
+    policy: FetchPolicy,
+    lookup: Arc<dyn AddressLookup>,
+) -> Result<RawPage, String> {
     let mut current = start;
     let mut followed = 0usize;
     loop {
-        ensure_allowed(&current, followed > 0).await?;
-        let response = client
-            .get(current.as_str())
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(safe_fetch_error)?;
+        let response = send_pinned(&current, timeout, policy, Arc::clone(&lookup)).await?;
         if response.status().is_redirection() {
             if followed >= MAX_REDIRECTS {
                 return Err("too many redirects".into());
@@ -606,20 +763,34 @@ mod tests {
             "169.254.1.1:80",
             "169.254.169.254:80",
             "0.0.0.0:80",
+            "0.1.2.3:80",
+            "100.64.0.1:80",
+            "100.127.255.254:80",
+            "255.255.255.255:80",
+            "224.0.0.1:80",
             "[::]:80",
             "[::1]:80",
             "[fc00::1]:443",
             "[fd00::1]:443",
             "[fe80::1]:80",
+            "[ff02::1]:80",
             "[::ffff:127.0.0.1]:80",
             "[::ffff:169.254.169.254]:80",
             "[::ffff:10.1.2.3]:80",
+            "[::ffff:100.64.0.1]:80",
+            "[::ffff:0.0.0.0]:80",
+            "[::127.0.0.1]:80",
         ];
         for text in blocked {
             let address: SocketAddr = text.parse().expect(text);
             assert!(is_blocked_target(address), "{text}");
         }
-        let allowed = ["8.8.8.8:53", "[2001:4860:4860::8888]:53"];
+        let allowed = [
+            "8.8.8.8:53",
+            "100.63.255.255:80",
+            "100.128.0.1:80",
+            "[2001:4860:4860::8888]:53",
+        ];
         for text in allowed {
             let address: SocketAddr = text.parse().expect(text);
             assert!(!is_blocked_target(address), "{text}");
@@ -706,5 +877,137 @@ mod tests {
         })
         .expect("exact share cache hit");
         assert_eq!(again, cached);
+    }
+
+    struct SequenceLookup {
+        calls: std::sync::atomic::AtomicUsize,
+        first: Vec<SocketAddr>,
+        later: Vec<SocketAddr>,
+    }
+
+    impl AddressLookup for SequenceLookup {
+        fn lookup<'a>(&'a self, _host: &'a str, _port: u16) -> LookupFuture<'a> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let addresses = if call == 0 {
+                self.first.clone()
+            } else {
+                self.later.clone()
+            };
+            Box::pin(async move { Ok(addresses) })
+        }
+    }
+
+    async fn serve_loopback_body(
+        body: &'static str,
+    ) -> (
+        SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("local addr");
+        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_flag = std::sync::Arc::clone(&hit);
+        let handle = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                hit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut request = [0_u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+            }
+        });
+        (address, hit, handle)
+    }
+
+    #[tokio::test]
+    async fn production_policy_refuses_loopback_first_hop() {
+        for url in ["http://127.0.0.1:9/", "http://[::1]:9/"] {
+            let error = open_checked_with(
+                url,
+                Duration::from_millis(200),
+                FetchPolicy::production(),
+                system_lookup(),
+            )
+            .await
+            .expect_err(url);
+            assert_eq!(error, "refusing private or metadata address", "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_policy_fetches_loopback_server() {
+        let (address, hit, server) = serve_loopback_body("local-ok").await;
+        let url = format!("http://{address}/page");
+        let response = open_checked(&url, Duration::from_secs(2))
+            .await
+            .expect("test policy allows loopback");
+        assert!(response.status().is_success());
+        server.await.expect("server");
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn rebinding_resolver_connects_only_to_checked_addresses() {
+        let (private, hit, server) = serve_loopback_body("PRIVATE_REBIND_MARKER").await;
+        let public = SocketAddr::from(([8, 8, 8, 8], private.port()));
+        let lookup = Arc::new(SequenceLookup {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            first: vec![public],
+            later: vec![private],
+        });
+        let url = format!("http://ssrf-rebind.test:{}/page", private.port());
+        let error = open_checked_with(
+            &url,
+            Duration::from_millis(400),
+            FetchPolicy::production(),
+            lookup.clone(),
+        )
+        .await
+        .expect_err("pinned public address must not reach the private server");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.abort();
+        assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !hit.load(std::sync::atomic::Ordering::SeqCst),
+            "private rebound address was contacted"
+        );
+        assert_ne!(error, "could not resolve host");
+        assert_ne!(error, "PRIVATE_REBIND_MARKER");
+        assert!(
+            error == "could not connect"
+                || error == "request timed out"
+                || error == "request failed",
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_public_and_private_resolution_is_refused() {
+        let (private, hit, server) = serve_loopback_body("PRIVATE_MIXED_MARKER").await;
+        let public = SocketAddr::from(([8, 8, 8, 8], private.port()));
+        let lookup = Arc::new(SequenceLookup {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            first: vec![public, private],
+            later: vec![private],
+        });
+        let url = format!("http://ssrf-mixed.test:{}/page", private.port());
+        let error = open_checked_with(
+            &url,
+            Duration::from_millis(400),
+            FetchPolicy::production(),
+            lookup,
+        )
+        .await
+        .expect_err("mixed resolution");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.abort();
+        assert_eq!(error, "refusing private or metadata address");
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

@@ -331,6 +331,7 @@ pub async fn evaluate_direnv(
                 temporary_directory: temporary.path().to_path_buf(),
                 network_allowed: false,
                 host_credentials: true,
+                host_credentials_writable: true,
                 proxy_port: None,
                 hide_other_processes: true,
             },

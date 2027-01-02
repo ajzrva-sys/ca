@@ -2208,6 +2208,7 @@ timeout_secs = 1
                     network: false,
                     oauth: Default::default(),
                     idle_timeout_secs: None,
+                    host_credentials: Default::default(),
                 },
             )]),
             hooks: Vec::new(),
