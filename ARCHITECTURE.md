@@ -36,7 +36,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Host-mediated HTTP, Git, and SSH | `src/mediated_ops.rs`. `ssh_operation` batches related remote commands and reuses a private ControlMaster connection when available. |
 | Child admission | `src/agent/subagent.rs`, `src/execution_grant.rs` |
 | Jobs and environment | `src/jobs.rs` |
-| OS sandbox | `src/sandbox.rs`, `crates/ca-automation/src/freebsd_sandbox.rs` |
+| OS sandbox | `src/sandbox.rs`, `src/linux_sandbox.rs`, `crates/ca-automation/src/freebsd_sandbox.rs`. Networked jobs may read host VCS credentials. Ordinary commands keep credential writes. MCP defaults those paths to read-only unless user config opts in. |
 | Destinations | `src/network_broker.rs` |
 | Worker launch | `src/isolated_worker.rs` |
 | Skills and learning | `src/skills.rs`, `src/skill_cli.rs`, `src/learning.rs`, `src/learning_journey.rs` |

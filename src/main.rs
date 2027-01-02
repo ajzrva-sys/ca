@@ -48627,6 +48627,7 @@ async fn run_graph_verifier_command(
         temporary_directory,
         network_allowed: definition.grant.network,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };

@@ -7,6 +7,11 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## MCP and formatter host-credential writes
+
+Status: Done
+Networked stdio MCP servers read host Git, SSH, and GitHub credential files and cannot write them unless user config sets `host_credentials = "read-write"`. Project `.ca/mcp.toml` still needs the existing trust gate before that write grant applies. The formatter receives no host-credential grant. Ordinary `run_command` credential writes are unchanged. The plan is [SEC-mcp-credential-readonly](docs/exec-plans/completed/SEC-mcp-credential-readonly.md). This is not the queue.
+
 ## MCP concurrent start serialization
 
 Status: Done

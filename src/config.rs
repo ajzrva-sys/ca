@@ -1030,6 +1030,20 @@ fn default_lsp_timeout() -> u64 {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpHostCredentialAccess {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+impl McpHostCredentialAccess {
+    pub const fn is_read_write(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTransport {
     #[default]
@@ -1107,6 +1121,8 @@ pub struct McpServerConfig {
     pub oauth: McpOAuthConfig,
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub host_credentials: McpHostCredentialAccess,
 }
 
 impl std::fmt::Debug for McpServerConfig {
@@ -1124,6 +1140,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("network", &self.network)
             .field("oauth", &self.oauth)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("host_credentials", &self.host_credentials)
             .finish()
     }
 }
@@ -7940,6 +7957,34 @@ command = "/usr/bin/true"
         assert_eq!(parsed.mcp.servers["local"].idle_timeout_secs, Some(5));
         assert_eq!(parsed.mcp.servers["other"].idle_timeout_secs, None);
 
+        let credentials: CaConfig = toml::from_str(
+            r#"
+[mcp.servers.reader]
+command = "/usr/bin/true"
+
+[mcp.servers.writer]
+command = "/usr/bin/true"
+host_credentials = "read-write"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            credentials.mcp.servers["reader"].host_credentials,
+            McpHostCredentialAccess::ReadOnly
+        );
+        assert_eq!(
+            credentials.mcp.servers["writer"].host_credentials,
+            McpHostCredentialAccess::ReadWrite
+        );
+        let unknown_credentials = toml::from_str::<CaConfig>(
+            r#"
+[mcp.servers.local]
+command = "/usr/bin/env"
+host_credentials = "write"
+"#,
+        );
+        assert!(unknown_credentials.is_err());
+
         let unknown = toml::from_str::<CaConfig>(
             r#"
 [mcp.servers.local]
@@ -9789,6 +9834,7 @@ open_editor = "ctrl+k"
                 network: false,
                 oauth: McpOAuthConfig::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let mechanistic = MechanisticMcpConfig {

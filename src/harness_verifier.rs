@@ -54,6 +54,7 @@ fn verify_request(request: VerifyRequest) -> Result<VerifiedCodingResult> {
                 temporary_directory: temporary.into(),
                 network_allowed: false,
                 host_credentials: true,
+                host_credentials_writable: true,
                 proxy_port: None,
                 hide_other_processes: true,
             };
