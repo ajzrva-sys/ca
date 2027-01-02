@@ -5759,7 +5759,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         }
     }
 
-    let mut tui = tui::event::Tui::new(state.mouse_mode)?;
+    let mut tui = tui::event::Tui::new_with_screen_reader(state.mouse_mode, state.screen_reader)?;
     if let Some(picker) = tui.take_image_picker() {
         state.image_preview.borrow_mut().install(picker);
     }
