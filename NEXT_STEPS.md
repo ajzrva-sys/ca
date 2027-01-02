@@ -1,5 +1,10 @@
 # Next steps
 
+## Session temporary directory cleanup
+
+Status: Done
+Session commands still share `$TMPDIR/ca-session-{session_id}`. Closing a TUI, headless, or service session removes that directory after its jobs stop. Startup sweeps stale `ca-session-{uuid}` directories owned by the current user when the session is not live, without following symlinks. This is not the queue.
+
 ## Prefix-grant approval fast path
 
 Status: Done
