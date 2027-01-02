@@ -169,6 +169,8 @@ to disable the gate. `mutation_sensitivity_timeout_secs` defaults to 60.
 `[agent] destructive_edit_loss_percent` defaults to 50. A write or edit of an
 existing file that loses more than that percent of lines or bytes asks for
 approval even when the current mode would otherwise auto-allow the edit.
+The measurement uses the bytes that will be written. Model-supplied `_ca_*`
+fields cannot change that measurement.
 `[agent] destructive_edit_min_lines` defaults to 20. Files below that line count
 stay exempt unless they are at least 512 bytes. Loss must be strictly greater
 than the percent. An existing file whose current bytes cannot be read for

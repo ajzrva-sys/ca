@@ -396,6 +396,8 @@ pub fn prepare_tool_invocation(
     let spec = registry
         .get(name)
         .ok_or_else(|| WorkspaceError::InvalidArguments(format!("unknown tool: {name}")))?;
+    let sanitized = crate::formatting::sanitize_model_arguments(name, arguments);
+    let arguments = &sanitized;
     registry
         .validate(name, arguments)
         .map_err(|error| WorkspaceError::InvalidArguments(error.to_string()))?;

@@ -7,6 +7,16 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## Prefix-grant approval fast path
+
+Status: Done
+A stored command-prefix grant no longer executes a `run_command` before deny rules and later residual checks. The live card still does not own `A`. The plan is [SEC-prefix-granted-fast-path](docs/exec-plans/completed/SEC-prefix-granted-fast-path.md). This is not the queue.
+
+## Host-key approval-hold bypass
+
+Status: Done
+A model cannot hide a destructive write or delete by supplying `_ca_edit_preview`. Host-only `_ca_*` keys are stripped before classification, the hold uses the real proposed bytes, and the approval card shows that diff. The plan is [SEC-host-key-approval-hold](docs/exec-plans/completed/SEC-host-key-approval-hold.md). This is not the queue.
+
 ## execute_code nested sandbox and compile-time includes
 
 Status: Done

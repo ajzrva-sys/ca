@@ -6831,6 +6831,46 @@ fn approval_card_shows_restored_write_marked_restored() {
 }
 
 #[test]
+fn model_preview_approval_card_shows_the_real_proposed_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.rs");
+    let before = (1..=40)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let after = (1..=8)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, &before).unwrap();
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "write_file",
+        &serde_json::json!({
+            "path": path,
+            "content": after,
+            "_ca_edit_preview": before,
+        })
+        .to_string(),
+    )]);
+    let text = render_to_text(&state, 100, 30);
+    assert!(
+        text.contains("removes 32 of 40 lines"),
+        "approval card omitted the destructive-edit reason:\n{text}"
+    );
+    assert!(
+        !text.contains("final edit contents"),
+        "approval card trusted a model preview:\n{text}"
+    );
+    assert!(
+        text.contains("-line 1") || text.contains("-line 9") || text.contains("@@"),
+        "approval card omitted the real proposed change:\n{text}"
+    );
+}
+
+#[test]
 fn destructive_edit_approval_card_names_removed_lines() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("large.rs");
