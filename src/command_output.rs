@@ -621,15 +621,13 @@ fn summarize_git_status(observation: &CommandObservation) -> Option<String> {
         if line.trim().is_empty() {
             continue;
         }
-        if line.len() >= 3 {
-            let bytes = line.as_bytes();
-            let code = &line[..2];
-            if bytes[2] == b' ' && is_short_status_code(code) {
+        if let (Some(code), Some(separator)) = (line.get(..2), line.as_bytes().get(2)) {
+            if *separator == b' ' && is_short_status_code(code) {
                 let label = short_status_label(code);
                 groups
                     .entry(label)
                     .or_default()
-                    .push(safe(line[3..].trim()));
+                    .push(safe(line.get(3..).unwrap_or("").trim()));
                 parsed += 1;
                 continue;
             }
@@ -1850,6 +1848,25 @@ mod tests {
             crate::jobs::JobStatus::Completed { exit_code: 0 },
         );
         assert!(summarize(&malformed).is_none());
+    }
+
+    #[test]
+    fn git_status_summary_does_not_panic_on_utf8_lines() {
+        let utf8_lead = observation(
+            "git status --short",
+            "“quoted.txt\n M src/main.rs\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        assert!(summarize(&utf8_lead).is_none());
+        let utf8_path = observation(
+            "git status --short",
+            " M “quoted.txt\n",
+            "",
+            crate::jobs::JobStatus::Completed { exit_code: 0 },
+        );
+        let summary = summarize(&utf8_path).unwrap();
+        assert!(summary.collapsed.contains("quoted.txt"));
     }
 
     #[test]
