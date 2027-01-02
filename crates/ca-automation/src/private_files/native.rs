@@ -18,22 +18,45 @@ fn checked_fd(fd: i32) -> std::io::Result<File> {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 }
+fn unix_mode_bits(mode: libc::mode_t) -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        mode
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        mode as u32
+    }
+}
+fn stat_device(device: libc::dev_t) -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        device
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        device as u64
+    }
+}
 fn stat_fp(s: &libc::stat) -> Fingerprint {
     let (modified, changed) = ((s.st_mtime, s.st_mtime_nsec), (s.st_ctime, s.st_ctime_nsec));
     Fingerprint {
-        device: s.st_dev as u64,
+        device: stat_device(s.st_dev),
         inode: s.st_ino,
         size: s.st_size as u64,
         modified,
         changed,
-        mode: s.st_mode as u32,
+        mode: unix_mode_bits(s.st_mode),
         uid: s.st_uid,
         gid: s.st_gid,
         sha256: None,
     }
 }
 pub(super) fn supported(fp: &Fingerprint) -> bool {
-    matches!(fp.mode & libc::S_IFMT as u32, v if v == libc::S_IFREG as u32 || v == libc::S_IFLNK as u32)
+    matches!(
+        fp.mode & unix_mode_bits(libc::S_IFMT),
+        v if v == unix_mode_bits(libc::S_IFREG) || v == unix_mode_bits(libc::S_IFLNK)
+    )
 }
 pub(super) fn fingerprint(path: &Path, hash: bool) -> Result<Fingerprint> {
     let parent = path.parent().unwrap_or(Path::new("/"));
@@ -381,10 +404,18 @@ fn stat_times(s: &libc::stat) -> [libc::timespec; 2] {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_XATTR_BYTES: libc::ssize_t = 16 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn xattr_size_in_bound(size: libc::ssize_t) -> bool {
+    (0..=MAX_XATTR_BYTES).contains(&size)
+}
+
+#[cfg(target_os = "linux")]
 fn copy_xattrs(from: &File, to: &File) -> Result<()> {
     let size = unsafe { libc::flistxattr(from.as_raw_fd(), std::ptr::null_mut(), 0) };
     ensure!(
-        size >= 0 && size <= 16 * 1024 * 1024,
+        xattr_size_in_bound(size),
         "extended attributes cannot be enumerated"
     );
     let mut names = vec![0u8; size as usize];
@@ -398,7 +429,7 @@ fn copy_xattrs(from: &File, to: &File) -> Result<()> {
         let size =
             unsafe { libc::fgetxattr(from.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0) };
         ensure!(
-            size >= 0 && size <= 16 * 1024 * 1024,
+            xattr_size_in_bound(size),
             "extended attribute cannot be read"
         );
         let mut value = vec![0u8; size as usize];
@@ -436,3 +467,16 @@ fn copy_xattrs(_from: &File, _to: &File) -> Result<()> {
 
 // Keep native byte roundtrips explicit in this module's compile surface.
 const _: fn(&Path) -> NativePath = NativePath::new;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xattr_size_bound_accepts_zero_and_limit_and_rejects_negative_or_oversize() {
+        assert!(xattr_size_in_bound(0));
+        assert!(xattr_size_in_bound(MAX_XATTR_BYTES));
+        assert!(!xattr_size_in_bound(-1));
+        assert!(!xattr_size_in_bound(MAX_XATTR_BYTES + 1));
+    }
+}
