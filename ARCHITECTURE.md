@@ -27,8 +27,11 @@ Module ownership for the current tree. The previous long map is archived at
 | Semantic command-output summaries | `src/command_output.rs`. Presentation only. Default Bounded shortens passing recognized verification summaries when they are shorter than the bounded text. Failures and unrecognized output stay on the bounded text. |
 | Exact native wire provenance | `src/host_instructions.rs`, `src/provider_replay.rs` |
 | Task filter policy and local preview | `src/task_filter.rs`, `src/filter_review.rs`, `src/privacy/`, `src/tui/privacy/` |
+| Tools | `src/agent/registry.rs`, `src/agent/tools.rs` |
+| `execute_code` | `src/execute_code.rs`. Compiles one std-only Rust program with a resolved host `rustc`, runs it under the parent sandbox, and serves nested `ca_tool` calls with that same sandbox. Nested network stays off. Compile-time include and env macros are rejected. |
 | Tools | `src/agent/registry.rs`, `src/agent/tools.rs`. `search_files` and `glob` keep existing walk limits. A time or size budget returns matches found so far plus a partial trailer, skipped directories, and a path-filter retry hint. |
 | Cloud-only placeholders | `src/cloud_files.rs`. `search_files`, `glob`, and `list_dir` skip files whose metadata marks them cloud-only and report the skip count. An explicit `read_file` still reads a named file and notes that it is cloud-only. Linux production returns false without extra I/O. Tests inject the detector. |
+| `web_fetch` URL provenance | `src/fetch_provenance.rs`. After outside content is read, a URL the user never typed needs a fresh approval even under `/yolo` or an allow rule. Matching uses extracted URL tokens and normalized equality. Child dispatch and `execute_code` stubs apply the same hold. Headless fails the call. |
 | `web_fetch` URL provenance | `src/fetch_provenance.rs`. After outside content is read, a URL the user never typed needs a fresh approval even under `/yolo` or an allow rule. Headless fails the call. |
 | `web_fetch` SSRF | `src/web_fetch.rs`. Production refuses loopback, private, CGNAT, link-local, unspecified, and metadata addresses on every hop. Each hop resolves once, pins the checked addresses, and verifies the connected peer when it is available. |
 | Destructive edit approval | `src/precise_edit.rs`. A write or edit that would delete more than the configured share of a non-trivial existing file needs a fresh approval even under `/yolo` or an allow rule. The card names the loss. Headless fails the call. |
@@ -68,6 +71,7 @@ Function names below were read from this tree. Line numbers drift. Search the na
 | One model turn | `forward_turn_attempt` (`src/main.rs` line 35274) |
 | Filter stop during a turn | `enforce_provider_filter_stop` (`src/main.rs` line 35746) |
 | Tool batch and dispatch | `execute_pending_tools_async` (39660), `execute_tool_dispatch` (39917) |
+| Untrusted `web_fetch` URL | `fetch_needs_provenance_prompt` in `src/fetch_provenance.rs`, then the interactive tool gate in `execute_pending_tools_in_privacy_context`, child dispatch in `src/agent/subagent.rs`, and `execute_code` stubs |
 | Untrusted `web_fetch` URL | `fetch_needs_provenance_prompt` in `src/fetch_provenance.rs`, then the interactive tool gate in `execute_pending_tools_in_privacy_context` |
 | `web_fetch` SSRF | `open_checked` and `send_pinned` in `src/web_fetch.rs` |
 | Headless entry | `run_headless` (`src/main.rs` line 2906), then `src/headless.rs` |

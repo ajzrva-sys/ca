@@ -7,6 +7,16 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## execute_code nested sandbox and compile-time includes
+
+Status: Done
+Nested `execute_code` `ca_tool` calls keep the parent sandbox. Nested network stays off. Compile-time include and env macros are rejected. `rustc` is a resolved absolute compiler, not `RUSTC`. Required-mode compile uses the same sandbox. The plan is [SEC-execute-code-sandbox](docs/exec-plans/completed/SEC-execute-code-sandbox.md). This is not the queue.
+
+## Untrusted `web_fetch` provenance gaps
+
+Status: Done
+Child dispatch and `execute_code` stubs now re-check `web_fetch` provenance after outside reads. A typed URL matches only as a whole normalized token. The plan is [SEC-web-fetch-provenance-gaps](docs/exec-plans/completed/SEC-web-fetch-provenance-gaps.md). This is not the queue.
+
 ## MCP and formatter host-credential writes
 
 Status: Done

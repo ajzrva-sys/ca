@@ -1718,6 +1718,12 @@ async fn execute_call_with_discovery(
         },
     }
 
+    let session_provenance =
+        crate::fetch_provenance::SessionFetchProvenance::from_chat(chat_messages, completed_calls);
+    if let Some(manager) = &config.agents {
+        manager.set_parent_fetch_provenance(session_provenance.clone());
+    }
+
     if call.name == "web_fetch" {
         let url = arguments
             .get("url")
@@ -1912,6 +1918,10 @@ async fn execute_call_with_discovery(
             None,
         )
     });
+    crate::execute_code::refresh_script_fetch_provenance(
+        config.job_owner.run_id,
+        session_provenance,
+    );
     if call.name == "run_command"
         || ToolRegistry::builtins().supports_native_read(&call.name, config.tool_profile)
     {

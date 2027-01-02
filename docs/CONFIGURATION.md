@@ -140,7 +140,10 @@ ca --add-dir /path/to/another/root
 `--sandbox required|policy-only|off` selects the configured execution boundary
 for this process. Workspace trust, tool authorization, network grants, and the
 sandbox remain distinct decisions. `--trust` is an explicit headless launch
-choice; it does not configure a permanent universal grant.
+choice; it does not configure a permanent universal grant. `execute_code` uses
+that same sandbox for the compiled program and for nested `ca_tool` calls.
+Nested network stays off. Compile ignores `RUSTC` and uses a resolved host
+`rustc`.
 
 ## Extensions and setting provenance
 
