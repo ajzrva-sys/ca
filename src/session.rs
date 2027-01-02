@@ -1000,6 +1000,12 @@ impl IdentityScanBudget {
             .ok_or_else(|| identity_inventory_incomplete("uncached byte limit reached"))?;
         Ok(())
     }
+
+    fn exclude_elapsed(&mut self, started: std::time::Instant) {
+        if let Some(deadline) = self.deadline.checked_add(started.elapsed()) {
+            self.deadline = deadline;
+        }
+    }
 }
 
 fn identity_inventory_incomplete(reason: &str) -> io::Error {
@@ -2437,36 +2443,54 @@ fn identity_probe_cache() -> &'static std::sync::Mutex<IdentityProbeCache> {
     CACHE.get_or_init(|| std::sync::Mutex::new(IdentityProbeCache::new()))
 }
 
-fn cached_identity_probe(path: &Path, stamp: &IdentityFileStamp) -> Option<CachedIdentityProbe> {
+fn lock_identity_probe_cache() -> std::sync::MutexGuard<'static, IdentityProbeCache> {
+    identity_probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn cached_identity_probe(
+    path: &Path,
+    stamp: &IdentityFileStamp,
+    budget: &mut IdentityScanBudget,
+) -> Option<CachedIdentityProbe> {
     // Portable mtime alone cannot prove a cached probe is current.
     if !cfg!(unix) {
         return None;
     }
-    let cache = match identity_probe_cache().try_lock() {
-        Ok(cache) => cache,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-    };
+    let started = std::time::Instant::now();
+    let cache = lock_identity_probe_cache();
+    budget.exclude_elapsed(started);
     cache
         .get(path)
         .filter(|probe| &probe.stamp == stamp)
         .cloned()
 }
 
-fn cache_identity_probe(path: &Path, probe: CachedIdentityProbe) {
+fn cache_identity_probe(path: &Path, probe: CachedIdentityProbe, budget: &mut IdentityScanBudget) {
     if !cfg!(unix) {
         return;
     }
-    let mut cache = match identity_probe_cache().try_lock() {
-        Ok(cache) => cache,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
-    };
+    let started = std::time::Instant::now();
+    let mut cache = lock_identity_probe_cache();
+    budget.exclude_elapsed(started);
     cache.insert(path.to_path_buf(), probe);
     while cache.len() > 16_384 {
         cache.pop_first();
     }
 }
+
+#[cfg(test)]
+fn hold_identity_probe_cache_until(
+    held: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) {
+    let _guard = lock_identity_probe_cache();
+    let _ = held.send(());
+    let _ = release.recv();
+}
+
+const IDENTITY_CACHE_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct IdentityDeadlineReader<R> {
     inner: R,
@@ -2575,20 +2599,27 @@ fn read_session_identity_probe(
                 "file changed during observation",
             ));
         }
-        budget.check()
+        Ok(())
     };
     let mut verified_bytes = None;
-    if let Some(cached) = cached_identity_probe(path, &stamp) {
+    if let Some(cached) = cached_identity_probe(path, &stamp, budget) {
         stable(&file)?;
+        budget.check()?;
         if budget.limits.max_uncached_bytes == 0 {
             return cached
                 .result
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message));
         }
-        let bytes = read_identity_probe_bytes(&mut file, metadata.len(), budget.deadline)?;
+        let verify_started = std::time::Instant::now();
+        let verify_deadline = verify_started
+            .checked_add(IDENTITY_CACHE_VERIFY_TIMEOUT)
+            .unwrap_or(verify_started);
+        let bytes = read_identity_probe_bytes(&mut file, metadata.len(), verify_deadline)?;
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        budget.exclude_elapsed(verify_started);
         if digest == cached.content_sha256 {
             stable(&file)?;
+            budget.check()?;
             return cached
                 .result
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message));
@@ -2629,6 +2660,7 @@ fn read_session_identity_probe(
             content_sha256,
             result: parsed.clone(),
         },
+        budget,
     );
     parsed.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message))
 }
@@ -6582,6 +6614,61 @@ mod tests {
         target.title = "Committed after worker preparation".into();
         store.save_owned(&mut target, &lease).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warmed_large_legacy_history_survives_short_identity_scan() {
+        let root = TempDir::new().unwrap();
+        let mut store = SessionStore::new(root.path());
+        let mut target = test_session();
+        store.save(&mut target).unwrap();
+        let mut unrelated = test_session();
+        unrelated.messages = vec![message(Role::User, &"x".repeat(9 * 1024 * 1024), 1)];
+        let path = root.path().join("unrelated-large-legacy.json");
+        std::fs::write(&path, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+        assert_eq!(
+            store.committed_binding(target.id).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        store.prepare_identity_inventory().unwrap();
+        assert_eq!(
+            store.committed_binding(target.id).unwrap().session_id,
+            target.id
+        );
+        store.identity_scan_limits.timeout = std::time::Duration::ZERO;
+        assert_eq!(
+            store.committed_binding(target.id).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warmed_identity_scan_waits_for_probe_cache_instead_of_missing() {
+        let root = TempDir::new().unwrap();
+        let mut store = SessionStore::new(root.path());
+        let mut target = test_session();
+        store.save(&mut target).unwrap();
+        let mut unrelated = test_session();
+        unrelated.messages = vec![message(Role::User, &"x".repeat(9 * 1024 * 1024), 1)];
+        let path = root.path().join("unrelated-large-legacy.json");
+        std::fs::write(&path, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+        store.prepare_identity_inventory().unwrap();
+        store.identity_scan_limits.timeout = std::time::Duration::from_secs(2);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            hold_identity_probe_cache_until(held_tx, release_rx);
+        });
+        held_rx.recv().unwrap();
+        let scan_store = store.clone();
+        let target_id = target.id;
+        let scanner = std::thread::spawn(move || scan_store.committed_binding(target_id));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(scanner.join().unwrap().unwrap().session_id, target.id);
     }
 
     #[cfg(unix)]

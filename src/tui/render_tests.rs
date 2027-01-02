@@ -6595,11 +6595,40 @@ fn outside_rm_card_names_the_path_wraps_the_command_and_hides_yolo_when_already_
         "{yolo}"
     );
     assert!(yolo.contains("outside-rm-tail-marker"));
-    assert!(!yolo.contains("yolo, stop asking"), "{yolo}");
+    assert!(!yolo.contains("yolo, a again confirms"), "{yolo}");
     state.approval = crate::app::ApprovalMode::Allowlist;
     let allowlist = render_to_text(&state, 80, 24);
-    assert!(allowlist.contains("yolo, stop asking"), "{allowlist}");
+    assert!(allowlist.contains("yolo, a again confirms"), "{allowlist}");
     assert!(allowlist.contains("[a]"), "{allowlist}");
+}
+
+#[test]
+fn approval_card_first_a_shows_yolo_confirm_prompt() {
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".to_string(),
+        tool_args: r#"{"command":"cargo test"}"#.to_string(),
+        tool_id: "call-approval".to_string(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    assert_eq!(
+        state
+            .approval_queue
+            .press_yolo_card_key(std::time::Instant::now()),
+        crate::app::YoloCardPress::Armed
+    );
+    state.status_message = Some(crate::app::YOLO_CONFIRM_PROMPT.into());
+    let text = render_to_text(&state, 100, 30);
+    assert!(text.contains(crate::app::YOLO_CONFIRM_PROMPT), "{text}");
+    insta::assert_snapshot!(
+        "approval_yolo_confirm",
+        wide_narrow(
+            render_to_text(&state, 100, 30),
+            render_to_text(&state, 60, 24)
+        )
+    );
 }
 
 #[test]
@@ -6807,6 +6836,46 @@ fn approval_edit_diff_snapshots() {
             render_to_text(&state, 100, 30),
             render_to_text(&state, 60, 24)
         )
+    );
+}
+
+#[test]
+fn model_preview_approval_card_shows_the_real_proposed_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.rs");
+    let before = (1..=40)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let after = (1..=8)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, &before).unwrap();
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "write_file",
+        &serde_json::json!({
+            "path": path,
+            "content": after,
+            "_ca_edit_preview": before,
+        })
+        .to_string(),
+    )]);
+    let text = render_to_text(&state, 100, 30);
+    assert!(
+        text.contains("removes 32 of 40 lines"),
+        "approval card omitted the destructive-edit reason:\n{text}"
+    );
+    assert!(
+        !text.contains("final edit contents"),
+        "approval card trusted a model preview:\n{text}"
+    );
+    assert!(
+        text.contains("-line 1") || text.contains("-line 9") || text.contains("@@"),
+        "approval card omitted the real proposed change:\n{text}"
     );
 }
 
@@ -11124,6 +11193,22 @@ fn jobs_list_snapshots() {
             render_to_text(&state, 60, 24)
         )
     );
+}
+
+#[test]
+fn jobs_list_and_detail_show_timing_comparison() {
+    let mut state = jobs_state();
+    let id = crate::jobs::JobId::new();
+    state.job_list[0].id = id;
+    state.job_list[0].status = crate::jobs::JobStatus::Completed { exit_code: 0 };
+    let line = "cargo test: 3m12s (median 2m40s over 5 runs, +20%)";
+    crate::jobs::set_timing_comparison_for_test(id, line);
+    let list = render_to_text(&state, 160, 30);
+    assert!(list.contains(line), "{list}");
+    state.job_detail_open = true;
+    let detail = render_to_text(&state, 160, 30);
+    assert!(detail.contains(&format!("Timing: {line}")), "{detail}");
+    crate::jobs::clear_timing_comparison_for_test(id);
 }
 
 #[test]

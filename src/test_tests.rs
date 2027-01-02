@@ -428,3 +428,106 @@ async fn ca_script_runs_with_fake_backend() {
         .iter()
         .any(|message| message.content == "scripted response"));
 }
+
+#[tokio::test]
+async fn shared_scripted_incomplete_tool_call_ends_without_running_the_tool() {
+    for kind in [
+        "missing_id",
+        "missing_name",
+        "missing_arguments",
+        "invalid_arguments",
+    ] {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("must-not-exist.txt");
+        let arguments = serde_json::json!({"path": target, "content": "no"}).to_string();
+        let mut script = Vec::new();
+        match kind {
+            "missing_id" => {
+                script.push(ChatDelta::ToolCallStart {
+                    index: 0,
+                    id: String::new(),
+                    name: "write_file".into(),
+                });
+                script.push(ChatDelta::ToolCallArg {
+                    index: 0,
+                    arg: arguments,
+                });
+            }
+            "missing_name" => {
+                script.push(ChatDelta::ToolCallStart {
+                    index: 0,
+                    id: "call-1".into(),
+                    name: String::new(),
+                });
+                script.push(ChatDelta::ToolCallArg {
+                    index: 0,
+                    arg: arguments,
+                });
+            }
+            "missing_arguments" => {
+                script.push(ChatDelta::ToolCallStart {
+                    index: 0,
+                    id: "call-1".into(),
+                    name: "write_file".into(),
+                });
+            }
+            "invalid_arguments" => {
+                script.push(ChatDelta::ToolCallStart {
+                    index: 0,
+                    id: "call-1".into(),
+                    name: "write_file".into(),
+                });
+                script.push(ChatDelta::ToolCallArg {
+                    index: 0,
+                    arg: "{\"path\":".into(),
+                });
+            }
+            other => panic!("unknown incomplete kind {other}"),
+        }
+        script.push(ChatDelta::Finish {
+            reason: FinishReason::ToolCalls,
+            usage: None,
+        });
+        let backend = ScriptedBackend::new(vec![script]);
+        let mut state = AppState::new(ShellHistory::in_memory());
+        let mut api_messages = vec![ChatMessage {
+            role: "user".into(),
+            content: crate::image_content::ModelContent::text("write the file"),
+            tool_calls: None,
+            tool_call_id: None,
+            response_items: Vec::new(),
+        }];
+        let tools = crate::tool_selection::resolve_tools(
+            crate::agent::registry::ToolRegistry::builtins(),
+            crate::agent::registry::ToolProfile::Main,
+            &crate::tool_selection::ToolSelectionPolicy::replacing(&["write_file"]),
+            &crate::tool_selection::ToolSelectionConstraints::default(),
+        )
+        .unwrap()
+        .into_definitions();
+
+        let error = run_agent_turn(
+            &mut state,
+            &backend,
+            &tools,
+            &mut api_messages,
+            5,
+            ("fake", "model"),
+            temp_dir.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL,
+            "{kind}"
+        );
+        assert!(!target.exists(), "{kind} executed write_file");
+        assert!(state
+            .messages
+            .iter()
+            .all(|message| message.tool_calls.is_none()));
+        assert_eq!(backend.requests.lock().unwrap().len(), 1);
+    }
+}

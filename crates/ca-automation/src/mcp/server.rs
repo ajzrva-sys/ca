@@ -4313,7 +4313,7 @@ mod tests {
         fs::write(
             &fake,
             format!(
-                "#!{}\nprintf '%s\\n' '{{\"protocol_version\":1,\"outcome\":\"no_work\"}}'\n",
+                "#!{}\nfd=\"${{CODEX_TEAM_MCP_STEP_BARRIER_FD}}\"\nIFS= read -r -n 1 -u \"$fd\" _ || exit 1\nprintf '%s\\n' '{{\"protocol_version\":1,\"outcome\":\"no_work\"}}'\n",
                 test_shell()
             ),
         )?;
