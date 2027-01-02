@@ -15,6 +15,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Test integrity | `src/test_integrity.rs`. Turn-start git baseline plus receipts. Deleted tests, deleted or relaxed assertions, and new skips hold Done with file and line details. |
 | Mutation sensitivity | `src/mutation_sensitivity.rs`. When a turn changes both source and tests, an isolated worktree reverts the source and reruns the changed tests. Tests that still pass hold Done. Skips record a reason and are never reported as passed. |
 | Conversation and UI state | `src/app.rs`, `src/tui/` |
+| TUI job control | `src/tui/event.rs`. Ctrl+Z restores the terminal through the existing lifecycle, raises `SIGTSTP` for the process group on Unix, and re-enters with a full redraw. Windows shows a status hint. Approvals, jobs, and the agent turn stay untouched. |
 | Loop-guard shadow log | `src/stuck_shadow.rs`. Append-only digest JSONL under the session state directory. `[agent] stuck_shadow` stays off. The dialog and approvals stay on the existing path. |
 | LSP lookup shadow log | `src/lsp_nudge_shadow.rs`. Append-only digest JSONL of repeated symbol lookups while a matching language server is running. `[agent] lsp_nudge_shadow` stays off. Messages, tools, and approvals stay on the existing path. |
 | Provider preparation | `src/agent/client.rs`, `src/agent/provider.rs`, `src/request.rs` |

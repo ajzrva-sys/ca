@@ -7,6 +7,11 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## TUI Ctrl+Z job control
+
+Status: Done
+Ctrl+Z in the interactive TUI restores the terminal on Unix, raises `SIGTSTP` for the process group, and re-enters with a full redraw after continue. Pending approvals, running jobs, and the agent turn stay untouched. Windows shows a status hint. The plan is [TUI-ctrl-z-job-control](docs/exec-plans/completed/TUI-ctrl-z-job-control.md). This is not the queue.
+
 ## Opt-in job timing history
 
 Status: Done

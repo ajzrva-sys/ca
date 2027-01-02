@@ -45,6 +45,9 @@ trait LifecycleControl {
     fn disable_bracketed_paste(&mut self) -> io::Result<()>;
     fn leave_alternate_screen(&mut self) -> io::Result<()>;
     fn disable_raw(&mut self) -> io::Result<()>;
+    fn show_cursor(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn enable_focus_change(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -107,6 +110,10 @@ impl LifecycleControl for CrosstermControl {
 
     fn disable_raw(&mut self) -> io::Result<()> {
         crossterm::terminal::disable_raw_mode()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        crossterm::execute!(stdout(), crossterm::cursor::Show)
     }
 
     fn enable_focus_change(&mut self) -> io::Result<()> {
@@ -209,6 +216,10 @@ impl<C: LifecycleControl> TerminalLifecycle<C> {
             self.raw_enabled = false;
         }
         Ok(())
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        restoration_step(self.control.show_cursor())
     }
 
     fn resume(&mut self) -> io::Result<()> {
@@ -864,6 +875,22 @@ impl Tui {
         Ok(())
     }
 
+    #[cfg(unix)]
+    pub async fn suspend_for_job_control(&mut self) -> io::Result<()> {
+        self.release_terminal_progress();
+        self.input_suspended.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let restored =
+            job_control_restore_stop_reenter(&mut self.lifecycle, raise_sigtstp_for_process_group);
+        self.input_suspended.store(false, Ordering::Release);
+        restored?;
+        self.last_title = None;
+        self.last_draw = std::time::Instant::now() - MIN_FRAME_DURATION;
+        self.pending_draw = false;
+        self.terminal.clear()?;
+        Ok(())
+    }
+
     pub async fn suspend_for_future<R, F>(&mut self, operation: F) -> io::Result<R>
     where
         F: std::future::Future<Output = R>,
@@ -1038,6 +1065,39 @@ fn progress_titles_enabled(
 
 fn terminal_notification_passthrough() -> bool {
     std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some()
+}
+
+#[cfg(any(test, not(unix)))]
+pub(crate) const WINDOWS_JOB_CONTROL_HINT: &str = "Ctrl+Z job control is unavailable on Windows";
+
+pub(crate) fn is_terminal_suspend_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    modifiers == KeyModifiers::CONTROL && matches!(code, KeyCode::Char('z') | KeyCode::Char('Z'))
+}
+
+fn job_control_restore_stop_reenter<C, F>(
+    lifecycle: &mut TerminalLifecycle<C>,
+    stop: F,
+) -> io::Result<()>
+where
+    C: LifecycleControl,
+    F: FnOnce() -> io::Result<()>,
+{
+    if let Err(error) = lifecycle.suspend() {
+        let _ = lifecycle.resume();
+        return Err(error);
+    }
+    let cursor = lifecycle.show_cursor();
+    let stop = stop();
+    let resume = lifecycle.resume();
+    cursor?;
+    stop?;
+    resume
+}
+
+#[cfg(unix)]
+fn raise_sigtstp_for_process_group() -> io::Result<()> {
+    nix::sys::signal::killpg(nix::unistd::getpgrp(), nix::sys::signal::Signal::SIGTSTP)
+        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 fn approval_prompt(state: &crate::app::AppState) -> bool {
@@ -1246,6 +1306,11 @@ mod lifecycle_tests {
 
         fn disable_raw(&mut self) -> io::Result<()> {
             self.trace.lock().unwrap().push("raw-off");
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.trace.lock().unwrap().push("cursor-on");
             Ok(())
         }
     }
@@ -1871,6 +1936,124 @@ mod lifecycle_tests {
         assert_eq!(
             *unsupported_trace.lock().unwrap(),
             ["raw-on", "alt-on", "key-on", "mouse-on", "paste-on"]
+        );
+    }
+
+    #[test]
+    fn job_control_restore_stop_and_reenter_matches_lifecycle_suspend() {
+        let (entered, after_suspend, after_resume) = {
+            let (control, trace) = control(false, None);
+            let mut guard =
+                TerminalLifecycle::enter(control, crate::ui_settings::MouseMode::Scroll).unwrap();
+            let entered = trace.lock().unwrap().clone();
+            guard.suspend().unwrap();
+            let after_suspend = trace.lock().unwrap().clone();
+            guard.resume().unwrap();
+            let after_resume = trace.lock().unwrap().clone();
+            (entered, after_suspend, after_resume)
+        };
+
+        let (control, trace) = control(false, None);
+        let mut guard =
+            TerminalLifecycle::enter(control, crate::ui_settings::MouseMode::Scroll).unwrap();
+        job_control_restore_stop_reenter(&mut guard, || {
+            trace.lock().unwrap().push("sigtstp");
+            Ok(())
+        })
+        .unwrap();
+        let after_job_control = trace.lock().unwrap().clone();
+        assert_eq!(&after_job_control[..entered.len()], entered.as_slice());
+        assert_eq!(
+            &after_job_control[entered.len()..after_suspend.len()],
+            &after_suspend[entered.len()..]
+        );
+        assert_eq!(after_job_control[after_suspend.len()], "cursor-on");
+        assert_eq!(after_job_control[after_suspend.len() + 1], "sigtstp");
+        assert_eq!(
+            &after_job_control[after_suspend.len() + 2..],
+            &after_resume[after_suspend.len()..]
+        );
+        assert!(guard.raw_enabled);
+        assert!(guard.alternate_screen_entered);
+        drop(guard);
+    }
+
+    #[test]
+    fn job_control_restore_and_reenter_keeps_screen_reader_lifecycle() {
+        let (entered, after_suspend, after_resume) = {
+            let (control, trace) = control(false, None);
+            let mut guard = TerminalLifecycle::enter_with_screen_reader(
+                control,
+                crate::ui_settings::MouseMode::Off,
+                true,
+            )
+            .unwrap();
+            let entered = trace.lock().unwrap().clone();
+            guard.suspend().unwrap();
+            let after_suspend = trace.lock().unwrap().clone();
+            guard.resume().unwrap();
+            let after_resume = trace.lock().unwrap().clone();
+            (entered, after_suspend, after_resume)
+        };
+
+        let (control, trace) = control(false, None);
+        let mut guard = TerminalLifecycle::enter_with_screen_reader(
+            control,
+            crate::ui_settings::MouseMode::Off,
+            true,
+        )
+        .unwrap();
+        assert!(guard.screen_reader);
+        job_control_restore_stop_reenter(&mut guard, || {
+            trace.lock().unwrap().push("sigtstp");
+            Ok(())
+        })
+        .unwrap();
+        let after_job_control = trace.lock().unwrap().clone();
+        assert!(guard.screen_reader);
+        assert_eq!(&after_job_control[..entered.len()], entered.as_slice());
+        assert_eq!(
+            &after_job_control[entered.len()..after_suspend.len()],
+            &after_suspend[entered.len()..]
+        );
+        assert_eq!(after_job_control[after_suspend.len()], "cursor-on");
+        assert_eq!(after_job_control[after_suspend.len() + 1], "sigtstp");
+        assert_eq!(
+            &after_job_control[after_suspend.len() + 2..],
+            &after_resume[after_suspend.len()..]
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn terminal_suspend_key_is_ctrl_z_only() {
+        assert!(is_terminal_suspend_key(
+            KeyCode::Char('z'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(is_terminal_suspend_key(
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(!is_terminal_suspend_key(
+            KeyCode::Char('z'),
+            KeyModifiers::NONE
+        ));
+        assert!(!is_terminal_suspend_key(
+            KeyCode::Char('z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        ));
+        assert!(!is_terminal_suspend_key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        ));
+    }
+
+    #[test]
+    fn windows_job_control_hint_is_stable() {
+        assert_eq!(
+            WINDOWS_JOB_CONTROL_HINT,
+            "Ctrl+Z job control is unavailable on Windows"
         );
     }
 
