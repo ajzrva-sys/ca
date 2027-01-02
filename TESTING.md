@@ -39,6 +39,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 Long-session memory selectors: `long_session_memory`, `session_metadata_value_omits_messages_without_changing_other_fields`, `release_history_payloads_keeps_message_count_and_drops_tool_output`, `oracle_failed_commit_keeps_the_committed_history_baseline`, `paged_session_history_prepends_in_order_and_blocks_partial_save`. Run the memory fixture with `--nocapture --test-threads=1` so the `LONG_SESSION_MEMORY` payload and RSS lines stay readable.
 
+Ctrl+Z job-control selectors: `job_control_restore_stop_and_reenter_matches_lifecycle_suspend`, `job_control_restore_and_reenter_keeps_screen_reader_lifecycle`, `terminal_suspend_key_is_ctrl_z_only`, `windows_job_control_hint_is_stable`, `ctrl_z_does_not_insert_into_the_composer`, `ctrl_z_leaves_a_pending_approval_unanswered`, `shortcut_help_lists_ctrl_z_suspend`.
+
 Stale approval after interrupt or workflow pause: `workflow_pause_invalidates_pending_approval_and_fences_the_call`, `cancelled_turn_does_not_present_a_queued_approval`, `late_approval_answer_after_workflow_pause_is_rejected`, `live_approval_stays_bound_to_the_current_turn_generation`, `steer_interrupt_clears_approval_and_pairs_cancelled`, `interrupt_pairs_unfinished_calls_and_rejects_late_approval`, `late_before_tool_after_cancel_is_rejected`.
 
 
