@@ -7,11 +7,27 @@ configuration and storage; `ca --profile NAME` selects one. Names start with a
 lowercase letter and contain lowercase letters, digits, `-`, or `_` (at most 64
 characters). Runtime files and credentials belong outside the source repository.
 
-Provider `api_key` fields can reference an environment variable, such as
+Prefer an environment variable or the provider secret store for credentials.
+A provider `api_key` field can reference an environment variable, such as
 `${CA_PROVIDER_API_KEY}`. Populate that variable through your shell or secret
-manager. Do not paste its value into documentation, issue reports, or source.
-The application also has provider secret-store integration; use its provider
-management flow when that is appropriate for your installation.
+manager. The provider management flow can also save a key in the secret store
+and write a `credential://` reference into config. Do not paste a raw key into
+documentation, issue reports, source, or `config.toml`.
+
+A raw `api_key` string in the config file still loads, but `ca --doctor` warns
+and names the provider and config file without printing the key. Interactive
+and headless launches print the same warning once to stderr until the finding
+changes. Move existing raw keys with:
+
+```sh
+ca config migrate-secrets --dry-run
+ca config migrate-secrets --yes
+```
+
+The command needs `--yes` or an interactive confirm. It writes a mode `0600`
+backup beside the config file and prints the undo copy step. `--dry-run`
+reports the providers and changes nothing. `${ENV}` references and existing
+credential references stay unchanged.
 
 ## Minimal provider example
 
@@ -136,7 +152,10 @@ ca --add-dir /path/to/another/root
 `--sandbox required|policy-only|off` selects the configured execution boundary
 for this process. Workspace trust, tool authorization, network grants, and the
 sandbox remain distinct decisions. `--trust` is an explicit headless launch
-choice; it does not configure a permanent universal grant.
+choice; it does not configure a permanent universal grant. `execute_code` uses
+that same sandbox for the compiled program and for nested `ca_tool` calls.
+Nested network stays off. Compile ignores `RUSTC` and uses a resolved host
+`rustc`.
 
 ## Extensions and setting provenance
 
@@ -162,11 +181,17 @@ to disable the gate. `mutation_sensitivity_timeout_secs` defaults to 60.
 `[agent] destructive_edit_loss_percent` defaults to 50. A write or edit of an
 existing file that loses more than that percent of lines or bytes asks for
 approval even when the current mode would otherwise auto-allow the edit.
+The measurement uses the bytes that will be written. Model-supplied `_ca_*`
+fields cannot change that measurement.
 `[agent] destructive_edit_min_lines` defaults to 20. Files below that line count
 stay exempt unless they are at least 512 bytes. Loss must be strictly greater
-than the percent.
+than the percent. An existing file whose current bytes cannot be read for
+measurement still asks; a missing file does not.
 `mcp.pinned_manifests` stores the last human-accepted SHA-256 of each MCP server's advertised tool names, descriptions, and input schemas. The first successful discovery of a trusted server writes that pin. A later mismatch is drift and is not rewritten until `/mcp trust-manifest <server> <sha256>`. Project `.ca/mcp.toml` trust remains `mcp.trusted_projects`.
+than the percent.
+`mcp.pinned_manifests` stores the last human-accepted SHA-256 of each MCP server's advertised tool names, descriptions, and input schemas. The first successful discovery of a trusted server writes that pin. A later mismatch is drift and is not rewritten until `/mcp trust-manifest <server> <sha256>`. `/mcp trust-manifest <server>` without the hash reprints the live drift and does not change the pin. Project `.ca/mcp.toml` trust remains `mcp.trusted_projects`.
 `mcp.idle_timeout_secs` defaults to `0`, which keeps started stdio servers alive. A positive value stops an idle stdio server after that many seconds and keeps its last advertised tools in the prompt catalog. A per-server `idle_timeout_secs` overrides the global value. HTTP, OAuth, and the mechanistic delegation server are not stopped this way. The next tool call restarts the server through the same trust, network, and manifest-pin checks.
+A networked stdio MCP server can read host Git, SSH, and GitHub credential files and cannot write them. Set per-server `host_credentials = "read-write"` only when that server must update those files; the write grant is a credential risk. The default is read-only. Project `.ca/mcp.toml` cannot use the write grant until the existing project trust gate accepts that file.
 
 `[mcp.mechanistic] automatic_verification` defaults on; a headless workspace
 with no recognized project verifier skips that check instead of failing.
@@ -265,6 +290,13 @@ Older successful tool and MCP results can also drop generated-path runs, lockfil
 tool_noise_reduction = false
 ```
 
+`[agent] steer_running_command` defaults to `"cancel"`. Live steer still interrupts the turn, and aborting a foreground `run_command` still kills that command. `"wait"` keeps a running `run_command` in the foreground and applies the steer at the next tool boundary. `"background"` moves that same process into a managed job, returns a tool result with the job id and `await_job` usage, and then applies the steer. The command is not restarted and its approval is unchanged.
+
+```toml
+[agent]
+steer_running_command = "background"
+```
+
 `[agent] command_output` defaults to `bounded`. Under that default, a passing recognized `cargo test`, `cargo clippy`, pytest, Jest, Vitest, tsc, or `go test` result with zero failures is shortened to the existing semantic summary when that summary is shorter than the bounded text. Failures, Git, `gh`, unrecognized commands, and passing output whose warnings the summary would drop stay on the bounded text. Set it to `semantic` to collapse recognized Git, Cargo, pytest, Jest, Vitest, tsc, `go test`, and `gh pr checks` / `gh run view` output to a short summary. Ctrl+O still expands the original captured text. Unrecognized output stays bounded.
 
 ```toml
@@ -342,6 +374,27 @@ model cannot edit that line. It is not part of the cached system prefix.
 Compaction may summarize older lines with the rest of the history. The newest
 line is appended again after the next finished reply.
 
+## Job timing history
+
+`[jobs] timing_history` defaults to `false`. When `true`, ca stores timing-only
+records for repeated recognized test and build jobs under the active profile
+data directory in `jobs/timing-history.json`. Each record keeps a SHA-256 of
+the normalized command and working directory, a kind label such as `cargo test`,
+duration, exit code, and parsed pass/fail counts when the existing output parser
+knows them. It does not store command arguments, environment, or output.
+
+The file keeps at most 32 records per command hash and 512 records in total,
+dropping the oldest first. After a repeated job finishes, the job result and
+TUI show one comparison line, for example
+`cargo test: 3m12s (median 2m40s over 5 runs, +20%)`. The first run of a
+command stores a record and shows no comparison. `ca jobs history` lists the
+stored kinds and counts. `ca jobs history --clear` deletes the file.
+
+```toml
+[jobs]
+timing_history = true
+```
+
 ## Terminal progress
 
 While a turn is running, ca can mark the terminal tab with OSC 9;4 so an
@@ -371,8 +424,10 @@ terminal_progress_title = false
 `false`, `no`, and `off` turn it off. The mode drops syntax color, writes
 approval and tool state as the words pending, accepted, denied, and failed,
 wraps a selection that would otherwise be only a color in `⟦ ⟧`, and replaces
-spinners with static text. It still enters the alternate screen. Staying in
-the terminal's normal scrollback is a follow-up.
+spinners with static text. The session stays on the terminal's main screen
+instead of the alternate screen, so a screen reader and the terminal
+scrollback can keep the transcript. Default mode still uses the alternate
+screen.
 
 ## User theme files
 

@@ -8,7 +8,11 @@ Use an ExecPlan when the work is risky, unclear, multi-file, or likely to span s
 
 [AGT-271](active/AGT-271-task-first-economic-delegation.md) finished M5. A live cheaper-quality claim stays separately authorized.
 
-Do not start another file in `active/` unless the task names that plan. Each held file starts with that sentence and points at verify-drive. The status line under it is `HELD`. Two status sentences were corrected: ORC-258's milestones paragraph no longer says ACTIVE, and ORC-291's status line no longer says implementation is in progress. The rest of those plans was not rewritten.
+Do not start another file in `active/` unless the task names that plan.
+
+Active MAIN-SPLIT tests cut: [MAIN-SPLIT-tests-module](active/MAIN-SPLIT-tests-module.md). Each held file starts with that sentence and points at verify-drive. The status line under it is `HELD`. Two status sentences were corrected: ORC-258's milestones paragraph no longer says ACTIVE, and ORC-291's status line no longer says implementation is in progress. The rest of those plans was not rewritten.
+
+Completed prefix-grant approval cut: [SEC-prefix-granted-fast-path](completed/SEC-prefix-granted-fast-path.md).
 
 | Plan | Why it is not the continuation |
 |---|---|

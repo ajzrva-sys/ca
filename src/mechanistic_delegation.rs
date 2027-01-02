@@ -2711,15 +2711,14 @@ fn transparent_action(
     };
     let action = match name {
         "read_file" => {
-            let start = object
-                .get("start_line")
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
+            let (start_line_opt, end_line_opt) =
+                crate::agent::tools::read_file_range_from_args(arguments)
+                    .map_err(TransparentRoutingError::Invalid)?;
+            let start = start_line_opt.unwrap_or(1) as u64;
             let start_line = u32::try_from(start)
                 .map_err(|_| TransparentRoutingError::Invalid("start_line is too large".into()))?;
-            let end = object
-                .get("end_line")
-                .and_then(Value::as_u64)
+            let end = end_line_opt
+                .map(|value| value as u64)
                 .unwrap_or_else(|| start.saturating_add(199));
             if start == 0 || end < start || end.saturating_sub(start).saturating_add(1) > 500 {
                 return Err(TransparentRoutingError::Invalid(
@@ -2934,13 +2933,11 @@ fn adapt_transparent_result(name: &str, arguments: &Value, result: &Value) -> To
                 let text = fields.next().unwrap_or_default();
                 lines.push(format!("{line}: {text}"));
             }
-            let requested_start = arguments
-                .get("start_line")
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
-            let requested_end = arguments
-                .get("end_line")
-                .and_then(Value::as_u64)
+            let (start_line_opt, end_line_opt) =
+                crate::agent::tools::read_file_range_from_args(arguments).unwrap_or((None, None));
+            let requested_start = start_line_opt.map(|value| value as u64).unwrap_or(1);
+            let requested_end = end_line_opt
+                .map(|value| value as u64)
                 .unwrap_or_else(|| requested_start.saturating_add(199));
             let total_lines = summary_field(summary, "total_lines").unwrap_or_else(|| {
                 requested_start.saturating_add(lines.len().saturating_sub(1) as u64)

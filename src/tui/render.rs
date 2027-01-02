@@ -1512,6 +1512,31 @@ fn painted(fg: Color, bg: Color) -> Style {
     }
 }
 
+pub(super) fn transcript_fallback_style(theme: ThemePalette) -> Style {
+    painted(theme.text, theme.surface)
+}
+
+pub(super) fn apply_transcript_fallback_style(mut style: Style, theme: ThemePalette) -> Style {
+    if theme.text != Color::Reset && matches!(style.fg, None | Some(Color::Reset)) {
+        style.fg = Some(theme.text);
+    }
+    if theme.surface != Color::Reset && matches!(style.bg, None | Some(Color::Reset)) {
+        style.bg = Some(theme.surface);
+    }
+    style
+}
+
+pub(super) fn apply_transcript_fallback_line(
+    mut line: Line<'static>,
+    theme: ThemePalette,
+) -> Line<'static> {
+    line.style = apply_transcript_fallback_style(line.style, theme);
+    for span in &mut line.spans {
+        span.style = apply_transcript_fallback_style(span.style, theme);
+    }
+    line
+}
+
 fn markdown_palette(theme: ThemePalette) -> markdown::MarkdownPalette {
     markdown::MarkdownPalette {
         text: theme.text,
@@ -6840,6 +6865,12 @@ fn key_line(state: &AppState) -> String {
         };
     }
     if state.approval_queue.current().is_some() {
+        if state
+            .approval_queue
+            .yolo_confirm_pending(std::time::Instant::now())
+        {
+            return crate::app::YOLO_CONFIRM_PROMPT.into();
+        }
         let rows = crate::app::approval_rows(state);
         if let Some(action) = rows
             .get(state.approval_queue.selected_index(&rows))
@@ -8222,7 +8253,11 @@ fn render_tool_output(
     } else {
         semantic.map_or(output, |presentation| presentation.collapsed.as_str())
     };
-    let safe_output = crate::terminal_text::sanitize_terminal_text(display_output);
+    let display_with_timing = match crate::jobs::timing_comparison_line(output) {
+        Some(line) if !display_output.contains(line) => format!("{display_output}\n{line}"),
+        _ => display_output.to_string(),
+    };
+    let safe_output = crate::terminal_text::sanitize_terminal_text(&display_with_timing);
     if tool_name == "send_message" && safe_output.starts_with("[SEND_MESSAGE] ") {
         lines.push(Line::from(Span::styled(
             format!("  … {}", &safe_output[15..]),
@@ -8452,57 +8487,9 @@ pub(crate) fn pinned_prompt_text(
     viewport_top: u32,
     viewport_rows: Option<u16>,
 ) -> Option<(i32, String)> {
-    let window = viewport_rows.map(|rows| {
-        transcript_message_window(
-            state.messages.len(),
-            rows,
-            state.transcript_scroll.bottom_offset(),
-            state
-                .messages
-                .iter()
-                .rposition(|message| message.role == Role::User),
-        )
-    });
-    let content = conversation_content(state, width.max(1), false, false, window);
-    let mut heights = vec![1_u32; content.lines.len()];
-    for card in &content.user_prompt_cards {
-        let start = card.first_line;
-        if start >= heights.len() {
-            continue;
-        }
-        let card_height = u32::try_from(card.height).unwrap_or(1).max(1);
-        heights[start] = card_height;
-        for line in (start + 1)..start.saturating_add(card.height).min(heights.len()) {
-            heights[line] = 0;
-        }
-    }
-    let prompts = content
-        .user_prompt_cards
-        .iter()
-        .map(|card| card.first_line)
-        .collect::<Vec<_>>();
-    let place = crate::tui::transcript::sticky_prompt_placement(&heights, &prompts, viewport_top)?;
-    let height = content
-        .user_prompt_cards
-        .iter()
-        .find(|card| card.first_line == place.prompt_row)
-        .map(|card| card.height)
-        .unwrap_or(1);
-    let end = place
-        .prompt_row
-        .saturating_add(height)
-        .min(content.lines.len());
-    let text = content.lines[place.prompt_row..end]
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.clone())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some((place.offset, text))
+    state
+        .transcript_cache
+        .pinned_prompt_text(state, width, viewport_top, viewport_rows)
 }
 
 fn conversation_content(
@@ -8670,6 +8657,10 @@ fn conversation_content(
                     crate::tui::transcript::SelectableKind::User(msg_idx),
                     &msg.content,
                 );
+                links.extend(crate::diagnostic_location::transcript_links(
+                    &msg.content,
+                    &state.workspace,
+                ));
             }
             Role::Assistant => {
                 let annotation = annotations.get(&msg.timestamp).copied();
@@ -8710,6 +8701,10 @@ fn conversation_content(
                         state.max_prose_width,
                     );
                     links.extend(rendered.links);
+                    links.extend(crate::diagnostic_location::transcript_links(
+                        &msg.content,
+                        &state.workspace,
+                    ));
                     lines.extend(rendered.lines);
                     remember_block(
                         &mut blocks,
@@ -8827,6 +8822,14 @@ fn conversation_content(
                         }
                         index += 1;
                     }
+                    for call in tcs {
+                        if let Some(output) = call.output.as_deref() {
+                            links.extend(crate::diagnostic_location::transcript_links(
+                                output,
+                                &state.workspace,
+                            ));
+                        }
+                    }
                 }
                 if let Some(annotation) = annotation {
                     let later_same_turn = last_turn_message
@@ -8912,6 +8915,10 @@ fn conversation_content(
                 state.max_prose_width,
             );
             links.extend(rendered.links);
+            links.extend(crate::diagnostic_location::transcript_links(
+                &streaming.content,
+                &state.workspace,
+            ));
             let mut rendered = rendered.lines;
             if include_transient {
                 let line = rendered.iter_mut().rfind(|line| line.width() > 0);
@@ -9184,11 +9191,7 @@ fn run_command_preview_row_count(
     let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&pa.tool_args) else {
         return 0;
     };
-    if arguments
-        .get("_ca_edit_preview")
-        .and_then(serde_json::Value::as_str)
-        .is_some()
-    {
+    if crate::formatting::trusted_preview(&pa.tool_name, &arguments).is_some() {
         return 0;
     }
     if arguments
@@ -9413,6 +9416,15 @@ fn approval_row_lines(state: &AppState, width: u16, scope: &str) -> Vec<Line<'st
         fit_approval_row("", &hint, width),
         Style::default().fg(theme.muted),
     )));
+    if state
+        .approval_queue
+        .yolo_confirm_pending(std::time::Instant::now())
+    {
+        lines.push(Line::from(Span::styled(
+            fit_approval_row("    ", crate::app::YOLO_CONFIRM_PROMPT, width),
+            Style::default().fg(theme.approval_pending),
+        )));
+    }
     lines
 }
 
@@ -9679,8 +9691,13 @@ fn paint_empty_session_guidance(frame: &mut ratatui::Frame, area: Rect, state: &
             "  / shows commands · /help for help · /keymap for keys",
             muted,
         )),
-    ];
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    ]
+    .into_iter()
+    .map(|line| apply_transcript_fallback_line(line, theme))
+    .collect::<Vec<_>>();
+    let paragraph = Paragraph::new(lines)
+        .style(transcript_fallback_style(theme))
+        .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, area);
 }
 
@@ -9693,18 +9710,6 @@ fn render_conversation(
     let scroll = state.transcript_cache.render(frame, area, state, focused);
     if session_transcript_is_empty(state) && !has_modal_overlay(state) {
         paint_empty_session_guidance(frame, area, state);
-    }
-    let theme = palette(state);
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut frame.buffer_mut()[(x, y)];
-            if theme.surface != Color::Reset && cell.bg == Color::Reset {
-                cell.bg = theme.surface;
-            }
-            if theme.text != Color::Reset && cell.fg == Color::Reset {
-                cell.fg = theme.text;
-            }
-        }
     }
     paint_pinned_prompt(frame, area, state, scroll);
     scroll
@@ -9765,7 +9770,7 @@ pub(super) fn apply_hyperlinks(
     links: &[crate::markdown::MarkdownLink],
     workspace: &crate::workspace::WorkspaceContext,
 ) {
-    if area.is_empty() {
+    if area.is_empty() || links.is_empty() {
         return;
     }
     let mut destinations = std::collections::HashMap::new();
@@ -10015,22 +10020,8 @@ fn approval_argument_lines(
         return Vec::new();
     }
     let arguments = serde_json::from_str::<serde_json::Value>(&pa.tool_args).ok();
-    if let Some(preview) = arguments
-        .as_ref()
-        .and_then(|a| a.get("_ca_edit_preview"))
-        .and_then(serde_json::Value::as_str)
-    {
-        let path = arguments
-            .as_ref()
-            .and_then(|a| a["path"].as_str())
-            .unwrap_or("file");
-        return crate::terminal_text::sanitize_terminal_text(&format!(
-            "{path} — final edit contents:\n{preview}"
-        ))
-        .lines()
-        .take(budget.min(2))
-        .map(|line| Line::from(fit_approval_row("    ", line, width)))
-        .collect();
+    if let Some(preview) = file_edit_card_preview(&pa.tool_name, arguments.as_ref()) {
+        return approval_diff_lines(&preview, theme, width, budget);
     }
     if pa.tool_name == "run_command" {
         let command = arguments
@@ -10088,6 +10079,29 @@ fn approval_argument_lines(
             ))
         })
         .collect()
+}
+
+fn file_edit_card_preview(
+    tool_name: &str,
+    arguments: Option<&serde_json::Value>,
+) -> Option<Vec<String>> {
+    let arguments = arguments?;
+    if !crate::precise_edit::is_file_edit_tool(tool_name) {
+        return None;
+    }
+    if crate::formatting::trusted_preview(tool_name, arguments).is_none() {
+        if let Some(preview) = approval_diff_preview(tool_name, Some(arguments)) {
+            return Some(preview);
+        }
+    }
+    let (path, before, after) = crate::precise_edit::card_contents(tool_name, arguments)?;
+    let mut lines = vec![format!(
+        "@@ {} @@",
+        crate::terminal_text::sanitize_terminal_text(&path)
+    )];
+    push_diff_side(&mut lines, '-', &before);
+    push_diff_side(&mut lines, '+', &after);
+    Some(lines)
 }
 
 fn approval_diff_preview(
@@ -10284,7 +10298,123 @@ fn render_compacted_subagent_results(
     }
 }
 
-fn agent_activity_rows(state: &AppState, turn_id: uuid::Uuid) -> Vec<ActivityDisplayRow> {
+#[derive(Clone)]
+struct CachedActivityRow {
+    key: u64,
+    source: Option<std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot>>,
+    row: std::sync::Arc<ActivityDisplayRow>,
+}
+
+thread_local! {
+    static ACTIVITY_ROW_CACHE: std::cell::RefCell<
+        std::collections::HashMap<crate::agent::subagent::AgentId, CachedActivityRow>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    #[cfg(test)]
+    static ACTIVITY_ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn summary_activity_row_key(summary: &crate::app::TranscriptAgentSummary) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    summary.updated_at.timestamp_nanos_opt().hash(&mut hasher);
+    std::mem::discriminant(&summary.status).hash(&mut hasher);
+    summary.task.hash(&mut hasher);
+    summary.role.hash(&mut hasher);
+    summary.provider.hash(&mut hasher);
+    summary.model.hash(&mut hasher);
+    summary.summary.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn cached_live_activity_row(
+    agent: &std::sync::Arc<crate::agent::subagent::AgentActivitySnapshot>,
+    build: impl FnOnce() -> ActivityDisplayRow,
+) -> std::sync::Arc<ActivityDisplayRow> {
+    ACTIVITY_ROW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.get(&agent.id) {
+            if cached
+                .source
+                .as_ref()
+                .is_some_and(|source| std::sync::Arc::ptr_eq(source, agent))
+            {
+                return std::sync::Arc::clone(&cached.row);
+            }
+        }
+        #[cfg(test)]
+        ACTIVITY_ROW_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+        let row = std::sync::Arc::new(build());
+        cache.insert(
+            agent.id,
+            CachedActivityRow {
+                key: 0,
+                source: Some(std::sync::Arc::clone(agent)),
+                row: std::sync::Arc::clone(&row),
+            },
+        );
+        row
+    })
+}
+
+fn cached_activity_row(
+    id: crate::agent::subagent::AgentId,
+    key: u64,
+    build: impl FnOnce() -> ActivityDisplayRow,
+) -> std::sync::Arc<ActivityDisplayRow> {
+    ACTIVITY_ROW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.get(&id) {
+            if cached.source.is_none() && cached.key == key {
+                return std::sync::Arc::clone(&cached.row);
+            }
+        }
+        #[cfg(test)]
+        ACTIVITY_ROW_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+        let row = std::sync::Arc::new(build());
+        cache.insert(
+            id,
+            CachedActivityRow {
+                key,
+                source: None,
+                row: std::sync::Arc::clone(&row),
+            },
+        );
+        row
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_activity_row_builds() {
+    ACTIVITY_ROW_BUILDS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_activity_row_cache() {
+    ACTIVITY_ROW_CACHE.with(|cache| cache.borrow_mut().clear());
+    reset_activity_row_builds();
+}
+
+#[cfg(test)]
+pub(crate) fn activity_row_builds() -> usize {
+    ACTIVITY_ROW_BUILDS.with(|count| count.get())
+}
+
+#[cfg(test)]
+pub(crate) fn time_agent_activity_rows(
+    state: &AppState,
+    turn_id: uuid::Uuid,
+) -> std::time::Duration {
+    let started = std::time::Instant::now();
+    let rows = agent_activity_rows(state, turn_id);
+    let elapsed = started.elapsed();
+    std::hint::black_box(rows.len());
+    elapsed
+}
+
+fn agent_activity_rows(
+    state: &AppState,
+    turn_id: uuid::Uuid,
+) -> Vec<std::sync::Arc<ActivityDisplayRow>> {
     let mut rows = state
         .live_agent_activity
         .iter()
@@ -10295,21 +10425,23 @@ fn agent_activity_rows(state: &AppState, turn_id: uuid::Uuid) -> Vec<ActivityDis
                     | crate::agent::subagent::AgentRunOrigin::AutomaticReview
             ) && agent.parent_turn == turn_id
         })
-        .map(|agent| ActivityDisplayRow {
-            id: agent.id,
-            status: agent.status.clone(),
-            task: crate::proactive_delegation::visible_task(&agent.task).to_string(),
-            role: agent.role.clone(),
-            provider: agent.provider.clone(),
-            model: agent.model.clone(),
-            phase: agent.phase,
-            created_at: Some(agent.created_at),
-            current_action: agent.current_action.clone(),
-            summary: agent.result_summary.clone(),
-            updated_at: agent.updated_at,
-            events: agent.events.clone(),
-            recent_output: agent.recent_output.clone(),
-            live: true,
+        .map(|agent| {
+            cached_live_activity_row(agent, || ActivityDisplayRow {
+                id: agent.id,
+                status: agent.status.clone(),
+                task: crate::proactive_delegation::visible_task(&agent.task).to_string(),
+                role: agent.role.clone(),
+                provider: agent.provider.clone(),
+                model: agent.model.clone(),
+                phase: agent.phase,
+                created_at: Some(agent.created_at),
+                current_action: agent.current_action.clone(),
+                summary: agent.result_summary.clone(),
+                updated_at: agent.updated_at,
+                events: agent.events.clone(),
+                recent_output: agent.recent_output.clone(),
+                live: true,
+            })
         })
         .collect::<Vec<_>>();
     let live_ids = rows
@@ -10321,21 +10453,25 @@ fn agent_activity_rows(state: &AppState, turn_id: uuid::Uuid) -> Vec<ActivityDis
             .transcript_agent_summaries
             .iter()
             .filter(|summary| summary.turn_id == turn_id && !live_ids.contains(&summary.agent_id))
-            .map(|summary| ActivityDisplayRow {
-                id: summary.agent_id,
-                status: summary.status.clone(),
-                task: crate::proactive_delegation::visible_task(&summary.task).to_string(),
-                role: summary.role.clone(),
-                provider: summary.provider.clone(),
-                model: summary.model.clone(),
-                phase: crate::agent::subagent::AgentExecutionPhase::Finished,
-                created_at: summary.created_at,
-                current_action: None,
-                summary: Some(summary.summary.clone()),
-                updated_at: summary.updated_at,
-                events: Vec::new(),
-                recent_output: String::new(),
-                live: false,
+            .map(|summary| {
+                cached_activity_row(summary.agent_id, summary_activity_row_key(summary), || {
+                    ActivityDisplayRow {
+                        id: summary.agent_id,
+                        status: summary.status.clone(),
+                        task: crate::proactive_delegation::visible_task(&summary.task).to_string(),
+                        role: summary.role.clone(),
+                        provider: summary.provider.clone(),
+                        model: summary.model.clone(),
+                        phase: crate::agent::subagent::AgentExecutionPhase::Finished,
+                        created_at: summary.created_at,
+                        current_action: None,
+                        summary: Some(summary.summary.clone()),
+                        updated_at: summary.updated_at,
+                        events: Vec::new(),
+                        recent_output: String::new(),
+                        live: false,
+                    }
+                })
             }),
     );
     rows.sort_by_key(|row| (row.created_at.unwrap_or(row.updated_at), row.id.0));
@@ -10549,7 +10685,7 @@ fn render_agent_activity_group<'a>(
                 .selected_agent
                 .and_then(|id| rows.iter().find(|row| row.id == id))
             {
-                render_agent_activity_detail(lines, row, focus, width, theme);
+                render_agent_activity_detail(lines, row.as_ref(), focus, width, theme);
             }
         }
         lines.push(Line::from(Span::styled(
@@ -18203,8 +18339,11 @@ fn render_jobs_view(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
                 .output_activity_note()
                 .map(|note| format!("\nOutput: {note}"))
                 .unwrap_or_default();
+            let timing = crate::jobs::timing_comparison_for_job(job.id)
+                .map(|note| format!("\nTiming: {note}"))
+                .unwrap_or_default();
             let output = crate::changes::sanitize_terminal_text(&format!(
-                "Command: {}\nDirectory: {}\nMode: {mode}\nStatus: {}\nElapsed: {:.1}s{activity}\n\nstdout:\n{}\n\nstderr:\n{}",
+                "Command: {}\nDirectory: {}\nMode: {mode}\nStatus: {}\nElapsed: {:.1}s{activity}{timing}\n\nstdout:\n{}\n\nstderr:\n{}",
                 job.command,
                 job.cwd,
                 job.status.label(),
@@ -18319,8 +18458,11 @@ fn render_jobs_view(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
                     .output_activity_note()
                     .map(|note| format!(" · {note}"))
                     .unwrap_or_default();
+                let timing = crate::jobs::timing_comparison_for_job(job.id)
+                    .map(|note| format!(" · {note}"))
+                    .unwrap_or_default();
                 let line = format!(
-                    " [job] {short_id}  {mode}  {:<15} {:>7.1}s  {command}{activity}{recent}",
+                    " [job] {short_id}  {mode}  {:<15} {:>7.1}s  {command}{activity}{timing}{recent}",
                     job.status.label(),
                     job.elapsed.as_secs_f64(),
                 );
@@ -19552,8 +19694,9 @@ mod orc290_render_tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(lines.contains("final edit contents"));
-        assert!(lines.contains("FORMATTED"));
+        assert!(!lines.contains("final edit contents"));
+        assert!(lines.contains("raw"));
+        assert!(!lines.contains("FORMATTED"));
         assert!(!lines.contains("private-ticket"));
         assert!(!lines.contains("_ca_edit"));
     }
@@ -20161,5 +20304,436 @@ mod production_no_color_tests {
         let mono = palette(&state);
         assert_eq!(mono, mono_palette());
         assert_ne!(mono, colorful);
+    }
+}
+
+#[cfg(test)]
+mod pinned_prompt_cache_tests {
+    use super::*;
+
+    fn prompt_state() -> AppState {
+        let mut state = crate::tui::test_support::test_state();
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        state.messages.push(crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::User,
+            content: "PINNED_PROMPT_CACHE_MARKER".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: now,
+            response_items: Vec::new(),
+        });
+        state.messages.push(crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "## Notes\n\n```rust\nfn cached() {}\n```\n".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: now + chrono::Duration::seconds(1),
+            response_items: Vec::new(),
+        });
+        state
+    }
+
+    #[test]
+    fn pinned_prompt_reuses_cached_conversation_content() {
+        let state = prompt_state();
+        let first = pinned_prompt_text(&state, 80, 10_000, None).expect("prompt");
+        assert!(
+            first.1.contains("PINNED_PROMPT_CACHE_MARKER"),
+            "{}",
+            first.1
+        );
+        let builds = state.transcript_cache.pinned_builds();
+        let second = pinned_prompt_text(&state, 80, 10_000, None).expect("prompt");
+        assert_eq!(first, second);
+        assert_eq!(state.transcript_cache.pinned_builds(), builds);
+    }
+
+    #[test]
+    fn pinned_prompt_rebuilds_after_transcript_invalidate() {
+        let mut state = prompt_state();
+        let first = pinned_prompt_text(&state, 80, 10_000, None).expect("prompt");
+        let builds = state.transcript_cache.pinned_builds();
+        state.messages[0].content = "PINNED_PROMPT_UPDATED_MARKER".into();
+        state.transcript_cache.invalidate();
+        let updated = pinned_prompt_text(&state, 80, 10_000, None).expect("prompt");
+        assert!(
+            first.1.contains("PINNED_PROMPT_CACHE_MARKER"),
+            "{}",
+            first.1
+        );
+        assert!(
+            updated.1.contains("PINNED_PROMPT_UPDATED_MARKER"),
+            "{}",
+            updated.1
+        );
+        assert_eq!(state.transcript_cache.pinned_builds(), builds + 1);
+    }
+}
+
+#[cfg(test)]
+mod long_transcript_frame_timing_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::time::Instant;
+
+    fn markdown_body(index: usize) -> String {
+        format!(
+            "## Step {index}\n\nInspected `src/module_{index}.rs` and compared the helper.\n\n```rust\nfn helper_{index}(value: u32) -> u32 {{\n    value.saturating_add({index})\n}}\n```\n\nSee [docs](https://example.com/step/{index}) for the remaining notes.\n"
+        )
+    }
+
+    fn tool_call(index: usize) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            id: format!("call-{index}"),
+            name: if index % 3 == 0 {
+                "read_file".into()
+            } else if index % 3 == 1 {
+                "search_files".into()
+            } else {
+                "run_command".into()
+            },
+            arguments: if index % 3 == 2 {
+                format!(r#"{{"command":"cargo test helper_{index}"}}"#)
+            } else {
+                format!(r#"{{"path":"src/module_{index}.rs"}}"#)
+            },
+            arguments_retrieved_spans: Vec::new(),
+            status: ToolStatus::Done,
+            output: Some(format!(
+                "ok {index}\nline two of the tool card\n```text\nresult {index}\n```"
+            )),
+            started_at: None,
+        }
+    }
+
+    fn long_transcript_state() -> AppState {
+        let mut state = crate::tui::test_support::test_state();
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        state.agent_activity_now = now + chrono::Duration::seconds(90);
+        let turn_id = uuid::Uuid::from_u128(42);
+        for index in 0..80 {
+            let stamp = now + chrono::Duration::seconds(index as i64 * 2);
+            state.messages.push(crate::app::Message {
+                retrieved_spans: Some(Vec::new()),
+                role: Role::User,
+                content: format!("Please inspect module {index} and keep the notes."),
+                tool_calls: None,
+                thinking: None,
+                timestamp: stamp,
+                response_items: Vec::new(),
+            });
+            state.messages.push(crate::app::Message {
+                retrieved_spans: Some(Vec::new()),
+                role: Role::Assistant,
+                content: markdown_body(index),
+                tool_calls: Some(vec![tool_call(index)]),
+                thinking: Some(format!("Need to read module {index} before answering.")),
+                timestamp: stamp + chrono::Duration::seconds(1),
+                response_items: Vec::new(),
+            });
+            state
+                .transcript_annotations
+                .push(crate::app::TranscriptMessageAnnotation {
+                    message_timestamp: stamp + chrono::Duration::seconds(1),
+                    turn_id,
+                    reasoning_duration_ms: Some(1_200),
+                    provider: Some("fixture".into()),
+                    model: Some("fixture-model".into()),
+                    total_turn_duration_ms: Some(2_400),
+                    terminal_outcome: None,
+                });
+        }
+        state.live_agent_activity = (0..200)
+            .map(|index| {
+                std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+                    id: crate::agent::subagent::AgentId(uuid::Uuid::from_u128(index as u128 + 1)),
+                    parent_turn: turn_id,
+                    parent: None,
+                    origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+                    purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+                    status: crate::agent::subagent::AgentStatus::Completed,
+                    task: format!("inspect helper {index}"),
+                    role: Some("Explorer".into()),
+                    model: Some("fixture-model".into()),
+                    provider: Some("fixture".into()),
+                    phase: crate::agent::subagent::AgentExecutionPhase::Finished,
+                    current_action: None,
+                    created_at: now,
+                    updated_at: now + chrono::Duration::seconds(12),
+                    result_summary: Some(format!("helper {index} finished")),
+                    recent_output: String::new(),
+                    events: Vec::new(),
+                })
+            })
+            .collect();
+        state
+    }
+
+    fn median_us(mut samples: Vec<u128>) -> u128 {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    fn time_full_frame(state: &AppState, width: u16, height: u16) -> u128 {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let started = Instant::now();
+        terminal
+            .draw(|frame| crate::tui::render::render(frame, state))
+            .unwrap();
+        started.elapsed().as_micros()
+    }
+
+    #[test]
+    fn frame_build_with_long_transcript_timing() {
+        let state = long_transcript_state();
+        let width = 200;
+        let height = 60;
+        let first = time_full_frame(&state, width, height);
+        let mut warm = Vec::new();
+        for _ in 0..9 {
+            warm.push(time_full_frame(&state, width, height));
+        }
+        let _ = pinned_prompt_text(&state, width, 400, Some(height));
+        let pinned_builds = state.transcript_cache.pinned_builds();
+        let pinned_started = Instant::now();
+        let pinned = pinned_prompt_text(&state, width, 400, Some(height));
+        let pinned_us = pinned_started.elapsed().as_micros();
+        assert!(pinned.is_some());
+        assert_eq!(state.transcript_cache.pinned_builds(), pinned_builds);
+        let frame = crate::tui::test_support::render_to_text(&state, width, height);
+        assert!(
+            frame.contains("Please inspect module 79"),
+            "latest prompt should stay visible:\n{frame}"
+        );
+        eprintln!(
+            "frame_build_long_transcript size=200x60 messages={} activity_rows=200 first_us={} warm_median_us={} pinned_reuse_us={}",
+            state.messages.len(),
+            first,
+            median_us(warm),
+            pinned_us
+        );
+    }
+}
+
+#[cfg(test)]
+mod transcript_paint_cost_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::Terminal;
+
+    fn short_transcript_state() -> AppState {
+        let mut state = crate::tui::test_support::test_state();
+        state.messages.push(crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::User,
+            content: "paint cost probe".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            response_items: Vec::new(),
+        });
+        state.messages.push(crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::Assistant,
+            content: "Short reply for paint timing.".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::DateTime::from_timestamp(1, 0).unwrap(),
+            response_items: Vec::new(),
+        });
+        state
+    }
+
+    fn render_conversation_buffer(state: &AppState, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let theme = palette(state);
+                frame.render_widget(
+                    Block::default().style(painted(theme.text, theme.surface)),
+                    frame.area(),
+                );
+                render_conversation(frame, frame.area(), state, true);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn paint_conversation(state: &AppState, width: u16, height: u16) -> std::time::Duration {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                render_conversation(frame, frame.area(), state, true);
+            })
+            .unwrap();
+        let mut elapsed = std::time::Duration::ZERO;
+        terminal
+            .draw(|frame| {
+                let start = std::time::Instant::now();
+                render_conversation(frame, frame.area(), state, true);
+                elapsed = start.elapsed();
+            })
+            .unwrap();
+        elapsed
+    }
+
+    fn median_paint(state: &AppState, width: u16, height: u16) -> std::time::Duration {
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            samples.push(paint_conversation(state, width, height));
+        }
+        samples.sort();
+        samples[samples.len() / 2]
+    }
+
+    fn apply_legacy_transcript_fallback(buffer: &mut Buffer, theme: ThemePalette) {
+        for y in buffer.area.top()..buffer.area.bottom() {
+            for x in buffer.area.left()..buffer.area.right() {
+                let cell = &mut buffer[(x, y)];
+                if theme.surface != Color::Reset && cell.bg == Color::Reset {
+                    cell.bg = theme.surface;
+                }
+                if theme.text != Color::Reset && cell.fg == Color::Reset {
+                    cell.fg = theme.text;
+                }
+            }
+        }
+    }
+
+    fn assert_legacy_fallback_is_noop(state: &AppState) {
+        let theme = palette(state);
+        let mut buffer = render_conversation_buffer(state, 80, 24);
+        let before = buffer.clone();
+        apply_legacy_transcript_fallback(&mut buffer, theme);
+        assert_eq!(buffer, before);
+    }
+
+    #[test]
+    fn transcript_theme_fallback_colors_empty_and_plain_cells() {
+        let _color = ForceColorGuard::new();
+        let state = short_transcript_state();
+        let theme = palette(&state);
+        let buffer = render_conversation_buffer(&state, 80, 24);
+        let mut saw_plain = false;
+        let mut saw_surface_empty = false;
+        for y in 0..buffer.area.height {
+            let row = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>();
+            if row.contains("Short reply") {
+                saw_plain = true;
+            }
+            if !row.trim().is_empty() || buffer[(0, y)].bg == theme.title_hint_background {
+                continue;
+            }
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                if theme.surface != Color::Reset {
+                    assert_eq!(cell.bg, theme.surface, "empty bg at {x},{y}");
+                }
+                if theme.text != Color::Reset {
+                    assert_eq!(cell.fg, theme.text, "empty fg at {x},{y}");
+                }
+                saw_surface_empty = true;
+            }
+        }
+        assert!(saw_surface_empty, "expected unused transcript cells");
+        assert!(saw_plain, "expected painted transcript text");
+        assert_legacy_fallback_is_noop(&state);
+    }
+
+    fn assert_blank_row_uses_theme(state: &AppState) {
+        let theme = palette(state);
+        let buffer = render_conversation_buffer(state, 80, 24);
+        let blank = (0..buffer.area.height).find(|y| {
+            (0..buffer.area.width).all(|x| buffer[(x, *y)].symbol() == " ")
+                && buffer[(0, *y)].bg != theme.title_hint_background
+        });
+        let y = blank.expect("blank transcript row");
+        assert_eq!(buffer[(0, y)].bg, theme.surface);
+        assert_eq!(buffer[(0, y)].fg, theme.text);
+    }
+
+    #[test]
+    fn transcript_theme_fallback_holds_for_light_mono_and_no_color() {
+        {
+            let _color = ForceColorGuard::new();
+            let mut light = short_transcript_state();
+            light.terminal_theme_auto = true;
+            light.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+            assert_blank_row_uses_theme(&light);
+        }
+        {
+            let _color = ForceColorGuard::new();
+            let mut mono = short_transcript_state();
+            mono.ui_theme = crate::ui_settings::UiTheme::Mono;
+            assert_blank_row_uses_theme(&mono);
+        }
+        {
+            let _no_color = ForceColorGuard::no_color();
+            let state = short_transcript_state();
+            assert_eq!(palette(&state), mono_palette());
+            assert_blank_row_uses_theme(&state);
+            assert_legacy_fallback_is_noop(&state);
+        }
+        {
+            let _color = ForceColorGuard::new();
+            let mut light = short_transcript_state();
+            light.terminal_theme_auto = true;
+            light.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+            assert_legacy_fallback_is_noop(&light);
+        }
+        {
+            let _color = ForceColorGuard::new();
+            let mut mono = short_transcript_state();
+            mono.ui_theme = crate::ui_settings::UiTheme::Mono;
+            assert_legacy_fallback_is_noop(&mono);
+        }
+    }
+
+    #[test]
+    fn empty_session_guidance_keeps_theme_fallback_colors() {
+        let _color = ForceColorGuard::new();
+        let state = crate::tui::test_support::test_state();
+        assert!(state.messages.is_empty());
+        assert_legacy_fallback_is_noop(&state);
+        let theme = palette(&state);
+        let buffer = render_conversation_buffer(&state, 80, 24);
+        let guidance = (0..buffer.area.height).any(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .contains("Try one of these")
+        });
+        assert!(guidance, "expected empty-session guidance");
+        let blank = (0..buffer.area.height).find(|y| {
+            (0..buffer.area.width).all(|x| buffer[(x, *y)].symbol() == " ")
+                && buffer[(0, *y)].bg != theme.title_hint_background
+        });
+        let y = blank.expect("blank guidance row");
+        assert_eq!(buffer[(0, y)].bg, theme.surface);
+        assert_eq!(buffer[(0, y)].fg, theme.text);
+    }
+
+    #[test]
+    fn transcript_paint_timing_at_three_terminal_sizes() {
+        let _color = ForceColorGuard::new();
+        let state = short_transcript_state();
+        let small = median_paint(&state, 80, 24);
+        let medium = median_paint(&state, 200, 60);
+        let large = median_paint(&state, 400, 120);
+        eprintln!("transcript paint median 80x24={small:?} 200x60={medium:?} 400x120={large:?}");
+        assert!(small > std::time::Duration::ZERO);
+        assert!(medium > std::time::Duration::ZERO);
+        assert!(large > std::time::Duration::ZERO);
     }
 }

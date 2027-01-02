@@ -174,6 +174,30 @@ impl SessionAccessCoordinator {
         }
         Ok(removed)
     }
+
+    pub fn writer_is_held(&self, session_id: Uuid) -> bool {
+        let path = self
+            .scope
+            .join(".session-access")
+            .join(format!("{session_id}.lock"));
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return true;
+        }
+        let Ok(file) = open_existing_lock(&path) else {
+            return true;
+        };
+        match lock_file(&file) {
+            Ok(()) => {
+                unlock_file(&file);
+                false
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
+            Err(_) => true,
+        }
+    }
 }
 
 fn busy() -> io::Error {
@@ -258,6 +282,15 @@ fn lock_file(_file: &File) -> io::Result<()> {
         "session writer coordination is not supported on this platform",
     ))
 }
+
+#[cfg(unix)]
+fn unlock_file(file: &File) {
+    use std::os::fd::AsRawFd;
+    let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
+#[cfg(not(unix))]
+fn unlock_file(_file: &File) {}
 
 #[cfg(test)]
 mod tests {

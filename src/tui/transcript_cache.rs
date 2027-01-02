@@ -223,12 +223,14 @@ impl Layout {
         height: u16,
         trailing_rows: u16,
         previous: BTreeMap<usize, Arc<Block>>,
+        theme: ThemePalette,
     ) -> Self {
         let mut content = content;
         content.lines = content
             .lines
             .into_iter()
             .map(settle_transcript_line)
+            .map(|line| apply_transcript_fallback_line(line, theme))
             .collect();
         let mut starts = Vec::with_capacity(content.lines.len() + 1);
         starts.push(0u32);
@@ -277,6 +279,7 @@ impl Layout {
             .saturating_sub(offset);
         let mut fallback = ratatui::buffer::Buffer::empty(Rect::new(0, 0, width, height));
         // Materialize the requested viewport before evicting any oversized block.
+        fallback.set_style(fallback.area, transcript_fallback_style(theme));
         render_indexed(
             &content.lines,
             &starts,
@@ -384,7 +387,14 @@ impl Layout {
             .all(|line| self.blocks.contains_key(&(line / BLOCK_LINES)))
     }
 
-    fn draw(&self, frame: &mut ratatui::Frame, area: Rect, top: u16, clock: u64) {
+    fn draw(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+        top: u16,
+        clock: u64,
+        dirty_rows: &mut [bool],
+    ) {
         let begin = self
             .starts
             .partition_point(|row| *row <= u32::from(top))
@@ -410,12 +420,16 @@ impl Layout {
                     self.starts[index],
                     self.starts[index + 1],
                     top,
+                    dirty_rows,
                 );
             }
         } else if self.fallback.0 == top && self.fallback.1.area.height == area.height {
             for y in 0..area.height {
                 for x in 0..area.width {
                     frame.buffer_mut()[(area.x + x, area.y + y)] = self.fallback.1[(x, y)].clone();
+                }
+                if let Some(slot) = dirty_rows.get_mut(usize::from(y)) {
+                    *slot = true;
                 }
             }
         }
@@ -429,6 +443,7 @@ fn draw_line(
     start: u32,
     end: u32,
     top: u16,
+    dirty_rows: &mut [bool],
 ) {
     let viewport_end = u32::from(top) + u32::from(area.height);
     if end <= u32::from(top) || start >= viewport_end {
@@ -447,6 +462,11 @@ fn draw_line(
         Rect::new(area.x, area.y + y, area.width, height),
         buffer,
     );
+    for row in y..y.saturating_add(height) {
+        if let Some(slot) = dirty_rows.get_mut(usize::from(row)) {
+            *slot = true;
+        }
+    }
 }
 
 fn render_indexed(
@@ -468,6 +488,7 @@ fn render_indexed(
             starts[index],
             starts[index + 1],
             top,
+            &mut [],
         );
     }
 }
@@ -481,6 +502,77 @@ struct Inner {
     builds: u64,
     observed_omitted_earlier: Option<usize>,
     hinted_links: Vec<crate::tui::link_hints::HintedTranscriptLink>,
+    pinned_key: Option<Key>,
+    pinned_window: Option<(usize, usize)>,
+    pinned: Option<PinnedPromptIndex>,
+}
+
+#[derive(Debug)]
+struct PinnedPromptIndex {
+    heights: Vec<u32>,
+    prompts: Vec<usize>,
+    line_texts: Vec<String>,
+    card_heights: Vec<(usize, usize)>,
+}
+
+impl PinnedPromptIndex {
+    fn from_content(content: ConversationContent) -> Self {
+        let mut heights = vec![1_u32; content.lines.len()];
+        let mut card_heights = Vec::new();
+        for card in &content.user_prompt_cards {
+            let start = card.first_line;
+            if start >= heights.len() {
+                continue;
+            }
+            let card_height = u32::try_from(card.height).unwrap_or(1).max(1);
+            heights[start] = card_height;
+            for line in (start + 1)..start.saturating_add(card.height).min(heights.len()) {
+                heights[line] = 0;
+            }
+            card_heights.push((start, card.height));
+        }
+        let prompts = content
+            .user_prompt_cards
+            .iter()
+            .map(|card| card.first_line)
+            .collect();
+        let line_texts = content
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        Self {
+            heights,
+            prompts,
+            line_texts,
+            card_heights,
+        }
+    }
+
+    fn lookup(&self, viewport_top: u32) -> Option<(i32, String)> {
+        let place = crate::tui::transcript::sticky_prompt_placement(
+            &self.heights,
+            &self.prompts,
+            viewport_top,
+        )?;
+        let height = self
+            .card_heights
+            .iter()
+            .find(|(first_line, _)| *first_line == place.prompt_row)
+            .map(|(_, height)| *height)
+            .unwrap_or(1);
+        let end = place
+            .prompt_row
+            .saturating_add(height)
+            .min(self.line_texts.len());
+        let text = self.line_texts[place.prompt_row..end].join("\n");
+        Some((place.offset, text))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -491,6 +583,8 @@ pub(crate) struct TranscriptCache {
     epoch: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     async_build: Cell<bool>,
+    #[cfg(test)]
+    pinned_builds: Cell<u64>,
 }
 
 impl TranscriptCache {
@@ -534,6 +628,63 @@ impl TranscriptCache {
 
     pub(crate) fn hinted_links(&self) -> Vec<crate::tui::link_hints::HintedTranscriptLink> {
         self.inner.borrow().hinted_links.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_builds(&self) -> u64 {
+        self.pinned_builds.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_pinned_build(&self) {
+        self.pinned_builds
+            .set(self.pinned_builds.get().saturating_add(1));
+    }
+
+    pub(super) fn pinned_prompt_text(
+        &self,
+        state: &AppState,
+        width: u16,
+        viewport_top: u32,
+        viewport_rows: Option<u16>,
+    ) -> Option<(i32, String)> {
+        let window = viewport_rows.map(|rows| {
+            transcript_message_window(
+                state.messages.len(),
+                rows,
+                state.transcript_scroll.bottom_offset(),
+                state
+                    .messages
+                    .iter()
+                    .rposition(|message| message.role == Role::User),
+            )
+        });
+        let mut key = Key::for_state(state, width.max(1), viewport_rows.unwrap_or(0), false);
+        let window_key = window
+            .as_ref()
+            .map(|range| (range.start, range.end))
+            .unwrap_or((0, state.messages.len()));
+        key.window_start = window_key.0;
+        let mut inner = self.inner.borrow_mut();
+        if inner.pinned_key.as_ref() != Some(&key) || inner.pinned_window != Some(window_key) {
+            #[cfg(test)]
+            self.note_pinned_build();
+            let memo = MemoContext {
+                memo: self.memo.clone(),
+                epoch: self.epoch.clone(),
+                expected: self.epoch.load(std::sync::atomic::Ordering::Relaxed),
+            };
+            let content = with_memo(memo, || {
+                conversation_content(state, width.max(1), false, false, window)
+            });
+            inner.pinned = Some(PinnedPromptIndex::from_content(content));
+            inner.pinned_key = Some(key);
+            inner.pinned_window = Some(window_key);
+        }
+        inner
+            .pinned
+            .as_ref()
+            .and_then(|index| index.lookup(viewport_top))
     }
 
     pub(crate) fn debug_stats(&self) -> (u64, usize, Option<usize>, bool) {
@@ -639,6 +790,7 @@ impl TranscriptCache {
                         area.height,
                         control_rows,
                         previous,
+                        palette(state),
                     )
                 }));
                 inner.key = Some(key.clone());
@@ -647,12 +799,21 @@ impl TranscriptCache {
                 let (tx, rx) = mpsc::channel();
                 let width = area.width;
                 let height = area.height;
+                let theme = key.theme;
                 tokio::task::spawn_blocking(move || {
                     let _worker_payload = worker_payload;
                     let _ = tx.send((
                         key,
                         with_memo(memo, || {
-                            Layout::build(build(), width, offset, height, control_rows, previous)
+                            Layout::build(
+                                build(),
+                                width,
+                                offset,
+                                height,
+                                control_rows,
+                                previous,
+                                theme,
+                            )
                         }),
                     ));
                 });
@@ -691,8 +852,9 @@ impl TranscriptCache {
         };
         let scroll = paint_maximum.saturating_sub(followed.min(paint_maximum));
         let mut pending_hints = Vec::new();
+        let mut dirty_rows = vec![false; usize::from(area.height)];
         if let Some(layout) = &inner.layout {
-            layout.draw(frame, area, scroll, inner.clock);
+            layout.draw(frame, area, scroll, inner.clock, &mut dirty_rows);
             let targets = layout
                 .headers
                 .iter()
@@ -791,17 +953,36 @@ impl TranscriptCache {
         }
         inner.hinted_links = pending_hints;
         let mut row = u32::from(base_rows);
+        let theme = palette(state);
         for line in &controls {
+            let line = apply_transcript_fallback_line(line.clone(), theme);
             let next = row.saturating_add(
                 Paragraph::new(line.clone())
                     .wrap(Wrap { trim: false })
                     .line_count(area.width) as u32,
             );
-            draw_line(frame.buffer_mut(), area, line, row, next, scroll);
+            draw_line(
+                frame.buffer_mut(),
+                area,
+                &line,
+                row,
+                next,
+                scroll,
+                &mut dirty_rows,
+            );
             row = next;
         }
         // Cursor blink changes only the visible cells, never markdown/layout.
-        for y in area.top()..area.bottom() {
+        for (row, dirty) in dirty_rows.iter().enumerate() {
+            if !*dirty {
+                continue;
+            }
+            let y = area
+                .top()
+                .saturating_add(u16::try_from(row).unwrap_or(u16::MAX));
+            if y >= area.bottom() {
+                continue;
+            }
             for x in area.left()..area.right() {
                 let cell = &mut frame.buffer_mut()[(x, y)];
                 if cell.symbol() == "▌" && cell.fg == Color::DarkGray {
@@ -1064,6 +1245,7 @@ mod tests {
                 5,
                 0,
                 BTreeMap::new(),
+                palette(&crate::tui::test_support::test_state()),
             );
             assert_eq!(usize::from(layout.rows()), rows);
             for top in 0..rows.saturating_sub(1) {
@@ -1105,6 +1287,7 @@ mod tests {
             12,
             0,
             BTreeMap::new(),
+            palette(&crate::tui::test_support::test_state()),
         );
         let painted = layout.blocks[&0].lines.clone();
         let area = Rect::new(0, 0, width, 12);
@@ -1213,11 +1396,12 @@ mod tests {
             omitted_earlier: 0,
             selectable: Vec::new(),
         };
-        let layout = Layout::build(build(lines.clone()), 80, 0, 24, 0, BTreeMap::new());
+        let theme = palette(&crate::tui::test_support::test_state());
+        let layout = Layout::build(build(lines.clone()), 80, 0, 24, 0, BTreeMap::new(), theme);
         let first = layout.blocks[&0].clone();
         let mut changed = lines;
         changed.push(Line::from("new tail"));
-        let next = Layout::build(build(changed), 80, 0, 24, 0, layout.blocks);
+        let next = Layout::build(build(changed), 80, 0, 24, 0, layout.blocks, theme);
         assert!(Arc::ptr_eq(&first, &next.blocks[&0]));
         assert_eq!(next.starts.len(), 4098);
         let oversized = Layout::build(
@@ -1227,6 +1411,7 @@ mod tests {
             24,
             3,
             BTreeMap::new(),
+            theme,
         );
         assert!(oversized.bytes <= PAYLOAD_BUDGET);
         assert!(oversized.blocks.is_empty());
@@ -1351,7 +1536,15 @@ mod tests {
             omitted_earlier: 0,
             selectable: Vec::new(),
         };
-        let layout = Layout::build(content, 80, 0, 20, 0, BTreeMap::new());
+        let layout = Layout::build(
+            content,
+            80,
+            0,
+            20,
+            0,
+            BTreeMap::new(),
+            palette(&crate::tui::test_support::test_state()),
+        );
         let ticket = layout.blocks[&0].ticket.as_ref().unwrap();
         let weak = std::sync::Arc::downgrade(&layout.blocks[&0]);
         assert!(ticket.valid());
@@ -1457,6 +1650,7 @@ mod tests {
             24,
             0,
             BTreeMap::new(),
+            palette(&crate::tui::test_support::test_state()),
         )
     }
 
