@@ -6818,6 +6818,69 @@ fn transcript_link_mode_open_refuses_file_and_mailto() {
 }
 
 #[test]
+fn ctrl_z_does_not_insert_into_the_composer() {
+    let mut state = state_with_input("draft", 5);
+    let _ = handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('z'), KeyModifiers::CONTROL),
+        "/workspace/ca",
+    );
+    assert_eq!(state.input, "draft");
+    assert_eq!(state.input_cursor, 5);
+}
+
+#[test]
+fn ctrl_z_leaves_a_pending_approval_unanswered() {
+    let mut state = state_with_input("", 0);
+    state
+        .approval_queue
+        .begin_batch(vec![crate::app::PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: r#"{"command":"true"}"#.into(),
+            tool_id: "call-ctrl-z".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }]);
+    assert!(state.approval_queue.is_active());
+    assert!(!approval_card_owns_key(
+        &state,
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL,
+    ));
+    let _ = handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('z'), KeyModifiers::CONTROL),
+        "/workspace/ca",
+    );
+    assert!(state.approval_queue.is_active());
+    assert!(!state.approval_queue.is_in_flight());
+    assert_eq!(
+        state
+            .approval_queue
+            .current()
+            .map(|item| item.tool_id.as_str()),
+        Some("call-ctrl-z")
+    );
+    assert!(state.input.is_empty());
+}
+
+#[test]
+fn shortcut_help_lists_ctrl_z_suspend() {
+    let mut state = state_with_input("", 0);
+    handle_event(
+        &mut state,
+        &Event::Key(KeyCode::Char('?'), KeyModifiers::NONE),
+        "/workspace/ca",
+    );
+    assert!(state.pager_open);
+    assert!(state.pager_content.contains("Ctrl+Z"));
+    assert!(state
+        .pager_content
+        .contains("suspend ca and restore the terminal"));
+}
+
+#[test]
 fn transcript_links_command_parses() {
     assert_eq!(
         crate::tui::commands::parse_command_line("/links"),
