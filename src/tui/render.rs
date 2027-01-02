@@ -8253,7 +8253,11 @@ fn render_tool_output(
     } else {
         semantic.map_or(output, |presentation| presentation.collapsed.as_str())
     };
-    let safe_output = crate::terminal_text::sanitize_terminal_text(display_output);
+    let display_with_timing = match crate::jobs::timing_comparison_line(output) {
+        Some(line) if !display_output.contains(line) => format!("{display_output}\n{line}"),
+        _ => display_output.to_string(),
+    };
+    let safe_output = crate::terminal_text::sanitize_terminal_text(&display_with_timing);
     if tool_name == "send_message" && safe_output.starts_with("[SEND_MESSAGE] ") {
         lines.push(Line::from(Span::styled(
             format!("  … {}", &safe_output[15..]),
@@ -18241,8 +18245,11 @@ fn render_jobs_view(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
                 .output_activity_note()
                 .map(|note| format!("\nOutput: {note}"))
                 .unwrap_or_default();
+            let timing = crate::jobs::timing_comparison_for_job(job.id)
+                .map(|note| format!("\nTiming: {note}"))
+                .unwrap_or_default();
             let output = crate::changes::sanitize_terminal_text(&format!(
-                "Command: {}\nDirectory: {}\nMode: {mode}\nStatus: {}\nElapsed: {:.1}s{activity}\n\nstdout:\n{}\n\nstderr:\n{}",
+                "Command: {}\nDirectory: {}\nMode: {mode}\nStatus: {}\nElapsed: {:.1}s{activity}{timing}\n\nstdout:\n{}\n\nstderr:\n{}",
                 job.command,
                 job.cwd,
                 job.status.label(),
@@ -18357,8 +18364,11 @@ fn render_jobs_view(frame: &mut ratatui::Frame, area: Rect, state: &AppState) {
                     .output_activity_note()
                     .map(|note| format!(" · {note}"))
                     .unwrap_or_default();
+                let timing = crate::jobs::timing_comparison_for_job(job.id)
+                    .map(|note| format!(" · {note}"))
+                    .unwrap_or_default();
                 let line = format!(
-                    " [job] {short_id}  {mode}  {:<15} {:>7.1}s  {command}{activity}{recent}",
+                    " [job] {short_id}  {mode}  {:<15} {:>7.1}s  {command}{activity}{timing}{recent}",
                     job.status.label(),
                     job.elapsed.as_secs_f64(),
                 );
