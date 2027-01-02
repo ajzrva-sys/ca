@@ -559,18 +559,13 @@ fn dispatch(context: &Arc<Context>, operation: &str, value: Value) -> Result<Val
             {
                 return Err("host-owned task metadata is private".into());
             }
+            let (start_line, end_line) = crate::agent::tools::read_file_range_from_args(&value)?;
             let (output, source) = crate::agent::tools::read_private_file_range_blocking(
                 context.clone(),
                 path,
                 path,
-                value
-                    .get("start_line")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize),
-                value
-                    .get("end_line")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize),
+                start_line,
+                end_line,
                 value
                     .get("include_line_hashes")
                     .and_then(Value::as_bool)

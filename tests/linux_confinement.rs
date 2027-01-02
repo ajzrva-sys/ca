@@ -17,7 +17,7 @@ fn linux_binary_confines_paths_and_blocks_network_or_this_is_not_linux() {
     let script = "import pathlib,socket,sys\nwork, outside, result = sys.argv[1:]\ndef probe(action):\n\ttry:\n\t\taction()\n\t\treturn 'ok'\n\texcept OSError:\n\t\treturn 'err'\nlines = [\n\t'read=' + probe(lambda: pathlib.Path(work, 'visible.txt').write_text('v')),\n\t'denied=' + probe(lambda: pathlib.Path(outside, 'hidden.txt').read_text()),\n\t'tcp=' + probe(lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM)),\n\t'udp=' + probe(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM)),\n]\npathlib.Path(result).write_text('\\n'.join(lines) + '\\n')\n";
     std::fs::write(work.join("visible.txt"), "v").unwrap();
     let request = format!(
-        "{{\"roots\":[\"{}\"],\"read_only_roots\":[],\"temporary_directory\":\"{}\",\"network_allowed\":false,\"host_credentials\":false,\"proxy_port\":null,\"hide_other_processes\":true,\"denied_paths\":[],\"protected_paths\":[]}}",
+        "{{\"roots\":[\"{}\"],\"read_only_roots\":[],\"temporary_directory\":\"{}\",\"network_allowed\":false,\"host_credentials\":false,\"host_credentials_writable\":false,\"proxy_port\":null,\"hide_other_processes\":true,\"denied_paths\":[],\"protected_paths\":[]}}",
         json_path(&work),
         json_path(&work)
     );

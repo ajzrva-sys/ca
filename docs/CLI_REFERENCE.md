@@ -39,7 +39,7 @@ Options:
       --show-thinking
           Include provider reasoning events when supported
       --auto-review
-          Automatically execute read-only tools in headless mode using CA-local safe-tool evaluation (not a remote classifier)
+          Auto-run local tools, including file writes and shell commands, inside the sandbox. Still asks for network, privilege, external communication, destructive edits, provenance-held fetches, checkpoints, and deny/ask rules. Headless defaults to require-approval unless this flag or --yolo is set. CA-local evaluation, not a remote classifier
       --yolo
           Bypass interactive approval prompts (boundaries still apply; exclusive with --auto-review)
       --allow-network
@@ -145,6 +145,7 @@ Commands:
   skill <COMMAND>                     Inspect and manage portable Agent Skills
   learn <COMMAND>                     Operate continuous local Dream/Distill learning
   audit                               Audit the local agent harness without execution
+  jobs history [--clear]              Inspect or clear opt-in job timing history
   session export-review               Export sessions and recovery state for review
   support-bundle                      Create a private metadata-only support archive
   config explain [SELECTOR]           Explain setting origins without showing values
@@ -396,14 +397,34 @@ Options:
 ### `ca audit`
 
 ```text
-Audit local agent-harness surfaces without executing them. The scan includes project `.ca/mcp.toml` and reports secret-looking MCP literals by file, server, field, and key without printing the value. `ca --doctor` and `/doctor` run the same redacted MCP secret checks against the profile `config.toml` and workspace `.ca/mcp.toml`.
+Audit local agent-harness surfaces without executing them. The scan includes project `.ca/mcp.toml` and reports secret-looking MCP literals by file, server, field, and key without printing the value. `ca --doctor` and `/doctor` run the same redacted MCP secret checks against the profile `config.toml` and workspace `.ca/mcp.toml`. The same command also lints `AGENTS.md` files and skill bundles: instruction size against the 64 KiB harness-file budget, broken relative links, missing file or command references, cheap nested-rule conflicts, skill frontmatter, duplicate names, oversize bodies, missing helper files, non-executable scripts, and descriptions longer than the 1024-character catalog limit. Skill scripts are never executed.
 
-Usage: ca [OPTIONS]
+Usage: ca audit [OPTIONS]
 
 Options:
       --profile <NAME>  Select the active profile whose configured harness surfaces are audited
+      --json            Print the report as JSON
+      --strict          Treat lint warnings as errors
   -h, --help            Print help
 ```
+
+### `ca jobs history`
+
+```text
+Inspect or clear opt-in job timing history
+
+Usage: ca jobs history [OPTIONS]
+
+Options:
+      --clear           Delete the stored timing records
+      --profile <NAME>  Select the profile whose timing history is read or cleared
+  -h, --help            Print help
+```
+
+History is written only when `[jobs] timing_history` is `true`. Records keep
+duration, exit code, and parsed test counts. They do not keep command
+arguments, environment, or output.
+The default output is human-readable text. Errors, including high or critical security findings, exit non-zero. Warnings exit 0 unless `--strict` is set.
 
 ### `ca session export-review`
 
