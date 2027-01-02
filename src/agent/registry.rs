@@ -1053,6 +1053,8 @@ pub(crate) mod arguments {
         path: String,
         start_line: Option<usize>,
         end_line: Option<usize>,
+        around_line: Option<usize>,
+        context: Option<usize>,
         #[serde(default)]
         include_line_hashes: bool,
     }
@@ -1765,7 +1767,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             ReadFile,
             ReadFileArgs,
             "read_file",
-            "Read a 1-based inclusive line range from a UTF-8 file (default 200 lines, maximum 500); optionally prefix each returned line with an exact 8-hex content anchor for hashline_edit",
+            "Read a 1-based inclusive line range from a UTF-8 file (default 200 lines, maximum 500). Use start_line/end_line, or around_line with optional context (default 20 lines each side) to open a diagnostic location. Optionally prefix each returned line with an exact 8-hex content anchor for hashline_edit",
             ReadOnly,
             [FilesystemRead],
             [resource("path", ResourceKind::Path, true)],
