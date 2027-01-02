@@ -5,6 +5,16 @@
 Status: Done
 TUI first frame no longer waits on identity-inventory warmup or unheld lock sweeps. Headless `ping` sends the first provider request before the native repository revision and git baseline finish, then joins that work before tools. `ca --doctor --startup` prints the phase breakdown. MCP catalogs are still resolved before tools are offered. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged. This is not the queue.
 
+## Durable turn-journal lock and persist errors
+
+Status: Done
+Non-Unix targets take a real exclusive journal lock through `File::try_lock`. Cancel and close return persist errors, and interrupt or turn completion shows the failure on TUI status and stderr. Resume still retries a brief busy lock for 1s. The plan is [SES-turn-journal-durable-lock](docs/exec-plans/completed/SES-turn-journal-durable-lock.md). This is not the queue.
+
+## Session temporary directory cleanup
+
+Status: Done
+Session commands still share `$TMPDIR/ca-session-{session_id}`. Closing a TUI, headless, or service session removes that directory after its jobs stop. Startup sweeps stale `ca-session-{uuid}` directories owned by the current user when the session is not live, without following symlinks. This is not the queue.
+
 ## Prefix-grant approval fast path
 
 Status: Done
