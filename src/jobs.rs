@@ -855,6 +855,7 @@ struct Inner {
     events: broadcast::Sender<JobEvent>,
     buffer_bytes: usize,
     clock: SharedJobClock,
+    temp_root: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -963,6 +964,14 @@ impl JobManager {
     }
 
     fn with_buffer_bytes_and_clock(buffer_bytes: usize, clock: SharedJobClock) -> Self {
+        Self::with_buffer_bytes_clock_and_temp_root(buffer_bytes, clock, std::env::temp_dir())
+    }
+
+    fn with_buffer_bytes_clock_and_temp_root(
+        buffer_bytes: usize,
+        clock: SharedJobClock,
+        temp_root: std::path::PathBuf,
+    ) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
             inner: Arc::new(Inner {
@@ -971,6 +980,7 @@ impl JobManager {
                 events,
                 buffer_bytes: buffer_bytes.max(1),
                 clock,
+                temp_root,
             }),
         }
     }
@@ -978,6 +988,15 @@ impl JobManager {
     #[cfg(test)]
     pub(crate) fn with_clock(clock: Arc<dyn JobClock>) -> Self {
         Self::with_buffer_bytes_and_clock(DEFAULT_BUFFER_BYTES, SharedJobClock(clock))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_temp_root(temp_root: std::path::PathBuf) -> Self {
+        Self::with_buffer_bytes_clock_and_temp_root(
+            DEFAULT_BUFFER_BYTES,
+            SharedJobClock::system(),
+            temp_root,
+        )
     }
     pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
         self.inner.events.subscribe()
@@ -1165,7 +1184,7 @@ impl JobManager {
         .await
         .map_err(|_| "Workspace ownership worker stopped before command dispatch".to_string())?
         .map_err(|error| format!("Workspace ownership refused command dispatch: {error}"))?;
-        let temporary_directory = job_temporary_directory(&owner)?;
+        let temporary_directory = job_temporary_directory(&self.inner.temp_root, &owner)?;
         let mut read_only_roots = Vec::new();
         execution_policy.extend_sandbox_roots(&mut roots, &mut read_only_roots);
         let cwd_path = std::path::PathBuf::from(&cwd);
@@ -1195,6 +1214,7 @@ impl JobManager {
                 temporary_directory: temporary_directory.clone(),
                 network_allowed,
                 host_credentials: execution_policy.grants_host_credentials(),
+                host_credentials_writable: execution_policy.grants_host_credentials(),
                 proxy_port: execution_policy.proxy_port(),
                 hide_other_processes: execution_policy.hide_other_processes || native_command,
             },
@@ -1917,22 +1937,17 @@ impl JobManager {
     }
 }
 
-fn job_temporary_directory(owner: &JobOwner) -> Result<std::path::PathBuf, String> {
+fn job_temporary_directory(
+    temp_root: &std::path::Path,
+    owner: &JobOwner,
+) -> Result<std::path::PathBuf, String> {
     // Commands in one session share a temporary directory. A later command
     // can run a binary an earlier command compiled into `$TMPDIR`. A private
     // directory per command made that path disappear (exit 127).
     if let Some(session_id) = owner.session_id {
-        let path = std::env::temp_dir().join(format!("ca-session-{session_id}"));
-        std::fs::create_dir_all(&path)
-            .map_err(|error| format!("Error creating session temporary directory: {error}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-        }
-        return Ok(path);
+        return ensure_session_temporary_directory_in(temp_root, session_id);
     }
-    let path = std::env::temp_dir().join(format!("ca-job-{}", Uuid::new_v4()));
+    let path = temp_root.join(format!("ca-job-{}", Uuid::new_v4()));
     std::fs::create_dir(&path)
         .map_err(|error| format!("Error creating job temporary directory: {error}"))?;
     Ok(path)
@@ -1955,6 +1970,326 @@ fn cleanup_job_temp(path: &std::path::Path) {
         .is_some_and(|name| name.starts_with("ca-job-"))
     {
         let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+const SESSION_TEMP_PREFIX: &str = "ca-session-";
+const SESSION_TEMP_OWNER_FILE: &str = ".ca-owner";
+
+static SESSION_TEMP_OWNERS: LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, Uuid), std::fs::File>>,
+> = LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn session_temporary_directory_path(
+    temp_root: &std::path::Path,
+    session_id: Uuid,
+) -> std::path::PathBuf {
+    temp_root.join(format!("{SESSION_TEMP_PREFIX}{session_id}"))
+}
+
+fn session_temp_owner_key(
+    temp_root: &std::path::Path,
+    session_id: Uuid,
+) -> (std::path::PathBuf, Uuid) {
+    let root = std::fs::canonicalize(temp_root).unwrap_or_else(|_| temp_root.to_path_buf());
+    (root, session_id)
+}
+
+fn current_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(unsafe { libc::getuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn metadata_owned_by_current_user(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        current_uid().is_some_and(|uid| metadata.uid() == uid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
+fn parse_session_temp_name(name: &str) -> Option<Uuid> {
+    name.strip_prefix(SESSION_TEMP_PREFIX)
+        .and_then(|rest| Uuid::parse_str(rest).ok())
+}
+
+fn ensure_session_temporary_directory_in(
+    temp_root: &std::path::Path,
+    session_id: Uuid,
+) -> Result<std::path::PathBuf, String> {
+    let path = session_temporary_directory_path(temp_root, session_id);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err("Session temporary directory path is a symlink".into());
+        }
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err("Session temporary directory path is not a directory".into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&path)
+                .map_err(|error| format!("Error creating session temporary directory: {error}"))?;
+        }
+        Err(error) => {
+            return Err(format!(
+                "Error creating session temporary directory: {error}"
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    }
+    hold_session_temp_owner(temp_root, session_id, &path)?;
+    Ok(path)
+}
+
+fn hold_session_temp_owner(
+    temp_root: &std::path::Path,
+    session_id: Uuid,
+    directory: &std::path::Path,
+) -> Result<(), String> {
+    let key = session_temp_owner_key(temp_root, session_id);
+    let mut owners = SESSION_TEMP_OWNERS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if owners.contains_key(&key) {
+        return Ok(());
+    }
+    let owner_path = directory.join(SESSION_TEMP_OWNER_FILE);
+    if let Ok(metadata) = std::fs::symlink_metadata(&owner_path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("Session temporary directory owner lock is not a regular file".into());
+        }
+    }
+    let file = open_session_temp_owner(&owner_path)
+        .map_err(|error| format!("Error locking session temporary directory: {error}"))?;
+    lock_session_temp_owner(&file)
+        .map_err(|error| format!("Error locking session temporary directory: {error}"))?;
+    owners.insert(key, file);
+    Ok(())
+}
+
+fn open_session_temp_owner(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    options.open(path)
+}
+
+fn lock_session_temp_owner(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
+fn session_temp_owner_is_held(directory: &std::path::Path) -> bool {
+    let owner_path = directory.join(SESSION_TEMP_OWNER_FILE);
+    let Ok(metadata) = std::fs::symlink_metadata(&owner_path) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return true;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let Ok(file) = options.open(&owner_path) else {
+        return true;
+    };
+    match lock_session_temp_owner(&file) {
+        Ok(()) => false,
+        Err(_) => true,
+    }
+}
+
+fn release_session_temp_owner(temp_root: &std::path::Path, session_id: Uuid) {
+    let key = session_temp_owner_key(temp_root, session_id);
+    SESSION_TEMP_OWNERS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(&key);
+}
+
+fn remove_session_temporary_directory_if_safe(path: &std::path::Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return;
+    }
+    if !metadata_owned_by_current_user(&metadata) {
+        return;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    if parse_session_temp_name(name).is_none() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(path);
+}
+
+pub(crate) fn close_session_temporary_directory(session_id: Uuid) {
+    close_session_temporary_directory_in(&std::env::temp_dir(), session_id);
+}
+
+pub(crate) fn close_session_temporary_directory_in(temp_root: &std::path::Path, session_id: Uuid) {
+    release_session_temp_owner(temp_root, session_id);
+    remove_session_temporary_directory_if_safe(&session_temporary_directory_path(
+        temp_root, session_id,
+    ));
+}
+
+pub(crate) fn sweep_stale_session_temporary_directories() {
+    let _ = sweep_stale_session_temporary_directories_in(
+        &std::env::temp_dir(),
+        &session_access_scopes_for_sweep(),
+    );
+}
+
+fn session_access_scopes_for_sweep() -> Vec<crate::session_access::SessionAccessCoordinator> {
+    let Ok(paths) = crate::runtime::RuntimePaths::discover() else {
+        return Vec::new();
+    };
+    let mut scopes = vec![crate::session_access::SessionAccessCoordinator::new(
+        paths.data_dir.clone(),
+    )];
+    if let Ok(entries) = std::fs::read_dir(paths.data_dir.join("profiles")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path)
+                .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                scopes.push(crate::session_access::SessionAccessCoordinator::new(path));
+            }
+        }
+    }
+    scopes
+}
+
+pub(crate) fn sweep_stale_session_temporary_directories_in(
+    temp_root: &std::path::Path,
+    access: &[crate::session_access::SessionAccessCoordinator],
+) -> usize {
+    let entries = match std::fs::read_dir(temp_root) {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        if !metadata_owned_by_current_user(&metadata) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(session_id) = parse_session_temp_name(name) else {
+            continue;
+        };
+        if session_temporary_directory_is_live(temp_root, session_id, &path, access) {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn session_temporary_directory_is_live(
+    temp_root: &std::path::Path,
+    session_id: Uuid,
+    directory: &std::path::Path,
+    access: &[crate::session_access::SessionAccessCoordinator],
+) -> bool {
+    let key = session_temp_owner_key(temp_root, session_id);
+    if SESSION_TEMP_OWNERS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .contains_key(&key)
+    {
+        return true;
+    }
+    if session_temp_owner_is_held(directory) {
+        return true;
+    }
+    access
+        .iter()
+        .any(|coordinator| coordinator.writer_is_held(session_id))
+}
+
+impl JobManager {
+    pub async fn shutdown_owned(&self, owner: JobOwner) {
+        let records = self
+            .inner
+            .jobs
+            .lock()
+            .await
+            .iter()
+            .map(|(id, record)| (*id, record.clone()))
+            .collect::<Vec<_>>();
+        let mut active = Vec::new();
+        for (id, record) in records {
+            let state = record.state.lock().await;
+            if state.owner == owner && !state.status.is_terminal() {
+                active.push(id);
+            }
+        }
+        for id in &active {
+            let _ = self.kill_owned(*id, owner).await;
+        }
+        for id in active {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), self.await_job_owned(id, owner)).await;
+        }
+    }
+
+    pub async fn close_session_after_jobs(&self, owner: JobOwner) {
+        self.shutdown_owned(owner).await;
+        if let Some(session_id) = owner.session_id {
+            close_session_temporary_directory_in(&self.inner.temp_root, session_id);
+        }
     }
 }
 
@@ -2584,8 +2919,9 @@ mod tests {
 
     #[tokio::test]
     async fn session_commands_share_one_temporary_directory() {
+        let temp_root = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
-        let manager = JobManager::new();
+        let manager = JobManager::with_temp_root(temp_root.path().to_path_buf());
         let owner = JobOwner::new(Some(Uuid::new_v4()));
         let cwd = root.path().to_string_lossy().to_string();
         let roots = vec![root.path().to_path_buf()];
@@ -2640,7 +2976,97 @@ mod tests {
             second.stderr
         );
         assert!(second.stdout.contains("shared"), "{}", second.stdout);
-        let _ = std::fs::remove_dir_all(&shared);
+        manager.close_session_after_jobs(owner).await;
+        assert!(!shared.exists());
+    }
+
+    #[tokio::test]
+    async fn session_close_removes_its_temporary_directory() {
+        let temp_root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let manager = JobManager::with_temp_root(temp_root.path().to_path_buf());
+        let session_id = Uuid::new_v4();
+        let owner = JobOwner::new(Some(session_id));
+        let id = manager
+            .start_sandboxed_owned(
+                "printf '%s' \"$TMPDIR\"",
+                workspace.path().to_string_lossy().to_string(),
+                false,
+                Duration::from_secs(3),
+                vec![workspace.path().to_path_buf()],
+                false,
+                crate::sandbox::SandboxMode::PolicyOnly,
+                owner,
+            )
+            .await
+            .unwrap();
+        let job = manager.await_job_owned(id, owner).await.unwrap();
+        assert!(matches!(job.status, JobStatus::Completed { exit_code: 0 }));
+        let shared = std::path::PathBuf::from(job.stdout.trim());
+        assert!(shared.starts_with(temp_root.path()));
+        assert!(shared.is_dir());
+        manager.close_session_after_jobs(owner).await;
+        assert!(!shared.exists());
+    }
+
+    #[tokio::test]
+    async fn live_session_temp_directory_survives_startup_sweep() {
+        let temp_root = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let access = crate::session_access::SessionAccessCoordinator::new(profile.path());
+        let session_id = Uuid::new_v4();
+        let _lease = access.try_writer(session_id).unwrap();
+        let path = temp_root.path().join(format!("ca-session-{session_id}"));
+        std::fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(path.join("kept"), b"live").unwrap();
+        let removed = sweep_stale_session_temporary_directories_in(
+            temp_root.path(),
+            std::slice::from_ref(&access),
+        );
+        assert_eq!(removed, 0);
+        assert!(path.join("kept").is_file());
+    }
+
+    #[tokio::test]
+    async fn stale_session_temp_directory_is_removed_by_startup_sweep() {
+        let temp_root = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let access = crate::session_access::SessionAccessCoordinator::new(profile.path());
+        let session_id = Uuid::new_v4();
+        let path = temp_root.path().join(format!("ca-session-{session_id}"));
+        std::fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(path.join("stale"), b"gone").unwrap();
+        let removed = sweep_stale_session_temporary_directories_in(
+            temp_root.path(),
+            std::slice::from_ref(&access),
+        );
+        assert_eq!(removed, 1);
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_temp_sweep_does_not_follow_symlink() {
+        let temp_root = tempfile::tempdir().unwrap();
+        let victim = temp_root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("marker"), b"keep").unwrap();
+        let link = temp_root.path().join("ca-session-x");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let removed = sweep_stale_session_temporary_directories_in(temp_root.path(), &[]);
+        assert_eq!(removed, 0);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(victim.join("marker")).unwrap(), b"keep");
     }
 
     #[tokio::test]
