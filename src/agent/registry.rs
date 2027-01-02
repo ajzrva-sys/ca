@@ -639,7 +639,8 @@ impl ToolRegistry {
         let spec = self
             .get(name)
             .ok_or_else(|| ToolRegistryError::UnknownTool(name.to_string()))?;
-        (spec.validator)(arguments).map_err(|error| match error {
+        let plain = crate::formatting::plain_arguments(arguments);
+        (spec.validator)(&plain).map_err(|error| match error {
             ToolRegistryError::InvalidArguments { detail, .. } => {
                 ToolRegistryError::InvalidArguments {
                     tool: name.to_string(),
@@ -1125,9 +1126,15 @@ pub(crate) mod arguments {
         category: Option<String>,
     }
     #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
     pub(super) struct WriteFileArgs {
         path: String,
         content: String,
+    }
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct DeleteFileArgs {
+        path: String,
     }
     #[derive(Deserialize, JsonSchema)]
     pub(super) struct RunCommandArgs {
@@ -1168,6 +1175,7 @@ pub(crate) mod arguments {
         path: Option<String>,
     }
     #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
     pub(super) struct EditArgs {
         path: String,
         old_string: String,
@@ -1175,6 +1183,7 @@ pub(crate) mod arguments {
         replace_all: Option<bool>,
     }
     #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
     pub(super) struct SearchReplaceArgs {
         file_path: String,
         old_string: String,
@@ -1302,6 +1311,7 @@ pub(crate) mod arguments {
         replacement: String,
     }
     #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
     pub(super) struct PatchArgs {
         path: String,
         patch: String,
@@ -1979,7 +1989,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec!(
             DeleteFile,
-            PathArgs,
+            DeleteFileArgs,
             "delete_file",
             "Delete a file at the given path",
             Mutating,
@@ -2384,7 +2394,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
             ExecuteCode,
             ExecuteCodeArgs,
             "execute_code",
-            "Compile and run one std-only Rust program under the same sandbox, paths, and network policy as run_command. Provide fn main. ca_tool(name, args_json) enters the existing tool handler and approval rules. Start helpers with ca_tool spawn_agent or spawn_agent_batch; those schemas stay out of the default prompt. A call that needs approval returns an error instead of prompting. The program cannot call execute_code, add tools, widen paths, or change the approval mode.",
+            "Compile and run one std-only Rust program under the same sandbox, paths, and network policy as run_command. Nested ca_tool calls keep that sandbox; nested network stays off. Compile-time include, include_str, include_bytes, env, and option_env macros are rejected. Provide fn main. ca_tool(name, args_json) enters the existing tool handler and approval rules. Start helpers with ca_tool spawn_agent or spawn_agent_batch; those schemas stay out of the default prompt. A call that needs approval returns an error instead of prompting. The program cannot call execute_code, add tools, widen paths, or change the approval mode.",
             Mutating,
             [Process],
             [],
