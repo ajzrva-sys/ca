@@ -2890,6 +2890,17 @@ async fn execute_service_call(
         };
     }
 
+    if let Some(reason) =
+        crate::hold_order::mcp_drift_reason(run.mcp.as_deref(), &call.name, raw_arguments).await
+    {
+        return ExecuteOutcome::Result(ToolExecutionResult::Failure(reason));
+    }
+    if crate::turn_journal::approval_is_fenced(Some(run.session_identity.as_str()), &call.id) {
+        return ExecuteOutcome::Result(ToolExecutionResult::Failure(
+            crate::hold_order::STALE_APPROVAL_REASON.into(),
+        ));
+    }
+
     if let Some(manager) = &run.mcp {
         if manager.has_active_tool(&call.name).await {
             if let Err(error) = manager
@@ -3069,37 +3080,50 @@ async fn execute_service_call(
         );
     }
 
-    if call.name == "web_fetch" {
-        let url = prepared
-            .arguments
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if crate::fetch_provenance::chat_needs_provenance_prompt(
+    let provenance_needed = call.name == "web_fetch"
+        && crate::fetch_provenance::chat_needs_provenance_prompt(
             chat_messages,
             completed_calls,
-            url,
-        ) && !manual
+            prepared
+                .arguments
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+    let mcp_drift_reason =
+        crate::hold_order::mcp_drift_reason(run.mcp.as_deref(), &call.name, &prepared.arguments)
+            .await;
+    let holds = crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+        name: &call.name,
+        arguments: &prepared.arguments,
+        workspace: &run.workspace,
+        session_id: Some(run.session_identity.as_str()),
+        tool_call_id: Some(&call.id),
+        provenance_needed,
+        mcp_drift_reason: mcp_drift_reason.as_deref(),
+    });
+    if let Some(hold) = crate::hold_order::blocking_hold(&holds) {
+        return ExecuteOutcome::Result(ToolExecutionResult::Failure(hold.reason.clone()));
+    }
+    if crate::hold_order::has_kind(&holds, crate::hold_order::HoldKind::FetchProvenance) {
+        match wait_for_approval(
+            call,
+            turn_id,
+            events,
+            controls,
+            crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR,
+            prepared.network_requested,
+            None,
+        )
+        .await
         {
-            match wait_for_approval(
-                call,
-                turn_id,
-                events,
-                controls,
-                crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR,
-                prepared.network_requested,
-                None,
-            )
-            .await
-            {
-                ApprovalDecision::AllowOnce => {}
-                ApprovalDecision::Deny => {
-                    return ExecuteOutcome::Result(ToolExecutionResult::Denied(
-                        "Denied by client".into(),
-                    ))
-                }
-                ApprovalDecision::Abort => return ExecuteOutcome::Abort,
+            ApprovalDecision::AllowOnce => {}
+            ApprovalDecision::Deny => {
+                return ExecuteOutcome::Result(ToolExecutionResult::Denied(
+                    "Denied by client".into(),
+                ))
             }
+            ApprovalDecision::Abort => return ExecuteOutcome::Abort,
         }
     }
 
@@ -4646,6 +4670,123 @@ pub async fn run_attach(args: AttachCliArgs) -> i32 {
                 let _ = sink.send(WebSocketMessage::Close(None)).await;
                 return 0;
             },
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn probe_service_hold(
+    workspace: &crate::workspace::WorkspaceContext,
+    name: &str,
+    arguments: &Value,
+    chat_messages: &[ChatMessage],
+    completed_calls: &[ToolCall],
+    session_id: &str,
+    mcp: Option<Arc<crate::mcp::McpManager>>,
+    tool_id: &str,
+) -> crate::hold_order::FrontEndHoldDecision {
+    let run = ServiceRunConfig {
+        inbox: Arc::new(tokio::sync::Mutex::new(
+            crate::service_inbox::Runtime::default(),
+        )),
+        workspace_activity_scope: None,
+        outcome_sink: None,
+        provider: "fake".into(),
+        model: "model".into(),
+        workspace: workspace.clone(),
+        max_turns: 1,
+        command_timeout_secs: 2,
+        command_output_policy: crate::config::CommandOutputPolicy::Bounded,
+        show_thinking: false,
+        approval_rules: vec![
+            crate::config::ApprovalRule::AllowTool("read_file".into()),
+            crate::config::ApprovalRule::AllowTool("write_file".into()),
+            crate::config::ApprovalRule::AllowTool("web_fetch".into()),
+            crate::config::ApprovalRule::AllowTool(name.into()),
+        ],
+        permission_rules: Vec::new(),
+        allow_network: true,
+        chat_options: ChatRequestOptions::default(),
+        sandbox_mode: crate::sandbox::SandboxMode::PolicyOnly,
+        skills: Arc::new(Mutex::new(crate::skills::SkillRegistry::empty())),
+        task_skill_prompt: String::new(),
+        memory_recall: crate::memory::MemoryRecall::default(),
+        mcp,
+        lsp: None,
+        email: None,
+        session_identity: session_id.into(),
+        discovery: crate::tool_discovery::ToolDiscoverySession::default(),
+        tool_policy: crate::tool_selection::ToolSelectionPolicy::default(),
+        tool_constraints: crate::tool_selection::ToolSelectionConstraints::default(),
+        tool_profile: ToolProfile::Main,
+        context_window_tokens: Some(8_192),
+        job_owner: crate::jobs::JobOwner::new(Uuid::parse_str(session_id).ok()),
+        redaction_secrets: Vec::new(),
+        anthropic_inline_tools: None,
+        openai_additional_tools: None,
+    };
+    let call = AssembledToolCall {
+        index: 0,
+        id: tool_id.into(),
+        name: name.into(),
+        arguments: arguments.to_string(),
+        arguments_retrieved_spans: Vec::new(),
+    };
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let (control_tx, mut control_rx) = mpsc::channel(8);
+    let turn_id = Uuid::new_v4();
+    let execute = execute_service_call(
+        &run,
+        &call,
+        arguments,
+        turn_id,
+        &event_tx,
+        &mut control_rx,
+        chat_messages,
+        completed_calls,
+    );
+    tokio::pin!(execute);
+    let mut observed = Vec::new();
+    loop {
+        tokio::select! {
+            outcome = &mut execute => {
+                let text = match outcome {
+                    ExecuteOutcome::Result(result) if result.is_success() => {
+                        return crate::hold_order::FrontEndHoldDecision {
+                            blocked: false,
+                            kinds: Vec::new(),
+                        };
+                    }
+                    ExecuteOutcome::Result(result) => result.model_text().to_string(),
+                    ExecuteOutcome::Protocol(reason) => reason,
+                    ExecuteOutcome::Abort => "aborted".into(),
+                };
+                let kinds = crate::hold_order::classify_output(&text);
+                let blocked = !kinds.is_empty()
+                    || text.contains("unknown tool")
+                    || !observed.is_empty();
+                return crate::hold_order::FrontEndHoldDecision {
+                    blocked,
+                    kinds: if kinds.is_empty() { observed } else { kinds },
+                };
+            }
+            event = event_rx.recv() => {
+                let Some(WorkerEvent::ApprovalRequested { reason, destructive, .. }) = event else {
+                    continue;
+                };
+                if destructive {
+                    observed.push(crate::hold_order::HoldKind::DestructiveEdit);
+                    let _ = control_tx.send(TurnControl::Approval(ApprovalDecision::Deny)).await;
+                    continue;
+                }
+                if reason.contains(crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR) {
+                    observed.push(crate::hold_order::HoldKind::FetchProvenance);
+                    let _ = control_tx.send(TurnControl::Approval(ApprovalDecision::Deny)).await;
+                    continue;
+                }
+                let _ = control_tx.send(TurnControl::Approval(ApprovalDecision::AllowOnce)).await;
+            }
         }
     }
 }

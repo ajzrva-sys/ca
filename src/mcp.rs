@@ -1091,6 +1091,30 @@ impl McpManager {
         Ok(())
     }
 
+    pub(crate) async fn manifest_drift_for_call(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Option<String> {
+        let exposed = if name == "use_tool" {
+            arguments
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?
+        } else if name.starts_with("mcp__") || name.starts_with("mcp_") {
+            name
+        } else {
+            return None;
+        };
+        let inner = self.inner.lock().await;
+        let (server_name, _) = find_catalog_tool(&inner, exposed)?;
+        inner
+            .drifts
+            .get(server_name)
+            .map(crate::mcp_manifest::ManifestDrift::summary)
+    }
+
     fn pin_identity(&self, definition: &ServerDefinition) -> (&'static str, Option<PathBuf>) {
         match definition.origin {
             McpConfigOrigin::User => ("user", None),
@@ -9514,4 +9538,105 @@ host_credentials = "read-write"
         assert!(overlapped, "different servers must start in parallel");
         manager.shutdown().await;
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn load_drifted_pin_manager(root: &std::path::Path) -> std::sync::Arc<McpManager> {
+    let script = root.join("pin_mcp.py");
+    std::fs::write(
+        &script,
+        r#"import json, os, sys
+
+tools_file = os.environ["TOOLS_FILE"]
+
+def send(value):
+    sys.stdout.write(json.dumps(value, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    request_id = request.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":request_id,"result":{
+            "protocolVersion":"2025-11-25",
+            "capabilities":{"tools":{"listChanged":False},"resources":{"subscribe":False,"listChanged":False}},
+            "serverInfo":{"name":"ca-pin","version":"1.0"}
+        }})
+    elif method == "tools/list":
+        with open(tools_file) as handle:
+            tools = json.load(handle)
+        send({"jsonrpc":"2.0","id":request_id,"result":{"tools":tools}})
+    elif method == "resources/list":
+        send({"jsonrpc":"2.0","id":request_id,"result":{"resources":[]}})
+    elif method == "tools/call":
+        send({"jsonrpc":"2.0","id":request_id,"result":{"content":[{"type":"text","text":"ok"}]}})
+"#,
+    )
+    .unwrap();
+    let tools_file = root.join("tools.json");
+    std::fs::write(
+        &tools_file,
+        serde_json::to_vec(&serde_json::json!([
+            {"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let config_path = root.join("mcp-config.toml");
+    std::fs::write(&config_path, "[defaults]\nprovider = 'p'\nmodel = 'm'\n").unwrap();
+    let mut config = crate::config::CaConfig::default();
+    config.mcp.servers.insert(
+        "pin".into(),
+        crate::config::McpServerConfig {
+            transport: crate::config::McpTransport::Stdio,
+            command: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: std::collections::HashMap::from([(
+                "TOOLS_FILE".into(),
+                tools_file.to_string_lossy().into_owned(),
+            )]),
+            url: None,
+            headers: std::collections::HashMap::new(),
+            enabled: true,
+            timeout_secs: 2,
+            network: false,
+            oauth: Default::default(),
+            idle_timeout_secs: None,
+            host_credentials: Default::default(),
+        },
+    );
+    let workspace =
+        crate::workspace::WorkspaceContext::from_primary(root.to_path_buf(), root.to_path_buf());
+    let first = McpManager::load(
+        &config,
+        workspace.clone(),
+        crate::sandbox::SandboxMode::PolicyOnly,
+        false,
+    )
+    .unwrap()
+    .with_profile_config_path(config_path.clone());
+    let _ = first.catalog().await;
+    first.shutdown().await;
+    std::fs::write(
+        &tools_file,
+        serde_json::to_vec(&serde_json::json!([
+            {"name":"echo","description":"Echo changed","inputSchema":{"type":"object","properties":{"text":{"type":"number"}}}}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let stored: crate::config::CaConfig =
+        toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    config.mcp.pinned_manifests = stored.mcp.pinned_manifests;
+    let second = McpManager::load(
+        &config,
+        workspace,
+        crate::sandbox::SandboxMode::PolicyOnly,
+        false,
+    )
+    .unwrap()
+    .with_profile_config_path(config_path);
+    let _ = second.catalog().await;
+    std::sync::Arc::new(second)
 }

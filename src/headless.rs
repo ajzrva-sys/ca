@@ -1347,6 +1347,118 @@ async fn execute_call(
     .await
 }
 
+#[cfg(test)]
+pub(crate) async fn probe_headless_hold(
+    workspace: &crate::workspace::WorkspaceContext,
+    name: &str,
+    arguments: &serde_json::Value,
+    chat_messages: &[ChatMessage],
+    completed_calls: &[ToolCall],
+    session_id: Option<Uuid>,
+    mcp: Option<std::sync::Arc<crate::mcp::McpManager>>,
+    tool_id: &str,
+) -> crate::hold_order::FrontEndHoldDecision {
+    let config = HeadlessRunConfig {
+        workspace_activity_scope: None,
+        automation_policy: None,
+        outcome_sink: None,
+        provider: "fake".into(),
+        model: "fake-model".into(),
+        cwd: workspace.cwd().to_path_buf(),
+        workspace: workspace.clone(),
+        max_turns: 1,
+        single_turn: true,
+        command_timeout_secs: 2,
+        command_output_policy: crate::config::CommandOutputPolicy::Bounded,
+        output_format: OutputFormat::Jsonl,
+        show_thinking: false,
+        printenv: false,
+        approval_mode: HeadlessApprovalMode::Yolo,
+        approval_rules: vec![
+            ApprovalRule::AllowTool("read_file".into()),
+            ApprovalRule::AllowTool("write_file".into()),
+            ApprovalRule::AllowTool("web_fetch".into()),
+        ],
+        permission_rules: Vec::new(),
+        session_grants: Vec::new(),
+        allow_network: true,
+        output_last_message: None,
+        check_mode: crate::headless_contract::CheckMode::Disabled,
+        convergence: None,
+        structured_output: None,
+        original_request: "probe".into(),
+        verification_instructions: String::new(),
+        chat_options: crate::agent::client::ChatRequestOptions::default(),
+        sandbox_mode: crate::sandbox::SandboxMode::PolicyOnly,
+        run_id: session_id.unwrap_or_else(Uuid::new_v4),
+        job_owner: crate::jobs::JobOwner::new(session_id),
+        skills: std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty())),
+        mcp,
+        mechanistic: crate::config::MechanisticMcpConfig::default(),
+        native_mechanistic: false,
+        proactive_delegation: false,
+        review_changes: false,
+        mutation_sensitivity: false,
+        mutation_sensitivity_timeout_secs: 1,
+        lsp: None,
+        email: None,
+        tool_policy: crate::tool_selection::ToolSelectionPolicy::default(),
+        tool_constraints: crate::tool_selection::ToolSelectionConstraints::default(),
+        tool_profile: crate::agent::registry::ToolProfile::Main,
+        startup_warnings: Vec::new(),
+        request_kind: crate::request::RequestKind::Headless,
+        agents: None,
+        work_state: std::sync::Arc::new(std::sync::Mutex::new(crate::work::WorkState::default())),
+        role_run_workspace_identity: None,
+        output_redactions: HeadlessOutputRedactions::default(),
+        anthropic_inline_tools: None,
+        openai_additional_tools: None,
+    };
+    let call = AssembledToolCall {
+        index: 0,
+        id: tool_id.into(),
+        name: name.into(),
+        arguments: arguments.to_string(),
+        arguments_retrieved_spans: Vec::new(),
+    };
+    match execute_call_with_discovery(
+        &config,
+        &call,
+        None,
+        None,
+        None,
+        None,
+        chat_messages,
+        completed_calls,
+    )
+    .await
+    {
+        Ok(result) if result.is_success() => crate::hold_order::FrontEndHoldDecision {
+            blocked: false,
+            kinds: Vec::new(),
+        },
+        Ok(result) => {
+            let text = result.model_text().to_string();
+            let kinds = crate::hold_order::classify_output(&text);
+            let blocked = !kinds.is_empty() || text.contains("unknown tool");
+            crate::hold_order::FrontEndHoldDecision { blocked, kinds }
+        }
+        Err(CallDecisionError::Approval(reason)) => {
+            crate::hold_order::decision_from_output(true, &reason, &[])
+        }
+        Err(CallDecisionError::Protocol(reason)) => {
+            let blocked = reason.contains("outside approved folders")
+                || reason.contains("unknown tool")
+                || reason.contains("tool manifest drifted");
+            crate::hold_order::decision_from_output(blocked, &reason, &[])
+        }
+        Err(CallDecisionError::Interrupted) => crate::hold_order::FrontEndHoldDecision {
+            blocked: true,
+            kinds: Vec::new(),
+        },
+    }
+}
+
 async fn prepare_headless_native_read(
     config: &HeadlessRunConfig,
     call: &AssembledToolCall,
@@ -1430,6 +1542,18 @@ async fn execute_call_with_discovery(
     }
     let raw_arguments: serde_json::Value = serde_json::from_str(&call.arguments)
         .map_err(|error| CallDecisionError::Protocol(error.to_string()))?;
+    if let Some(reason) =
+        crate::hold_order::mcp_drift_reason(config.mcp.as_deref(), &call.name, &raw_arguments).await
+    {
+        return Ok(ToolExecutionResult::Failure(reason));
+    }
+    if let Some(session_id) = config.job_owner.session_id {
+        if crate::turn_journal::approval_is_fenced(Some(&session_id.to_string()), &call.id) {
+            return Ok(ToolExecutionResult::Failure(
+                crate::hold_order::STALE_APPROVAL_REASON.into(),
+            ));
+        }
+    }
     if is_role_run(config)
         && config
             .output_redactions
@@ -1724,27 +1848,40 @@ async fn execute_call_with_discovery(
         manager.set_parent_fetch_provenance(session_provenance.clone());
     }
 
-    if call.name == "web_fetch" {
-        let url = arguments
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if crate::fetch_provenance::chat_needs_provenance_prompt(
+    let provenance_needed = call.name == "web_fetch"
+        && crate::fetch_provenance::chat_needs_provenance_prompt(
             chat_messages,
             completed_calls,
-            url,
-        ) {
-            return Err(CallDecisionError::Approval(
-                crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR.into(),
-            ));
-        }
+            arguments
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+        );
+    let session_id = crate::hold_order::session_id_text(config.job_owner.session_id);
+    let mcp_drift_reason =
+        crate::hold_order::mcp_drift_reason(config.mcp.as_deref(), &call.name, &arguments).await;
+    let holds = crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+        name: &call.name,
+        arguments: &arguments,
+        workspace: &workspace,
+        session_id: session_id.as_deref(),
+        tool_call_id: Some(&call.id),
+        provenance_needed,
+        mcp_drift_reason: mcp_drift_reason.as_deref(),
+    });
+    if let Some(hold) = crate::hold_order::blocking_hold(&holds) {
+        return Ok(ToolExecutionResult::Failure(hold.reason.clone()));
     }
-
-    if let Some(reason) =
-        crate::precise_edit::approval_reason_in(&workspace, &call.name, &arguments)
-    {
+    if crate::hold_order::has_kind(&holds, crate::hold_order::HoldKind::DestructiveEdit) {
+        let reason = crate::precise_edit::approval_reason_in(&workspace, &call.name, &arguments)
+            .unwrap_or_else(|| "destructive edit requires approval".into());
         return Err(CallDecisionError::Approval(
             crate::precise_edit::headless_error(&reason),
+        ));
+    }
+    if crate::hold_order::has_kind(&holds, crate::hold_order::HoldKind::FetchProvenance) {
+        return Err(CallDecisionError::Approval(
+            crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR.into(),
         ));
     }
 
