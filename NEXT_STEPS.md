@@ -5,7 +5,7 @@
 Status: Done on `privacy/outbound-redaction`
 Priority: High
 
-Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 2 adds restored approval display, mock-server coverage, extra detectors, and session-key resume. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5033 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
+Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 3 adds a 564-row corpus, a private 0600 HMAC key file, a disk grep for vault originals, a bounded ignore-aware resume scan, and a release overhead table. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5037 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
 
 ## TUI transcript multi-click selection

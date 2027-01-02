@@ -3802,11 +3802,17 @@ impl LocalAgentFactory {
         let paths = crate::runtime::RuntimePaths::discover()
             .map_err(|error| error.to_string())?
             .for_profile(&self.active_profile);
-        let saved = crate::session::SessionStore::new(paths.sessions_dir)
+        let sessions_dir = paths.sessions_dir.clone();
+        let saved = crate::session::SessionStore::new(sessions_dir.clone())
             .load(&id.to_string())
             .map_err(|error| bounded_safe_text(&error.to_string(), &[]))?;
         crate::outbound_redaction::set_workspace(&saved.workspace);
-        crate::outbound_redaction::bind_session_key(saved.outbound_redaction_key.as_deref());
+        let data_dir = sessions_dir.parent().unwrap_or(sessions_dir.as_path());
+        crate::outbound_redaction::bind_saved_session(
+            data_dir,
+            &saved.id.to_string(),
+            saved.outbound_redaction_key.as_deref(),
+        );
         let requested_cwd = cwd
             .canonicalize()
             .map_err(|_| "ACP cwd must be an existing directory".to_string())?;

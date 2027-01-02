@@ -555,6 +555,23 @@ fn find_keyword_spans(text: &str, needle: &str) -> Vec<(usize, usize)> {
     if needle_fold.is_empty() {
         return Vec::new();
     }
+    if text.is_ascii() && needle.is_ascii() {
+        let folded = text.to_ascii_lowercase();
+        let mut spans = Vec::new();
+        let mut search = 0;
+        while let Some(offset) = folded[search..].find(&needle_fold) {
+            let start = search + offset;
+            let end = start + needle_fold.len();
+            if boundary_ok(&folded, start, end, &needle_fold) {
+                spans.push((start, end));
+            }
+            search = start + 1;
+            if search >= folded.len() {
+                break;
+            }
+        }
+        return spans;
+    }
     let (folded, map) = fold_with_map(text);
     let mut spans = Vec::new();
     let mut search = 0;
@@ -605,6 +622,11 @@ fn fold(text: &str) -> String {
 }
 
 fn fold_with_map(text: &str) -> (String, Vec<(usize, usize)>) {
+    if text.is_ascii() {
+        let folded = text.to_ascii_lowercase();
+        let map = (0..folded.len()).map(|index| (index, index + 1)).collect();
+        return (folded, map);
+    }
     let mut folded = String::new();
     let mut map = Vec::new();
     for (index, ch) in text.char_indices() {

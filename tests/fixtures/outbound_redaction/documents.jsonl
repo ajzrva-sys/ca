@@ -1,0 +1,316 @@
+{"id": "yaml-APIKEY-0", "text": "service:\n  OPENAI_API_KEY: sk-synthetic0000abcdefghijklmnopqrstuv\n  region: us-east-1\n", "needles": ["sk-synthetic0000abcdefghijklmnopqrstuv"], "context": "yaml"}
+{"id": "toml-APIKEY-1", "text": "[auth]\nOPENAI_API_KEY = \"sk-synthetic0001abcdefghijklmnopqrstuv\"\n", "needles": ["sk-synthetic0001abcdefghijklmnopqrstuv"], "context": "toml"}
+{"id": "json-APIKEY-2", "text": "{\"OPENAI_API_KEY\": \"sk-synthetic0002abcdefghijklmnopqrstuv\", \"ok\": true}", "needles": ["sk-synthetic0002abcdefghijklmnopqrstuv"], "context": "json"}
+{"id": "ini-APIKEY-3", "text": "[default]\nOPENAI_API_KEY=sk-synthetic0003abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic0003abcdefghijklmnopqrstuv"], "context": "ini"}
+{"id": "shell-APIKEY-4", "text": "$ export OPENAI_API_KEY=sk-synthetic0004abcdefghijklmnopqrstuv\n$ echo done\n", "needles": ["sk-synthetic0004abcdefghijklmnopqrstuv"], "context": "shell"}
+{"id": "compose-APIKEY-5", "text": "services:\n  api:\n    environment:\n      OPENAI_API_KEY: sk-synthetic0005abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic0005abcdefghijklmnopqrstuv"], "context": "compose"}
+{"id": "ci-APIKEY-6", "text": "##[group]Run deploy\nOPENAI_API_KEY=sk-synthetic0006abcdefghijklmnopqrstuv\n##[endgroup]\n", "needles": ["sk-synthetic0006abcdefghijklmnopqrstuv"], "context": "ci"}
+{"id": "stack-APIKEY-7", "text": "Traceback (most recent call last):\n  File \"app.py\", line 9, in <module>\nRuntimeError: auth failed for sk-synthetic0007abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic0007abcdefghijklmnopqrstuv"], "context": "stack"}
+{"id": "curl-APIKEY-8", "text": "curl -H 'X-Api-Key: sk-synthetic0008abcdefghijklmnopqrstuv' https://api.example.test/v1\n", "needles": ["sk-synthetic0008abcdefghijklmnopqrstuv"], "context": "curl"}
+{"id": "python-APIKEY-9", "text": "TOKEN = \"sk-synthetic0009abcdefghijklmnopqrstuv\"\nprint('ready')\n", "needles": ["sk-synthetic0009abcdefghijklmnopqrstuv"], "context": "python"}
+{"id": "javascript-APIKEY-10", "text": "const token = 'sk-synthetic0010abcdefghijklmnopqrstuv';\nmodule.exports = token;\n", "needles": ["sk-synthetic0010abcdefghijklmnopqrstuv"], "context": "javascript"}
+{"id": "rust-APIKEY-11", "text": "const TOKEN: &str = \"sk-synthetic0011abcdefghijklmnopqrstuv\";\n", "needles": ["sk-synthetic0011abcdefghijklmnopqrstuv"], "context": "rust"}
+{"id": "markdown-APIKEY-12", "text": "Do not commit this.\n\n```\nOPENAI_API_KEY=sk-synthetic0012abcdefghijklmnopqrstuv\n```\n", "needles": ["sk-synthetic0012abcdefghijklmnopqrstuv"], "context": "markdown"}
+{"id": "diff-APIKEY-13", "text": "diff --git a/config.env b/config.env\n--- a/config.env\n+++ b/config.env\n@@ -1 +1 @@\n-OPENAI_API_KEY=old\n+OPENAI_API_KEY=sk-synthetic0013abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic0013abcdefghijklmnopqrstuv"], "context": "diff"}
+{"id": "error-APIKEY-14", "text": "error: request failed: invalid credential sk-synthetic0014abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic0014abcdefghijklmnopqrstuv"], "context": "error"}
+{"id": "query-APIKEY-15", "text": "GET /v1/items?OPENAI_API_KEY=sk-synthetic0015abcdefghijklmnopqrstuv&limit=10 HTTP/1.1\n", "needles": ["sk-synthetic0015abcdefghijklmnopqrstuv"], "context": "query"}
+{"id": "yaml-APIKEY-16", "text": "service:\n  ANTHROPIC_API_KEY: sk-ant-synthetic0016abcdefghijklmnop\n  region: us-east-1\n", "needles": ["sk-ant-synthetic0016abcdefghijklmnop"], "context": "yaml"}
+{"id": "toml-APIKEY-17", "text": "[auth]\nANTHROPIC_API_KEY = \"sk-ant-synthetic0017abcdefghijklmnop\"\n", "needles": ["sk-ant-synthetic0017abcdefghijklmnop"], "context": "toml"}
+{"id": "json-APIKEY-18", "text": "{\"ANTHROPIC_API_KEY\": \"sk-ant-synthetic0018abcdefghijklmnop\", \"ok\": true}", "needles": ["sk-ant-synthetic0018abcdefghijklmnop"], "context": "json"}
+{"id": "ini-APIKEY-19", "text": "[default]\nANTHROPIC_API_KEY=sk-ant-synthetic0019abcdefghijklmnop\n", "needles": ["sk-ant-synthetic0019abcdefghijklmnop"], "context": "ini"}
+{"id": "shell-APIKEY-20", "text": "$ export ANTHROPIC_API_KEY=sk-ant-synthetic0020abcdefghijklmnop\n$ echo done\n", "needles": ["sk-ant-synthetic0020abcdefghijklmnop"], "context": "shell"}
+{"id": "compose-APIKEY-21", "text": "services:\n  api:\n    environment:\n      ANTHROPIC_API_KEY: sk-ant-synthetic0021abcdefghijklmnop\n", "needles": ["sk-ant-synthetic0021abcdefghijklmnop"], "context": "compose"}
+{"id": "ci-APIKEY-22", "text": "##[group]Run deploy\nANTHROPIC_API_KEY=sk-ant-synthetic0022abcdefghijklmnop\n##[endgroup]\n", "needles": ["sk-ant-synthetic0022abcdefghijklmnop"], "context": "ci"}
+{"id": "stack-APIKEY-23", "text": "Traceback (most recent call last):\n  File \"app.py\", line 9, in <module>\nRuntimeError: auth failed for sk-ant-synthetic0023abcdefghijklmnop\n", "needles": ["sk-ant-synthetic0023abcdefghijklmnop"], "context": "stack"}
+{"id": "curl-APIKEY-24", "text": "curl -H 'X-Api-Key: sk-ant-synthetic0024abcdefghijklmnop' https://api.example.test/v1\n", "needles": ["sk-ant-synthetic0024abcdefghijklmnop"], "context": "curl"}
+{"id": "python-APIKEY-25", "text": "TOKEN = \"sk-ant-synthetic0025abcdefghijklmnop\"\nprint('ready')\n", "needles": ["sk-ant-synthetic0025abcdefghijklmnop"], "context": "python"}
+{"id": "javascript-APIKEY-26", "text": "const token = 'sk-ant-synthetic0026abcdefghijklmnop';\nmodule.exports = token;\n", "needles": ["sk-ant-synthetic0026abcdefghijklmnop"], "context": "javascript"}
+{"id": "rust-APIKEY-27", "text": "const TOKEN: &str = \"sk-ant-synthetic0027abcdefghijklmnop\";\n", "needles": ["sk-ant-synthetic0027abcdefghijklmnop"], "context": "rust"}
+{"id": "markdown-APIKEY-28", "text": "Do not commit this.\n\n```\nANTHROPIC_API_KEY=sk-ant-synthetic0028abcdefghijklmnop\n```\n", "needles": ["sk-ant-synthetic0028abcdefghijklmnop"], "context": "markdown"}
+{"id": "diff-APIKEY-29", "text": "diff --git a/config.env b/config.env\n--- a/config.env\n+++ b/config.env\n@@ -1 +1 @@\n-ANTHROPIC_API_KEY=old\n+ANTHROPIC_API_KEY=sk-ant-synthetic0029abcdefghijklmnop\n", "needles": ["sk-ant-synthetic0029abcdefghijklmnop"], "context": "diff"}
+{"id": "error-APIKEY-30", "text": "error: request failed: invalid credential sk-ant-synthetic0030abcdefghijklmnop\n", "needles": ["sk-ant-synthetic0030abcdefghijklmnop"], "context": "error"}
+{"id": "query-APIKEY-31", "text": "GET /v1/items?ANTHROPIC_API_KEY=sk-ant-synthetic0031abcdefghijklmnop&limit=10 HTTP/1.1\n", "needles": ["sk-ant-synthetic0031abcdefghijklmnop"], "context": "query"}
+{"id": "yaml-GITHUB-32", "text": "service:\n  GITHUB_TOKEN: ghp_synthetic0032abcdefghijklmnopqr\n  region: us-east-1\n", "needles": ["ghp_synthetic0032abcdefghijklmnopqr"], "context": "yaml"}
+{"id": "toml-GITHUB-33", "text": "[auth]\nGITHUB_TOKEN = \"ghp_synthetic0033abcdefghijklmnopqr\"\n", "needles": ["ghp_synthetic0033abcdefghijklmnopqr"], "context": "toml"}
+{"id": "json-GITHUB-34", "text": "{\"GITHUB_TOKEN\": \"ghp_synthetic0034abcdefghijklmnopqr\", \"ok\": true}", "needles": ["ghp_synthetic0034abcdefghijklmnopqr"], "context": "json"}
+{"id": "ini-GITHUB-35", "text": "[default]\nGITHUB_TOKEN=ghp_synthetic0035abcdefghijklmnopqr\n", "needles": ["ghp_synthetic0035abcdefghijklmnopqr"], "context": "ini"}
+{"id": "shell-GITHUB-36", "text": "$ export GITHUB_TOKEN=ghp_synthetic0036abcdefghijklmnopqr\n$ echo done\n", "needles": ["ghp_synthetic0036abcdefghijklmnopqr"], "context": "shell"}
+{"id": "compose-GITHUB-37", "text": "services:\n  api:\n    environment:\n      GITHUB_TOKEN: ghp_synthetic0037abcdefghijklmnopqr\n", "needles": ["ghp_synthetic0037abcdefghijklmnopqr"], "context": "compose"}
+{"id": "ci-GITHUB-38", "text": "##[group]Run deploy\nGITHUB_TOKEN=ghp_synthetic0038abcdefghijklmnopqr\n##[endgroup]\n", "needles": ["ghp_synthetic0038abcdefghijklmnopqr"], "context": "ci"}
+{"id": "stack-GITHUB-39", "text": "Traceback (most recent call last):\n  File \"app.py\", line 9, in <module>\nRuntimeError: auth failed for ghp_synthetic0039abcdefghijklmnopqr\n", "needles": ["ghp_synthetic0039abcdefghijklmnopqr"], "context": "stack"}
+{"id": "curl-GITHUB-40", "text": "curl -H 'X-Api-Key: ghp_synthetic0040abcdefghijklmnopqr' https://api.example.test/v1\n", "needles": ["ghp_synthetic0040abcdefghijklmnopqr"], "context": "curl"}
+{"id": "python-GITHUB-41", "text": "TOKEN = \"ghp_synthetic0041abcdefghijklmnopqr\"\nprint('ready')\n", "needles": ["ghp_synthetic0041abcdefghijklmnopqr"], "context": "python"}
+{"id": "javascript-GITHUB-42", "text": "const token = 'ghp_synthetic0042abcdefghijklmnopqr';\nmodule.exports = token;\n", "needles": ["ghp_synthetic0042abcdefghijklmnopqr"], "context": "javascript"}
+{"id": "rust-GITHUB-43", "text": "const TOKEN: &str = \"ghp_synthetic0043abcdefghijklmnopqr\";\n", "needles": ["ghp_synthetic0043abcdefghijklmnopqr"], "context": "rust"}
+{"id": "markdown-GITHUB-44", "text": "Do not commit this.\n\n```\nGITHUB_TOKEN=ghp_synthetic0044abcdefghijklmnopqr\n```\n", "needles": ["ghp_synthetic0044abcdefghijklmnopqr"], "context": "markdown"}
+{"id": "diff-GITHUB-45", "text": "diff --git a/config.env b/config.env\n--- a/config.env\n+++ b/config.env\n@@ -1 +1 @@\n-GITHUB_TOKEN=old\n+GITHUB_TOKEN=ghp_synthetic0045abcdefghijklmnopqr\n", "needles": ["ghp_synthetic0045abcdefghijklmnopqr"], "context": "diff"}
+{"id": "error-GITHUB-46", "text": "error: request failed: invalid credential ghp_synthetic0046abcdefghijklmnopqr\n", "needles": ["ghp_synthetic0046abcdefghijklmnopqr"], "context": "error"}
+{"id": "query-GITHUB-47", "text": "GET /v1/items?GITHUB_TOKEN=ghp_synthetic0047abcdefghijklmnopqr&limit=10 HTTP/1.1\n", "needles": ["ghp_synthetic0047abcdefghijklmnopqr"], "context": "query"}
+{"id": "yaml-GITLAB-48", "text": "service:\n  GITLAB_TOKEN: glpat-synthetic0048abcd\n  region: us-east-1\n", "needles": ["glpat-synthetic0048abcd"], "context": "yaml"}
+{"id": "toml-GITLAB-49", "text": "[auth]\nGITLAB_TOKEN = \"glpat-synthetic0049abcd\"\n", "needles": ["glpat-synthetic0049abcd"], "context": "toml"}
+{"id": "json-GITLAB-50", "text": "{\"GITLAB_TOKEN\": \"glpat-synthetic0050abcd\", \"ok\": true}", "needles": ["glpat-synthetic0050abcd"], "context": "json"}
+{"id": "ini-GITLAB-51", "text": "[default]\nGITLAB_TOKEN=glpat-synthetic0051abcd\n", "needles": ["glpat-synthetic0051abcd"], "context": "ini"}
+{"id": "shell-GITLAB-52", "text": "$ export GITLAB_TOKEN=glpat-synthetic0052abcd\n$ echo done\n", "needles": ["glpat-synthetic0052abcd"], "context": "shell"}
+{"id": "compose-GITLAB-53", "text": "services:\n  api:\n    environment:\n      GITLAB_TOKEN: glpat-synthetic0053abcd\n", "needles": ["glpat-synthetic0053abcd"], "context": "compose"}
+{"id": "ci-GITLAB-54", "text": "##[group]Run deploy\nGITLAB_TOKEN=glpat-synthetic0054abcd\n##[endgroup]\n", "needles": ["glpat-synthetic0054abcd"], "context": "ci"}
+{"id": "stack-GITLAB-55", "text": "Traceback (most recent call last):\n  File \"app.py\", line 9, in <module>\nRuntimeError: auth failed for glpat-synthetic0055abcd\n", "needles": ["glpat-synthetic0055abcd"], "context": "stack"}
+{"id": "curl-GITLAB-56", "text": "curl -H 'X-Api-Key: glpat-synthetic0056abcd' https://api.example.test/v1\n", "needles": ["glpat-synthetic0056abcd"], "context": "curl"}
+{"id": "python-GITLAB-57", "text": "TOKEN = \"glpat-synthetic0057abcd\"\nprint('ready')\n", "needles": ["glpat-synthetic0057abcd"], "context": "python"}
+{"id": "javascript-GITLAB-58", "text": "const token = 'glpat-synthetic0058abcd';\nmodule.exports = token;\n", "needles": ["glpat-synthetic0058abcd"], "context": "javascript"}
+{"id": "rust-GITLAB-59", "text": "const TOKEN: &str = \"glpat-synthetic0059abcd\";\n", "needles": ["glpat-synthetic0059abcd"], "context": "rust"}
+{"id": "markdown-GITLAB-60", "text": "Do not commit this.\n\n```\nGITLAB_TOKEN=glpat-synthetic0060abcd\n```\n", "needles": ["glpat-synthetic0060abcd"], "context": "markdown"}
+{"id": "diff-GITLAB-61", "text": "diff --git a/config.env b/config.env\n--- a/config.env\n+++ b/config.env\n@@ -1 +1 @@\n-GITLAB_TOKEN=old\n+GITLAB_TOKEN=glpat-synthetic0061abcd\n", "needles": ["glpat-synthetic0061abcd"], "context": "diff"}
+{"id": "error-GITLAB-62", "text": "error: request failed: invalid credential glpat-synthetic0062abcd\n", "needles": ["glpat-synthetic0062abcd"], "context": "error"}
+{"id": "query-GITLAB-63", "text": "GET /v1/items?GITLAB_TOKEN=glpat-synthetic0063abcd&limit=10 HTTP/1.1\n", "needles": ["glpat-synthetic0063abcd"], "context": "query"}
+{"id": "yaml-SLACK-64", "text": "service:\n  SLACK_TOKEN: xoxb-1234567890-synth0064abcd\n  region: us-east-1\n", "needles": ["xoxb-1234567890-synth0064abcd"], "context": "yaml"}
+{"id": "toml-SLACK-65", "text": "[auth]\nSLACK_TOKEN = \"xoxb-1234567890-synth0065abcd\"\n", "needles": ["xoxb-1234567890-synth0065abcd"], "context": "toml"}
+{"id": "json-SLACK-66", "text": "{\"SLACK_TOKEN\": \"xoxb-1234567890-synth0066abcd\", \"ok\": true}", "needles": ["xoxb-1234567890-synth0066abcd"], "context": "json"}
+{"id": "ini-SLACK-67", "text": "[default]\nSLACK_TOKEN=xoxb-1234567890-synth0067abcd\n", "needles": ["xoxb-1234567890-synth0067abcd"], "context": "ini"}
+{"id": "shell-SLACK-68", "text": "$ export SLACK_TOKEN=xoxb-1234567890-synth0068abcd\n$ echo done\n", "needles": ["xoxb-1234567890-synth0068abcd"], "context": "shell"}
+{"id": "compose-SLACK-69", "text": "services:\n  api:\n    environment:\n      SLACK_TOKEN: xoxb-1234567890-synth0069abcd\n", "needles": ["xoxb-1234567890-synth0069abcd"], "context": "compose"}
+{"id": "ci-SLACK-70", "text": "##[group]Run deploy\nSLACK_TOKEN=xoxb-1234567890-synth0070abcd\n##[endgroup]\n", "needles": ["xoxb-1234567890-synth0070abcd"], "context": "ci"}
+{"id": "stack-SLACK-71", "text": "Traceback (most recent call last):\n  File \"app.py\", line 9, in <module>\nRuntimeError: auth failed for xoxb-1234567890-synth0071abcd\n", "needles": ["xoxb-1234567890-synth0071abcd"], "context": "stack"}
+{"id": "curl-SLACK-72", "text": "curl -H 'X-Api-Key: xoxb-1234567890-synth0072abcd' https://api.example.test/v1\n", "needles": ["xoxb-1234567890-synth0072abcd"], "context": "curl"}
+{"id": "python-SLACK-73", "text": "TOKEN = \"xoxb-1234567890-synth0073abcd\"\nprint('ready')\n", "needles": ["xoxb-1234567890-synth0073abcd"], "context": "python"}
+{"id": "javascript-SLACK-74", "text": "const token = 'xoxb-1234567890-synth0074abcd';\nmodule.exports = token;\n", "needles": ["xoxb-1234567890-synth0074abcd"], "context": "javascript"}
+{"id": "rust-SLACK-75", "text": "const TOKEN: &str = \"xoxb-1234567890-synth0075abcd\";\n", "needles": ["xoxb-1234567890-synth0075abcd"], "context": "rust"}
+{"id": "markdown-SLACK-76", "text": "Do not commit this.\n\n```\nSLACK_TOKEN=xoxb-1234567890-synth0076abcd\n```\n", "needles": ["xoxb-1234567890-synth0076abcd"], "context": "markdown"}
+{"id": "diff-SLACK-77", "text": "diff --git a/config.env b/config.env\n--- a/config.env\n+++ b/config.env\n@@ -1 +1 @@\n-SLACK_TOKEN=old\n+SLACK_TOKEN=xoxb-1234567890-synth0077abcd\n", "needles": ["xoxb-1234567890-synth0077abcd"], "context": "diff"}
+{"id": "error-SLACK-78", "text": "error: request failed: invalid credential xoxb-1234567890-synth0078abcd\n", "needles": ["xoxb-1234567890-synth0078abcd"], "context": "error"}
+{"id": "query-SLACK-79", "text": "GET /v1/items?SLACK_TOKEN=xoxb-1234567890-synth0079abcd&limit=10 HTTP/1.1\n", "needles": ["xoxb-1234567890-synth0079abcd"], "context": "query"}
+{"id": "yaml-STRIPE-80", "text": "service:\n  STRIPE_SECRET: sk_live_synthetic0080abcdEF\n  region: us-east-1\n", "needles": ["sk_live_synthetic0080abcdEF"], "context": "yaml"}
+{"id": "toml-STRIPE-81", "text": "[auth]\nSTRIPE_SECRET = \"sk_live_synthetic0081abcdEF\"\n", "needles": ["sk_live_synthetic0081abcdEF"], "context": "toml"}
+{"id": "json-STRIPE-82", "text": "{\"STRIPE_SECRET\": \"sk_live_synthetic0082abcdEF\", \"ok\": true}", "needles": ["sk_live_synthetic0082abcdEF"], "context": "json"}
+{"id": "ini-STRIPE-83", "text": "[default]\nSTRIPE_SECRET=sk_live_synthetic0083abcdEF\n", "needles": ["sk_live_synthetic0083abcdEF"], "context": "ini"}
+{"id": "shell-STRIPE-84", "text": "$ export STRIPE_SECRET=sk_live_synthetic0084abcdEF\n$ echo done\n", "needles": ["sk_live_synthetic0084abcdEF"], "context": "shell"}
+{"id": "compose-STRIPE-85", "text": "services:\n  api:\n    environment:\n      STRIPE_SECRET: sk_live_synthetic0085abcdEF\n", "needles": ["sk_live_synthetic0085abcdEF"], "context": "compose"}
+{"id": "ci-STRIPE-86", "text": "##[group]Run deploy\nSTRIPE_SECRET=sk_live_synthetic0086abcdEF\n##[endgroup]\n", "needles": ["sk_live_synthetic0086abcdEF"], "context": "ci"}
+{"id": "stack-STRIPE-87", "text": "Traceback (most recent call last):\n  File \"app.py\", line 9, in <module>\nRuntimeError: auth failed for sk_live_synthetic0087abcdEF\n", "needles": ["sk_live_synthetic0087abcdEF"], "context": "stack"}
+{"id": "curl-STRIPE-88", "text": "curl -H 'X-Api-Key: sk_live_synthetic0088abcdEF' https://api.example.test/v1\n", "needles": ["sk_live_synthetic0088abcdEF"], "context": "curl"}
+{"id": "python-STRIPE-89", "text": "TOKEN = \"sk_live_synthetic0089abcdEF\"\nprint('ready')\n", "needles": ["sk_live_synthetic0089abcdEF"], "context": "python"}
+{"id": "javascript-STRIPE-90", "text": "const token = 'sk_live_synthetic0090abcdEF';\nmodule.exports = token;\n", "needles": ["sk_live_synthetic0090abcdEF"], "context": "javascript"}
+{"id": "rust-STRIPE-91", "text": "const TOKEN: &str = \"sk_live_synthetic0091abcdEF\";\n", "needles": ["sk_live_synthetic0091abcdEF"], "context": "rust"}
+{"id": "markdown-STRIPE-92", "text": "Do not commit this.\n\n```\nSTRIPE_SECRET=sk_live_synthetic0092abcdEF\n```\n", "needles": ["sk_live_synthetic0092abcdEF"], "context": "markdown"}
+{"id": "diff-STRIPE-93", "text": "diff --git a/config.env b/config.env\n--- a/config.env\n+++ b/config.env\n@@ -1 +1 @@\n-STRIPE_SECRET=old\n+STRIPE_SECRET=sk_live_synthetic0093abcdEF\n", "needles": ["sk_live_synthetic0093abcdEF"], "context": "diff"}
+{"id": "error-STRIPE-94", "text": "error: request failed: invalid credential sk_live_synthetic0094abcdEF\n", "needles": ["sk_live_synthetic0094abcdEF"], "context": "error"}
+{"id": "query-STRIPE-95", "text": "GET /v1/items?STRIPE_SECRET=sk_live_synthetic0095abcdEF&limit=10 HTTP/1.1\n", "needles": ["sk_live_synthetic0095abcdEF"], "context": "query"}
+{"id": "yaml-GOOGLE-96", "text": "service:\n  GOOGLE_API_KEY: AIzaSyDummyGoogleApiKeyValue0096xyz0000\n  region: us-east-1\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0096xyz0000"], "context": "yaml"}
+{"id": "toml-GOOGLE-97", "text": "[auth]\nGOOGLE_API_KEY = \"AIzaSyDummyGoogleApiKeyValue0097xyz0000\"\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0097xyz0000"], "context": "toml"}
+{"id": "json-GOOGLE-98", "text": "{\"GOOGLE_API_KEY\": \"AIzaSyDummyGoogleApiKeyValue0098xyz0000\", \"ok\": true}", "needles": ["AIzaSyDummyGoogleApiKeyValue0098xyz0000"], "context": "json"}
+{"id": "ini-GOOGLE-99", "text": "[default]\nGOOGLE_API_KEY=AIzaSyDummyGoogleApiKeyValue0099xyz0000\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0099xyz0000"], "context": "ini"}
+{"id": "shell-GOOGLE-100", "text": "$ export GOOGLE_API_KEY=AIzaSyDummyGoogleApiKeyValue0100xyz0000\n$ echo done\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0100xyz0000"], "context": "shell"}
+{"id": "compose-GOOGLE-101", "text": "services:\n  api:\n    environment:\n      GOOGLE_API_KEY: AIzaSyDummyGoogleApiKeyValue0101xyz0000\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0101xyz0000"], "context": "compose"}
+{"id": "ci-GOOGLE-102", "text": "##[group]Run deploy\nGOOGLE_API_KEY=AIzaSyDummyGoogleApiKeyValue0102xyz0000\n##[endgroup]\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0102xyz0000"], "context": "ci"}
+{"id": "stack-GOOGLE-103", "text": "Traceback (most recent call last):\n  File \"app.py\", line 9, in <module>\nRuntimeError: auth failed for AIzaSyDummyGoogleApiKeyValue0103xyz0000\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0103xyz0000"], "context": "stack"}
+{"id": "curl-GOOGLE-104", "text": "curl -H 'X-Api-Key: AIzaSyDummyGoogleApiKeyValue0104xyz0000' https://api.example.test/v1\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0104xyz0000"], "context": "curl"}
+{"id": "python-GOOGLE-105", "text": "TOKEN = \"AIzaSyDummyGoogleApiKeyValue0105xyz0000\"\nprint('ready')\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0105xyz0000"], "context": "python"}
+{"id": "javascript-GOOGLE-106", "text": "const token = 'AIzaSyDummyGoogleApiKeyValue0106xyz0000';\nmodule.exports = token;\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0106xyz0000"], "context": "javascript"}
+{"id": "rust-GOOGLE-107", "text": "const TOKEN: &str = \"AIzaSyDummyGoogleApiKeyValue0107xyz0000\";\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0107xyz0000"], "context": "rust"}
+{"id": "markdown-GOOGLE-108", "text": "Do not commit this.\n\n```\nGOOGLE_API_KEY=AIzaSyDummyGoogleApiKeyValue0108xyz0000\n```\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0108xyz0000"], "context": "markdown"}
+{"id": "diff-GOOGLE-109", "text": "diff --git a/config.env b/config.env\n--- a/config.env\n+++ b/config.env\n@@ -1 +1 @@\n-GOOGLE_API_KEY=old\n+GOOGLE_API_KEY=AIzaSyDummyGoogleApiKeyValue0109xyz0000\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0109xyz0000"], "context": "diff"}
+{"id": "error-GOOGLE-110", "text": "error: request failed: invalid credential AIzaSyDummyGoogleApiKeyValue0110xyz0000\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0110xyz0000"], "context": "error"}
+{"id": "query-GOOGLE-111", "text": "GET /v1/items?GOOGLE_API_KEY=AIzaSyDummyGoogleApiKeyValue0111xyz0000&limit=10 HTTP/1.1\n", "needles": ["AIzaSyDummyGoogleApiKeyValue0111xyz0000"], "context": "query"}
+{"id": "yaml-AWS-112", "text": "service:\n  AWS_ACCESS_KEY_ID: AKIA0112EXAMP2KEYAAA\n  region: us-east-1\n", "needles": ["AKIA0112EXAMP2KEYAAA"], "context": "yaml"}
+{"id": "toml-AWS-113", "text": "[auth]\nAWS_ACCESS_KEY_ID = \"AKIA0113EXAMP3KEYAAA\"\n", "needles": ["AKIA0113EXAMP3KEYAAA"], "context": "toml"}
+{"id": "json-AWS-114", "text": "{\"AWS_ACCESS_KEY_ID\": \"AKIA0114EXAMP4KEYAAA\", \"ok\": true}", "needles": ["AKIA0114EXAMP4KEYAAA"], "context": "json"}
+{"id": "ini-AWS-115", "text": "[default]\nAWS_ACCESS_KEY_ID=AKIA0115EXAMP5KEYAAA\n", "needles": ["AKIA0115EXAMP5KEYAAA"], "context": "ini"}
+{"id": "shell-AWS-116", "text": "$ export AWS_ACCESS_KEY_ID=AKIA0116EXAMP6KEYAAA\n$ echo done\n", "needles": ["AKIA0116EXAMP6KEYAAA"], "context": "shell"}
+{"id": "compose-AWS-117", "text": "services:\n  api:\n    environment:\n      AWS_ACCESS_KEY_ID: AKIA0117EXAMP7KEYAAA\n", "needles": ["AKIA0117EXAMP7KEYAAA"], "context": "compose"}
+{"id": "ci-AWS-118", "text": "##[group]Run deploy\nAWS_ACCESS_KEY_ID=AKIA0118EXAMP8KEYAAA\n##[endgroup]\n", "needles": ["AKIA0118EXAMP8KEYAAA"], "context": "ci"}
+{"id": "stack-AWS-119", "text": "Traceback (most recent call last):\n  File \"app.py\", line 9, in <module>\nRuntimeError: auth failed for AKIA0119EXAMP9KEYAAA\n", "needles": ["AKIA0119EXAMP9KEYAAA"], "context": "stack"}
+{"id": "curl-AWS-120", "text": "curl -H 'X-Api-Key: AKIA0120EXAMP0KEYAAA' https://api.example.test/v1\n", "needles": ["AKIA0120EXAMP0KEYAAA"], "context": "curl"}
+{"id": "python-AWS-121", "text": "TOKEN = \"AKIA0121EXAMP1KEYAAA\"\nprint('ready')\n", "needles": ["AKIA0121EXAMP1KEYAAA"], "context": "python"}
+{"id": "javascript-AWS-122", "text": "const token = 'AKIA0122EXAMP2KEYAAA';\nmodule.exports = token;\n", "needles": ["AKIA0122EXAMP2KEYAAA"], "context": "javascript"}
+{"id": "rust-AWS-123", "text": "const TOKEN: &str = \"AKIA0123EXAMP3KEYAAA\";\n", "needles": ["AKIA0123EXAMP3KEYAAA"], "context": "rust"}
+{"id": "markdown-AWS-124", "text": "Do not commit this.\n\n```\nAWS_ACCESS_KEY_ID=AKIA0124EXAMP4KEYAAA\n```\n", "needles": ["AKIA0124EXAMP4KEYAAA"], "context": "markdown"}
+{"id": "diff-AWS-125", "text": "diff --git a/config.env b/config.env\n--- a/config.env\n+++ b/config.env\n@@ -1 +1 @@\n-AWS_ACCESS_KEY_ID=old\n+AWS_ACCESS_KEY_ID=AKIA0125EXAMP5KEYAAA\n", "needles": ["AKIA0125EXAMP5KEYAAA"], "context": "diff"}
+{"id": "error-AWS-126", "text": "error: request failed: invalid credential AKIA0126EXAMP6KEYAAA\n", "needles": ["AKIA0126EXAMP6KEYAAA"], "context": "error"}
+{"id": "query-AWS-127", "text": "GET /v1/items?AWS_ACCESS_KEY_ID=AKIA0127EXAMP7KEYAAA&limit=10 HTTP/1.1\n", "needles": ["AKIA0127EXAMP7KEYAAA"], "context": "query"}
+{"id": "yaml-NPM-128", "text": "service:\n  NPM_TOKEN: npm_synthetic0128abcdefghijklmnop\n  region: us-east-1\n", "needles": ["npm_synthetic0128abcdefghijklmnop"], "context": "yaml"}
+{"id": "toml-NPM-129", "text": "[auth]\nNPM_TOKEN = \"npm_synthetic0129abcdefghijklmnop\"\n", "needles": ["npm_synthetic0129abcdefghijklmnop"], "context": "toml"}
+{"id": "json-NPM-130", "text": "{\"NPM_TOKEN\": \"npm_synthetic0130abcdefghijklmnop\", \"ok\": true}", "needles": ["npm_synthetic0130abcdefghijklmnop"], "context": "json"}
+{"id": "ini-NPM-131", "text": "[default]\nNPM_TOKEN=npm_synthetic0131abcdefghijklmnop\n", "needles": ["npm_synthetic0131abcdefghijklmnop"], "context": "ini"}
+{"id": "shell-NPM-132", "text": "$ export NPM_TOKEN=npm_synthetic0132abcdefghijklmnop\n$ echo done\n", "needles": ["npm_synthetic0132abcdefghijklmnop"], "context": "shell"}
+{"id": "compose-NPM-133", "text": "services:\n  api:\n    environment:\n      NPM_TOKEN: npm_synthetic0133abcdefghijklmnop\n", "needles": ["npm_synthetic0133abcdefghijklmnop"], "context": "compose"}
+{"id": "ci-NPM-134", "text": "##[group]Run deploy\nNPM_TOKEN=npm_synthetic0134abcdefghijklmnop\n##[endgroup]\n", "needles": ["npm_synthetic0134abcdefghijklmnop"], "context": "ci"}
+{"id": "stack-NPM-135", "text": "Traceback (most recent call last):\n  File \"app.py\", line 9, in <module>\nRuntimeError: auth failed for npm_synthetic0135abcdefghijklmnop\n", "needles": ["npm_synthetic0135abcdefghijklmnop"], "context": "stack"}
+{"id": "curl-NPM-136", "text": "curl -H 'X-Api-Key: npm_synthetic0136abcdefghijklmnop' https://api.example.test/v1\n", "needles": ["npm_synthetic0136abcdefghijklmnop"], "context": "curl"}
+{"id": "python-NPM-137", "text": "TOKEN = \"npm_synthetic0137abcdefghijklmnop\"\nprint('ready')\n", "needles": ["npm_synthetic0137abcdefghijklmnop"], "context": "python"}
+{"id": "javascript-NPM-138", "text": "const token = 'npm_synthetic0138abcdefghijklmnop';\nmodule.exports = token;\n", "needles": ["npm_synthetic0138abcdefghijklmnop"], "context": "javascript"}
+{"id": "rust-NPM-139", "text": "const TOKEN: &str = \"npm_synthetic0139abcdefghijklmnop\";\n", "needles": ["npm_synthetic0139abcdefghijklmnop"], "context": "rust"}
+{"id": "markdown-NPM-140", "text": "Do not commit this.\n\n```\nNPM_TOKEN=npm_synthetic0140abcdefghijklmnop\n```\n", "needles": ["npm_synthetic0140abcdefghijklmnop"], "context": "markdown"}
+{"id": "diff-NPM-141", "text": "diff --git a/config.env b/config.env\n--- a/config.env\n+++ b/config.env\n@@ -1 +1 @@\n-NPM_TOKEN=old\n+NPM_TOKEN=npm_synthetic0141abcdefghijklmnop\n", "needles": ["npm_synthetic0141abcdefghijklmnop"], "context": "diff"}
+{"id": "error-NPM-142", "text": "error: request failed: invalid credential npm_synthetic0142abcdefghijklmnop\n", "needles": ["npm_synthetic0142abcdefghijklmnop"], "context": "error"}
+{"id": "query-NPM-143", "text": "GET /v1/items?NPM_TOKEN=npm_synthetic0143abcdefghijklmnop&limit=10 HTTP/1.1\n", "needles": ["npm_synthetic0143abcdefghijklmnop"], "context": "query"}
+{"id": "auth-header-JWT-144", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1000In0.sig1000valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1000In0.sig1000valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-145", "text": "curl -H \"Authorization: Bearer bearerToken1100abcdEF\" https://example.test\n", "needles": ["bearerToken1100abcdEF"], "context": "curl"}
+{"id": "env-URL-146", "text": "DATABASE_URL=postgres://app:DbPass1200xY9@db.internal:5432/app\n", "needles": ["DbPass1200xY9"], "context": "env"}
+{"id": "dotenv-ENV-147", "text": "API_TOKEN=envSecret1300Value99\n", "needles": ["envSecret1300Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-148", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1400\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1400"], "context": "pem-file"}
+{"id": "aws-pair-AWS-149", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1500KEYA\naws_access_key_id = AKIA1500EXAMP0KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1500KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-150", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1001In0.sig1001valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1001In0.sig1001valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-151", "text": "curl -H \"Authorization: Bearer bearerToken1101abcdEF\" https://example.test\n", "needles": ["bearerToken1101abcdEF"], "context": "curl"}
+{"id": "env-URL-152", "text": "DATABASE_URL=postgres://app:DbPass1201xY9@db.internal:5432/app\n", "needles": ["DbPass1201xY9"], "context": "env"}
+{"id": "dotenv-ENV-153", "text": "API_TOKEN=envSecret1301Value99\n", "needles": ["envSecret1301Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-154", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1401\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1401"], "context": "pem-file"}
+{"id": "aws-pair-AWS-155", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1501KEYA\naws_access_key_id = AKIA1501EXAMP1KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1501KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-156", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1002In0.sig1002valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1002In0.sig1002valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-157", "text": "curl -H \"Authorization: Bearer bearerToken1102abcdEF\" https://example.test\n", "needles": ["bearerToken1102abcdEF"], "context": "curl"}
+{"id": "env-URL-158", "text": "DATABASE_URL=postgres://app:DbPass1202xY9@db.internal:5432/app\n", "needles": ["DbPass1202xY9"], "context": "env"}
+{"id": "dotenv-ENV-159", "text": "API_TOKEN=envSecret1302Value99\n", "needles": ["envSecret1302Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-160", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1402\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1402"], "context": "pem-file"}
+{"id": "aws-pair-AWS-161", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1502KEYA\naws_access_key_id = AKIA1502EXAMP2KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1502KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-162", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1003In0.sig1003valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1003In0.sig1003valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-163", "text": "curl -H \"Authorization: Bearer bearerToken1103abcdEF\" https://example.test\n", "needles": ["bearerToken1103abcdEF"], "context": "curl"}
+{"id": "env-URL-164", "text": "DATABASE_URL=postgres://app:DbPass1203xY9@db.internal:5432/app\n", "needles": ["DbPass1203xY9"], "context": "env"}
+{"id": "dotenv-ENV-165", "text": "API_TOKEN=envSecret1303Value99\n", "needles": ["envSecret1303Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-166", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1403\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1403"], "context": "pem-file"}
+{"id": "aws-pair-AWS-167", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1503KEYA\naws_access_key_id = AKIA1503EXAMP3KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1503KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-168", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1004In0.sig1004valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1004In0.sig1004valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-169", "text": "curl -H \"Authorization: Bearer bearerToken1104abcdEF\" https://example.test\n", "needles": ["bearerToken1104abcdEF"], "context": "curl"}
+{"id": "env-URL-170", "text": "DATABASE_URL=postgres://app:DbPass1204xY9@db.internal:5432/app\n", "needles": ["DbPass1204xY9"], "context": "env"}
+{"id": "dotenv-ENV-171", "text": "API_TOKEN=envSecret1304Value99\n", "needles": ["envSecret1304Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-172", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1404\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1404"], "context": "pem-file"}
+{"id": "aws-pair-AWS-173", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1504KEYA\naws_access_key_id = AKIA1504EXAMP4KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1504KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-174", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1005In0.sig1005valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1005In0.sig1005valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-175", "text": "curl -H \"Authorization: Bearer bearerToken1105abcdEF\" https://example.test\n", "needles": ["bearerToken1105abcdEF"], "context": "curl"}
+{"id": "env-URL-176", "text": "DATABASE_URL=postgres://app:DbPass1205xY9@db.internal:5432/app\n", "needles": ["DbPass1205xY9"], "context": "env"}
+{"id": "dotenv-ENV-177", "text": "API_TOKEN=envSecret1305Value99\n", "needles": ["envSecret1305Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-178", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1405\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1405"], "context": "pem-file"}
+{"id": "aws-pair-AWS-179", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1505KEYA\naws_access_key_id = AKIA1505EXAMP5KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1505KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-180", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1006In0.sig1006valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1006In0.sig1006valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-181", "text": "curl -H \"Authorization: Bearer bearerToken1106abcdEF\" https://example.test\n", "needles": ["bearerToken1106abcdEF"], "context": "curl"}
+{"id": "env-URL-182", "text": "DATABASE_URL=postgres://app:DbPass1206xY9@db.internal:5432/app\n", "needles": ["DbPass1206xY9"], "context": "env"}
+{"id": "dotenv-ENV-183", "text": "API_TOKEN=envSecret1306Value99\n", "needles": ["envSecret1306Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-184", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1406\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1406"], "context": "pem-file"}
+{"id": "aws-pair-AWS-185", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1506KEYA\naws_access_key_id = AKIA1506EXAMP6KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1506KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-186", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1007In0.sig1007valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1007In0.sig1007valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-187", "text": "curl -H \"Authorization: Bearer bearerToken1107abcdEF\" https://example.test\n", "needles": ["bearerToken1107abcdEF"], "context": "curl"}
+{"id": "env-URL-188", "text": "DATABASE_URL=postgres://app:DbPass1207xY9@db.internal:5432/app\n", "needles": ["DbPass1207xY9"], "context": "env"}
+{"id": "dotenv-ENV-189", "text": "API_TOKEN=envSecret1307Value99\n", "needles": ["envSecret1307Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-190", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1407\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1407"], "context": "pem-file"}
+{"id": "aws-pair-AWS-191", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1507KEYA\naws_access_key_id = AKIA1507EXAMP7KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1507KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-192", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1008In0.sig1008valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1008In0.sig1008valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-193", "text": "curl -H \"Authorization: Bearer bearerToken1108abcdEF\" https://example.test\n", "needles": ["bearerToken1108abcdEF"], "context": "curl"}
+{"id": "env-URL-194", "text": "DATABASE_URL=postgres://app:DbPass1208xY9@db.internal:5432/app\n", "needles": ["DbPass1208xY9"], "context": "env"}
+{"id": "dotenv-ENV-195", "text": "API_TOKEN=envSecret1308Value99\n", "needles": ["envSecret1308Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-196", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1408\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1408"], "context": "pem-file"}
+{"id": "aws-pair-AWS-197", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1508KEYA\naws_access_key_id = AKIA1508EXAMP8KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1508KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-198", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1009In0.sig1009valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1009In0.sig1009valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-199", "text": "curl -H \"Authorization: Bearer bearerToken1109abcdEF\" https://example.test\n", "needles": ["bearerToken1109abcdEF"], "context": "curl"}
+{"id": "env-URL-200", "text": "DATABASE_URL=postgres://app:DbPass1209xY9@db.internal:5432/app\n", "needles": ["DbPass1209xY9"], "context": "env"}
+{"id": "dotenv-ENV-201", "text": "API_TOKEN=envSecret1309Value99\n", "needles": ["envSecret1309Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-202", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1409\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1409"], "context": "pem-file"}
+{"id": "aws-pair-AWS-203", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1509KEYA\naws_access_key_id = AKIA1509EXAMP9KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1509KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-204", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1010In0.sig1010valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1010In0.sig1010valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-205", "text": "curl -H \"Authorization: Bearer bearerToken1110abcdEF\" https://example.test\n", "needles": ["bearerToken1110abcdEF"], "context": "curl"}
+{"id": "env-URL-206", "text": "DATABASE_URL=postgres://app:DbPass1210xY9@db.internal:5432/app\n", "needles": ["DbPass1210xY9"], "context": "env"}
+{"id": "dotenv-ENV-207", "text": "API_TOKEN=envSecret1310Value99\n", "needles": ["envSecret1310Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-208", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1410\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1410"], "context": "pem-file"}
+{"id": "aws-pair-AWS-209", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1510KEYA\naws_access_key_id = AKIA1510EXAMP0KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1510KEYA"], "context": "aws-pair"}
+{"id": "auth-header-JWT-210", "text": "token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1011In0.sig1011valuexx\n", "needles": ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMt1011In0.sig1011valuexx"], "context": "auth-header"}
+{"id": "curl-AUTH-211", "text": "curl -H \"Authorization: Bearer bearerToken1111abcdEF\" https://example.test\n", "needles": ["bearerToken1111abcdEF"], "context": "curl"}
+{"id": "env-URL-212", "text": "DATABASE_URL=postgres://app:DbPass1211xY9@db.internal:5432/app\n", "needles": ["DbPass1211xY9"], "context": "env"}
+{"id": "dotenv-ENV-213", "text": "API_TOKEN=envSecret1311Value99\n", "needles": ["envSecret1311Value99"], "context": "dotenv"}
+{"id": "pem-file-PEM-214", "text": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1411\n-----END PRIVATE KEY-----\n", "needles": ["MIIBVgIBADANBgkqhkiG9w0BAQEFAASCATAwggEsSYN1411"], "context": "pem-file"}
+{"id": "aws-pair-AWS-215", "text": "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1511KEYA\naws_access_key_id = AKIA1511EXAMP1KEYAAA\n", "needles": ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEX1511KEYA"], "context": "aws-pair"}
+{"id": "jsonesc-0", "text": "{\"note\":\"token sk\\u002dsynthetic2000abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2000abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-0", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2100abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2100abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-0", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjAwYWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjAwYWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-0", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwMFZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwMFZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-1", "text": "{\"note\":\"token sk\\u002dsynthetic2001abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2001abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-1", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2101abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2101abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-1", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjAxYWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjAxYWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-1", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwMVZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwMVZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-2", "text": "{\"note\":\"token sk\\u002dsynthetic2002abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2002abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-2", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2102abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2102abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-2", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjAyYWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjAyYWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-2", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwMlZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwMlZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-3", "text": "{\"note\":\"token sk\\u002dsynthetic2003abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2003abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-3", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2103abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2103abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-3", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjAzYWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjAzYWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-3", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwM1ZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwM1ZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-4", "text": "{\"note\":\"token sk\\u002dsynthetic2004abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2004abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-4", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2104abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2104abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-4", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjA0YWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjA0YWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-4", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwNFZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwNFZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-5", "text": "{\"note\":\"token sk\\u002dsynthetic2005abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2005abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-5", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2105abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2105abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-5", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjA1YWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjA1YWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-5", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwNVZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwNVZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-6", "text": "{\"note\":\"token sk\\u002dsynthetic2006abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2006abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-6", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2106abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2106abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-6", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjA2YWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjA2YWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-6", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwNlZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwNlZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-7", "text": "{\"note\":\"token sk\\u002dsynthetic2007abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2007abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-7", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2107abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2107abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-7", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjA3YWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjA3YWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-7", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwN1ZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwN1ZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-8", "text": "{\"note\":\"token sk\\u002dsynthetic2008abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2008abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-8", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2108abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2108abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-8", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjA4YWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjA4YWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-8", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwOFZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwOFZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-9", "text": "{\"note\":\"token sk\\u002dsynthetic2009abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2009abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-9", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2109abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2109abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-9", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjA5YWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjA5YWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-9", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMwOVZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMwOVZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-10", "text": "{\"note\":\"token sk\\u002dsynthetic2010abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2010abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-10", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2110abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2110abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-10", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjEwYWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjEwYWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-10", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMxMFZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMxMFZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-11", "text": "{\"note\":\"token sk\\u002dsynthetic2011abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2011abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-11", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2111abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2111abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-11", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjExYWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjExYWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-11", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMxMVZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMxMVZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-12", "text": "{\"note\":\"token sk\\u002dsynthetic2012abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2012abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-12", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2112abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2112abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-12", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjEyYWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjEyYWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-12", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMxMlZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMxMlZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-13", "text": "{\"note\":\"token sk\\u002dsynthetic2013abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2013abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-13", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2113abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2113abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-13", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjEzYWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjEzYWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-13", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMxM1ZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMxM1ZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-14", "text": "{\"note\":\"token sk\\u002dsynthetic2014abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2014abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-14", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2114abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2114abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-14", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjE0YWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjE0YWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-14", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMxNFZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMxNFZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "jsonesc-15", "text": "{\"note\":\"token sk\\u002dsynthetic2015abcdefghijklmnopqrstuv\"}", "needles": ["sk\\u002dsynthetic2015abcdefghijklmnopqrstuv"], "context": "json-escaped"}
+{"id": "urlenc-15", "text": "https://example.test/callback?access_token=ghp%5Fsynthetic2115abcdefghijklmnopqr\n", "needles": ["ghp%5Fsynthetic2115abcdefghijklmnopqr"], "context": "url-encoded"}
+{"id": "b64-15", "text": "payload=c2tfbGl2ZV9zeW50aGV0aWMyMjE1YWJjZEVG\n", "needles": ["c2tfbGl2ZV9zeW50aGV0aWMyMjE1YWJjZEVG"], "context": "base64-wrapped"}
+{"id": "k8s-15", "text": "apiVersion: v1\nkind: Secret\ndata:\n  API_TOKEN: ZW52U2VjcmV0MjMxNVZhbHVlOTk=\n", "needles": ["ZW52U2VjcmV0MjMxNVZhbHVlOTk="], "context": "k8s-base64"}
+{"id": "split-0", "text": "sk-synthet\nic2400abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2400abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-1", "text": "sk-synthet\nic2401abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2401abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-2", "text": "sk-synthet\nic2402abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2402abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-3", "text": "sk-synthet\nic2403abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2403abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-4", "text": "sk-synthet\nic2404abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2404abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-5", "text": "sk-synthet\nic2405abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2405abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-6", "text": "sk-synthet\nic2406abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2406abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-7", "text": "sk-synthet\nic2407abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2407abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-8", "text": "sk-synthet\nic2408abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2408abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-9", "text": "sk-synthet\nic2409abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2409abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-10", "text": "sk-synthet\nic2410abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2410abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "split-11", "text": "sk-synthet\nic2411abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic2411abcdefghijklmnopqrstuv"], "context": "split-line"}
+{"id": "multi-0", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3000abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3100abcdefghijklmnopqr\npostgres://app:DbPass3200xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3000abcdefghijklmnopqrstuv", "ghp_synthetic3100abcdefghijklmnopqr", "DbPass3200xY9"], "context": "multi"}
+{"id": "multi-1", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3001abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3101abcdefghijklmnopqr\npostgres://app:DbPass3201xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3001abcdefghijklmnopqrstuv", "ghp_synthetic3101abcdefghijklmnopqr", "DbPass3201xY9"], "context": "multi"}
+{"id": "multi-2", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3002abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3102abcdefghijklmnopqr\npostgres://app:DbPass3202xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3002abcdefghijklmnopqrstuv", "ghp_synthetic3102abcdefghijklmnopqr", "DbPass3202xY9"], "context": "multi"}
+{"id": "multi-3", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3003abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3103abcdefghijklmnopqr\npostgres://app:DbPass3203xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3003abcdefghijklmnopqrstuv", "ghp_synthetic3103abcdefghijklmnopqr", "DbPass3203xY9"], "context": "multi"}
+{"id": "multi-4", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3004abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3104abcdefghijklmnopqr\npostgres://app:DbPass3204xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3004abcdefghijklmnopqrstuv", "ghp_synthetic3104abcdefghijklmnopqr", "DbPass3204xY9"], "context": "multi"}
+{"id": "multi-5", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3005abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3105abcdefghijklmnopqr\npostgres://app:DbPass3205xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3005abcdefghijklmnopqrstuv", "ghp_synthetic3105abcdefghijklmnopqr", "DbPass3205xY9"], "context": "multi"}
+{"id": "multi-6", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3006abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3106abcdefghijklmnopqr\npostgres://app:DbPass3206xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3006abcdefghijklmnopqrstuv", "ghp_synthetic3106abcdefghijklmnopqr", "DbPass3206xY9"], "context": "multi"}
+{"id": "multi-7", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3007abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3107abcdefghijklmnopqr\npostgres://app:DbPass3207xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3007abcdefghijklmnopqrstuv", "ghp_synthetic3107abcdefghijklmnopqr", "DbPass3207xY9"], "context": "multi"}
+{"id": "multi-8", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3008abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3108abcdefghijklmnopqr\npostgres://app:DbPass3208xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3008abcdefghijklmnopqrstuv", "ghp_synthetic3108abcdefghijklmnopqr", "DbPass3208xY9"], "context": "multi"}
+{"id": "multi-9", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3009abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3109abcdefghijklmnopqr\npostgres://app:DbPass3209xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3009abcdefghijklmnopqrstuv", "ghp_synthetic3109abcdefghijklmnopqr", "DbPass3209xY9"], "context": "multi"}
+{"id": "multi-10", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3010abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3110abcdefghijklmnopqr\npostgres://app:DbPass3210xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3010abcdefghijklmnopqrstuv", "ghp_synthetic3110abcdefghijklmnopqr", "DbPass3210xY9"], "context": "multi"}
+{"id": "multi-11", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3011abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3111abcdefghijklmnopqr\npostgres://app:DbPass3211xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3011abcdefghijklmnopqrstuv", "ghp_synthetic3111abcdefghijklmnopqr", "DbPass3211xY9"], "context": "multi"}
+{"id": "multi-12", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3012abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3112abcdefghijklmnopqr\npostgres://app:DbPass3212xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3012abcdefghijklmnopqrstuv", "ghp_synthetic3112abcdefghijklmnopqr", "DbPass3212xY9"], "context": "multi"}
+{"id": "multi-13", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3013abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3113abcdefghijklmnopqr\npostgres://app:DbPass3213xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3013abcdefghijklmnopqrstuv", "ghp_synthetic3113abcdefghijklmnopqr", "DbPass3213xY9"], "context": "multi"}
+{"id": "multi-14", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3014abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3114abcdefghijklmnopqr\npostgres://app:DbPass3214xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3014abcdefghijklmnopqrstuv", "ghp_synthetic3114abcdefghijklmnopqr", "DbPass3214xY9"], "context": "multi"}
+{"id": "multi-15", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3015abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3115abcdefghijklmnopqr\npostgres://app:DbPass3215xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3015abcdefghijklmnopqrstuv", "ghp_synthetic3115abcdefghijklmnopqr", "DbPass3215xY9"], "context": "multi"}
+{"id": "multi-16", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3016abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3116abcdefghijklmnopqr\npostgres://app:DbPass3216xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3016abcdefghijklmnopqrstuv", "ghp_synthetic3116abcdefghijklmnopqr", "DbPass3216xY9"], "context": "multi"}
+{"id": "multi-17", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3017abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3117abcdefghijklmnopqr\npostgres://app:DbPass3217xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3017abcdefghijklmnopqrstuv", "ghp_synthetic3117abcdefghijklmnopqr", "DbPass3217xY9"], "context": "multi"}
+{"id": "multi-18", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3018abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3118abcdefghijklmnopqr\npostgres://app:DbPass3218xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3018abcdefghijklmnopqrstuv", "ghp_synthetic3118abcdefghijklmnopqr", "DbPass3218xY9"], "context": "multi"}
+{"id": "multi-19", "text": "# deploy notes\nOPENAI_API_KEY=sk-synthetic3019abcdefghijklmnopqrstuv\ngithub token ghp_synthetic3119abcdefghijklmnopqr\npostgres://app:DbPass3219xY9@localhost/app\nregion=us-east-1\n", "needles": ["sk-synthetic3019abcdefghijklmnopqrstuv", "ghp_synthetic3119abcdefghijklmnopqr", "DbPass3219xY9"], "context": "multi"}
+{"id": "split-word-0", "text": "sk-synthetic\ncontinued 2500abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic", "2500abcdefghijklmnopqrstuv"], "context": "split-word"}
+{"id": "split-word-1", "text": "sk-synthetic\ncontinued 2501abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic", "2501abcdefghijklmnopqrstuv"], "context": "split-word"}
+{"id": "split-word-2", "text": "sk-synthetic\ncontinued 2502abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic", "2502abcdefghijklmnopqrstuv"], "context": "split-word"}
+{"id": "split-word-3", "text": "sk-synthetic\ncontinued 2503abcdefghijklmnopqrstuv\n", "needles": ["sk-synthetic", "2503abcdefghijklmnopqrstuv"], "context": "split-word"}

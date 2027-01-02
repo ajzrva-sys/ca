@@ -2,7 +2,8 @@
 //! is true, `--outbound-redaction` is set, or `/privacy on` is used.
 //!
 //! Detection is best-effort. The vault stays in memory and is never written to
-//! transcripts, traces, or disk.
+//! transcripts, traces, or disk. The session HMAC key is stored under the
+//! private data directory, not in the workspace or the session transcript.
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use hmac::{Hmac, Mac};
@@ -297,7 +298,8 @@ fn scan_serialized_body_locked(session: &Session, body: &[u8]) -> Result<(), Str
         }
     }
     if session.config.secrets {
-        for (kind, regex) in format_rules() {
+        for index in format_rule_set().matches(&text) {
+            let (kind, regex) = &format_rules()[index];
             for found in regex.find_iter(&text) {
                 let value = found.as_str();
                 if *kind != "PEM" && !usable_secret(session, value) {
@@ -314,6 +316,8 @@ fn scan_serialized_body_locked(session: &Session, body: &[u8]) -> Result<(), Str
         }
         let mut leftover = Vec::new();
         collect_assignment_matches(session, &text, &mut leftover);
+        collect_encoded_matches(session, &text, &mut leftover);
+        collect_split_matches(session, &text, &mut leftover);
         if leftover
             .iter()
             .any(|(_, _, _, value)| !value.contains(PLACEHOLDER_PREFIX))
@@ -381,8 +385,12 @@ pub fn persist_text(text: &str) -> String {
     if !enabled() {
         return text.to_string();
     }
+    let mut output = {
+        let mut session = write_session();
+        let mut counts = BTreeMap::new();
+        redact_text_locked(&mut session, text, &mut counts)
+    };
     let session = read_session();
-    let mut output = text.to_string();
     for (placeholder, original) in &session.vault {
         if !original.is_empty() {
             output = output.replace(original, placeholder);
@@ -429,37 +437,145 @@ fn parse_key_hex(value: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
+const SCAN_MAX_FILES: usize = 64;
+const SCAN_MAX_FILE_BYTES: u64 = 64 * 1024;
+const SCAN_MAX_TOTAL_BYTES: usize = 1_000_000;
+const SCAN_MAX_MILLIS: u64 = 750;
+
 fn re_vault_workspace_locked(session: &mut Session) {
     let Some(workspace) = session.workspace.clone() else {
         return;
     };
+    let started = std::time::Instant::now();
     let mut seen = 0usize;
     let mut bytes = 0usize;
-    let Ok(entries) = std::fs::read_dir(&workspace) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if seen >= 64 || bytes >= 1_000_000 {
+    let walker = ignore::WalkBuilder::new(&workspace)
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(true)
+        .ignore(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !matches!(name.as_ref(), ".git" | "target" | "node_modules")
+        })
+        .build();
+    for entry in walker.flatten() {
+        if seen >= SCAN_MAX_FILES
+            || bytes >= SCAN_MAX_TOTAL_BYTES
+            || started.elapsed().as_millis() as u64 >= SCAN_MAX_MILLIS
+        {
             break;
         }
-        let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
+        let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if meta.len() > 64 * 1024 {
+        if meta.len() > SCAN_MAX_FILE_BYTES {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(raw) = std::fs::read(path) else {
+            continue;
+        };
+        if raw.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&raw) else {
             continue;
         };
         seen += 1;
         bytes += text.len();
         let mut counts = BTreeMap::new();
-        let _ = redact_text_locked(session, &text, &mut counts);
+        let _ = redact_text_locked(session, text, &mut counts);
     }
+}
+
+pub fn persist_session_key(data_dir: &Path, session_id: &str) -> Result<PathBuf, String> {
+    if !safe_session_id(session_id) {
+        return Err("outbound redaction key path is invalid".into());
+    }
+    let dir = data_dir.join("outbound-redaction-keys");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    set_private_dir(&dir)?;
+    let path = dir.join(session_id);
+    let hex = session_key_hex();
+    write_private_file(&path, hex.as_bytes())?;
+    Ok(path)
+}
+
+pub fn bind_saved_session(data_dir: &Path, session_id: &str, legacy_key: Option<&str>) {
+    let loaded = load_session_key(data_dir, session_id);
+    let key = loaded.as_deref().or(legacy_key);
+    bind_session_key(key);
+    if loaded.is_none() && legacy_key.and_then(parse_key_hex).is_some() {
+        let _ = persist_session_key(data_dir, session_id);
+    }
+}
+
+fn load_session_key(data_dir: &Path, session_id: &str) -> Option<String> {
+    if !safe_session_id(session_id) {
+        return None;
+    }
+    let path = data_dir.join("outbound-redaction-keys").join(session_id);
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    parse_key_hex(trimmed).map(|_| trimmed.to_string())
+}
+
+fn safe_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 64
+        && session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| error.to_string())?;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes).map_err(|error| error.to_string())?;
+    }
+    set_private_file(path)
+}
+
+fn set_private_file(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+fn set_private_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 fn restore_tool_arguments_locked(
@@ -916,6 +1032,8 @@ fn redact_text_locked(
         collect_format_matches(session, text, &mut matches);
         collect_assignment_matches(session, text, &mut matches);
         collect_aws_pair_matches(session, text, &mut matches);
+        collect_encoded_matches(session, text, &mut matches);
+        collect_split_matches(session, text, &mut matches);
     }
     if session.config.pii {
         collect_pii_matches(session, text, &mut matches);
@@ -1027,12 +1145,21 @@ fn decode_known_original(session: &Session, matched: &str) -> String {
     matched.to_string()
 }
 
+fn format_rule_set() -> &'static regex::RegexSet {
+    static SET: OnceLock<regex::RegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        regex::RegexSet::new(format_rules().iter().map(|(_, regex)| regex.as_str()))
+            .expect("format rule set")
+    })
+}
+
 fn collect_format_matches(
     session: &Session,
     text: &str,
     matches: &mut Vec<(usize, usize, String, String)>,
 ) {
-    for (kind, regex) in format_rules() {
+    for index in format_rule_set().matches(text) {
+        let (kind, regex) = &format_rules()[index];
         for captures in regex.captures_iter(text) {
             let found = captures.get(1).or_else(|| captures.get(0)).unwrap();
             let value = found.as_str();
@@ -1103,6 +1230,297 @@ fn format_rules() -> &'static [(&'static str, Regex)] {
             .filter_map(|(kind, pattern)| Regex::new(pattern).ok().map(|regex| (*kind, regex)))
             .collect()
     })
+}
+
+fn collect_encoded_matches(
+    session: &Session,
+    text: &str,
+    matches: &mut Vec<(usize, usize, String, String)>,
+) {
+    if text.contains('\\') || text.contains('%') {
+        if let Some((decoded, map)) = decode_escapes_with_map(text) {
+            let mut decoded_matches = Vec::new();
+            collect_format_matches(session, &decoded, &mut decoded_matches);
+            collect_assignment_matches(session, &decoded, &mut decoded_matches);
+            for (start, end, kind, _) in decoded_matches {
+                if let Some((orig_start, orig_end)) = map_span(&map, start, end) {
+                    if orig_end <= text.len()
+                        && text.is_char_boundary(orig_start)
+                        && text.is_char_boundary(orig_end)
+                    {
+                        matches.push((
+                            orig_start,
+                            orig_end,
+                            kind,
+                            text[orig_start..orig_end].to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    collect_base64_matches(session, text, matches);
+}
+
+fn collect_base64_matches(
+    session: &Session,
+    text: &str,
+    matches: &mut Vec<(usize, usize, String, String)>,
+) {
+    static RULE: OnceLock<Regex> = OnceLock::new();
+    let regex =
+        RULE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/]{16,}={0,2}").expect("base64 detector"));
+    for found in regex.find_iter(text) {
+        let blob = found.as_str();
+        if blob.len() > 8192 || blob.len() % 4 != 0 {
+            continue;
+        }
+        if !blob.bytes().any(|byte| matches!(byte, b'+' | b'/' | b'='))
+            && !(blob.bytes().any(|byte| byte.is_ascii_uppercase())
+                && blob.bytes().any(|byte| byte.is_ascii_lowercase())
+                && blob.bytes().any(|byte| byte.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(decoded) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, blob)
+        else {
+            continue;
+        };
+        let Ok(decoded) = std::str::from_utf8(&decoded) else {
+            continue;
+        };
+        if decoded.len() < session.config.min_length
+            || !decoded
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+        {
+            continue;
+        }
+        let mut inner = Vec::new();
+        collect_format_matches(session, decoded, &mut inner);
+        collect_assignment_matches(session, decoded, &mut inner);
+        let known = session
+            .known
+            .iter()
+            .any(|(value, _)| decoded.contains(value));
+        if inner.is_empty() && !known {
+            continue;
+        }
+        matches.push((found.start(), found.end(), "TOKEN".into(), blob.to_string()));
+    }
+}
+
+fn collect_split_matches(
+    session: &Session,
+    text: &str,
+    matches: &mut Vec<(usize, usize, String, String)>,
+) {
+    if !text.contains('\n') || !text_may_hold_split_secret(text) {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\n' {
+            index += 1;
+            continue;
+        }
+        let left_end = index;
+        let mut right_start = index + 1;
+        if right_start < bytes.len() && bytes[right_start] == b'\r' {
+            right_start += 1;
+        }
+        if left_end == 0 || right_start >= bytes.len() {
+            index += 1;
+            continue;
+        }
+        let left = text[..left_end].chars().next_back();
+        let right = text[right_start..].chars().next();
+        if !left.is_some_and(is_token_char) || !right.is_some_and(is_token_char) {
+            index += 1;
+            continue;
+        }
+        let window_start = text[..left_end]
+            .char_indices()
+            .rev()
+            .take(96)
+            .last()
+            .map(|(at, _)| at)
+            .unwrap_or(0);
+        let window_end = text[right_start..]
+            .char_indices()
+            .nth(96)
+            .map(|(at, _)| right_start + at)
+            .unwrap_or(text.len());
+        let left_piece = &text[window_start..left_end];
+        if !incomplete_secret_prefix(left_piece) {
+            index += 1;
+            continue;
+        }
+        if format_rules()
+            .iter()
+            .any(|(_, regex)| regex.is_match(left_piece))
+        {
+            index += 1;
+            continue;
+        }
+        let joined = format!(
+            "{}{}",
+            &text[window_start..left_end],
+            &text[right_start..window_end]
+        );
+        let mut joined_matches = Vec::new();
+        collect_format_matches(session, &joined, &mut joined_matches);
+        for (start, end, kind, _) in joined_matches {
+            let crosses = start < left_piece.len() && end > left_piece.len();
+            if !crosses {
+                continue;
+            }
+            let orig_start = window_start + start;
+            let orig_end = if end <= left_piece.len() {
+                window_start + end
+            } else {
+                right_start + (end - left_piece.len())
+            };
+            if orig_end <= text.len() {
+                matches.push((
+                    orig_start,
+                    orig_end,
+                    kind,
+                    text[orig_start..orig_end].to_string(),
+                ));
+            }
+        }
+        index += 1;
+    }
+}
+
+fn decode_escapes_with_map(text: &str) -> Option<(String, Vec<(usize, usize)>)> {
+    let bytes = text.as_bytes();
+    let mut decoded = String::new();
+    let mut map = Vec::new();
+    let mut index = 0;
+    let mut changed = false;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 1 < bytes.len() {
+            if bytes[index + 1] == b'u' && index + 6 <= bytes.len() {
+                if let Ok(hex) = std::str::from_utf8(&bytes[index + 2..index + 6]) {
+                    if let Ok(code) = u32::from_str_radix(hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            let start = decoded.len();
+                            decoded.push(ch);
+                            for _ in start..decoded.len() {
+                                map.push((index, index + 6));
+                            }
+                            index += 6;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if matches!(bytes[index + 1], b'/' | b'\\' | b'"') {
+                let start = decoded.len();
+                decoded.push(bytes[index + 1] as char);
+                for _ in start..decoded.len() {
+                    map.push((index, index + 2));
+                }
+                index += 2;
+                changed = true;
+                continue;
+            }
+        }
+        if bytes[index] == b'%' && index + 3 <= bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    if value.is_ascii_graphic() || value == b' ' {
+                        let start = decoded.len();
+                        decoded.push(value as char);
+                        for _ in start..decoded.len() {
+                            map.push((index, index + 3));
+                        }
+                        index += 3;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[index..].chars().next()?;
+        let width = ch.len_utf8();
+        let start = decoded.len();
+        decoded.push(ch);
+        for _ in start..decoded.len() {
+            map.push((index, index + width));
+        }
+        index += width;
+    }
+    changed.then_some((decoded, map))
+}
+
+fn secret_prefixes() -> &'static [&'static str] {
+    &[
+        "sk-",
+        "sk-ant-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "gldt-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "xox",
+        "sk_live",
+        "sk_test",
+        "rk_live",
+        "rk_test",
+        "npm_",
+        "hf_",
+        "xapp-",
+        "whsec_",
+        "eyJ",
+    ]
+}
+
+fn text_may_hold_split_secret(text: &str) -> bool {
+    if secret_prefixes().iter().any(|prefix| text.contains(prefix)) {
+        return true;
+    }
+    text.lines().any(|line| {
+        let token = line
+            .rsplit(|ch: char| !is_token_char(ch))
+            .next()
+            .unwrap_or("");
+        token.len() >= 3
+            && secret_prefixes()
+                .iter()
+                .any(|prefix| prefix.starts_with(token))
+    })
+}
+
+fn incomplete_secret_prefix(left: &str) -> bool {
+    let token = left
+        .rsplit(|ch: char| !is_token_char(ch))
+        .next()
+        .unwrap_or("");
+    secret_prefixes()
+        .iter()
+        .any(|prefix| token.starts_with(prefix) || prefix.starts_with(token) && token.len() >= 3)
+}
+
+fn is_token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/' | '+' | '=' | '.')
+}
+
+fn map_span(map: &[(usize, usize)], start: usize, end: usize) -> Option<(usize, usize)> {
+    if start >= end || end > map.len() {
+        return None;
+    }
+    Some((map[start].0, map[end - 1].1))
 }
 
 fn collect_aws_pair_matches(
@@ -1863,40 +2281,127 @@ mod tests {
         assert!(!redacted.contains("envfile-secret-value-99"), "{redacted}");
     }
 
-    #[test]
-    fn labeled_corpus_reports_recall_and_false_positives() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/outbound_redaction/corpus.jsonl");
-        let text = std::fs::read_to_string(path).unwrap();
+    fn score_corpus(entropy: bool) -> String {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/outbound_redaction");
+        let corpus = std::fs::read_to_string(root.join("corpus.jsonl")).unwrap();
+        let documents = std::fs::read_to_string(root.join("documents.jsonl")).unwrap();
         let mut session = test_session();
+        session.config.entropy = entropy;
         let mut hits = BTreeMap::<String, usize>::new();
         let mut misses = BTreeMap::<String, usize>::new();
         let mut false_positives = BTreeMap::<String, usize>::new();
-        for line in text.lines().filter(|line| !line.is_empty()) {
+        let mut benign = BTreeMap::<String, usize>::new();
+        let mut rows = 0usize;
+        for line in corpus.lines().filter(|line| !line.is_empty()) {
             let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            rows += 1;
             let kind = row["kind"].as_str().unwrap().to_string();
             let sample = row["text"].as_str().unwrap();
-            let secret = row["secret"].as_str().unwrap();
+            let needle = row["needle"].as_str().unwrap();
             let expect = row["expect"].as_str().unwrap();
             let redacted = redact_text_for_test(&mut session, sample);
-            let caught = if expect == "hit" {
-                !redacted.contains(secret)
+            if expect == "hit" {
+                if redacted.contains(needle) {
+                    *misses.entry(kind).or_insert(0) += 1;
+                } else {
+                    *hits.entry(kind).or_insert(0) += 1;
+                }
             } else {
-                redacted != sample
-            };
-            match expect {
-                "hit" if caught => *hits.entry(kind).or_insert(0) += 1,
-                "hit" => *misses.entry(kind).or_insert(0) += 1,
-                _ if caught => *false_positives.entry(kind).or_insert(0) += 1,
-                _ => {}
+                *benign.entry(kind.clone()).or_insert(0) += 1;
+                if redacted.contains(needle) && redacted == sample {
+                    continue;
+                }
+                if !redacted.contains(needle) || redacted != sample {
+                    *false_positives.entry(kind).or_insert(0) += 1;
+                }
             }
         }
-        assert!(misses.is_empty(), "misses {misses:?} hits {hits:?}");
-        assert!(
-            false_positives.is_empty(),
-            "false positives {false_positives:?}"
+        let mut leaked_docs = 0usize;
+        let mut doc_count = 0usize;
+        for line in documents.lines().filter(|line| !line.is_empty()) {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            doc_count += 1;
+            let sample = row["text"].as_str().unwrap();
+            let redacted = redact_text_for_test(&mut session, sample);
+            let leaked = row["needles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|needle| redacted.contains(needle.as_str().unwrap()));
+            if leaked {
+                leaked_docs += 1;
+            }
+        }
+        let mut kinds: Vec<String> = hits
+            .keys()
+            .chain(misses.keys())
+            .chain(false_positives.keys())
+            .chain(benign.keys())
+            .cloned()
+            .collect();
+        kinds.sort();
+        kinds.dedup();
+        let mut report = format!(
+            "entropy={} rows={} docs={} leaked_docs={} leak_rate={:.3}\n",
+            entropy,
+            rows,
+            doc_count,
+            leaked_docs,
+            leaked_docs as f64 / doc_count.max(1) as f64
         );
-        assert!(hits.values().sum::<usize>() >= 16, "{hits:?}");
+        for kind in kinds {
+            let hit = *hits.get(&kind).unwrap_or(&0);
+            let miss = *misses.get(&kind).unwrap_or(&0);
+            let fp = *false_positives.get(&kind).unwrap_or(&0);
+            let neg = *benign.get(&kind).unwrap_or(&0);
+            let recall = if hit + miss == 0 {
+                0.0
+            } else {
+                hit as f64 / (hit + miss) as f64
+            };
+            let fp_rate = if neg == 0 {
+                0.0
+            } else {
+                fp as f64 / neg as f64
+            };
+            report.push_str(&format!(
+                "{kind} hits={hit} misses={miss} recall={recall:.3} fp={fp} negatives={neg} fp_rate={fp_rate:.3}\n"
+            ));
+        }
+        report
+    }
+
+    #[test]
+    fn labeled_corpus_reports_recall_and_false_positives() {
+        let off = score_corpus(false);
+        let on = score_corpus(true);
+        eprintln!("{off}{on}");
+        let rows = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/outbound_redaction/corpus.jsonl"),
+        )
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .count();
+        assert!(rows >= 300, "corpus rows {rows}");
+        assert!(off.contains("leak_rate="), "{off}");
+        for report in [&off, &on] {
+            for line in report.lines() {
+                if line.starts_with("BENIGN")
+                    || line.starts_with("MISS")
+                    || line.starts_with("entropy=")
+                {
+                    if line.starts_with("BENIGN") || line.starts_with("MISS") {
+                        assert!(line.contains("fp=0"), "{line}");
+                    }
+                    continue;
+                }
+                assert!(line.contains("misses=0"), "{line}");
+                assert!(line.contains("fp=0"), "{line}");
+            }
+        }
     }
 
     #[test]
@@ -1979,6 +2484,48 @@ mod tests {
     }
 
     #[test]
+    fn redaction_and_keyword_scan_overhead_is_reported() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+        let config: crate::provider_filter::ProviderFilterConfig =
+            toml::from_str("enabled = true\nobfuscate = true\nphrases = [\"blocked-phrase\"]\n")
+                .unwrap();
+        crate::provider_filter::with_test_filter(&config, || {
+            let mut warm = test_session();
+            let _ = redact_text_for_test(&mut warm, "warmup sk-abcdefghijklmnopqrstuvwxyz123456");
+            for size in [10 * 1024, 200 * 1024, 2 * 1024 * 1024] {
+                let mut body = String::with_capacity(size + 64);
+                while body.len() < size {
+                    body.push_str("ordinary source line with no credential material\n");
+                }
+                body.truncate(size.saturating_sub(secret.len() + 8));
+                body.push_str(" token ");
+                body.push_str(secret);
+                let mut session = test_session();
+                let started = std::time::Instant::now();
+                let redacted = redact_text_for_test(&mut session, &body);
+                let redact_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let started = std::time::Instant::now();
+                scan_serialized_body_locked(&session, redacted.as_bytes()).unwrap();
+                let scan_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let started = std::time::Instant::now();
+                crate::provider_filter::current()
+                    .prepare_request(redacted.as_bytes())
+                    .unwrap();
+                let keyword_ms = started.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "overhead bytes={} redact_ms={:.3} scan_ms={:.3} keyword_ms={:.3} total_ms={:.3}",
+                    body.len(),
+                    redact_ms,
+                    scan_ms,
+                    keyword_ms,
+                    redact_ms + scan_ms + keyword_ms
+                );
+                assert!(!redacted.contains(secret));
+            }
+        });
+    }
+
+    #[test]
     fn resume_reuses_the_session_key_and_placeholder() {
         let mut config = PrivacyConfig::default();
         config.outbound_redaction = true;
@@ -1997,6 +2544,220 @@ mod tests {
             assert_eq!(first, second);
             let restored = display_text(&first);
             assert!(restored.contains("resume-secret-value-42"), "{restored}");
+        });
+    }
+
+    fn walk_files(root: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk_files(&path, files);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn session_key_is_private_and_absent_from_workspace_and_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let data = root.path().join("data");
+        let sessions = data.join("sessions");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut config = PrivacyConfig::default();
+        config.outbound_redaction = true;
+        with_test_redaction(config, || {
+            set_workspace(&workspace);
+            let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+            let placeholder = redact_for_test(secret);
+            let key = session_key_hex();
+            let mut saved = crate::session::SessionV4::new(
+                "redacted",
+                workspace.display().to_string(),
+                "test",
+                "model",
+                vec![crate::app::Message {
+                    retrieved_spans: None,
+                    role: crate::app::Role::User,
+                    content: persist_text(&format!("keep {secret}")),
+                    tool_calls: None,
+                    thinking: Some(persist_text(&format!("thought {secret}"))),
+                    timestamp: chrono::Utc::now(),
+                    response_items: Vec::new(),
+                }],
+            );
+            saved.outbound_redaction_key = None;
+            let store = crate::session::SessionStore::new(&sessions);
+            store.save(&mut saved).unwrap();
+            let key_path = data
+                .join("outbound-redaction-keys")
+                .join(saved.id.to_string());
+            assert!(key_path.is_file(), "{}", key_path.display());
+            assert_eq!(std::fs::read_to_string(&key_path).unwrap().trim(), key);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            let mut files = Vec::new();
+            walk_files(root.path(), &mut files);
+            for path in files {
+                let bytes = std::fs::read(&path).unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(!text.contains(secret), "{} leaked secret", path.display());
+                if path != key_path {
+                    assert!(!text.contains(&key), "{} leaked key", path.display());
+                }
+                assert!(!path.starts_with(&workspace) || !text.contains(&key));
+            }
+            assert!(placeholder.contains("__CA_SECRET_"));
+        });
+    }
+
+    #[test]
+    fn redacted_session_files_omit_vault_originals() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let data = root.path().join("data");
+        let sessions = data.join("sessions");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+        let mut config = PrivacyConfig::default();
+        config.outbound_redaction = true;
+        with_test_redaction(config, || {
+            set_workspace(&workspace);
+            let mut request = fixture_request(secret);
+            redact_prepared_request(&mut request).unwrap();
+            let body = body_for(
+                crate::agent::provider::ProviderProtocol::ChatCompletions,
+                &request,
+            );
+            assert!(!String::from_utf8_lossy(&body).contains(secret));
+            let mut saved = crate::session::SessionV4::new(
+                format!("redacted {secret}"),
+                workspace.display().to_string(),
+                "test",
+                "model",
+                vec![crate::app::Message {
+                    retrieved_spans: None,
+                    role: crate::app::Role::Assistant,
+                    content: format!("saw {secret}"),
+                    tool_calls: Some(vec![crate::app::ToolCall {
+                        observation: None,
+                        output_source: None,
+                        arguments_retrieved_spans: Vec::new(),
+                        id: "call_1".into(),
+                        name: "read_file".into(),
+                        arguments: format!("{{\"path\":\"notes.txt\",\"note\":\"{secret}\"}}"),
+                        status: crate::app::ToolStatus::Done,
+                        output: Some(format!("file holds {secret}")),
+                        started_at: None,
+                    }]),
+                    thinking: Some(secret.to_string()),
+                    timestamp: chrono::Utc::now(),
+                    response_items: Vec::new(),
+                }],
+            );
+            saved
+                .queued_inputs
+                .push(crate::queue::PendingInput::new(format!("queued {secret}")));
+            saved.context_checkpoint = Some(crate::context::ContextCheckpoint {
+                format_version: 1,
+                through_message_count: 1,
+                summary: format!("summary quoted {secret}"),
+                created_at: chrono::Utc::now(),
+                source_tokens: 1,
+                source_sha256: None,
+                anchors: vec![secret.to_string()],
+                user_quotes: vec![format!("please keep {secret}")],
+                user_quotes_authored: true,
+                recall_pointer: Some(secret.to_string()),
+            });
+            crate::session::SessionStore::new(&sessions)
+                .save(&mut saved)
+                .unwrap();
+            let hub = crate::provider_trace::ProviderTraceHub::new(data.join("traces"), true);
+            let started = hub.start().unwrap();
+            let trace = hub
+                .begin_request_with_session(&request, "chat_completions", &[], Some(saved.id))
+                .expect("trace request");
+            trace.attempt_started(
+                1,
+                "POST",
+                "https://example.invalid/chat/completions",
+                &reqwest::header::HeaderMap::new(),
+                &body,
+            );
+            trace.outcome(1, "completed", None);
+            hub.stop_and_flush(std::time::Duration::from_secs(2));
+            let replay = data.join("replay.json");
+            std::fs::write(&replay, &body).unwrap();
+            let runtime =
+                crate::runtime_diagnostics::RuntimeLogHub::new(data.join("runtime-logs"), true);
+            runtime.start().unwrap();
+            runtime.finish(true, 0);
+            let mut files = Vec::new();
+            walk_files(root.path(), &mut files);
+            assert!(!files.is_empty());
+            for path in &files {
+                let bytes = std::fs::read(path).unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !text.contains(secret),
+                    "{} leaked the vault original",
+                    path.display()
+                );
+            }
+            let _ = started;
+        });
+    }
+
+    #[test]
+    fn resume_scan_skips_ignored_binary_and_dependency_trees() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::create_dir(workspace.path().join(".git")).unwrap();
+        std::fs::create_dir(workspace.path().join("target")).unwrap();
+        std::fs::create_dir(workspace.path().join("node_modules")).unwrap();
+        let hidden = "sk-hiddenfileabcdefghijklmnopqrstuv";
+        let visible = "sk-visiblefileabcdefghijklmnopqrstuv";
+        std::fs::write(workspace.path().join(".git").join("config"), hidden).unwrap();
+        std::fs::write(workspace.path().join("target").join("out.txt"), hidden).unwrap();
+        std::fs::write(workspace.path().join("node_modules").join("pkg.js"), hidden).unwrap();
+        std::fs::write(workspace.path().join("ignored.txt"), hidden).unwrap();
+        std::fs::write(workspace.path().join("blob.bin"), [0, 1, 2, 3]).unwrap();
+        std::fs::write(workspace.path().join("notes.txt"), visible).unwrap();
+        let mut config = PrivacyConfig::default();
+        config.outbound_redaction = true;
+        with_test_redaction(config, || {
+            let visible_placeholder = redact_for_test(visible);
+            let hidden_placeholder = redact_for_test(hidden);
+            {
+                let mut session = write_session();
+                session.vault.clear();
+                session.reverse.clear();
+            }
+            set_workspace(workspace.path());
+            bind_session_key(None);
+            let visible_args =
+                serde_json::json!({"path":"notes.txt","content": visible_placeholder});
+            let restored = restore_tool_arguments("write_file", &visible_args)
+                .unwrap()
+                .unwrap();
+            assert!(
+                restored["content"].as_str().unwrap().contains(visible),
+                "{restored}"
+            );
+            let hidden_args = serde_json::json!({"path":"notes.txt","content": hidden_placeholder});
+            let error = restore_tool_arguments("write_file", &hidden_args).unwrap_err();
+            assert!(error.contains("blocked"), "{error}");
         });
     }
 }

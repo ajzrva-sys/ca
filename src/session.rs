@@ -739,6 +739,174 @@ impl SessionV4 {
         }
         Ok(())
     }
+
+    pub fn persist_outbound_secrets(&mut self) {
+        if !crate::outbound_redaction::enabled() {
+            return;
+        }
+        self.title = crate::outbound_redaction::persist_text(&self.title);
+        for message in &mut self.messages {
+            persist_message_secrets(message);
+        }
+        if let Some(checkpoint) = self.context_checkpoint.as_mut() {
+            checkpoint.summary = crate::outbound_redaction::persist_text(&checkpoint.summary);
+            for anchor in &mut checkpoint.anchors {
+                *anchor = crate::outbound_redaction::persist_text(anchor);
+            }
+            for quote in &mut checkpoint.user_quotes {
+                *quote = crate::outbound_redaction::persist_text(quote);
+            }
+            if let Some(pointer) = checkpoint.recall_pointer.as_mut() {
+                *pointer = crate::outbound_redaction::persist_text(pointer);
+            }
+            checkpoint.format_version = 1;
+            checkpoint.source_sha256 = None;
+        }
+        for frame in &mut self.host_contexts {
+            frame.persist_outbound_secrets();
+        }
+        for input in &mut self.queued_inputs {
+            input.text = crate::outbound_redaction::persist_text(&input.text);
+        }
+        for summary in &mut self.agent_summaries {
+            summary.summary = crate::outbound_redaction::persist_text(&summary.summary);
+        }
+        for summary in &mut self.transcript_agent_summaries {
+            summary.task = crate::outbound_redaction::persist_text(&summary.task);
+            summary.summary = crate::outbound_redaction::persist_text(&summary.summary);
+        }
+        persist_work_state_secrets(&mut self.work_state);
+        for record in &mut self.review_records {
+            record.scope = crate::outbound_redaction::persist_text(&record.scope);
+            record.summary = crate::outbound_redaction::persist_text(&record.summary);
+            for finding in &mut record.findings {
+                finding.title = crate::outbound_redaction::persist_text(&finding.title);
+                finding.rationale = crate::outbound_redaction::persist_text(&finding.rationale);
+                finding.suggested_validation =
+                    crate::outbound_redaction::persist_text(&finding.suggested_validation);
+                if let Some(fix) = finding.fix.as_mut() {
+                    *fix = crate::outbound_redaction::persist_text(fix);
+                }
+            }
+        }
+        for group in &mut self.agent_groups {
+            group.label = crate::outbound_redaction::persist_text(&group.label);
+            for entry in &mut group.entries {
+                entry.body = crate::outbound_redaction::persist_text(&entry.body);
+                if let Some(source) = entry.source.as_mut() {
+                    *source = crate::outbound_redaction::persist_text(source);
+                }
+            }
+            group.entries_sha256 = crate::agent::group::entries_digest(&group.entries);
+        }
+        if let Some(goal) = self.goal_state.as_mut() {
+            goal.condition = crate::outbound_redaction::persist_text(&goal.condition);
+            if let Some(note) = goal.pause_note.as_mut() {
+                *note = crate::outbound_redaction::persist_text(note);
+            }
+            if let Some(evaluation) = goal.last_evaluation.as_mut() {
+                evaluation.rationale =
+                    crate::outbound_redaction::persist_text(&evaluation.rationale);
+                evaluation.feedback = crate::outbound_redaction::persist_text(&evaluation.feedback);
+                for item in &mut evaluation.evidence {
+                    *item = crate::outbound_redaction::persist_text(item);
+                }
+            }
+        }
+        if let Some(run) = self.workflow_run.as_mut() {
+            for step in &mut run.steps {
+                if let Some(output) = step.output.as_mut() {
+                    *output = crate::outbound_redaction::persist_text(output);
+                }
+                if let Some(error) = step.error.as_mut() {
+                    *error = crate::outbound_redaction::persist_text(error);
+                }
+                step.last_text = crate::outbound_redaction::persist_text(&step.last_text);
+            }
+        }
+        self.outbound_redaction_key = None;
+        let _ = self.derive_or_validate_context_checkpoint();
+    }
+}
+
+fn persist_message_secrets(message: &mut Message) {
+    message.content = crate::outbound_redaction::persist_text(&message.content);
+    if let Some(thinking) = message.thinking.as_mut() {
+        *thinking = crate::outbound_redaction::persist_text(thinking);
+    }
+    if let Some(calls) = message.tool_calls.as_mut() {
+        for call in calls {
+            call.arguments = crate::outbound_redaction::persist_text(&call.arguments);
+            if let Some(output) = call.output.as_mut() {
+                *output = crate::outbound_redaction::persist_text(output);
+            }
+        }
+    }
+    for item in &mut message.response_items {
+        persist_response_item_secrets(item);
+    }
+}
+
+fn persist_response_item_secrets(item: &mut crate::agent::stream::ProviderResponseItem) {
+    match item {
+        crate::agent::stream::ProviderResponseItem::ChatReasoning { content, .. } => {
+            *content = crate::outbound_redaction::persist_text(content);
+        }
+        crate::agent::stream::ProviderResponseItem::ResponsesOutput { item, .. } => {
+            persist_json_secrets(item);
+        }
+        crate::agent::stream::ProviderResponseItem::NativeContent { content, .. } => {
+            for part in content {
+                persist_json_secrets(part);
+            }
+        }
+    }
+}
+
+fn persist_json_secrets(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = crate::outbound_redaction::persist_text(text);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                persist_json_secrets(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                persist_json_secrets(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn persist_work_state_secrets(work: &mut crate::work::WorkState) {
+    if let Some(plan) = work.plan.as_mut() {
+        plan.title = crate::outbound_redaction::persist_text(&plan.title);
+        if let Some(body) = plan.body.as_mut() {
+            *body = crate::outbound_redaction::persist_text(body);
+        }
+        for task in &mut plan.tasks {
+            task.title = crate::outbound_redaction::persist_text(&task.title);
+            if let Some(reason) = task.blocked_reason.as_mut() {
+                *reason = crate::outbound_redaction::persist_text(reason);
+            }
+        }
+        for decision in &mut plan.decisions {
+            *decision = crate::outbound_redaction::persist_text(decision);
+        }
+    }
+    for event in &mut work.events {
+        event.summary = crate::outbound_redaction::persist_text(&event.summary);
+    }
+    if let Some(notice) = work.historical_notice.as_mut() {
+        *notice = crate::outbound_redaction::persist_text(notice);
+    }
+    for todo in &mut work.session_todos {
+        todo.content = crate::outbound_redaction::persist_text(&todo.content);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1734,6 +1902,7 @@ impl SessionStore {
         }
         session.version = 4;
         session.updated_at = Utc::now();
+        session.persist_outbound_secrets();
         save_session_bundle(&target, session)?;
         let storage_key = target
             .file_stem()
@@ -1742,6 +1911,11 @@ impl SessionStore {
         let metadata = read_bundle_metadata_if_present(&target, storage_key)?
             .ok_or_else(|| io::Error::other("saved session commit is missing"))?;
         session.storage_binding = Some(binding_for_metadata(&metadata)?);
+        if crate::outbound_redaction::enabled() {
+            let data_dir = self.root.parent().unwrap_or(self.root.as_path());
+            crate::outbound_redaction::persist_session_key(data_dir, &session.id.to_string())
+                .map_err(io::Error::other)?;
+        }
         Ok(target)
     }
 
@@ -1800,6 +1974,7 @@ impl SessionStore {
             ));
         }
         session.version = 4;
+        session.persist_outbound_secrets();
         std::fs::create_dir_all(&self.root)?;
         let target = self.root.join(format!("{}.json", session.id));
         if target.exists() {

@@ -2,7 +2,7 @@
 
 Status: ACTIVE
 Owner/session: privacy/outbound-redaction
-Last updated: 2027-01-02
+Last updated: 2027-01-02 (round 3)
 
 ## Goal
 
@@ -24,11 +24,15 @@ When the owner opts in, every provider request is a redacted copy. Detected secr
 - `docs/archive/filter-removed-2026-11-18/` is named by the removal plan and is absent from this checkout and from GitHub. Pre-removal behavior was read from commit `d0b21d4` (ca 0.1.173). Removal reasons are in `docs/exec-plans/completed/remove-filter.md`.
 - Trace redaction is local and one-way.
 - Approval cards display `prepared_args` from `prepare_tool_invocation`. Restoring secrets there would put real values on the card.
+- Round 2 wrote the session HMAC key into `SessionV4.outbound_redaction_key`. That field is part of the saved session transcript. Round 3 stores the key in `{data_dir}/outbound-redaction-keys/{session_id}` with Unix mode `0600` and stops writing the key into the session JSON. A legacy session-file key is migrated to that file on resume.
+- Round 3 resume scan uses ignore rules, skips `.git`, `target`, `node_modules`, and binary files, and stops at 64 files, 64 KiB each, 1 MB total, or 750 ms.
+- Round 3 corpus: 564 rows, 316 documents, leak rate 0.013 with entropy off and on. Expected-hit recall is 1.000 and benign false positives are 0.
 
 ## Scope
 
 Allowed files:
 - `src/outbound_redaction.rs` (new)
+- `tests/fixtures/outbound_redaction/`
 - `src/main.rs` (module, CLI, `/privacy`, workspace bind)
 - `src/config.rs` (`[privacy]`)
 - `src/agent/client.rs` (redact copy, egress scan)
@@ -47,7 +51,7 @@ Forbidden files/areas:
 - `oracles/`, `reference/`, `ca-hrs-252/`
 
 Runtime state affected:
-- In-memory vault and session HMAC key only. Never written to transcripts, traces, or disk.
+- In-memory vault only. The HMAC key is written to a `0600` file under the private data directory, never to the workspace or the session transcript. Vault originals are not written to transcripts, traces, or disk.
 
 Interfaces and dependencies:
 - Existing `hmac`, `sha2`, `regex`, `aho-corasick`, `ring`.
@@ -115,6 +119,7 @@ Blocked checks:
 - [x] Module and tests.
 - [x] Hooks, UX, docs.
 - [x] Validation.
+- [x] Round 3: larger corpus, key file, disk grep, scan bounds, performance table.
 
 ## Decisions
 
@@ -149,8 +154,8 @@ Recovery: leave the branch unmerged. Do not install from this branch unless sepa
 
 ## Completion Record
 
-Changed files: `src/outbound_redaction.rs`, `src/keyword_filter.rs`, `src/provider_filter.rs`, `src/filter_removed.rs`, request/tool/TUI/config/doctor hooks, and the docs named in Scope.
-Commands and results: Round 2 `cargo build --locked --offline --bin ca` finished. `cargo fmt --all -- --check` passed. `python3 scripts/check-pyramid.py` passed. `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed. `cargo test --locked --offline --bin ca` finished 5033 passed, 0 failed, 44 ignored. `origin/main` was still `daa47b3`, so the merge was already up to date.
+Changed files: `src/outbound_redaction.rs`, `src/keyword_filter.rs`, `src/session.rs`, `src/request.rs`, `src/main.rs`, `src/service.rs`, `tests/fixtures/outbound_redaction/`, and the docs named in Scope.
+Commands and results: Round 3 `cargo build --locked --offline --bin ca` finished. `cargo fmt --all -- --check` passed. `python3 scripts/check-pyramid.py` passed. `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed. `cargo test --locked --offline --bin ca` finished 5037 passed, 0 failed, 44 ignored. Corpus: 564 rows, 316 docs, leak rate 0.013. Release overhead: 10 KB 0.291 ms, 200 KB 3.705 ms, 2 MB 40.615 ms.
 Artifacts (receipt paths, logs): none. `./scripts/verify.sh` was not run.
-Remaining risks: detection and keyword matching are best-effort. A phrase glued to letters does not match. Filename aliases stay off. The removal archive directory is absent.
-Harness updates: `CONTINUITY.md`, `NEXT_STEPS.md`, `ARCHITECTURE.md`, `docs/.INDEX.md`, `docs/USER_GUIDE.md`, `docs/CONFIGURATION.md`, `docs/CLI_REFERENCE.md`.
+Remaining risks: detection and keyword matching are best-effort. A secret split by an intervening word is a documented miss. A phrase glued to letters does not match. Filename aliases stay off. The removal archive directory is absent.
+Harness updates: `CONTINUITY.md`, `NEXT_STEPS.md`, `docs/USER_GUIDE.md`, `docs/CONFIGURATION.md`.

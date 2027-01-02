@@ -13433,9 +13433,17 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 role: Role::Assistant,
                                                 content: outbound_redaction::persist_text(&content),
                                                 tool_calls: has_tools.then_some(tool_calls),
-                                                thinking: thinking.clone(),
+                                                thinking: thinking
+                                                    .as_ref()
+                                                    .map(|text| outbound_redaction::persist_text(text)),
                                                 timestamp: message_timestamp,
-                                                response_items,
+                                                response_items: {
+                                                    let mut items = response_items;
+                                                    for item in &mut items {
+                                                        persist_response_item(item);
+                                                    }
+                                                    items
+                                                },
                                             });
                                             if recovered_unavailable {
                                                 if let Some(calls) = state
@@ -30222,10 +30230,22 @@ fn portable_session_snapshot(state: &AppState) -> session::SessionV2 {
         .cloned()
         .map(|mut message| {
             message.content = outbound_redaction::persist_text(&message.content);
+            if let Some(thinking) = message.thinking.as_mut() {
+                *thinking = outbound_redaction::persist_text(thinking);
+            }
+            if let Some(calls) = message.tool_calls.as_mut() {
+                for call in calls {
+                    call.arguments = outbound_redaction::persist_text(&call.arguments);
+                }
+            }
+            for item in &mut message.response_items {
+                persist_response_item(item);
+            }
             message
         })
         .collect();
     snapshot.outbound_redaction_key = None;
+    snapshot.persist_outbound_secrets();
     snapshot.transcript_annotations = state.transcript_annotations.clone();
     snapshot.transcript_agent_summaries = state.transcript_agent_summaries.clone();
     snapshot.agent_groups = state.agent_groups.clone();
@@ -31561,7 +31581,19 @@ fn apply_session_state(
     state.checkpoint_generation = state.checkpoint_generation.wrapping_add(1);
     state.checkpoint_in_flight = false;
     state.messages = loaded.messages.clone();
-    outbound_redaction::bind_session_key(loaded.outbound_redaction_key.as_deref());
+    if let Some(store) = state.session_store.as_ref() {
+        let data_dir = store
+            .state_dir()
+            .parent()
+            .unwrap_or_else(|| store.state_dir());
+        outbound_redaction::bind_saved_session(
+            data_dir,
+            &loaded.id.to_string(),
+            loaded.outbound_redaction_key.as_deref(),
+        );
+    } else {
+        outbound_redaction::bind_session_key(loaded.outbound_redaction_key.as_deref());
+    }
     state.omitted_tool_call_ids.clear();
     if let Some(manager) = &state.mcp {
         mechanistic_delegation::restore_from_tool_receipts(manager, &state.messages);
@@ -31916,15 +31948,30 @@ fn current_session_snapshot(state: &AppState) -> session::SessionV2 {
         .cloned()
         .map(|mut message| {
             message.content = outbound_redaction::persist_text(&message.content);
+            if let Some(thinking) = message.thinking.as_mut() {
+                *thinking = outbound_redaction::persist_text(thinking);
+            }
             if let Some(calls) = message.tool_calls.as_mut() {
                 for call in calls {
                     call.arguments = outbound_redaction::persist_text(&call.arguments);
                 }
             }
+            for item in &mut message.response_items {
+                persist_response_item(item);
+            }
             message
         })
         .collect();
-    current.outbound_redaction_key = Some(outbound_redaction::session_key_hex());
+    if let Some(checkpoint) = current.context_checkpoint.as_mut() {
+        checkpoint.summary = outbound_redaction::persist_text(&checkpoint.summary);
+        for anchor in &mut checkpoint.anchors {
+            *anchor = outbound_redaction::persist_text(anchor);
+        }
+        for quote in &mut checkpoint.user_quotes {
+            *quote = outbound_redaction::persist_text(quote);
+        }
+    }
+    current.outbound_redaction_key = None;
     current.transcript_annotations = state.transcript_annotations.clone();
     current.transcript_agent_summaries = state.transcript_agent_summaries.clone();
     current.agent_groups = state.agent_groups.clone();
@@ -31941,7 +31988,41 @@ fn current_session_snapshot(state: &AppState) -> session::SessionV2 {
         .attached_worktree
         .as_ref()
         .map(|record| worktree::WorktreeAttachment { id: record.id });
+    current.persist_outbound_secrets();
     current
+}
+
+fn persist_response_item(item: &mut crate::agent::stream::ProviderResponseItem) {
+    match item {
+        crate::agent::stream::ProviderResponseItem::ChatReasoning { content, .. } => {
+            *content = outbound_redaction::persist_text(content);
+        }
+        crate::agent::stream::ProviderResponseItem::ResponsesOutput { item, .. } => {
+            persist_json_strings(item);
+        }
+        crate::agent::stream::ProviderResponseItem::NativeContent { content, .. } => {
+            for part in content {
+                persist_json_strings(part);
+            }
+        }
+    }
+}
+
+fn persist_json_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => *text = outbound_redaction::persist_text(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                persist_json_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                persist_json_strings(child);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn save_current_session(
