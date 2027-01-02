@@ -2,7 +2,7 @@
 
 Status: ACTIVE
 Owner/session: cursor/stale-approval-cancellation-7ba1
-Last updated: 2026-12-23
+Last updated: 2027-01-02
 
 ## Goal
 
@@ -93,6 +93,7 @@ Interfaces and dependencies:
 Focused:
 - `cargo test --bin ca --locked turn_journal::tests -- --test-threads=8`
 - `cargo test --bin ca --locked interrupt_ -- --test-threads=8`
+- `cargo test --locked --offline --bin ca -- workflow_pause_invalidates_pending_approval_and_fences_the_call cancelled_turn_does_not_present_a_queued_approval late_approval_answer_after_workflow_pause_is_rejected live_approval_stays_bound_to_the_current_turn_generation steer_interrupt_clears_approval_and_pairs_cancelled -- --test-threads=8`
 - `python3 scripts/check-change.py` with those selectors
 
 Completion:
@@ -127,6 +128,7 @@ Blocked checks:
 
 - `start_completed_tool_batch` journals a call only at `before_tool`, so a card waiting for `y` is absent from the journal until approval.
 - Interrupt currently discards completed sibling results when any call in the batch is unfinished.
+- On `daa47b3`, Ctrl-C, Esc, and steer already fence the card. Workflow pause and an interaction-cancelled workflow pause did not: they cancelled the lifecycle without bumping `stream_generation`, clearing the card, or fencing the call. A later `ToolBatch` could present that approval again.
 
 ## Recovery and Rollback
 
@@ -139,27 +141,35 @@ Changed files:
 - `src/turn_journal.rs`
 - `src/main.rs`
 - `src/app.rs`
+- `src/stale_approval_tests.rs`
 - `ARCHITECTURE.md`
 - `CONTINUITY.md`
 - `NEXT_STEPS.md`
+- `TESTING.md`
 - `docs/exec-plans/active/SES-stale-approval-cancellation.md`
 
 Commands and results:
-- `cargo test --locked --offline --bin ca -- turn_journal::tests interrupt_marks_started_tools_cancelled interrupt_pairs_unfinished_calls_and_rejects_late_approval -- --test-threads=1`: 17 passed.
-- Related interrupt/approval tests also passed: `interrupt_turn_invalidates_events_and_holds_drafts_in_every_phase`, `global_interrupt_key_stops_with_overlays_and_approval`, `a_late_approval_for_card_a_does_not_run_card_b`, `steering_preserves_partial_text_and_removes_unresolved_tool_metadata`, `interrupted_tool_set_discards_provider_state_and_the_partial_exchange`.
+- Original interrupt fence (2026-12-23): `cargo test --locked --offline --bin ca -- turn_journal::tests interrupt_marks_started_tools_cancelled interrupt_pairs_unfinished_calls_and_rejects_late_approval -- --test-threads=1`: 17 passed.
+- 2027-01-02 follow-up on `daa47b3`: before the workflow-pause fence, `workflow_pause_invalidates_pending_approval_and_fences_the_call`, `cancelled_turn_does_not_present_a_queued_approval`, and `late_approval_answer_after_workflow_pause_is_rejected` failed; `steer_interrupt_clears_approval_and_pairs_cancelled` already passed.
+- After the fence: `cargo test --locked --offline --bin ca -- workflow_pause_invalidates_pending_approval_and_fences_the_call cancelled_turn_does_not_present_a_queued_approval late_approval_answer_after_workflow_pause_is_rejected live_approval_stays_bound_to_the_current_turn_generation steer_interrupt_clears_approval_and_pairs_cancelled interrupt_pairs_unfinished_calls_and_rejects_late_approval late_before_tool_after_cancel_is_rejected a_late_approval_for_card_a_does_not_run_card_b -- --test-threads=8`: 8 passed.
+- `cargo build --locked --offline --bin ca` finished.
 - `cargo fmt --all -- --check` passed.
-- `python3 scripts/check-change.py` receipt `scratch/check-change/runs/20261223T132706Z-12231/report.json` failed at pyramid on pre-existing comment ceilings.
-- `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` failed on pre-existing findings outside this diff.
-- `cargo build --locked --offline --release --bin ca` finished in 13m 00s. `ca --version` prints `ca 0.1.225`.
+- `python3 scripts/check-pyramid.py` passed.
+- `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed.
+- `cargo test --locked --offline --bin ca` finished 5005 passed, 0 failed, 44 ignored.
+- `python3 scripts/check-change.py` receipt `scratch/check-change/runs/20270102T005056Z-36100/report.json` passed pyramid, the five focused selectors, and format, then failed lint because Clippy without `--no-deps` reports pre-existing `crates/ca-automation` findings.
 - `./scripts/verify.sh` was not run.
-- `bash tools/bug257_install.sh` was not run: this host has no `codesign` and no installed `ca`.
+- `bash tools/bug257_install.sh` exited 1: this host has no `target/release/ca`, no installed `ca`, and no `codesign`.
 
 Artifacts:
-- `scratch/check-change/runs/20261223T132706Z-12231/report.json`
+- Original receipt `scratch/check-change/runs/20261223T132706Z-12231/report.json`
+- Follow-up receipt `scratch/check-change/runs/20270102T005056Z-36100/report.json`
 
 Remaining risks:
 - A tool that already started a side effect before interrupt can still finish that side effect; the late result is not applied, and the journal stays `Cancelled`.
 - Headless and service turns do not use the interactive turn journal.
+- Child-agent approval cards stay on the live child snapshot. Parent interrupt does not cancel those children.
+- Resume `y` for a cancelled non-idempotent command remains the SES-292 confirmation path.
 
 Harness updates:
 - `ARCHITECTURE.md`, `CONTINUITY.md`, and `NEXT_STEPS.md` name the interrupt fence and cancellation pairing.

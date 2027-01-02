@@ -249,6 +249,13 @@ pub fn diagnose_offline_with_workspace(
             }
         }
     };
+    if snapshot.is_some() {
+        if let Ok(findings) = config_store.raw_api_key_findings() {
+            if let Some(message) = crate::config_secrets::raw_api_key_warning(&findings) {
+                checks.push(warning("Raw API keys", &message));
+            }
+        }
+    }
 
     let mut providers = Vec::new();
     if let Some(snapshot) = snapshot.as_ref() {
@@ -757,7 +764,7 @@ fn approval_check(value: &str) -> DoctorCheck {
         ),
         "auto-review" | "autoreview" | "auto" => pass(
             "Approval mode",
-            "auto-review uses CA-local safe-tool/command evaluation (not a remote classifier)",
+            "auto-review auto-runs local tools, including writes and commands, inside the sandbox; network, privilege, and other gates still ask (not a remote classifier)",
         ),
         "allowlist" | "" => pass(
             "Approval mode",
@@ -932,11 +939,60 @@ models = ["safe-model"]
 
         assert!(report.ready);
         assert!(text.contains("credential configured"));
-        assert!(text.contains("auto-review uses CA-local safe-tool/command evaluation"));
+        assert!(text.contains("auto-review auto-runs local tools, including writes and commands"));
+        assert!(!text.to_ascii_lowercase().contains("read-only tools"));
         assert!(text.contains("policy-only mode does not provide OS process isolation"));
         assert!(!text.contains(secret));
         assert!(!json.contains(secret));
         assert!(!paths.data_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn doctor_warns_about_raw_api_key_without_printing_the_key() {
+        let home = tempfile::tempdir().unwrap();
+        let secret = "literal-secret-must-not-escape";
+        let (paths, store) = write_config(home.path(), secret);
+
+        let report = diagnose(&paths, &store, false).await;
+        let text = report.render_text();
+        let json = serde_json::to_string(&report).unwrap();
+        let warning = report
+            .checks
+            .iter()
+            .find(|check| check.name == "Raw API keys")
+            .expect("raw api_key warning");
+
+        assert_eq!(warning.level, CheckLevel::Warning);
+        assert!(
+            warning.message.contains("provider safe"),
+            "{}",
+            warning.message
+        );
+        assert!(
+            warning
+                .message
+                .contains(&paths.config_file.display().to_string()),
+            "{}",
+            warning.message
+        );
+        assert!(text.contains("Raw API keys"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+        assert!(!json.contains(secret), "{json}");
+        assert!(!warning.message.contains(secret), "{}", warning.message);
+    }
+
+    #[tokio::test]
+    async fn doctor_does_not_warn_when_api_key_is_an_env_reference() {
+        let home = tempfile::tempdir().unwrap();
+        let (paths, store) = write_config(home.path(), "${SAFE_API_KEY}");
+
+        let report = diagnose(&paths, &store, false).await;
+
+        assert!(report
+            .checks
+            .iter()
+            .all(|check| check.name != "Raw API keys"));
+        assert!(!report.render_text().contains("stores a raw api_key"));
     }
 
     #[tokio::test]
@@ -1239,6 +1295,7 @@ for line in sys.stdin:
                 network: false,
                 oauth: Default::default(),
                 idle_timeout_secs: None,
+                host_credentials: Default::default(),
             },
         );
         let manager = crate::mcp::McpManager::load(

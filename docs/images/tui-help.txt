@@ -29,7 +29,8 @@
 │[--network]|allow-network <server>] — Inspect, authorize, or reconnect configured MCP servers                         │
 │/hooks [filter] — Inspect, test, and toggle lifecycle hooks                                                           │
 │/permissions [filter] (aliases: permission) — Inspect and remove permission rules                                     │
-│/memory [filter|recall [query]|export <path>] — Inspect and manage opt-in user or workspace memory                    │
+│/memory [filter|recall [query]|search <query> --compare [--k N]|export <path>] — Inspect and manage opt-in user or    │
+│workspace memory                                                                                                      │
 │/learn [focus text|status [run-id]|sync|undo <run-id>] — Learn directly from recent work and publish validated        │
 │reusable assets                                                                                                       │
 │/dream [run|status|on|off|undo <run-id>] — Manage conservative memory maintenance                                     │

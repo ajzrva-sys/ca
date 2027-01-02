@@ -1652,11 +1652,16 @@ fn render_recall_manifest_entry(entry: &MemoryRecallManifestEntry) -> String {
     output
 }
 
+pub const DEFAULT_MEMORY_SEARCH_COMPARE_K: usize = 5;
+pub const MAX_MEMORY_SEARCH_COMPARE_K: usize = 20;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryCommandRoute {
     Manager { filter: String },
     Export { path: String },
     Recall { query: String },
+    SearchCompare { query: String, k: usize },
+    SearchUsage,
 }
 
 pub fn parse_memory_command(args: &str) -> MemoryCommandRoute {
@@ -1676,9 +1681,564 @@ pub fn parse_memory_command(args: &str) -> MemoryCommandRoute {
             path: path.trim().to_string(),
         };
     }
+    if trimmed == "search" || trimmed.starts_with("search ") {
+        return parse_memory_search_command(trimmed);
+    }
     MemoryCommandRoute::Manager {
         filter: args.to_string(),
     }
+}
+
+fn parse_memory_search_command(trimmed: &str) -> MemoryCommandRoute {
+    let rest = trimmed.strip_prefix("search").unwrap_or("").trim();
+    let mut compare = false;
+    let mut k = DEFAULT_MEMORY_SEARCH_COMPARE_K;
+    let mut query_parts = Vec::new();
+    let mut parts = rest.split_whitespace();
+    while let Some(part) = parts.next() {
+        if part == "--compare" {
+            compare = true;
+            continue;
+        }
+        if part == "--k" {
+            let Some(value) = parts.next() else {
+                return MemoryCommandRoute::SearchUsage;
+            };
+            let Ok(parsed) = value.parse::<usize>() else {
+                return MemoryCommandRoute::SearchUsage;
+            };
+            k = parsed;
+            continue;
+        }
+        if let Some(value) = part.strip_prefix("--k=") {
+            let Ok(parsed) = value.parse::<usize>() else {
+                return MemoryCommandRoute::SearchUsage;
+            };
+            k = parsed;
+            continue;
+        }
+        if part.starts_with("--") {
+            return MemoryCommandRoute::SearchUsage;
+        }
+        query_parts.push(part);
+    }
+    if !compare || query_parts.is_empty() || !(1..=MAX_MEMORY_SEARCH_COMPARE_K).contains(&k) {
+        return MemoryCommandRoute::SearchUsage;
+    }
+    MemoryCommandRoute::SearchCompare {
+        query: query_parts.join(" "),
+        k,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MemorySearchSemanticInput {
+    Available {
+        scores: Vec<(Uuid, f64)>,
+        minimum_similarity: f64,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+impl MemorySearchSemanticInput {
+    pub fn not_configured() -> Self {
+        Self::Unavailable {
+            reason: "embeddings are not configured".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MemorySearchCompareHit {
+    pub rank: usize,
+    pub id: Uuid,
+    pub scope: MemoryScope,
+    pub kind: MemoryKind,
+    pub score: f64,
+    pub drop_from_previous: f64,
+    pub drop_from_top: f64,
+    pub relative_to_top: f64,
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MemorySearchRanking {
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub hits: Vec<MemorySearchCompareHit>,
+    pub top_score: f64,
+    pub last_score: f64,
+    pub drop_off: f64,
+    pub drop_off_relative: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MemorySearchCompareReport {
+    pub query: String,
+    pub k: usize,
+    pub read_only: bool,
+    pub bm25: MemorySearchRanking,
+    pub semantic: MemorySearchRanking,
+    pub hybrid: MemorySearchRanking,
+}
+
+pub fn compare_memory_search(
+    user_enabled: bool,
+    workspace_enabled: bool,
+    user_records: &[MemoryRecord],
+    workspace_records: &[MemoryRecord],
+    query: &str,
+    k: usize,
+    semantic: &MemorySearchSemanticInput,
+) -> Result<MemorySearchCompareReport, String> {
+    if query.len() > MAX_SEARCH_QUERY_BYTES
+        || query.chars().any(char::is_control)
+        || unique_memory_terms(query).is_empty()
+    {
+        return Err("Memory search requires bounded, nonempty task terms".into());
+    }
+    if !(1..=MAX_MEMORY_SEARCH_COMPARE_K).contains(&k) {
+        return Err(format!(
+            "Memory search compare k must be between 1 and {MAX_MEMORY_SEARCH_COMPARE_K}"
+        ));
+    }
+    let bm25_ranked = rank_bm25_search(
+        user_enabled,
+        workspace_enabled,
+        user_records,
+        workspace_records,
+        query,
+    );
+    let bm25 = ranking_from_pairs("bm25", &bm25_ranked, k);
+    let (semantic_ranking, hybrid) = match semantic {
+        MemorySearchSemanticInput::Unavailable { reason } => (
+            MemorySearchRanking {
+                available: false,
+                reason: Some(reason.clone()),
+                mode: None,
+                hits: Vec::new(),
+                top_score: 0.0,
+                last_score: 0.0,
+                drop_off: 0.0,
+                drop_off_relative: 0.0,
+            },
+            ranking_from_pairs("lexical fallback", &bm25_ranked, k),
+        ),
+        MemorySearchSemanticInput::Available {
+            scores,
+            minimum_similarity,
+        } => {
+            let semantic_ranked = rank_semantic_search(
+                user_enabled,
+                workspace_enabled,
+                user_records,
+                workspace_records,
+                scores,
+                *minimum_similarity,
+            );
+            let eligible_scores = scores
+                .iter()
+                .copied()
+                .filter(|(_, score)| *score >= *minimum_similarity)
+                .collect::<Vec<_>>();
+            let hybrid_ranked = rank_hybrid_search(
+                user_enabled,
+                workspace_enabled,
+                user_records,
+                workspace_records,
+                query,
+                &eligible_scores,
+            );
+            (
+                ranking_from_pairs("semantic", &semantic_ranked, k),
+                ranking_from_pairs("reciprocal rank fusion", &hybrid_ranked, k),
+            )
+        }
+    };
+    Ok(MemorySearchCompareReport {
+        query: query.to_string(),
+        k,
+        read_only: true,
+        bm25,
+        semantic: semantic_ranking,
+        hybrid,
+    })
+}
+
+pub fn render_memory_search_compare(report: &MemorySearchCompareReport) -> String {
+    let query = crate::learning::sanitized_recall_text(&report.query, MAX_RECORD_BYTES)
+        .unwrap_or_else(|| "(query withheld)".to_string());
+    let mut output = String::from("Memory search compare\n");
+    output.push_str("Read-only: memories and ranking config are unchanged.\n");
+    output.push_str(&format!("Query: {query}\n"));
+    output.push_str(&format!("k: {}\n", report.k));
+    output.push_str(&render_memory_search_ranking("BM25", &report.bm25));
+    output.push_str(&render_memory_search_ranking("Semantic", &report.semantic));
+    output.push_str(&render_memory_search_ranking("Hybrid", &report.hybrid));
+    output
+}
+
+pub fn render_memory_search_compare_json(
+    report: &MemorySearchCompareReport,
+) -> Result<String, String> {
+    serde_json::to_string_pretty(report).map_err(|error| error.to_string())
+}
+
+fn render_memory_search_ranking(title: &str, ranking: &MemorySearchRanking) -> String {
+    let mut output = format!("\n{title}\n");
+    if !ranking.available {
+        let reason = ranking.reason.as_deref().unwrap_or("unavailable");
+        output.push_str(&format!("unavailable: {reason}\n"));
+        return output;
+    }
+    if let Some(mode) = &ranking.mode {
+        output.push_str(&format!("mode: {mode}\n"));
+    }
+    if ranking.hits.is_empty() {
+        output.push_str("(none)\n");
+        output.push_str("drop-off: n/a\n");
+        return output;
+    }
+    for hit in &ranking.hits {
+        output.push_str(&format!(
+            "{}. score={:.4} drop_prev={:.4} drop_top={:.4} rel={:.3} scope={} kind={} id={}\n",
+            hit.rank,
+            hit.score,
+            hit.drop_from_previous,
+            hit.drop_from_top,
+            hit.relative_to_top,
+            hit.scope.label(),
+            hit.kind.label(),
+            hit.id
+        ));
+        match &hit.preview {
+            Some(preview) => output.push_str(&format!("  {preview}\n")),
+            None => output.push_str("  (preview withheld)\n"),
+        }
+    }
+    output.push_str(&format!(
+        "drop-off: {:.4} -> {:.4} (abs {:.4}, rel {:.3})\n",
+        ranking.top_score, ranking.last_score, ranking.drop_off, ranking.drop_off_relative
+    ));
+    output
+}
+
+fn ranking_from_pairs(
+    mode: &str,
+    ranked: &[MemorySearchRankedRecord<'_>],
+    k: usize,
+) -> MemorySearchRanking {
+    let hits = ranked
+        .iter()
+        .take(k)
+        .enumerate()
+        .map(|(index, item)| {
+            let top = ranked.first().map(|first| first.score).unwrap_or(0.0);
+            let previous = if index == 0 {
+                item.score
+            } else {
+                ranked[index - 1].score
+            };
+            MemorySearchCompareHit {
+                rank: index + 1,
+                id: item.record.id,
+                scope: item.record.scope,
+                kind: item.record.kind,
+                score: item.score,
+                drop_from_previous: if index == 0 {
+                    0.0
+                } else {
+                    previous - item.score
+                },
+                drop_from_top: top - item.score,
+                relative_to_top: if top == 0.0 { 0.0 } else { item.score / top },
+                preview: recall_manifest_preview(&item.record.text),
+            }
+        })
+        .collect::<Vec<_>>();
+    let top_score = hits.first().map(|hit| hit.score).unwrap_or(0.0);
+    let last_score = hits.last().map(|hit| hit.score).unwrap_or(0.0);
+    let drop_off = top_score - last_score;
+    MemorySearchRanking {
+        available: true,
+        reason: None,
+        mode: Some(mode.to_string()),
+        hits,
+        top_score,
+        last_score,
+        drop_off,
+        drop_off_relative: if top_score == 0.0 {
+            0.0
+        } else {
+            drop_off / top_score
+        },
+    }
+}
+
+struct MemorySearchRankedRecord<'a> {
+    record: &'a MemoryRecord,
+    score: f64,
+    matched_terms: usize,
+}
+
+fn rank_bm25_search<'a>(
+    user_enabled: bool,
+    workspace_enabled: bool,
+    user_records: &'a [MemoryRecord],
+    workspace_records: &'a [MemoryRecord],
+    query: &str,
+) -> Vec<MemorySearchRankedRecord<'a>> {
+    let mut ranked = Vec::new();
+    if workspace_enabled {
+        ranked.extend(
+            rank_memory_for_query_with_always(
+                MemoryScope::Workspace,
+                workspace_records,
+                query,
+                false,
+            )
+            .matches
+            .into_iter()
+            .map(|candidate| MemorySearchRankedRecord {
+                record: candidate.record,
+                score: candidate.score,
+                matched_terms: candidate.matched_terms,
+            }),
+        );
+    }
+    if user_enabled {
+        ranked.extend(
+            rank_memory_for_query_with_always(MemoryScope::User, user_records, query, false)
+                .matches
+                .into_iter()
+                .map(|candidate| MemorySearchRankedRecord {
+                    record: candidate.record,
+                    score: candidate.score,
+                    matched_terms: candidate.matched_terms,
+                }),
+        );
+    }
+    ranked.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| right.matched_terms.cmp(&left.matched_terms))
+            .then_with(|| {
+                (left.record.scope != MemoryScope::Workspace)
+                    .cmp(&(right.record.scope != MemoryScope::Workspace))
+            })
+            .then_with(|| right.record.updated_at.cmp(&left.record.updated_at))
+            .then_with(|| left.record.id.cmp(&right.record.id))
+    });
+    ranked
+}
+
+fn rank_semantic_search<'a>(
+    user_enabled: bool,
+    workspace_enabled: bool,
+    user_records: &'a [MemoryRecord],
+    workspace_records: &'a [MemoryRecord],
+    scores: &[(Uuid, f64)],
+    minimum_similarity: f64,
+) -> Vec<MemorySearchRankedRecord<'a>> {
+    let mut by_id = HashMap::<Uuid, &'a MemoryRecord>::new();
+    if user_enabled {
+        for record in user_records
+            .iter()
+            .filter(|record| record.scope == MemoryScope::User)
+        {
+            by_id.insert(record.id, record);
+        }
+    }
+    if workspace_enabled {
+        for record in workspace_records
+            .iter()
+            .filter(|record| record.scope == MemoryScope::Workspace)
+        {
+            by_id.insert(record.id, record);
+        }
+    }
+    let mut ranked = scores
+        .iter()
+        .filter(|(_, score)| *score >= minimum_similarity)
+        .filter_map(|(id, score)| {
+            by_id.get(id).map(|record| MemorySearchRankedRecord {
+                record,
+                score: *score,
+                matched_terms: 0,
+            })
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.record.id.cmp(&right.record.id))
+    });
+    ranked
+}
+
+fn rank_hybrid_search<'a>(
+    user_enabled: bool,
+    workspace_enabled: bool,
+    user_records: &'a [MemoryRecord],
+    workspace_records: &'a [MemoryRecord],
+    query: &str,
+    scores: &[(Uuid, f64)],
+) -> Vec<MemorySearchRankedRecord<'a>> {
+    let mut ranked = Vec::new();
+    if workspace_enabled {
+        ranked.extend(
+            select_hybrid_memory(MemoryScope::Workspace, workspace_records, query, scores)
+                .into_iter()
+                .filter(|candidate| candidate.reason == MemoryRecallReason::HybridQuery)
+                .map(|candidate| MemorySearchRankedRecord {
+                    record: candidate.record,
+                    score: candidate.score,
+                    matched_terms: candidate.matched_terms,
+                }),
+        );
+    }
+    if user_enabled {
+        ranked.extend(
+            select_hybrid_memory(MemoryScope::User, user_records, query, scores)
+                .into_iter()
+                .filter(|candidate| candidate.reason == MemoryRecallReason::HybridQuery)
+                .map(|candidate| MemorySearchRankedRecord {
+                    record: candidate.record,
+                    score: candidate.score,
+                    matched_terms: candidate.matched_terms,
+                }),
+        );
+    }
+    ranked.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| right.matched_terms.cmp(&left.matched_terms))
+            .then_with(|| {
+                (left.record.scope != MemoryScope::Workspace)
+                    .cmp(&(right.record.scope != MemoryScope::Workspace))
+            })
+            .then_with(|| right.record.updated_at.cmp(&left.record.updated_at))
+            .then_with(|| left.record.id.cmp(&right.record.id))
+    });
+    ranked
+}
+
+pub async fn inspect_live_memory_search(
+    paths: &crate::runtime::RuntimePaths,
+    profile: &crate::runtime::ActiveProfile,
+    config: &crate::config::MemoryConfig,
+    workspace: &Path,
+    query: &str,
+    k: usize,
+) -> Result<MemorySearchCompareReport, String> {
+    if matches!(profile, crate::runtime::ActiveProfile::Bare) {
+        return compare_memory_search(
+            false,
+            false,
+            &[],
+            &[],
+            query,
+            k,
+            &MemorySearchSemanticInput::not_configured(),
+        );
+    }
+    let user_enabled = config.user.recall;
+    let workspace_enabled = config.workspace.recall;
+    let user_store = MemoryStore::user(paths, profile, false).map_err(|error| error.to_string())?;
+    let user_records = if user_enabled {
+        user_store.load().map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
+    let workspace_records = if workspace_enabled {
+        let canonical = fs::canonicalize(workspace)
+            .map_err(|_| "The current memory workspace is unavailable".to_string())?;
+        MemoryStore::workspace(paths, profile, &canonical, false)
+            .and_then(|store| store.load())
+            .map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
+    let before_user = memory_records_digest(&user_records).map_err(|error| error.to_string())?;
+    let before_workspace =
+        memory_records_digest(&workspace_records).map_err(|error| error.to_string())?;
+    let semantic = match config.local_hybrid.as_ref() {
+        Some(hybrid) => {
+            MemoryRecall::from_records(
+                user_enabled,
+                workspace_enabled,
+                &user_records,
+                &workspace_records,
+            )
+            .with_local_hybrid(paths, profile, Some(hybrid))
+            .inspector_semantic_scores(query)
+            .await
+        }
+        None => MemorySearchSemanticInput::not_configured(),
+    };
+    let report = compare_memory_search(
+        user_enabled,
+        workspace_enabled,
+        &user_records,
+        &workspace_records,
+        query,
+        k,
+        &semantic,
+    )?;
+    let after_user = if user_enabled {
+        user_store.load().map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
+    let after_workspace = if workspace_enabled {
+        let canonical = fs::canonicalize(workspace)
+            .map_err(|_| "The current memory workspace is unavailable".to_string())?;
+        MemoryStore::workspace(paths, profile, &canonical, false)
+            .and_then(|store| store.load())
+            .map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
+    if memory_records_digest(&after_user).map_err(|error| error.to_string())? != before_user
+        || memory_records_digest(&after_workspace).map_err(|error| error.to_string())?
+            != before_workspace
+    {
+        return Err("Memory search compare changed stored memories".into());
+    }
+    Ok(report)
+}
+
+pub fn compare_loaded_memory_search_blocking(
+    recall: &MemoryRecall,
+    user_enabled: bool,
+    workspace_enabled: bool,
+    user_records: &[MemoryRecord],
+    workspace_records: &[MemoryRecord],
+    query: &str,
+    k: usize,
+) -> Result<MemorySearchCompareReport, String> {
+    let semantic = if recall.local_hybrid_configured() {
+        recall.inspector_semantic_scores_blocking(query)
+    } else {
+        MemorySearchSemanticInput::not_configured()
+    };
+    compare_memory_search(
+        user_enabled,
+        workspace_enabled,
+        user_records,
+        workspace_records,
+        query,
+        k,
+        &semantic,
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -2697,6 +3257,122 @@ impl MemoryRecall {
                 engine: Default::default(),
             });
         self
+    }
+
+    pub fn local_hybrid_configured(&self) -> bool {
+        self.local_hybrid.is_some()
+    }
+
+    pub async fn inspector_semantic_scores(&self, query: &str) -> MemorySearchSemanticInput {
+        let Some(hybrid) = &self.local_hybrid else {
+            return MemorySearchSemanticInput::not_configured();
+        };
+        if query.is_empty()
+            || query.len() > MAX_SEARCH_QUERY_BYTES
+            || crate::learning::sanitized_recall_text(query, MAX_RECORD_BYTES).is_none()
+        {
+            return MemorySearchSemanticInput::Unavailable {
+                reason: "query is empty, too long, or withheld".into(),
+            };
+        }
+        if let Err(error) = self.prepare_local_hybrid().await {
+            return MemorySearchSemanticInput::Unavailable {
+                reason: format!("embedding runtime unavailable: {error}"),
+            };
+        }
+        let timeout = std::time::Duration::from_secs(hybrid.config.startup_timeout_secs.max(1));
+        let scored = tokio::time::timeout(timeout, async {
+            let owned = hybrid.engine.lock().await;
+            let engine = owned.as_ref()?;
+            if !engine.ready {
+                return None;
+            }
+            let vectors = engine.server.embed(&[query.to_string()]).await.ok()?;
+            let query_vector = vectors.first()?;
+            if engine.dimensions != Some(query_vector.len()) {
+                return None;
+            }
+            let minimum = f64::from(hybrid.config.minimum_similarity_percent) / 100.0;
+            let current_keys = self
+                .user_records
+                .iter()
+                .filter(|_| self.user_enabled)
+                .chain(
+                    self.workspace_records
+                        .iter()
+                        .filter(|_| self.workspace_enabled),
+                )
+                .filter(|record| {
+                    crate::learning::sanitized_recall_text(&record.text, MAX_RECORD_BYTES).is_some()
+                })
+                .filter_map(|record| {
+                    record.digest().ok().map(|digest| {
+                        (
+                            record.id,
+                            format!(
+                                "{}:{}:{}",
+                                engine.model_digest,
+                                record.scope.label(),
+                                digest
+                            ),
+                        )
+                    })
+                })
+                .collect::<HashMap<_, _>>();
+            let mut semantic = engine
+                .entries
+                .iter()
+                .filter_map(|(id, (key, chunks))| {
+                    if current_keys.get(id) != Some(key) {
+                        return None;
+                    }
+                    let score = maximum_vector_similarity(chunks, query_vector)?;
+                    (score >= minimum).then_some((*id, score))
+                })
+                .collect::<Vec<_>>();
+            semantic.sort_by(|left, right| {
+                right
+                    .1
+                    .total_cmp(&left.1)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            Some((semantic, minimum))
+        })
+        .await;
+        match scored {
+            Ok(Some((scores, minimum_similarity))) => MemorySearchSemanticInput::Available {
+                scores,
+                minimum_similarity,
+            },
+            Ok(None) => MemorySearchSemanticInput::Unavailable {
+                reason: "embedding runtime unavailable".into(),
+            },
+            Err(_) => MemorySearchSemanticInput::Unavailable {
+                reason: "embedding runtime timed out".into(),
+            },
+        }
+    }
+
+    pub fn inspector_semantic_scores_blocking(&self, query: &str) -> MemorySearchSemanticInput {
+        let recall = self.clone();
+        let query = query.to_string();
+        match std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>(runtime.block_on(recall.inspector_semantic_scores(&query)))
+        })
+        .join()
+        {
+            Ok(Ok(scores)) => scores,
+            Ok(Err(error)) => MemorySearchSemanticInput::Unavailable {
+                reason: format!("embedding runtime unavailable: {error}"),
+            },
+            Err(_) => MemorySearchSemanticInput::Unavailable {
+                reason: "embedding worker panicked".into(),
+            },
+        }
     }
 
     pub async fn prepare_local_hybrid(&self) -> Result<(), String> {
@@ -4780,5 +5456,302 @@ mod tests {
                 filter: String::new()
             }
         );
+        assert_eq!(
+            parse_memory_command("search provider retry --compare"),
+            MemoryCommandRoute::SearchCompare {
+                query: "provider retry".into(),
+                k: 5
+            }
+        );
+        assert_eq!(
+            parse_memory_command("search --compare --k 3 loopback"),
+            MemoryCommandRoute::SearchCompare {
+                query: "loopback".into(),
+                k: 3
+            }
+        );
+        assert_eq!(
+            parse_memory_command("search provider retry"),
+            MemoryCommandRoute::SearchUsage
+        );
+    }
+
+    fn compare_fixture_record(
+        id: &str,
+        scope: MemoryScope,
+        kind: MemoryKind,
+        text: &str,
+    ) -> MemoryRecord {
+        let mut record = MemoryRecord::new(scope, kind, text, MemoryProvenance::Manual).unwrap();
+        record.id = Uuid::parse_str(id).unwrap();
+        let stamp = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        record.created_at = stamp;
+        record.updated_at = stamp;
+        record
+    }
+
+    fn compare_fixture_records() -> (Vec<MemoryRecord>, Vec<MemoryRecord>) {
+        let user = vec![compare_fixture_record(
+            "11111111-1111-1111-1111-111111111111",
+            MemoryScope::User,
+            MemoryKind::UserPreference,
+            "Keep final answers concise and outcome-first.",
+        )];
+        let workspace = vec![
+            compare_fixture_record(
+                "22222222-2222-2222-2222-222222222222",
+                MemoryScope::Workspace,
+                MemoryKind::ExternalFact,
+                "Provider retry uses hermetic loopback transport.",
+            ),
+            compare_fixture_record(
+                "33333333-3333-3333-3333-333333333333",
+                MemoryScope::Workspace,
+                MemoryKind::WorkspaceConvention,
+                "Release notes mention the provider retry budget.",
+            ),
+            compare_fixture_record(
+                "44444444-4444-4444-4444-444444444444",
+                MemoryScope::Workspace,
+                MemoryKind::ExternalFact,
+                "Unrelated gardening notes stay out of this query.",
+            ),
+        ];
+        (user, workspace)
+    }
+
+    #[test]
+    fn memory_search_compare_bm25_matches_lexical_selector_and_reports_drop_off() {
+        let (user, workspace) = compare_fixture_records();
+        let report = compare_memory_search(
+            true,
+            true,
+            &user,
+            &workspace,
+            "provider retry",
+            5,
+            &MemorySearchSemanticInput::not_configured(),
+        )
+        .unwrap();
+        let mut expected = rank_bm25_search(true, true, &user, &workspace, "provider retry");
+        expected.truncate(5);
+        assert_eq!(
+            report
+                .bm25
+                .hits
+                .iter()
+                .map(|hit| (hit.id, hit.score))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|item| (item.record.id, item.score))
+                .collect::<Vec<_>>()
+        );
+        assert!(!report.semantic.available);
+        assert_eq!(
+            report.semantic.reason.as_deref(),
+            Some("embeddings are not configured")
+        );
+        assert_eq!(report.hybrid.mode.as_deref(), Some("lexical fallback"));
+        assert_eq!(
+            report
+                .hybrid
+                .hits
+                .iter()
+                .map(|hit| hit.id)
+                .collect::<Vec<_>>(),
+            report
+                .bm25
+                .hits
+                .iter()
+                .map(|hit| hit.id)
+                .collect::<Vec<_>>()
+        );
+        assert!(report.bm25.hits.len() >= 2);
+        assert_eq!(report.bm25.hits[0].drop_from_previous, 0.0);
+        assert_eq!(report.bm25.hits[0].drop_from_top, 0.0);
+        assert_eq!(report.bm25.hits[0].relative_to_top, 1.0);
+        let drop = report.bm25.hits[0].score - report.bm25.hits[1].score;
+        assert!((report.bm25.hits[1].drop_from_previous - drop).abs() < 1e-12);
+        assert!(
+            (report.bm25.drop_off - (report.bm25.top_score - report.bm25.last_score)).abs() < 1e-12
+        );
+        assert!(report.read_only);
+    }
+
+    #[test]
+    fn memory_search_compare_hybrid_matches_select_hybrid_memory_query_hits() {
+        let (user, workspace) = compare_fixture_records();
+        let scores = vec![
+            (workspace[0].id, 0.91),
+            (workspace[1].id, 0.82),
+            (user[0].id, 0.40),
+        ];
+        let report = compare_memory_search(
+            true,
+            true,
+            &user,
+            &workspace,
+            "provider retry",
+            5,
+            &MemorySearchSemanticInput::Available {
+                scores: scores.clone(),
+                minimum_similarity: 0.7,
+            },
+        )
+        .unwrap();
+        assert!(report.semantic.available);
+        assert_eq!(
+            report
+                .semantic
+                .hits
+                .iter()
+                .map(|hit| hit.id)
+                .collect::<Vec<_>>(),
+            vec![workspace[0].id, workspace[1].id]
+        );
+        let eligible_scores = scores
+            .iter()
+            .copied()
+            .filter(|(_, score)| *score >= 0.7)
+            .collect::<Vec<_>>();
+        let mut expected = rank_hybrid_search(
+            true,
+            true,
+            &user,
+            &workspace,
+            "provider retry",
+            &eligible_scores,
+        );
+        expected.truncate(5);
+        assert_eq!(
+            report
+                .hybrid
+                .hits
+                .iter()
+                .map(|hit| hit.id)
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|item| item.record.id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            report.hybrid.mode.as_deref(),
+            Some("reciprocal rank fusion")
+        );
+        let fused = select_hybrid_memory(
+            MemoryScope::Workspace,
+            &workspace,
+            "provider retry",
+            &scores,
+        );
+        assert!(fused
+            .iter()
+            .any(|candidate| candidate.reason == MemoryRecallReason::HybridQuery));
+    }
+
+    #[test]
+    fn memory_search_compare_does_not_change_prompt_recall_or_records() {
+        let (user, workspace) = compare_fixture_records();
+        let before_user = user.clone();
+        let before_workspace = workspace.clone();
+        let recall = MemoryRecall::from_records(true, true, &user, &workspace);
+        let before = recall.render_for_query("provider retry");
+        let report = compare_memory_search(
+            true,
+            true,
+            &user,
+            &workspace,
+            "provider retry",
+            5,
+            &MemorySearchSemanticInput::not_configured(),
+        )
+        .unwrap();
+        let rendered = render_memory_search_compare(&report);
+        assert!(rendered.contains("Memory search compare"));
+        assert!(rendered.contains("unavailable: embeddings are not configured"));
+        assert_eq!(user, before_user);
+        assert_eq!(workspace, before_workspace);
+        assert_eq!(recall.render_for_query("provider retry"), before);
+    }
+
+    #[test]
+    fn memory_search_compare_snapshot_without_embeddings() {
+        let (user, workspace) = compare_fixture_records();
+        let report = compare_memory_search(
+            true,
+            true,
+            &user,
+            &workspace,
+            "provider retry",
+            3,
+            &MemorySearchSemanticInput::not_configured(),
+        )
+        .unwrap();
+        insta::assert_snapshot!(
+            "memory_search_compare_without_embeddings",
+            render_memory_search_compare(&report)
+        );
+    }
+
+    #[test]
+    fn memory_search_compare_json_marks_read_only_and_unavailable_semantic() {
+        let (user, workspace) = compare_fixture_records();
+        let report = compare_memory_search(
+            true,
+            true,
+            &user,
+            &workspace,
+            "provider retry",
+            3,
+            &MemorySearchSemanticInput::not_configured(),
+        )
+        .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&render_memory_search_compare_json(&report).unwrap()).unwrap();
+        assert_eq!(json["read_only"], true);
+        assert_eq!(json["semantic"]["available"], false);
+        assert_eq!(json["semantic"]["reason"], "embeddings are not configured");
+        assert_eq!(json["hybrid"]["mode"], "lexical fallback");
+        assert!(json["bm25"]["hits"][0]["rank"] == 1);
+        assert!(json["bm25"]["hits"][0]["score"].as_f64().unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn memory_search_compare_live_inspect_leaves_store_bytes_unchanged() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = crate::runtime::RuntimePaths::from_home(temporary.path());
+        let profile = crate::runtime::ActiveProfile::Default;
+        let workspace = temporary.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let (user, records) = compare_fixture_records();
+        let user_store = MemoryStore::user(&paths, &profile, true).unwrap();
+        user_store.upsert(user[0].clone()).unwrap();
+        let canonical = fs::canonicalize(&workspace).unwrap();
+        let workspace_store = MemoryStore::workspace(&paths, &profile, &canonical, true).unwrap();
+        for record in &records {
+            workspace_store.upsert(record.clone()).unwrap();
+        }
+        let user_before = fs::read(user_store.path()).unwrap();
+        let workspace_before = fs::read(workspace_store.path()).unwrap();
+        let report = inspect_live_memory_search(
+            &paths,
+            &profile,
+            &crate::config::MemoryConfig::default(),
+            &workspace,
+            "provider retry",
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(report.read_only);
+        assert!(!report.semantic.available);
+        assert_eq!(fs::read(user_store.path()).unwrap(), user_before);
+        assert_eq!(fs::read(workspace_store.path()).unwrap(), workspace_before);
+        let config_path = paths.config_file.clone();
+        assert!(!config_path.exists());
     }
 }
