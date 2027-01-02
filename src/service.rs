@@ -3396,6 +3396,14 @@ impl ProductionFactory {
         )
         .load()
         .map_err(|error| bounded_safe_text(&error.to_string(), &[]))?;
+        if let Some(notice) = crate::provider_filter::take_process_notice() {
+            if notice.starts_with("WARNING") {
+                eprintln!("{notice}");
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            crate::outbound_redaction::set_workspace(cwd);
+        }
         crate::plugin::compose_enabled(&paths, &self.active_profile, &mut config)
             .map_err(|error| bounded_safe_text(&error.to_string(), &[]))?;
         crate::memory::configure_search_process(

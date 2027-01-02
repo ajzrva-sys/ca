@@ -132,14 +132,14 @@ fn task_filter_preserves_explicit_stop_and_does_not_trip_during_preview() {
                 .preview_task("HALT-CANARY")
                 .unwrap()
                 .blocked
-                .is_none());
+                .is_some());
             assert!(!crate::provider_filter::process_current().is_tripped());
             assert!(context
                 .task_filter()
                 .unwrap()
                 .prepare_request(b"HALT-CANARY")
-                .is_ok());
-            assert!(!crate::provider_filter::process_current().is_tripped());
+                .is_err());
+            assert!(crate::provider_filter::process_current().is_tripped());
         },
     );
 }
@@ -195,22 +195,22 @@ fn task_filter_raw_tool_chunks_and_final_request_keep_long_regex_stops() {
                     })
                     .unwrap();
                 let raw = "BEGIN Client123 END";
-                assert!(context.preview_task(raw).unwrap().blocked.is_none());
+                assert!(context.preview_task(raw).unwrap().blocked.is_some());
                 assert!(!crate::provider_filter::process_current().is_tripped());
                 let filter = context.task_filter().unwrap();
-                let admitted = match boundary {
-                    0 => filter.admit_outbound(raw.as_bytes()).is_ok(),
+                let blocked = match boundary {
+                    0 => filter.admit_outbound(raw.as_bytes()).is_err(),
                     1 => {
                         let mut carry = Vec::new();
                         filter
                             .admit_outbound_chunk(&mut carry, b"BEGIN Client")
                             .unwrap();
-                        filter.admit_outbound_chunk(&mut carry, b"123 END").is_ok()
+                        filter.admit_outbound_chunk(&mut carry, b"123 END").is_err()
                     }
-                    _ => filter.prepare_request(raw.as_bytes()).is_ok(),
+                    _ => filter.prepare_request(raw.as_bytes()).is_err(),
                 };
-                assert!(admitted, "boundary {boundary}");
-                assert!(!crate::provider_filter::process_current().is_tripped());
+                assert!(blocked, "boundary {boundary}");
+                assert!(crate::provider_filter::process_current().is_tripped());
             },
         );
     }

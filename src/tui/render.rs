@@ -1717,7 +1717,7 @@ fn review_status_line(state: &AppState) -> Option<String> {
 
 fn filter_presentation(state: &AppState) -> crate::provider_filter::FilterPresentation {
     let _ = state;
-    crate::provider_filter::FilterPresentation::default()
+    crate::provider_filter::current().presentation()
 }
 
 fn filter_summary_text(state: &AppState) -> String {
@@ -6712,6 +6712,9 @@ fn identity_operational_details(state: &AppState) -> Vec<String> {
         .filter(|run| run.status != crate::multi_run::MultiRunStatus::Complete)
     {
         details.push(format!("multi-run {}", run.status.label()));
+    }
+    if let Some(status) = crate::outbound_redaction::status_line() {
+        details.push(status);
     }
     details
 }

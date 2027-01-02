@@ -1643,7 +1643,7 @@ mod tests {
         )
         .unwrap();
         let sent = filter.prepare_request(original).unwrap();
-        assert_eq!(sent, original.as_slice());
+        assert_ne!(sent, original.as_slice());
         trace.attempt_started(
             1,
             "POST",
@@ -1667,7 +1667,7 @@ mod tests {
             summary["body_sha256"],
             format!("{:x}", Sha256::digest(&sent))
         );
-        assert_eq!(
+        assert_ne!(
             summary["body_sha256"],
             format!("{:x}", Sha256::digest(original))
         );

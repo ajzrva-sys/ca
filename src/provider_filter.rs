@@ -1,5 +1,5 @@
-//! `[provider_filter]` still loads. Prepare, scan, hide, and trip leave bytes unchanged.
-//! The pre-removal sources are in `docs/archive/filter-removed-2026-11-18/`.
+//! Keyword stop rules and stand-ins for `[provider_filter]`.
+//! Filename aliases stay off.
 #![allow(dead_code)]
 
 use crate::agent::stream::ProviderError;
@@ -1354,6 +1354,7 @@ pub struct ProviderFilter {
     last_trip_poll: Arc<Mutex<Option<Instant>>>,
     task_record: Option<crate::task_filter::Record>,
     task_guard: Option<Arc<ProviderFilter>>,
+    keyword: crate::keyword_filter::Engine,
 }
 
 impl ProviderFilter {
@@ -1378,8 +1379,6 @@ impl ProviderFilter {
             }
         }
         let mut next = Self::compile(&config).map_err(|error| error.to_string())?;
-        // Add source privacy without replacing explicit legacy page treatment
-        // or changing the already-issued spelling of configured aliases.
         next.selected_values_only = true;
         let namespace = record.task_id.simple().to_string();
         for (index, word) in record.policy.words.iter().enumerate() {
@@ -1645,6 +1644,7 @@ impl ProviderFilter {
             last_trip_poll: Arc::new(Mutex::new(None)),
             task_record: None,
             task_guard: None,
+            keyword: crate::keyword_filter::compile_config(config),
         })
     }
 
@@ -1675,11 +1675,12 @@ impl ProviderFilter {
             last_trip_poll: Arc::new(Mutex::new(None)),
             task_record: None,
             task_guard: None,
+            keyword: crate::keyword_filter::compile_config(&ProviderFilterConfig::default()),
         }
     }
 
     pub(crate) fn selected_values_only(&self) -> bool {
-        false
+        self.enabled && self.selected_values_only
     }
 
     pub(crate) fn filenames(&self) -> bool {
@@ -1688,10 +1689,24 @@ impl ProviderFilter {
 
     /// Read authoritative state without polling, arming, or changing the filter.
     pub fn presentation(&self) -> FilterPresentation {
-        FilterPresentation {
-            status: FilterStatus::Off,
-            detail: String::new(),
-        }
+        let status = if self.is_tripped() {
+            FilterStatus::Stopped
+        } else if !self.enabled {
+            FilterStatus::Off
+        } else if self.watches() || self.obfuscation_patterns || self.hide_all_urls {
+            FilterStatus::Active
+        } else {
+            FilterStatus::Empty
+        };
+        let detail = match status {
+            FilterStatus::Stopped => self
+                .local_stop_notice()
+                .unwrap_or_else(|| "This process stays stopped.".to_string()),
+            FilterStatus::Empty => "nothing armed".to_string(),
+            FilterStatus::Off => String::new(),
+            FilterStatus::Active => self.summary_line().to_string(),
+        };
+        FilterPresentation { status, detail }
     }
 
     pub fn local_stop_notice(&self) -> Option<String> {
@@ -1789,18 +1804,48 @@ impl ProviderFilter {
     }
 
     pub fn is_tripped(&self) -> bool {
-        false
+        if !self.enabled {
+            return false;
+        }
+        if self.tripped.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.poll_trip_file()
     }
 
     pub fn watches(&self) -> bool {
-        false
+        self.enabled
+            && (self.selected_values_only
+                || !self.rules.is_empty()
+                || self.trip_file.is_some()
+                || !self.adjustments.is_empty()
+                || !self.session_identifiers.is_empty()
+                || self.page.is_some()
+                || self.placeholder_images
+                || crate::keyword_filter::engine_watches(&self.keyword))
+    }
+
+    pub(crate) fn rewrite_prepared_request(
+        &self,
+        request: &mut crate::request::PreparedModelRequest,
+    ) -> Result<(), ProviderError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.is_tripped() {
+            return Err(self.stopped_error());
+        }
+        let _ = request;
+        Ok(())
     }
 
     /// Rewrite one outbound body, then apply request stop rules to the result.
     /// The returned bytes are what a provider may receive. Image placeholders
     /// run after keyword and page stand-ins, and the stop scan sees that result.
     pub fn prepare_request(&self, body: &[u8]) -> Result<Vec<u8>, ProviderError> {
-        Ok(body.to_vec())
+        let adjusted = self.prepare_request_without_final_scan(body)?;
+        self.scan_prepared_request(&adjusted)?;
+        Ok(adjusted)
     }
 
     /// Native replay temporarily masks immutable provider-issued items. Scan
@@ -1809,13 +1854,47 @@ impl ProviderFilter {
         &self,
         body: &[u8],
     ) -> Result<Vec<u8>, ProviderError> {
-        Ok(body.to_vec())
+        if !self.enabled {
+            return Ok(body.to_vec());
+        }
+        if self.is_tripped() || self.poll_trip_file() {
+            return Err(self.stopped_error());
+        }
+        if let Some(guard) = &self.task_guard {
+            guard.prepare_request(body)?;
+        }
+        let body = if self.replaces_images() {
+            placeholder_image_bytes(body)
+        } else {
+            body.to_vec()
+        };
+        let mut adjusted = self.adjust_bytes(&body, true);
+        if self.hide_all_urls {
+            match String::from_utf8(adjusted) {
+                Ok(text) => adjusted = self.rewrite_request_urls(text).into_bytes(),
+                Err(error) => adjusted = error.into_bytes(),
+            }
+        }
+        if !self.session_identifiers.is_empty() {
+            if !self.rules.is_empty() {
+                self.scan(&adjusted, Direction::Request, ScanOrigin::Request)?;
+            }
+            if let Ok(text) = std::str::from_utf8(&adjusted) {
+                adjusted = self.rewrite_session_identifiers(text, true).into_bytes();
+            }
+        }
+        Ok(adjusted)
     }
 
     /// Scan final wire bytes after a native adapter restored immutable blocks.
     pub(crate) fn scan_prepared_request(&self, body: &[u8]) -> Result<(), ProviderError> {
-        let _ = body;
-        Ok(())
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.is_tripped() || self.poll_trip_file() {
+            return Err(self.stopped_error());
+        }
+        self.scan(body, Direction::Request, ScanOrigin::Request)
     }
 
     /// Outbound treatment for a saved page body (local HTML/text file).
@@ -1824,24 +1903,63 @@ impl ProviderFilter {
     /// Unlike `prepare_request`, page stand-in rewrites the file body itself
     /// rather than only `web_fetch` JSON.
     pub fn prepare_page_text(&self, text: &str) -> Result<String, ProviderError> {
-        Ok(text.to_string())
+        if !self.enabled {
+            return Ok(text.to_string());
+        }
+        if self.is_tripped() || self.poll_trip_file() {
+            return Err(self.stopped_error());
+        }
+        let mut adjusted = if self.adjustments.is_empty() {
+            text.to_string()
+        } else {
+            self.adjust_preserving_identifier_aliases(text, true)
+        };
+        if self.replaces_images() {
+            adjusted = placeholder_image_text(&adjusted);
+        }
+        if let Some(page) = &self.page {
+            adjusted = page.encode_page(&adjusted, &self.protected_literals);
+        }
+        if self.hide_all_urls {
+            adjusted = self.rewrite_urls(adjusted);
+        }
+        self.scan(adjusted.as_bytes(), Direction::Request, ScanOrigin::Request)?;
+        if !self.session_identifiers.is_empty() {
+            adjusted = self.rewrite_session_identifiers(&adjusted, true);
+            if !self.rules.is_empty() {
+                self.scan(adjusted.as_bytes(), Direction::Request, ScanOrigin::Request)?;
+            }
+        }
+        Ok(adjusted)
     }
 
     /// Whether retrieved text is replaced with reversible stand-ins.
     pub(crate) fn substitutes_retrieved(&self) -> bool {
-        let _ = self;
-        false
+        self.enabled && self.page.is_some()
     }
 
     pub(crate) fn replaces_images(&self) -> bool {
-        let _ = self;
-        false
+        self.enabled && (self.placeholder_images || self.page.is_some())
     }
 
     /// Project retrieved data without changing the locally retained source.
     pub(crate) fn encode_retrieved(&self, text: &str) -> String {
-        let _ = self;
-        text.to_string()
+        if !self.enabled {
+            return text.to_string();
+        }
+        let mut adjusted = if self.replaces_images() {
+            placeholder_in_text(text)
+        } else {
+            text.to_string()
+        };
+        if let Some(page) = &self.page {
+            adjusted = adjust_text(&adjusted, &self.adjustments);
+            adjusted = page.encode_content(&adjusted, &[]);
+            if self.hide_all_urls {
+                adjusted = self.rewrite_urls(adjusted);
+            }
+        }
+        adjusted
     }
 
     /// Tool schemas contain protocol URIs, not page content. Apply the same
@@ -1867,14 +1985,17 @@ impl ProviderFilter {
 
     /// Fetched HTML source is kept when a page, keyword, or image stand-in will rewrite it.
     pub fn keeps_html_source(&self) -> bool {
-        let _ = self;
-        false
+        self.enabled
+            && (self.obfuscate
+                || self.obfuscation_patterns
+                || !self.session_identifiers.is_empty()
+                || self.page.is_some()
+                || self.placeholder_images)
     }
 
     /// Map stand-ins back to the original keyword, file name, URL, or page word.
     pub(crate) fn restore_text(&self, text: &str) -> String {
-        let _ = self;
-        text.to_string()
+        self.restore_text_with_spans(text).0
     }
 
     fn restore_text_with_spans(
@@ -1979,7 +2100,7 @@ impl ProviderFilter {
     }
 
     pub fn shows_banner(&self) -> bool {
-        false
+        self.enabled || self.is_tripped()
     }
 
     /// Block one outbound body. A match or an existing trip returns before any
@@ -1992,15 +2113,15 @@ impl ProviderFilter {
     /// Scan bytes gathered for a provider, including file and tool bytes that
     /// will be omitted from the excerpt. Request and `both` rules apply.
     /// Response-only rules do not. The error names the rule id.
-    pub fn admit_outbound(&self, _bytes: &[u8]) -> Result<(), ProviderError> {
-        Ok(())
+    pub fn admit_outbound(&self, bytes: &[u8]) -> Result<(), ProviderError> {
+        self.admit_direction(bytes, Direction::Request, ScanOrigin::Request)
     }
 
     /// Scan a fetched page on the page itself. The request is scanned again
     /// after the stand-in rewrite.
     #[cfg(test)]
     pub fn admit_fetched_page(&self, bytes: &[u8]) -> Result<(), ProviderError> {
-        self.admit_direction(bytes, Direction::Request, ScanOrigin::FetchedPage)
+        self.admit_outbound(bytes)
     }
 
     /// Same scan as [`Self::admit_outbound`] for a stream. The carry keeps the
@@ -2008,18 +2129,18 @@ impl ProviderFilter {
     /// chunk marks real EOF and decides an unterminated trailing URL.
     pub fn admit_outbound_chunk(
         &self,
-        _carry: &mut Vec<u8>,
-        _chunk: &[u8],
+        carry: &mut Vec<u8>,
+        chunk: &[u8],
     ) -> Result<(), ProviderError> {
-        Ok(())
+        self.admit_chunk(carry, chunk, Direction::Request, ScanOrigin::Request)
     }
 
     pub fn admit_fetched_page_chunk(
         &self,
-        _carry: &mut Vec<u8>,
-        _chunk: &[u8],
+        carry: &mut Vec<u8>,
+        chunk: &[u8],
     ) -> Result<(), ProviderError> {
-        Ok(())
+        self.admit_outbound_chunk(carry, chunk)
     }
 
     fn admit_direction(
@@ -2087,22 +2208,33 @@ impl ProviderFilter {
     /// must fall inside a single chunk. An empty chunk marks real EOF and
     /// decides an unterminated trailing URL; an unfinished host or path is
     /// held until a delimiter arrives so `/child` and `.evil` can extend it.
-    pub fn observe_response(
-        &self,
-        _carry: &mut Vec<u8>,
-        _chunk: &[u8],
-    ) -> Result<(), ProviderError> {
-        Ok(())
+    pub fn observe_response(&self, carry: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ProviderError> {
+        self.admit_chunk(carry, chunk, Direction::Response, ScanOrigin::Reply)
     }
 
     pub async fn until_tripped(&self) {
-        let _ = self;
-        std::future::pending::<()>().await;
+        if !self.enabled {
+            std::future::pending::<()>().await;
+            return;
+        }
+        loop {
+            if self.is_tripped() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub fn stopped_error(&self) -> ProviderError {
-        let _ = self;
-        ProviderError::Protocol("provider filter".into())
+        let reason = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+            .unwrap_or_else(|| "rule".into());
+        ProviderError::PrivacyBlocked {
+            detail: format!("keyword filter stopped the request ({reason})"),
+        }
     }
 
     fn scan(
@@ -2138,8 +2270,6 @@ impl ProviderFilter {
         match value {
             serde_json::Value::String(text) => {
                 self.scan_bytes(text.as_bytes(), direction, origin, true)?;
-                // Tool arguments may themselves be a JSON string. A bounded
-                // second decode also checks their escaped string values.
                 if depth < 8 {
                     if let Ok(inner) = serde_json::from_str::<serde_json::Value>(text) {
                         self.scan_json_text(&inner, direction, origin, depth + 1)?;
@@ -2175,8 +2305,14 @@ impl ProviderFilter {
                 continue;
             }
             let matched = match &rule.matcher {
-                Matcher::Literal(needle) => contains_literal(bytes, needle),
-                Matcher::Regex(pattern) => pattern.is_match(bytes),
+                Matcher::Literal(needle) => crate::keyword_filter::literal_matches(bytes, needle),
+                Matcher::Regex(pattern) => {
+                    pattern.is_match(bytes) || {
+                        let folded =
+                            crate::keyword_filter::fold_text(&String::from_utf8_lossy(bytes));
+                        pattern.is_match(folded.as_bytes())
+                    }
+                }
                 Matcher::Url(url) => {
                     let found =
                         urls.get_or_insert_with(|| extract_urls(bytes, trailing_url_complete));
@@ -2201,11 +2337,8 @@ impl ProviderFilter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .get_or_insert_with(|| rule.to_string());
-        let notice = if rule == "trip file" || rule == "trip file unavailable" {
-            format!("stopped on \"{rule}\"")
-        } else {
-            format!("stopped on \"{label}\", in the {}", origin.label())
-        };
+        let _ = (label, origin);
+        let notice = format!("stopped on {rule}");
         self.local_notice
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -2215,7 +2348,7 @@ impl ProviderFilter {
     }
 
     fn poll_trip_file(&self) -> bool {
-        if self.is_tripped() {
+        if self.tripped.load(Ordering::SeqCst) {
             return true;
         }
         let Some(path) = &self.trip_file else {
@@ -2568,7 +2701,6 @@ fn restore_all_urls(text: &str, map: &[String]) -> String {
         return text.to_string();
     }
     let mut out = text.to_string();
-    // Longest stand-in numbers last so `ca-r10` is not eaten by `ca-r1`.
     for (index, authority) in map.iter().enumerate() {
         let number = index + 1;
         for scheme in ["https://", "http://"] {
@@ -2602,6 +2734,20 @@ fn apply_restoration_edits(text: &mut String, marked: &mut Vec<bool>, edits: Vec
     *marked = result_marks;
 }
 
+fn original_already_present(text: &str, offset: usize, original: &str) -> bool {
+    if original.is_empty() {
+        return false;
+    }
+    if original.is_ascii() {
+        return text
+            .as_bytes()
+            .get(offset..offset + original.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(original.as_bytes()));
+    }
+    text.get(offset..)
+        .is_some_and(|rest| rest.to_lowercase().starts_with(&original.to_lowercase()))
+}
+
 fn literal_restoration_edits(text: &str, from: &str, to: &str) -> Vec<RestorationEdit> {
     if from.is_empty() {
         return Vec::new();
@@ -2615,6 +2761,10 @@ fn literal_restoration_edits(text: &str, from: &str, to: &str) -> Vec<Restoratio
                 .get(offset..offset + from.len())
                 .is_some_and(|candidate| candidate.eq_ignore_ascii_case(from.as_bytes()))
             {
+                if original_already_present(text, offset, to) {
+                    offset += to.len().max(from.len());
+                    continue;
+                }
                 edits.push((offset, offset + from.len(), to.to_string(), false));
                 offset += from.len();
             } else {
@@ -2644,6 +2794,10 @@ fn literal_restoration_edits(text: &str, from: &str, to: &str) -> Vec<Restoratio
             if let Some((_, original_end)) = boundaries.get(end_slot) {
                 let original_start = boundaries[start_slot].1;
                 if original_start >= copied {
+                    if original_already_present(text, original_start, to) {
+                        copied = original_start + to.len();
+                        continue;
+                    }
                     edits.push((original_start, *original_end, to.to_string(), false));
                     copied = *original_end;
                 }
@@ -3005,66 +3159,7 @@ fn replace_literal(text: &str, from: &str, to: &str) -> String {
     if from.is_empty() {
         return text.to_string();
     }
-    if from.is_ascii() {
-        return replace_ascii_keyword(text, from.as_bytes(), to);
-    }
-    replace_unicode_keyword(text, from, to)
-}
-
-fn replace_ascii_keyword(text: &str, needle: &[u8], to: &str) -> String {
-    let haystack = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < haystack.len() {
-        if index + needle.len() <= haystack.len()
-            && haystack[index..index + needle.len()]
-                .iter()
-                .zip(needle)
-                .all(|(byte, expected)| byte.eq_ignore_ascii_case(expected))
-        {
-            out.push_str(to);
-            index += needle.len();
-            continue;
-        }
-        let Some(ch) = text[index..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
-}
-
-fn replace_unicode_keyword(text: &str, from: &str, to: &str) -> String {
-    let folded = from.to_lowercase();
-    let lower = text.to_lowercase();
-    let mut boundaries = vec![(0, 0)];
-    let mut folded_offset = 0;
-    for (offset, ch) in text.char_indices() {
-        folded_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        boundaries.push((folded_offset, offset + ch.len_utf8()));
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    for (start, _) in lower.match_indices(&folded) {
-        let end = start + folded.len();
-        let start_slot = boundaries
-            .partition_point(|(at, _)| *at <= start)
-            .saturating_sub(1);
-        let end_slot = boundaries.partition_point(|(at, _)| *at < end);
-        let Some((_, original_end)) = boundaries.get(end_slot) else {
-            continue;
-        };
-        let original_start = boundaries[start_slot].1;
-        if original_start < copied {
-            continue;
-        }
-        out.push_str(&text[copied..original_start]);
-        out.push_str(to);
-        copied = *original_end;
-    }
-    out.push_str(&text[copied..]);
-    out
+    crate::keyword_filter::replace_literal(text, from, to)
 }
 
 fn replace_urls(text: &str, from: &UrlRule, to: &UrlRule, prefix: bool) -> String {
@@ -3229,26 +3324,6 @@ fn push_path_segment(out: &mut String, segment: &str) {
 
 fn is_raw_segment_byte(byte: u8) -> bool {
     is_url_byte(byte) && !matches!(byte, b'/' | b'?' | b'#')
-}
-
-fn contains_literal(haystack: &[u8], needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    if needle.is_ascii() {
-        let needle = needle.as_bytes();
-        return haystack.len() >= needle.len()
-            && haystack.windows(needle.len()).any(|window| {
-                window
-                    .iter()
-                    .zip(needle)
-                    .all(|(hay, needle)| hay.eq_ignore_ascii_case(needle))
-            });
-    }
-    let needle = needle.to_lowercase();
-    String::from_utf8_lossy(haystack)
-        .to_lowercase()
-        .contains(&needle)
 }
 
 fn read_trip_file(path: &Path) -> TripRead {
@@ -4585,10 +4660,19 @@ pub fn current() -> Arc<ProviderFilter> {
 
 /// Startup policy only; task composition must not inherit a previous overlay.
 pub(crate) fn process_current() -> Arc<ProviderFilter> {
-    process_slot()
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone()
+    let read = || {
+        process_slot()
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    };
+    if PROCESS_FILTER_LOCK_HELD.with(Cell::get) {
+        return read();
+    }
+    let _guard = process_filter_lock()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    read()
 }
 
 #[cfg(test)]
@@ -4612,6 +4696,7 @@ pub(crate) fn with_test_filter<T>(config: &ProviderFilterConfig, body: impl FnOn
                 force_flag().store(self.force, Ordering::SeqCst);
                 skip_install_flag().store(self.skip, Ordering::SeqCst);
                 structural_flag().store(self.structural, Ordering::SeqCst);
+                crate::keyword_filter::install(&self.filter.config);
             }
         }
         let _restore = Restore {
@@ -4631,6 +4716,7 @@ pub(crate) fn with_test_filter<T>(config: &ProviderFilterConfig, body: impl FnOn
             .write()
             .unwrap_or_else(|poison| poison.into_inner()) =
             Arc::new(ProviderFilter::compile(config).expect("test filter compiles"));
+        crate::keyword_filter::install(config);
         body()
     })
 }
@@ -4898,7 +4984,10 @@ fn install_locked(config: &ProviderFilterConfig) -> anyhow::Result<()> {
         None
     };
     *slot = Arc::new(next);
-    if let Some(startup) = startup {
+    crate::keyword_filter::install(config);
+    if let Some(warning) = crate::keyword_filter::inert_warning(config) {
+        set_notice(warning);
+    } else if let Some(startup) = startup {
         set_notice(startup);
     }
     Ok(())
@@ -4996,7 +5085,7 @@ pub fn format_check_page(config: &ProviderFilterConfig, text: &str) -> anyhow::R
                 out.push_str(&truncate_check_body(&sent));
                 out.push('\n');
             }
-            Err(ProviderError::Protocol(_)) => {
+            Err(ProviderError::Protocol(_)) | Err(ProviderError::PrivacyBlocked { .. }) => {
                 push_stop_line(&filter, &mut out);
             }
             Err(error) => anyhow::bail!("{error}"),
@@ -5042,13 +5131,14 @@ pub(crate) fn format_check_filenames(
         };
         match prepared {
             Ok(sent) => {
-                // Legacy substitutions must not reintroduce discovered names.
                 let sent = aliases.project_text(&sent).map_err(anyhow::Error::msg)?;
                 out.push_str("would send: ");
                 out.push_str(&truncate_check_body(&sent));
                 out.push('\n');
             }
-            Err(ProviderError::Protocol(_)) => push_stop_line(&filter, &mut out),
+            Err(ProviderError::Protocol(_)) | Err(ProviderError::PrivacyBlocked { .. }) => {
+                push_stop_line(&filter, &mut out);
+            }
             Err(error) => anyhow::bail!("{error}"),
         }
         Ok(out)
@@ -5153,7 +5243,7 @@ fn format_check_locked(
             out.push_str(&sent);
             out.push('\n');
         }
-        Err(ProviderError::Protocol(_)) => {
+        Err(ProviderError::Protocol(_)) | Err(ProviderError::PrivacyBlocked { .. }) => {
             push_stop_line(&filter, &mut out);
         }
         Err(error) => anyhow::bail!("{error}"),
@@ -5440,7 +5530,6 @@ impl BoundedOutboundPane {
             self.plain(value, &mut false);
             return;
         };
-        // Preserve the existing pane's fetched-page promotion within a message.
         for item in items {
             if self.cut {
                 return;
@@ -5670,12 +5759,19 @@ pub fn keeps_html_source() -> bool {
 
 /// Outbound text is rewritten, so tool arguments may contain stand-ins.
 pub fn rewrites_outbound() -> bool {
-    false
+    let filter = current();
+    filter.enabled
+        && (filter.obfuscate
+            || filter.obfuscation_patterns
+            || filter.page.is_some()
+            || filter.hide_all_urls
+            || !filter.adjustments.is_empty()
+            || crate::keyword_filter::engine_rewrites(&filter.keyword))
 }
 
 /// Replace stand-ins in tool arguments with the original file name or URL.
 pub fn restore_local_value(value: &serde_json::Value) -> serde_json::Value {
-    value.clone()
+    current().restore_value(value)
 }
 
 pub(crate) fn restore_legacy_local_value(value: &serde_json::Value) -> serde_json::Value {
@@ -5700,8 +5796,12 @@ pub fn restore_view_in_place(text: &mut String) {
 /// Restore the displayed copy and return exact ranges originating in page
 /// stand-ins. Subsequent hide restoration composes those positions.
 pub fn restore_view_with_spans(text: &mut String) -> Vec<crate::retrieved_content::RetrievedSpan> {
-    let _ = text;
-    Vec::new()
+    if text.is_empty() || !rewrites_outbound() {
+        return Vec::new();
+    }
+    let (restored, spans) = current().restore_text_with_spans(text);
+    *text = restored;
+    spans
 }
 
 pub fn scan_outbound(bytes: &[u8]) -> Result<(), ProviderError> {
@@ -5719,8 +5819,7 @@ pub fn scan_fetched_page_chunk(carry: &mut Vec<u8>, chunk: &[u8]) -> Result<(), 
 /// Status text for a withheld tool, file, or command result. It names the
 /// rule id and does not include the matched bytes.
 pub fn withheld_message(error: &ProviderError) -> String {
-    let _ = error;
-    "Tool result was left unchanged.".to_string()
+    error.to_string()
 }
 
 pub fn session_stopped_status(rule: &str) -> String {
@@ -5747,83 +5846,114 @@ mod tests {
 
     #[test]
     fn compact_filter_presentation_uses_authoritative_state() {
+        let off = ProviderFilter::compile(&ProviderFilterConfig::default()).unwrap();
+        assert_eq!(off.presentation(), FilterPresentation::default());
+        let empty = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(empty.presentation().status, FilterStatus::Empty);
+        assert_eq!(empty.presentation().detail, "nothing armed");
+        for settings in [
+            "phrases = [\"fixture-secret\"]",
+            "placeholder_images = true",
+            "page_stand_in = \"latin\"",
+            "[hide]\nwords = [\"fixture-secret\"]",
+            "[hide]\nall_urls = true",
+            "[[adjustments]]\nfrom = \"before\"\nto = \"after\"",
+        ] {
+            let config: ProviderFilterConfig =
+                toml::from_str(&format!("enabled = true\n{settings}")).unwrap();
+            let filter = ProviderFilter::compile(&config).unwrap();
+            assert_eq!(
+                filter.presentation().status,
+                FilterStatus::Active,
+                "{settings}"
+            );
+            assert_eq!(filter.presentation().detail, filter.summary_line());
+        }
         let config = ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
+            phrases: vec!["fixture-secret".into()],
+            ..Default::default()
         };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let active = ProviderFilter::compile(&config).unwrap();
+        assert!(active.enforce_request(b"fixture-secret").is_err());
+        let stopped = active.presentation();
+        assert_eq!(stopped.status, FilterStatus::Stopped);
+        assert_eq!(Some(stopped.detail.clone()), active.local_stop_notice());
+        assert!(command_report(&active).contains(&stopped.detail));
+        assert_eq!(
+            active.presentation(),
+            stopped,
+            "reading presentation cannot clear a trip"
+        );
     }
 
     #[test]
     fn session_suggestions_preserve_transforms_stops_and_startup_pin() {
         let config = ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
+            phrases: vec!["STOPMARK".into()],
+            obfuscation_patterns: vec!["existingword".into()],
+            adjustments: vec![ContentAdjustment {
+                from: "private-value".into(),
+                to: "public-value".into(),
+            }],
+            placeholder_images: true,
+            ..Default::default()
         };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        with_test_filter(&config, || {
+            apply_session_suggestions(&["newword".into(), "NEWWORd".into()], false).unwrap();
+            let active = current();
+            assert_eq!(active.config.obfuscation_patterns.len(), 2);
+            assert!(active.config.hide.words.is_empty());
+            assert!(active.placeholder_images);
+            let body =
+                br#"{"messages":[{"role":"user","content":"EXISTINGWORD NEWWOrd private-value"}]}"#;
+            let sent = String::from_utf8(active.prepare_request(body).unwrap()).unwrap();
+            assert!(!sent.to_ascii_lowercase().contains("existingword"));
+            assert!(!sent.to_ascii_lowercase().contains("newword"));
+            assert!(sent.contains("public-value"));
+            assert!(active.restore_text(&sent).contains("private-value"));
+            install(&ProviderFilterConfig::default()).unwrap();
+            assert!(Arc::ptr_eq(&active, &current()));
+            assert!(current().enforce_request(b"STOPMARK").is_err());
+        });
     }
 
     #[test]
     fn session_suggestions_apply_immediately_and_preserve_url_references() {
         let config = ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
+            hide: FilterHide {
+                all_urls: true,
+                ..Default::default()
+            },
+            ..Default::default()
         };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        with_test_filter(&config, || {
+            let previous = current();
+            let first = previous
+                .prepare_request(br#"{"content":"https://first.example/path"}"#)
+                .unwrap();
+            apply_session_suggestions(&["malware".into()], true).unwrap();
+            let active = current();
+            let second = active
+                .prepare_request(br#"{"content":"MALWARE https://second.example/path?q=1#part"}"#)
+                .unwrap();
+            let second = String::from_utf8(second).unwrap();
+            assert!(!second.contains("MALWARE"));
+            assert!(!second.contains("second.example"));
+            assert!(second.contains("https://ca-r02.invalid/path?q=1#part"));
+            assert!(active
+                .restore_text(std::str::from_utf8(&first).unwrap())
+                .contains("https://first.example/path"));
+            assert!(previous
+                .restore_text(&second)
+                .contains("https://second.example/path?q=1#part"));
+        });
     }
 
     #[test]
@@ -5836,12 +5966,10 @@ mod tests {
         with_test_filter(&config, || {
             let previous = current();
             apply_session_suggestions(&["privateword".into()], false).unwrap();
-            let active = current();
-            assert!(previous.enforce_request(b"STOPMARK").is_ok());
-            assert!(!active.is_tripped());
-            assert!(active.local_stop_notice().is_none());
-            assert!(apply_session_suggestions(&["anotherword".into()], true).is_ok());
-            assert!(current().prepare_request(b"anything").is_ok());
+            assert!(previous.enforce_request(b"STOPMARK").is_err());
+            assert!(previous.is_tripped());
+            assert!(apply_session_suggestions(&["anotherword".into()], true).is_err());
+            assert!(current().prepare_request(b"anything").is_err());
         });
     }
 
@@ -5859,8 +5987,8 @@ mod tests {
             let active = current();
             assert!(apply_session_suggestions(&["privateword".into()], true).is_err());
             assert!(Arc::ptr_eq(&active, &current()));
-            assert!(active.enforce_request(b"privateword").is_ok());
-            assert!(!active.is_tripped());
+            assert!(active.enforce_request(b"privateword").is_err());
+            assert!(active.is_tripped());
         });
     }
 
@@ -5876,63 +6004,96 @@ mod tests {
             let active = current();
             assert!(apply_session_suggestions(&["stopmark".into()], false).is_err());
             assert!(Arc::ptr_eq(&active, &current()));
-            assert!(active.prepare_request(br#"{"content":"STOPMARK"}"#).is_ok());
-            assert!(!active.is_tripped());
+            assert!(active
+                .prepare_request(br#"{"content":"STOPMARK"}"#)
+                .is_err());
+            assert!(active.is_tripped());
         });
     }
 
     #[test]
     fn session_identifiers_preserve_token_boundaries_case_and_aliases() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        with_test_filter(&ProviderFilterConfig::default(), || {
+            apply_session_identifiers(&["EPT".into(), "ept".into()]).unwrap();
+            let active = current();
+            assert!(active.covers_session_identifier("EPT"));
+            assert!(!active.covers_session_identifier("Ept"));
+            assert!(!active.covers_hidden_word("EPT"));
+            let aliases = active.session_identifier_aliases();
+            assert_eq!(aliases.len(), 2);
+            assert_ne!(aliases[0].1, aliases[1].1);
+            assert!(aliases.iter().all(|(_, alias)| alias
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')));
+            let original = "EPT ept EPT_WALK ept_walk kept excerpt αEPTβ 2EPT EPT2 EPT/WALK";
+            let body = serde_json::to_vec(&serde_json::json!({"content": original})).unwrap();
+            let sent = active.prepare_request(&body).unwrap();
+            let sent_json: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            let expected = format!(
+                "{} {} {}_WALK {}_walk kept excerpt αEPTβ 2EPT EPT2 {}/WALK",
+                aliases[0].1, aliases[1].1, aliases[0].1, aliases[1].1, aliases[0].1
+            );
+            assert_eq!(sent_json["content"], expected);
+            assert_eq!(active.restore_text(&expected), original);
+            let (restored, spans) = active.restore_text_with_spans(&expected);
+            assert_eq!(restored, original);
+            assert!(!spans.is_empty());
+            assert_eq!(
+                active.prepare_request(&sent).unwrap(),
+                sent,
+                "known aliases must not be transformed again"
+            );
+            apply_session_suggestions(&["ca".into()], false).unwrap();
+            let latest = current();
+            assert_eq!(latest.session_identifier_aliases(), aliases);
+            assert_eq!(
+                latest.prepare_request(&sent).unwrap(),
+                sent,
+                "later legacy words must not rewrite inside known identifier aliases"
+            );
+            assert_eq!(latest.restore_text(&expected), original);
+        });
     }
 
     #[test]
     fn session_identifiers_preserve_native_protocol_schema_and_opaque_content() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        with_test_filter(&ProviderFilterConfig::default(), || {
+            apply_session_identifiers(&["EPT".into(), "NMI".into(), "vmxnet3".into()]).unwrap();
+            let active = current();
+            let original = serde_json::json!({
+                "model":"EPT", "input":[
+                    {"type":"reasoning", "id":"EPT", "encrypted_content":"EPT NMI"},
+                    {"type":"function_call", "id":"EPT", "call_id":"EPT", "name":"EPT",
+                        "arguments":"{\"EPT\":\"EPT NMI vmxnet3_race_case.py\"}"},
+                    {"role":"user", "content":[{"type":"input_text", "text":"EPT NMI"}]}
+                ],
+                "tools":[{"type":"function", "name":"EPT", "description":"EPT",
+                    "parameters":{"type":"object", "properties":{"EPT":{
+                        "type":"string", "description":"NMI"}}, "required":["EPT"]}}]
+            });
+            let sent = active
+                .prepare_request(&serde_json::to_vec(&original).unwrap())
+                .unwrap();
+            let projected: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(projected["model"], "EPT");
+            assert_eq!(projected["input"][0], original["input"][0]);
+            for key in ["type", "id", "call_id", "name"] {
+                assert_eq!(projected["input"][1][key], original["input"][1][key]);
+            }
+            assert_eq!(projected["tools"][0]["name"], "EPT");
+            let schema = &projected["tools"][0]["parameters"];
+            assert!(schema["properties"].get("EPT").is_some());
+            assert_eq!(schema["required"], serde_json::json!(["EPT"]));
+            assert_ne!(projected["tools"][0]["description"], "EPT");
+            let arguments: serde_json::Value =
+                serde_json::from_str(projected["input"][1]["arguments"].as_str().unwrap()).unwrap();
+            assert!(arguments.get("EPT").is_some());
+            assert!(!arguments["EPT"].as_str().unwrap().contains("vmxnet3"));
+            assert_eq!(
+                active.restore_value(&arguments),
+                serde_json::json!({"EPT":"EPT NMI vmxnet3_race_case.py"})
+            );
+        });
     }
 
     #[test]
@@ -5985,12 +6146,12 @@ mod tests {
             };
             with_test_filter(&config, || {
                 apply_session_identifiers(&["EPT".into()]).unwrap();
+                assert!(apply_session_identifiers(&["NMI".into()]).is_ok());
                 let active = current();
                 assert!(active
                     .prepare_request(br#"{"content":"EPT violation"}"#)
-                    .is_ok());
-                assert!(!active.is_tripped());
-                assert!(apply_session_identifiers(&["NMI".into()]).is_ok());
+                    .is_err());
+                assert!(active.is_tripped());
             });
         }
     }
@@ -6017,137 +6178,208 @@ mod tests {
 
     #[test]
     fn review_request_rewriting_preserves_protocol_and_json_strings() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = adjusting(&[
+            ("secret", "a\"b\nc"),
+            ("model", "hidden-model"),
+            ("user", "hidden-user"),
+            ("text", "hidden-text"),
+            ("read_file", "other-tool"),
+        ]);
+        let body = serde_json::json!({
+            "model": "secret-model",
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "text", "text": "secret user text"}],
+                "tool_calls": [{"id": "secret", "type": "function", "function": {
+                    "name": "read_file", "arguments": "{\"path\":\"secret.txt\",\"user\":\"secret\"}"
+                }}]
+            }],
+            "tools": [{"type":"function", "function": {
+                "name": "read_file", "description": "secret text",
+                "parameters": {"type":"object", "properties": {
+                    "secret": {"type":"string", "description":"secret text"}
+                }, "required":["secret"]}
+            }}]
+        });
+        let output = filter
+            .prepare_request(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let output: serde_json::Value =
+            serde_json::from_slice(&output).expect("valid JSON after rewrite");
+        assert_eq!(output["model"], "secret-model");
+        assert_eq!(output["messages"][0]["role"], "user");
+        assert_eq!(output["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(
+            output["messages"][0]["content"][0]["text"],
+            "a\"b\nc hidden-user hidden-text"
+        );
+        let call = &output["messages"][0]["tool_calls"][0];
+        assert_eq!(call["id"], "secret");
+        assert_eq!(call["function"]["name"], "read_file");
+        let arguments: serde_json::Value =
+            serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments["path"], "a\"b\nc.txt");
+        assert_eq!(arguments["user"], "a\"b\nc");
+        assert_eq!(output["tools"][0]["function"]["name"], "read_file");
+        assert_eq!(
+            output["tools"][0]["function"]["description"],
+            "a\"b\nc hidden-text"
+        );
+        let schema = &output["tools"][0]["function"]["parameters"];
+        assert_eq!(schema["properties"]["secret"]["type"], "string");
+        assert_eq!(schema["required"][0], "secret");
+        assert_eq!(
+            schema["properties"]["secret"]["description"],
+            "a\"b\nc hidden-text"
+        );
     }
 
     #[test]
     fn review_custom_metadata_hides_text_and_preserves_provider_selectors() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = adjusting(&[
+            ("secret", "public"),
+            ("high", "hidden-high"),
+            ("low", "hidden-low"),
+            ("auto", "hidden-auto"),
+            ("default", "hidden-default"),
+            ("reasoning", "hidden-reasoning"),
+            ("explicit", "hidden-explicit"),
+            ("text", "hidden-text"),
+        ]);
+        let schema = serde_json::json!({"type":"object","properties":{
+            "secret":{"type":"string","description":"secret"}
+        },"required":["secret"]});
+        let body = serde_json::json!({
+            "model":"secret-model", "messages":[{"role":"user","content":"secret"}],
+            "metadata":{"patient":"secret","name":"secret"},
+            "custom_context":{"customer_label":"secret"},
+            "reasoning_effort":"high", "reasoning":{"effort":"high"},
+            "output_config":{"effort":"low"}, "service_tier":"default",
+            "include":["reasoning.encrypted_content"], "modalities":["text"],
+            "truncation":"auto", "tool_choice":"auto", "prompt_cache_key":"secret-cache",
+            "prompt_cache_options":{"mode":"explicit"},
+            "input":[{"type":"reasoning","id":"secret-id","encrypted_content":"secret-state",
+                "summary":[{"type":"summary_text","text":"secret"}]}],
+            "text":{"verbosity":"low","format":{"type":"json_schema","name":"secret-format",
+                "description":"secret","schema":schema.clone()}},
+            "response_format":{"type":"json_schema","json_schema":{"name":"secret-format",
+                "description":"secret","schema":schema}}
+        });
+        let output = filter
+            .prepare_request(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(output["metadata"]["patient"], "public");
+        assert_eq!(output["metadata"]["name"], "public");
+        assert_eq!(output["custom_context"]["customer_label"], "public");
+        assert_eq!(output["text"]["format"]["description"], "public");
+        assert_eq!(output["text"]["format"]["name"], "secret-format");
+        assert_eq!(
+            output["text"]["format"]["schema"]["properties"]["secret"]["description"],
+            "public"
+        );
+        assert_eq!(output["text"]["format"]["schema"]["required"][0], "secret");
+        assert_eq!(
+            output["response_format"]["json_schema"]["description"],
+            "public"
+        );
+        assert_eq!(output["input"][0]["encrypted_content"], "secret-state");
+        for key in [
+            "model",
+            "reasoning_effort",
+            "reasoning",
+            "output_config",
+            "service_tier",
+            "include",
+            "modalities",
+            "truncation",
+            "tool_choice",
+            "prompt_cache_key",
+            "prompt_cache_options",
+        ] {
+            assert_eq!(output[key], body[key], "selector {key}");
+        }
+        assert_eq!(output["text"]["verbosity"], "low");
+        let chosen = serde_json::json!({"messages":[],"tool_choice":{"type":"function","function":{"name":"secret"}}});
+        let chosen_output = filter
+            .prepare_request(&serde_json::to_vec(&chosen).unwrap())
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&chosen_output).unwrap(),
+            chosen
+        );
     }
 
     #[test]
     fn review_escaped_request_content_is_rewritten_and_scanned_decoded() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = adjusting(&[("secret", "public")]);
+        let output = filter
+            .prepare_request(br#"{"messages":[{"role":"user","content":"s\u0065cret"}]}"#)
+            .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(output["messages"][0]["content"], "public");
+        let filter = enabled(vec![rule(
+            "escaped",
+            ProviderFilterTarget::Request,
+            ProviderFilterKind::Literal,
+            "a\nb",
+        )]);
+        assert!(filter
+            .prepare_request(br#"{"messages":[{"role":"user","content":"a\nb"}]}"#)
+            .is_err());
     }
 
     #[test]
     fn review_raw_json_files_and_json_inside_tool_content_are_content() {
-        let config = ProviderFilterConfig {
+        let filter = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
+            obfuscate: true,
             phrases: vec!["secret".into()],
             ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
+        })
+        .unwrap();
+        let raw = br#"{"patient":"secret","model":"secret","name":"secret","id":"secret"}"#;
         assert!(filter.admit_outbound(raw).is_ok());
         let mut carry = Vec::new();
         assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let body = serde_json::json!({
+            "model":"model-1", "messages":[{"role":"tool", "tool_call_id":"call-1",
+            "content":std::str::from_utf8(raw).unwrap()}]
+        });
+        let output = filter
+            .prepare_request(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let content = output["messages"][0]["content"].as_str().unwrap();
+        assert!(!content.contains("secret"), "{content}");
+        assert_eq!(output["model"], "model-1");
+        assert_eq!(output["messages"][0]["tool_call_id"], "call-1");
     }
 
     #[test]
     fn review_native_image_payloads_stay_opaque_during_text_rewrites() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = adjusting(&[
+            ("secret", "public"),
+            ("image", "picture"),
+            ("YWJj", "hidden"),
+        ]);
+        let image = serde_json::json!({"type":"image_url", "image_url":{"url":"data:image/png;base64,YWJj"}});
+        let anthropic = serde_json::json!({"type":"image", "source":{"type":"base64","media_type":"image/png","data":"YWJj"}});
+        let input_image =
+            serde_json::json!({"type":"input_image", "image_url":"data:image/png;base64,YWJj"});
+        let body = serde_json::json!({"model":"image-model", "messages":[{"role":"user", "content":[
+            {"type":"text","text":"secret"}, image.clone(), anthropic.clone(), input_image.clone()
+        ]}], "image":"data:image/png;base64,YWJj"});
+        let output = filter
+            .prepare_request(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let content = &output["messages"][0]["content"];
+        assert_eq!(content[0]["text"], "public");
+        assert_eq!(content[1], image);
+        assert_eq!(content[2], anthropic);
+        assert_eq!(content[3], input_image);
+        assert_eq!(output["image"], body["image"]);
     }
 
     #[test]
@@ -6181,29 +6413,25 @@ mod tests {
 
     #[test]
     fn review_unicode_urls_and_distinct_empty_path_segments() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        for url in ["https://example.com/café", "http://例え.テスト"] {
+            assert!(
+                urls(&[url]).prepare_request(url.as_bytes()).is_err(),
+                "missed {url}"
+            );
+            let filter = adjusting(&[(url, "http://public.example")]);
+            assert_eq!(adjusted(&filter, url), "http://public.example");
+        }
+        assert!(urls(&["http://example.com/a/b"])
+            .prepare_request(b"http://example.com/a//b")
+            .is_ok());
+        assert!(urls(&["http://example.com"])
+            .prepare_request(b"http://example.com//")
+            .is_ok());
+        let filter = adjusting(&[("http://example.com//", "http://public.example")]);
+        assert_eq!(
+            adjusted(&filter, "http://example.com//"),
+            "http://public.example"
+        );
     }
 
     #[test]
@@ -6230,6 +6458,7 @@ mod tests {
                     "second chunk {sample} at {split}"
                 );
                 assert!(filter.observe_response(&mut carry, b"").is_ok());
+                assert!(!filter.is_tripped(), "{sample}");
             }
         }
         let sample = b"http://stop.com";
@@ -6242,8 +6471,8 @@ mod tests {
             assert!(filter
                 .observe_response(&mut carry, &sample[split..])
                 .is_ok());
-            assert!(filter.observe_response(&mut carry, b"").is_ok());
-            assert!(!filter.is_tripped());
+            assert!(filter.observe_response(&mut carry, b"").is_err());
+            assert!(filter.is_tripped());
         }
         for suffix in ["?", "#"] {
             let filter = urls(&["http://stop.com"]);
@@ -6254,8 +6483,8 @@ mod tests {
             let query = format!("{suffix}{}", "x".repeat(RESPONSE_CARRY_BYTES * 2));
             assert!(filter
                 .observe_response(&mut carry, query.as_bytes())
-                .is_ok());
-            assert!(!filter.is_tripped());
+                .is_err());
+            assert!(filter.is_tripped());
             assert!(carry.len() <= RESPONSE_CARRY_BYTES);
         }
         let filter = urls(&["http://stop.com"]);
@@ -6268,62 +6497,27 @@ mod tests {
         let filter = urls(&["http://stop.com"]);
         assert!(filter
             .observe_response(&mut Vec::new(), br#"{"text":"http://stop.com"}"#)
-            .is_ok());
-        assert!(!filter.is_tripped());
+            .is_err());
+        assert!(filter.is_tripped());
     }
 
     #[test]
     fn review_unicode_masks_use_the_same_matching_as_stops() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let config: ProviderFilterConfig =
+            toml::from_str("enabled=true\n[[stop.phrases]]\ntext=\"İ\"\nmask=true").unwrap();
+        let filter = ProviderFilter::compile(&config).unwrap();
+        assert_eq!(adjusted(&filter, "i\u{307}"), "ca-kw-01");
     }
 
     #[test]
     fn review_ipv6_rewrite_has_one_pair_of_brackets() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = adjusting(&[("http://example.com", "http://[::1]")]);
+        assert_eq!(adjusted(&filter, "http://example.com/a"), "http://[::1]/a");
+        let filter = adjusting(&[("http://[::1]", "http://public.example")]);
+        assert_eq!(adjusted(&filter, "http://[::1]"), "http://public.example");
+        assert!(urls(&["http://[::1]"])
+            .prepare_request(b"[http://[::1]]")
+            .is_err());
     }
 
     #[cfg(unix)]
@@ -6346,7 +6540,6 @@ mod tests {
         });
         let result = receiver.recv_timeout(Duration::from_secs(1));
         if result.is_err() {
-            // Release a regressed blocking open before failing this test.
             let _writer = std::fs::OpenOptions::new()
                 .write(true)
                 .custom_flags(libc::O_NONBLOCK)
@@ -6396,29 +6589,25 @@ mod tests {
 
     #[test]
     fn banner_is_on_only_while_the_filter_is_active() {
-        let config = ProviderFilterConfig {
+        let idle = ProviderFilter::compile(&ProviderFilterConfig::default()).expect("idle");
+        assert!(!idle.shows_banner());
+        let enabled_empty = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
             ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        })
+        .expect("empty");
+        assert!(enabled_empty.shows_banner());
+        let armed = enabled(vec![rule(
+            "needle",
+            ProviderFilterTarget::Both,
+            ProviderFilterKind::Literal,
+            "NEEDLE",
+        )]);
+        assert!(armed.shows_banner());
+        armed.trip("needle");
+        assert!(armed.shows_banner());
+        let adjusting = adjusting(&[("stop.txt", "go.txt")]);
+        assert!(adjusting.shows_banner());
     }
 
     #[test]
@@ -6459,10 +6648,14 @@ mod tests {
             ProviderFilterKind::Literal,
             "NEEDLE",
         )]);
-        assert!(filter.enforce_request(b"prefix NEEDLE suffix").is_ok());
-        assert!(!filter.is_tripped());
-        assert!(filter.enforce_request(b"clean").is_ok());
-        assert!(!filter.is_tripped());
+        let error = filter
+            .enforce_request(b"prefix NEEDLE suffix")
+            .expect_err("trip");
+        assert!(error.to_string().contains("needle"), "{error}");
+        assert!(!error.to_string().contains("NEEDLE"), "{error}");
+        assert!(filter.is_tripped());
+        assert!(filter.enforce_request(b"clean").is_err());
+        assert!(filter.is_tripped());
     }
 
     #[test]
@@ -6473,11 +6666,13 @@ mod tests {
         assert_eq!(config.rules[0].kind, ProviderFilterKind::Literal);
         assert_eq!(config.rules[0].target, ProviderFilterTarget::Both);
         let outbound = ProviderFilter::compile(&config).expect("filter compiles");
-        assert!(outbound.admit_outbound(b"see sEcReT here").is_ok());
-        assert!(!outbound.is_tripped());
+        assert!(outbound.admit_outbound(b"see sEcReT here").is_err());
+        assert!(outbound.is_tripped());
         let inbound = ProviderFilter::compile(&config).expect("filter compiles");
-        assert!(inbound.observe_response(&mut Vec::new(), b"SECRET").is_ok());
-        assert!(!inbound.is_tripped());
+        assert!(inbound
+            .observe_response(&mut Vec::new(), b"SECRET")
+            .is_err());
+        assert!(inbound.is_tripped());
     }
 
     #[test]
@@ -6487,36 +6682,36 @@ mod tests {
                 .expect("phrases parse");
         assert!(config.rules.is_empty());
         let filter = ProviderFilter::compile(&config).expect("filter compiles");
-        assert!(filter.admit_outbound(b"ticket \"a-123\" listed").is_ok());
-        assert!(!filter.is_tripped());
+        assert!(filter.admit_outbound(b"ticket \"a-123\" listed").is_err());
+        assert!(filter.is_tripped());
 
         let mut carry = Vec::new();
         let filter = ProviderFilter::compile(&config).expect("filter compiles");
         assert!(filter.admit_outbound_chunk(&mut carry, b"id A-12").is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"3 end").is_ok());
-        assert!(!filter.is_tripped());
+        assert!(filter.admit_outbound_chunk(&mut carry, b"3 end").is_err());
+        assert!(filter.is_tripped());
 
         let filter = ProviderFilter::compile(&config).expect("filter compiles");
         assert!(filter
             .observe_response(&mut Vec::new(), b"An Exact Phrase.")
-            .is_ok());
-        assert!(!filter.is_tripped());
+            .is_err());
+        assert!(filter.is_tripped());
 
         let quotes_only: ProviderFilterConfig =
             toml::from_str("enabled = true\nphrases = [\"\\\"A-123\\\"\"]\n")
                 .expect("quoted phrase parses");
         let filter = ProviderFilter::compile(&quotes_only).expect("filter compiles");
         assert!(filter.admit_outbound(b"bare a-123").is_ok());
-        assert!(filter.admit_outbound(b"see \"a-123\" now").is_ok());
-        assert!(!filter.is_tripped());
+        assert!(filter.admit_outbound(b"see \"a-123\" now").is_err());
+        assert!(filter.is_tripped());
 
         let named: ProviderFilterConfig =
             toml::from_str("enabled = true\n[[rules]]\nid = \"ticket\"\npattern = \"A-123\"\n")
                 .expect("named phrase parses");
         assert_eq!(named.rules[0].kind, ProviderFilterKind::Literal);
         let filter = ProviderFilter::compile(&named).expect("filter compiles");
-        assert!(filter.admit_outbound(b"see a-123 now").is_ok());
-        assert!(!filter.is_tripped());
+        assert!(filter.admit_outbound(b"see a-123 now").is_err());
+        assert!(filter.is_tripped());
 
         let disabled: ProviderFilterConfig =
             toml::from_str("enabled = false\nphrases = [\"A-123\"]\n").expect("disabled parses");
@@ -6567,17 +6762,17 @@ mod tests {
     #[test]
     fn configured_url_matches_that_url_and_not_a_different_one() {
         let origin = urls(&["http://stop.com"]);
-        assert!(origin.admit_outbound(b"see http://stop.com now").is_ok());
-        assert!(!origin.is_tripped());
+        assert!(origin.admit_outbound(b"see http://stop.com now").is_err());
+        assert!(origin.is_tripped());
 
         let origin = urls(&["http://stop.com"]);
-        assert!(origin.admit_outbound(b"see HTTP://Stop.com/ now").is_ok());
+        assert!(origin.admit_outbound(b"see HTTP://Stop.com/ now").is_err());
         let origin = urls(&["http://stop.com"]);
-        assert!(origin.admit_outbound(b"see \"http://stop.com\".").is_ok());
+        assert!(origin.admit_outbound(b"see \"http://stop.com\".").is_err());
         let origin = urls(&["http://stop.com"]);
         assert!(origin
             .admit_outbound(b"see http://stop.com:80?utm=1")
-            .is_ok());
+            .is_err());
 
         let origin = urls(&["http://stop.com"]);
         for sample in [
@@ -6601,24 +6796,24 @@ mod tests {
         let path = urls(&["http://stop.com/stop"]);
         assert!(path
             .admit_outbound(b"open \"http://stop.com/stop\" please")
-            .is_ok());
-        assert!(!path.is_tripped());
+            .is_err());
+        assert!(path.is_tripped());
         assert!(urls(&["http://stop.com/stop"])
             .admit_outbound(b"http://stop.com/stop/")
-            .is_ok());
+            .is_err());
         assert!(urls(&["http://stop.com/stop"])
             .admit_outbound(b"http://stop.com/stop?x=1")
-            .is_ok());
+            .is_err());
         assert!(urls(&["http://stop.com/stop"])
             .admit_outbound(b"(http://stop.com/stop)")
-            .is_ok());
+            .is_err());
         let path = urls(&["http://stop.com/stop"]);
         let mut reply = Vec::new();
         assert!(path
             .observe_response(&mut reply, b"reply http://Stop.com/stop.")
             .is_ok());
-        assert!(path.observe_response(&mut reply, b"").is_ok());
-        assert!(!path.is_tripped());
+        assert!(path.observe_response(&mut reply, b"").is_err());
+        assert!(path.is_tripped());
 
         let path = urls(&["http://stop.com/stop"]);
         for sample in [
@@ -6645,13 +6840,13 @@ mod tests {
             .is_ok());
         assert!(path
             .admit_outbound_chunk(&mut carry, b"om/stop end")
-            .is_ok());
-        assert!(!path.is_tripped());
+            .is_err());
+        assert!(path.is_tripped());
 
         let both = urls(&["http://stop.com", "http://stop.com/stop"]);
         assert!(both.admit_outbound(b"only http://anything.else").is_ok());
-        assert!(both.admit_outbound(b"then http://stop.com/stop").is_ok());
-        assert!(!both.is_tripped());
+        assert!(both.admit_outbound(b"then http://stop.com/stop").is_err());
+        assert!(both.is_tripped());
 
         let disabled: ProviderFilterConfig =
             toml::from_str("enabled = false\nurls = [\"http://stop.com\"]\n")
@@ -6694,9 +6889,11 @@ mod tests {
         )]);
         let mut carry = Vec::new();
         assert!(filter.admit_outbound_chunk(&mut carry, b"file NEE").is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"DLE more").is_ok());
-        assert!(!filter.is_tripped());
-        assert!(filter.admit_outbound(b"clean").is_ok());
+        assert!(filter
+            .admit_outbound_chunk(&mut carry, b"DLE more")
+            .is_err());
+        assert!(filter.is_tripped());
+        assert!(filter.admit_outbound(b"clean").is_err());
     }
 
     #[test]
@@ -6722,8 +6919,8 @@ mod tests {
         assert!(filter.enforce_request(b"STOP-NOW").is_ok());
         let mut carry = Vec::new();
         assert!(filter.observe_response(&mut carry, b"hello STO").is_ok());
-        assert!(filter.observe_response(&mut carry, b"P-NOW tail").is_ok());
-        assert!(!filter.is_tripped());
+        assert!(filter.observe_response(&mut carry, b"P-NOW tail").is_err());
+        assert!(filter.is_tripped());
     }
 
     #[test]
@@ -6734,8 +6931,10 @@ mod tests {
             ProviderFilterKind::Regex,
             r"sk-[A-Za-z0-9]{4}",
         )]);
-        assert!(filter.enforce_request(b"key=sk-abcd").is_ok());
-        assert!(!filter.is_tripped());
+        let error = filter.enforce_request(b"key=sk-abcd").expect_err("regex");
+        assert!(error.to_string().contains("token"), "{error}");
+        assert!(!error.to_string().contains("sk-abcd"), "{error}");
+        assert!(filter.is_tripped());
     }
 
     #[test]
@@ -6823,8 +7022,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
-        assert!(filter.enforce_request(b"hello").is_ok());
-        assert!(!filter.is_tripped());
+        assert!(filter.enforce_request(b"hello").is_err());
+        assert!(filter.is_tripped());
 
         let link_path = directory.path().join("link");
         std::os::unix::fs::symlink(&path, &link_path).expect("symlink");
@@ -6847,8 +7046,8 @@ mod tests {
             pages: PagesSetting::default(),
         })
         .expect("link filter");
-        assert!(linked.enforce_request(b"hello").is_ok());
-        assert!(!linked.is_tripped());
+        assert!(linked.enforce_request(b"hello").is_err());
+        assert!(linked.is_tripped());
     }
 
     #[test]
@@ -6915,7 +7114,9 @@ mod tests {
             ChatRequestOptions::default(),
         );
         let error = client.stream_prepared(&prepared).await.unwrap_err();
-        assert!(matches!(error, ProviderError::Transport(_)));
+        assert!(matches!(error, ProviderError::PrivacyBlocked { .. }));
+        assert!(error.to_string().contains("needle"), "{error}");
+        assert!(!error.to_string().contains("NEEDLE"), "{error}");
     }
 
     fn adjusting(pairs: &[(&str, &str)]) -> ProviderFilter {
@@ -6942,56 +7143,195 @@ mod tests {
 
     #[test]
     fn adjustments_rewrite_file_and_page_text_before_the_provider_sees_it() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = adjusting(&[("stop.txt", "go.txt"), ("http://stop.com", "http://go.com")]);
+        let source = "\
+file stop.txt says the path is stop.txt.bak and Stop.txt changes.
+page says see \"http://stop.com\". and http://stop.com/docs?q=1#top.
+also (http://STOP.com/help) and HTTP://stop.com/more.
+leave http://anything.else/docs, http://stop.com.evil/docs, \
+https://stop.com/docs, http://notstop.com/docs, http://stop.com:8080/docs, \
+and http://stop.com@evil.com/docs.
+";
+        let rewritten = adjusted(&filter, source);
+        assert_eq!(
+            rewritten,
+            "\
+file go.txt says the path is go.txt.bak and go.txt changes.
+page says see \"http://go.com\". and http://go.com/docs?q=1#top.
+also (http://go.com/help) and http://go.com/more.
+leave http://anything.else/docs, http://stop.com.evil/docs, \
+https://stop.com/docs, http://notstop.com/docs, http://stop.com:8080/docs, \
+and http://stop.com@evil.com/docs.
+"
+        );
+        assert_eq!(
+            adjusted(
+                &adjusting(&[("http://stop.com", "http://go.com")]),
+                "http://anything.else/stop.txt"
+            ),
+            "http://anything.else/stop.txt"
+        );
+        assert_eq!(
+            adjusted(&filter, "http://anything.else/stop.txt"),
+            "http://anything.else/go.txt"
+        );
+
+        let path = adjusting(&[("http://stop.com/stop", "http://go.com")]);
+        assert_eq!(
+            adjusted(&path, "open http://stop.com/stop/more?q=1#f."),
+            "open http://go.com/more?q=1#f."
+        );
+        assert_eq!(adjusted(&path, "http://stop.com/stop"), "http://go.com");
+        assert_eq!(adjusted(&path, "http://stop.com/stop/"), "http://go.com/");
+        for sample in [
+            "http://stop.com",
+            "http://stop.com/stopped",
+            "http://stop.com/docs",
+            "http://anything.else/stop",
+        ] {
+            assert_eq!(adjusted(&path, sample), sample, "{sample}");
+        }
+
+        let moved = adjusting(&[("http://stop.com", "https://go.com:8443/go")]);
+        assert_eq!(
+            adjusted(&moved, "http://stop.com/docs"),
+            "https://go.com:8443/go/docs"
+        );
+        let once = adjusting(&[("http://stop.com", "http://stop.com/out")]);
+        assert_eq!(
+            adjusted(&once, "http://stop.com/docs"),
+            "http://stop.com/out/docs"
+        );
+        assert_eq!(adjusted(&adjusting(&[("a", "aa")]), "a"), "aa");
+        assert_eq!(adjusted(&adjusting(&[("a", "b"), ("b", "c")]), "a"), "c");
+        let detected = adjusting(&[("secret", "redacted"), ("stop.txt", "go.txt")]);
+        let rewritten = adjusted(
+            &detected,
+            r#"{"content":"Secret STOP.TXT and secret stop.txt"}"#,
+        );
+        let folded = rewritten.to_ascii_lowercase();
+        assert!(!folded.contains("secret"), "{rewritten}");
+        assert!(!folded.contains("stop.txt"), "{rewritten}");
+        assert_eq!(
+            rewritten,
+            r#"{"content":"redacted go.txt and redacted go.txt"}"#
+        );
+
+        let mut window = b"stop.txt".to_vec();
+        window.insert(0, 0x80);
+        window.push(0xC2);
+        assert_eq!(
+            filter.prepare_request(&window).expect("edge text"),
+            b"\x80go.txt\xC2"
+        );
+        let mut binary = b"stop.txt".to_vec();
+        binary.push(0xff);
+        binary.extend_from_slice(b"stop.txt");
+        assert_eq!(
+            filter.prepare_request(&binary).expect("binary stays"),
+            binary
+        );
     }
 
     #[test]
     fn adjustments_change_what_a_request_stop_can_see() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
+        let removed: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+phrases = [\"stop.txt\"]
+[[adjustments]]
+from = \"stop.txt\"
+to = \"go.txt\"
+",
+        )
+        .expect("parses");
+        let filter = ProviderFilter::compile(&removed).expect("compiles");
+        assert_eq!(
+            adjusted(&filter, "the file says stop.txt"),
+            "the file says go.txt"
+        );
+        assert_eq!(
+            adjusted(&filter, "the file says STOP.TXT"),
+            "the file says go.txt"
+        );
+        assert!(filter.admit_outbound(b"the file says Stop.txt").is_ok());
         assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let mut carry = Vec::new();
+        assert!(filter.admit_outbound_chunk(&mut carry, b"stop.tx").is_ok());
+        assert!(filter.admit_outbound_chunk(&mut carry, b"t").is_ok());
+        assert!(!filter.is_tripped());
+        let response = ProviderFilter::compile(&removed).expect("compiles");
+        let error = response
+            .observe_response(&mut Vec::new(), b"reply stop.txt")
+            .unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::PrivacyBlocked { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("phrase-1"), "{error}");
+        assert!(!error.to_string().contains("stop.txt"));
+
+        let introduced: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+phrases = [\"go.txt\"]
+[[adjustments]]
+from = \"stop.txt\"
+to = \"go.txt\"
+",
+        )
+        .expect("parses");
+        let filter = ProviderFilter::compile(&introduced).expect("compiles");
+        let error = filter.prepare_request(b"page text stop.txt").unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::PrivacyBlocked { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("phrase-1"), "{error}");
+        assert!(!error.to_string().contains("go.txt"));
+        assert!(!error.to_string().contains("stop.txt"));
+        let response = ProviderFilter::compile(&introduced).expect("compiles");
+        assert!(response
+            .observe_response(&mut Vec::new(), b"page text stop.txt")
+            .is_ok());
+        let mut carry = Vec::new();
+        let filter = ProviderFilter::compile(&introduced).expect("compiles");
+        assert!(filter.admit_outbound_chunk(&mut carry, b"stop.tx").is_ok());
+        let error = filter
+            .admit_outbound_chunk(&mut carry, b"t inside")
+            .unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::PrivacyBlocked { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("phrase-1"), "{error}");
+
+        let url_stop: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+urls = [\"http://go.com/docs\"]
+[[adjustments]]
+from = \"http://stop.com\"
+to = \"http://go.com\"
+",
+        )
+        .expect("parses");
+        let filter = ProviderFilter::compile(&url_stop).expect("compiles");
+        assert!(filter.admit_outbound(b"fetched http://stop.com").is_ok());
+        let error = filter
+            .admit_outbound(b"fetched http://stop.com/docs")
+            .unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::PrivacyBlocked { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("url-1"), "{error}");
+        assert!(!error.to_string().contains("go.com"));
+        assert!(!error.to_string().contains("stop.com"));
+        let response = ProviderFilter::compile(&url_stop).expect("compiles");
+        assert!(response
+            .observe_response(&mut Vec::new(), b"fetched http://stop.com/docs")
+            .is_ok());
     }
 
     #[test]
@@ -7045,110 +7385,293 @@ to = \"plain\"
 
     #[test]
     fn obfuscation_switch_rewrites_a_local_page_and_file_without_touching_disk() {
-        let config = ProviderFilterConfig {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file_name = "stop.txt";
+        let path = directory.path().join(file_name);
+        let original = "secret plans in stop.txt\n";
+        std::fs::write(&path, original).expect("write");
+
+        let page = "<html><body><a href=\"http://stop.example/hidden\">secret</a> see stop.txt</body></html>";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let served = page.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut ignored = [0_u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut ignored);
+            let body = served.as_bytes();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            std::io::Write::write_all(&mut stream, header.as_bytes()).expect("header");
+            std::io::Write::write_all(&mut stream, body).expect("body");
+        });
+        let mut stream = std::net::TcpStream::connect(address).expect("connect");
+        std::io::Write::write_all(
+            &mut stream,
+            b"GET /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .expect("request");
+        let mut received = Vec::new();
+        std::io::Read::read_to_end(&mut stream, &mut received).expect("response");
+        server.join().expect("server");
+        let received = String::from_utf8(received).expect("utf8");
+        let source = received.split("\r\n\r\n").nth(1).expect("html source");
+        assert_eq!(source, page);
+
+        let filter = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
+            obfuscate: true,
+            phrases: vec!["secret".into(), "stop.txt".into()],
+            urls: vec!["http://stop.example/hidden".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("compiles");
+        assert!(filter.keeps_html_source());
+
+        let outbound_page = adjusted(&filter, source);
+        assert!(outbound_page.contains("<html>"), "{outbound_page}");
+        assert!(
+            outbound_page.contains("<a href=\"http://ca-r01.invalid\">"),
+            "{outbound_page}"
+        );
+        assert!(outbound_page.contains(">ca-kw-01<"), "{outbound_page}");
+        assert!(outbound_page.contains("see ca-kw-02"), "{outbound_page}");
+        let folded = outbound_page.to_ascii_lowercase();
+        assert!(!folded.contains("secret"), "{outbound_page}");
+        assert!(!outbound_page.contains("stop.txt"), "{outbound_page}");
+        assert!(!outbound_page.contains("stop.example"), "{outbound_page}");
+
+        assert_eq!(adjusted(&filter, original), "ca-kw-01 plans in ca-kw-02\n");
+        assert_eq!(adjusted(&filter, file_name), "ca-kw-02");
+        assert_eq!(std::fs::read_to_string(&path).expect("disk"), original);
+
+        let restored_name = filter.restore_text(file_name);
+        assert_eq!(restored_name, file_name);
+        let restored_tool_name = filter.restore_text("ca-kw-02");
+        assert_eq!(restored_tool_name, "stop.txt");
+        let restored_path = directory.path().join(&restored_tool_name);
+        assert_eq!(
+            std::fs::read_to_string(&restored_path).expect("opened real file"),
+            original
+        );
+
+        let child = adjusted(&filter, "http://stop.example/hidden/more?q=1");
+        assert_eq!(child, "http://ca-r01.invalid/more?q=1");
+        assert_eq!(
+            filter.restore_text(&child),
+            "http://stop.example/hidden/more?q=1"
+        );
+        assert_eq!(
+            adjusted(&filter, "http://stop.example/other"),
+            "http://stop.example/other"
+        );
+        assert_eq!(
+            adjusted(&filter, "http://anything.else/hidden"),
+            "http://anything.else/hidden"
+        );
+
+        let stopped = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            obfuscate: false,
             phrases: vec!["secret".into()],
             ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        })
+        .expect("compiles");
+        assert!(!stopped.keeps_html_source());
+        let error = stopped.prepare_request(b"secret").unwrap_err();
+        assert!(matches!(error, ProviderError::PrivacyBlocked { .. }));
+
+        let chosen = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            obfuscate: true,
+            phrases: vec!["stop.txt".into()],
+            adjustments: vec![ContentAdjustment {
+                from: "stop.txt".into(),
+                to: "go.txt".into(),
+            }],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("compiles");
+        assert_eq!(adjusted(&chosen, "Stop.txt"), "go.txt");
     }
 
     #[test]
     fn obfuscation_switch_rewrites_redactme_tokens_in_html_text_and_js() {
-        let config = ProviderFilterConfig {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider-filter");
+        let filter = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
+            obfuscate: true,
+            phrases: vec!["redactme".into()],
             ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        })
+        .expect("compiles");
+
+        for name in ["redactme.html", "redactme.txt", "redactme.js"] {
+            let path = root.join(name);
+            let original = std::fs::read_to_string(&path).expect("fixture");
+            assert!(
+                original.matches("redactme").count() >= 3,
+                "{name} needs several lowercase tokens"
+            );
+            assert!(
+                original.matches("REDACTME").count() >= 2,
+                "{name} needs several uppercase tokens"
+            );
+            let outbound = adjusted(&filter, &original);
+            assert_eq!(
+                count_ascii_keyword(&original, "redactme"),
+                count_ascii_keyword(&outbound, "ca-kw-01"),
+                "{name} outbound:\n{outbound}"
+            );
+            assert_eq!(count_ascii_keyword(&outbound, "redactme"), 0, "{outbound}");
+            assert!(
+                !outbound.to_ascii_lowercase().contains("redactme"),
+                "{outbound}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).expect("disk"), original);
+            let restored = filter.restore_text(&outbound);
+            assert_eq!(
+                count_ascii_keyword(&restored, "redactme"),
+                count_ascii_keyword(&original, "redactme")
+            );
+            assert!(!restored.contains("REDACTME"));
+            assert!(!restored.contains("ca-kw-01"));
+            let extension = name.rsplit_once('.').expect("extension").1;
+            let stand_in_name = format!("ca-kw-01.{extension}");
+            assert_eq!(adjusted(&filter, name), stand_in_name);
+            assert_eq!(
+                filter.restore_text(&stand_in_name),
+                format!("redactme.{extension}")
+            );
+        }
+
+        let notes = std::fs::read_to_string(root.join("redactme.txt")).expect("notes");
+        let outbound_notes = adjusted(&filter, &notes);
+        assert!(
+            outbound_notes.contains("Leave redacted alone."),
+            "{outbound_notes}"
+        );
+        assert!(outbound_notes.contains("ca-kw-01 is the first token."));
+        assert!(outbound_notes.contains("ca-kw-01 is the second token."));
+        assert!(outbound_notes.contains("ca-kw-01.txt"));
     }
 
     #[test]
     fn explicit_adjustment_rewrites_redactme_tokens_to_redacted() {
-        let config = ProviderFilterConfig {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider-filter");
+        let filter = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
+            obfuscate: true,
+            phrases: vec!["redactme".into()],
+            adjustments: vec![ContentAdjustment {
+                from: "redactme".into(),
+                to: "REDACTED".into(),
+            }],
             ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        })
+        .expect("compiles");
+
+        let expected = [
+            (
+                "redactme.html",
+                "<!DOCTYPE html>\n<html>\n<head><title>REDACTED sample</title></head>\n<body>\n<h1>REDACTED</h1>\n<p>See REDACTED, then REDACTED, then REDACTED again.</p>\n<p>Open notes/REDACTED.txt and REDACTED.js.</p>\n<a href=\"files/REDACTED.txt\">REDACTED</a>\n<!-- REDACTED REDACTED -->\n</body>\n</html>\n",
+            ),
+            (
+                "redactme.txt",
+                "REDACTED is the first token.\nREDACTED is the second token.\nBoth appear here: REDACTED and REDACTED.\nThe name on disk is REDACTED.txt.\nLeave redacted alone.\n",
+            ),
+            (
+                "redactme.js",
+                "// REDACTED and REDACTED stay in this comment.\nconst label = \"REDACTED\";\nconst shout = \"REDACTED\";\nexport function show(name) {\n  return name + \" REDACTED \" + \"REDACTED\";\n}\nexport const source = \"REDACTED.js\";\n",
+            ),
+        ];
+        for (name, outbound_expected) in expected {
+            let path = root.join(name);
+            let original = std::fs::read_to_string(&path).expect("fixture");
+            let outbound = adjusted(&filter, &original);
+            assert_eq!(outbound, outbound_expected, "{name}");
+            assert_eq!(count_ascii_keyword(&outbound, "redactme"), 0, "{outbound}");
+            assert_eq!(std::fs::read_to_string(&path).expect("disk"), original);
+            let extension = name.rsplit_once('.').expect("extension").1;
+            assert_eq!(adjusted(&filter, name), format!("REDACTED.{extension}"));
+            assert_eq!(
+                filter.restore_text(&format!("REDACTED.{extension}")),
+                format!("redactme.{extension}")
+            );
+        }
+
+        let notes = std::fs::read_to_string(root.join("redactme.txt")).expect("notes");
+        let restored = filter.restore_text(&adjusted(&filter, &notes));
+        assert!(restored.contains("Leave redactme alone."), "{restored}");
     }
 
     #[test]
     fn provider_reply_puts_redactme_back_in_the_view() {
-        let config = ProviderFilterConfig {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider-filter");
+        let filter = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
+            obfuscate: true,
+            phrases: vec!["redactme".into()],
+            adjustments: vec![ContentAdjustment {
+                from: "redactme".into(),
+                to: "REDACTED".into(),
+            }],
             ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        })
+        .expect("compiles");
+        let expected = [
+            (
+                "redactme.html",
+                "<!DOCTYPE html>\n<html>\n<head><title>redactme sample</title></head>\n<body>\n<h1>redactme</h1>\n<p>See redactme, then redactme, then redactme again.</p>\n<p>Open notes/redactme.txt and redactme.js.</p>\n<a href=\"files/redactme.txt\">redactme</a>\n<!-- redactme redactme -->\n</body>\n</html>\n",
+            ),
+            (
+                "redactme.txt",
+                "redactme is the first token.\nredactme is the second token.\nBoth appear here: redactme and redactme.\nThe name on disk is redactme.txt.\nLeave redactme alone.\n",
+            ),
+            (
+                "redactme.js",
+                "// redactme and redactme stay in this comment.\nconst label = \"redactme\";\nconst shout = \"redactme\";\nexport function show(name) {\n  return name + \" redactme \" + \"redactme\";\n}\nexport const source = \"redactme.js\";\n",
+            ),
+        ];
+        for (name, view_expected) in expected {
+            let original = std::fs::read_to_string(root.join(name)).expect("fixture");
+            let provider_text = adjusted(&filter, &original);
+            let mut view = String::new();
+            for chunk in provider_text.as_bytes().chunks(5) {
+                view.push_str(std::str::from_utf8(chunk).expect("chunk"));
+                let restored = filter.restore_text(&view);
+                if restored != view {
+                    view = restored;
+                }
+            }
+            assert_eq!(view, view_expected, "{name}");
+            assert_eq!(
+                std::fs::read_to_string(root.join(name)).expect("disk"),
+                original
+            );
+        }
+
+        let automatic = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            obfuscate: true,
+            phrases: vec!["redactme".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("compiles");
+        let notes = std::fs::read_to_string(root.join("redactme.txt")).expect("notes");
+        let echoed = adjusted(&automatic, &notes);
+        assert!(filter
+            .restore_text("Leave redacted alone.")
+            .contains("redactme"));
+        assert_eq!(
+            automatic.restore_text(&echoed).lines().next_back(),
+            Some("Leave redacted alone.")
+        );
     }
 
     fn page_filter(mode: PageStandIn, items: &[&str]) -> ProviderFilter {
@@ -7209,56 +7732,209 @@ to = \"plain\"
 
     #[test]
     fn page_stand_in_rewrites_fetched_page_and_restores_the_words() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = page_filter(PageStandIn::Latin, &[]);
+        assert!(filter.shows_banner());
+        assert!(filter.keeps_html_source());
+
+        let ab = tool_content(
+            &adjusted(
+                &filter,
+                &fetch_request("leave ab", &[("ab", "web_fetch", "ab")]),
+            ),
+            "ab",
+        );
+        assert_eq!(ab, "«aer-terra-aer-ignis-aer»");
+        assert_eq!(filter.restore_text(&ab), "ab");
+
+        let page = "\
+<p>The surgery went well. Later the surgery ended.</p>
+<a href=\"https://example.com/surgery\">notes</a>
+<img alt=\"surgery photo\">
+<!-- surgery note -->
+";
+        let request = fetch_request(
+            "What happened in the surgery?",
+            &[
+                ("page", "web_fetch", page),
+                ("file", "read_file", "The surgery notes stay."),
+            ],
+        );
+        let outbound = adjusted(&filter, &request);
+        assert_eq!(adjusted(&filter, &outbound), outbound);
+        assert!(outbound.contains("What happened in the surgery?"));
+        assert!(!outbound.contains("The surgery notes stay."));
+        assert!(outbound.contains("\"role\":\"user\""));
+        let encoded = tool_content(&outbound, "page");
+        let file = tool_content(&outbound, "file");
+        assert_eq!(filter.restore_text(&file), "The surgery notes stay.");
+        assert!(!encoded.contains("<p>"));
+        assert!(!encoded.contains("https://example.com/"));
+        let surgery = tool_content(
+            &adjusted(
+                &filter,
+                &fetch_request("x", &[("s", "web_fetch", "surgery")]),
+            ),
+            "s",
+        );
+        assert_eq!(encoded.matches(&surgery).count(), 4, "{encoded}");
+        let without_url = encoded.replace("https://example.com/surgery", "");
+        assert!(!without_url.contains("surgery"), "{encoded}");
+        assert!(!without_url.contains("notes"), "{encoded}");
+        assert_eq!(filter.restore_text(&encoded), placeholder_in_text(page));
+        assert_eq!(
+            restore_in_chunks(&filter, &encoded),
+            placeholder_in_text(page)
+        );
+
+        let spaced = "{\n  \"messages\": [\n    {\"role\": \"user\", \"content\": \"ab stays\"},\n    {\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"c\", \"type\": \"function\", \"function\": {\"name\": \"web_fetch\", \"arguments\": \"{}\"}}]},\n    {\"role\": \"tool\", \"tool_call_id\": \"c\", \"content\": \"ab\"}\n  ]\n}\n";
+        let spaced_out = adjusted(&filter, spaced);
+        assert!(spaced_out.contains("\"role\": \"user\""));
+        assert!(spaced_out.contains("ab stays"));
+        assert!(spaced_out.contains(&ab));
+        assert!(spaced_out.ends_with('\n'));
+
+        let responses = serde_json::json!({
+            "input": [
+                {"type": "function_call", "call_id": "call-1", "name": "web_fetch", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call-1", "output": "ab"},
+                {"role": "user", "content": "ab stays"}
+            ]
+        })
+        .to_string();
+        let responses_out = adjusted(&filter, &responses);
+        let responses_value: serde_json::Value =
+            serde_json::from_str(&responses_out).expect("responses");
+        assert_eq!(responses_value["input"][1]["output"], ab);
+        assert_eq!(responses_value["input"][2]["content"], "ab stays");
+
+        let anthropic = serde_json::json!({
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call-1", "name": "web_fetch", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call-1", "content": [{"type": "text", "text": "ab"}]},
+                    {"type": "text", "text": "ab stays"}
+                ]}
+            ]
+        })
+        .to_string();
+        let anthropic_out = adjusted(&filter, &anthropic);
+        let anthropic_value: serde_json::Value =
+            serde_json::from_str(&anthropic_out).expect("anthropic");
+        assert_eq!(
+            anthropic_value["messages"][1]["content"][0]["content"][0]["text"],
+            ab
+        );
+        assert_eq!(
+            anthropic_value["messages"][1]["content"][1]["text"],
+            "ab stays"
+        );
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/provider-filter/redactme.html");
+        let original = std::fs::read_to_string(&root).expect("fixture");
+        let fixture_out = adjusted(
+            &filter,
+            &fetch_request("look", &[("html", "web_fetch", &original)]),
+        );
+        let fixture_page = tool_content(&fixture_out, "html");
+        assert!(!fixture_page.contains("<html>"));
+        assert!(!fixture_page.contains("sample"), "{fixture_page}");
+        assert_eq!(filter.restore_text(&fixture_page), original);
+        assert_eq!(std::fs::read_to_string(&root).expect("disk"), original);
     }
 
     #[test]
     fn page_stand_in_accepts_characters_words_or_phrases() {
-        let config = ProviderFilterConfig {
+        let characters = page_filter(PageStandIn::Characters, &["xy"]);
+        let words = page_filter(PageStandIn::Words, &["alpha", "beta"]);
+        let phrases = page_filter(PageStandIn::Phrases, &["alpha one", "beta two"]);
+        let request = fetch_request("ab stays", &[("c", "web_fetch", "ab")]);
+        for filter in [&characters, &words, &phrases] {
+            let outbound = adjusted(filter, &request);
+            assert!(outbound.contains("ab stays"), "{outbound}");
+            let page = tool_content(&outbound, "c");
+            assert_ne!(page, "ab");
+            assert!(page.starts_with('«') && page.ends_with('»'), "{page}");
+            assert_eq!(filter.restore_text(&page), "ab");
+            assert_eq!(restore_in_chunks(filter, &page), "ab");
+        }
+        assert_eq!(
+            tool_content(&adjusted(&characters, &request), "c"),
+            "«xyyxxxxyxyyxxxyxy»"
+        );
+
+        let off = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("off");
+        assert!(off.shows_banner());
+        assert!(!off.keeps_html_source());
+        assert_eq!(adjusted(&off, &request), request);
+
+        let disabled = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: false,
+            page_stand_in: PageStandIn::Latin,
+            ..ProviderFilterConfig::default()
+        })
+        .expect("disabled");
+        assert!(!disabled.shows_banner());
+        assert!(!disabled.keeps_html_source());
+        assert_eq!(adjusted(&disabled, &request), request);
+
+        let mixed = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            page_stand_in: PageStandIn::Latin,
+            phrases: vec!["redactme".into()],
+            adjustments: vec![ContentAdjustment {
+                from: "redactme".into(),
+                to: "REDACTED".into(),
+            }],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("mixed");
+        let mixed_page = "redactme underwent surgery";
+        let mixed_out = tool_content(
+            &adjusted(
+                &mixed,
+                &fetch_request("redactme", &[("c", "web_fetch", mixed_page)]),
+            ),
+            "c",
+        );
+        assert!(mixed_out.starts_with("REDACTED "), "{mixed_out}");
+        assert!(!mixed_out.contains("underwent"), "{mixed_out}");
+        assert!(!mixed_out.contains("surgery"), "{mixed_out}");
+        assert!(!mixed_out.contains("redactme"), "{mixed_out}");
+        assert_eq!(mixed.restore_text(&mixed_out), mixed_page);
+        assert!(adjusted(&mixed, &fetch_request("redactme stays", &[])).contains("REDACTED stays"));
+
+        let latin_items = ProviderFilterConfig {
+            page_stand_in: PageStandIn::Latin,
+            page_stand_ins: vec!["extra".into()],
             ..ProviderFilterConfig::default()
         };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let error = latin_items.validate().expect_err("latin items").to_string();
+        assert!(error.contains("does not accept"));
+        assert!(error.contains("\"extra\""));
+        let one_word = ProviderFilterConfig {
+            page_stand_in: PageStandIn::Words,
+            page_stand_ins: vec!["only".into()],
+            ..ProviderFilterConfig::default()
+        };
+        assert!(one_word.validate().is_err());
+        let one_char = ProviderFilterConfig {
+            page_stand_in: PageStandIn::Characters,
+            page_stand_ins: vec!["aa".into()],
+            ..ProviderFilterConfig::default()
+        };
+        assert!(one_char.validate().is_err());
+        let bad_phrase = ProviderFilterConfig {
+            page_stand_in: PageStandIn::Phrases,
+            page_stand_ins: vec!["alpha / beta".into(), "gamma".into()],
+            ..ProviderFilterConfig::default()
+        };
+        let phrase_error = bad_phrase.validate().expect_err("phrase").to_string();
+        assert!(phrase_error.contains("\"alpha / beta\""));
     }
 
     #[test]
@@ -7446,164 +8122,247 @@ to = \"plain\"
 
     #[test]
     fn retrieved_results_cover_all_tools_without_changing_authored_or_protocol_text() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = page_filter(PageStandIn::Latin, &[]);
+        let raw = "LocalCanary /private/CustomerCanary/123456.txt <a class=\"AttributeCanary\">TextCanary</a>";
+        let mut body: serde_json::Value = serde_json::from_str(&fetch_request(
+            "UserCanary",
+            &[
+                ("read", "read_file", raw),
+                ("shell", "run_command", raw),
+                ("new", "future_tool", raw),
+            ],
+        ))
+        .unwrap();
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"role":"system","content":"InstructionCanary"}));
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"role":"assistant","content":"HistoryCanary"}));
+        body["tool_choice"] = serde_json::json!("auto");
+        body["reasoning"] = serde_json::json!({"effort":"high"});
+        body["messages"][1]["tool_calls"][0]["function"]["arguments"] =
+            serde_json::json!("{\"path\":\"ArgumentCanary\",\"example\":\"<img src=\\\"ArgumentImage\\\">\",\"content\":{\"type\":\"tool_result\",\"content\":\"ArgumentCanary\"}}");
+        let sent = adjusted(&filter, &body.to_string());
+        for canary in [
+            "LocalCanary",
+            "CustomerCanary",
+            "123456",
+            "AttributeCanary",
+            "TextCanary",
+        ] {
+            assert!(!sent.contains(canary), "retrieved plaintext {canary}");
+        }
+        for canary in [
+            "UserCanary",
+            "InstructionCanary",
+            "HistoryCanary",
+            "ArgumentCanary",
+        ] {
+            assert!(sent.contains(canary), "authored text changed: {canary}");
+        }
+        let value: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(
+            value["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            body["messages"][1]["tool_calls"][0]["function"]["arguments"]
+        );
+        assert_eq!(value["tool_choice"], "auto");
+        assert_eq!(value["reasoning"]["effort"], "high");
+        for id in ["read", "shell", "new"] {
+            assert_eq!(filter.restore_text(&tool_content(&sent, id)), raw);
+        }
+        assert_eq!(adjusted(&filter, &sent), sent);
     }
 
     #[test]
     fn retrieved_result_objects_do_not_exempt_reserved_names() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = page_filter(PageStandIn::Latin, &[]);
+        for body in [
+            serde_json::json!({"messages":[{"role":"tool","tool_call_id":"c","content":{"name":"NameCanary","id":"IdCanary","KeyCanary":"ValueCanary"}}]}),
+            serde_json::json!({"input":[{"type":"function_call_output","call_id":"c","output":{"name":"NameCanary","id":"IdCanary","KeyCanary":"ValueCanary"}}]}),
+            serde_json::json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":{"name":"NameCanary","id":"IdCanary","KeyCanary":"ValueCanary"}}]}]}),
+            serde_json::json!({"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"name":"NameCanary","id":"IdCanary","KeyCanary":"ValueCanary"}}}]}]}),
+        ] {
+            let sent = adjusted(&filter, &body.to_string());
+            for canary in ["NameCanary", "IdCanary", "KeyCanary", "ValueCanary"] {
+                assert!(
+                    !sent.contains(canary),
+                    "retrieved object leaked {canary}: {sent}"
+                );
+            }
+            assert_eq!(adjusted(&filter, &sent), sent);
+        }
     }
 
     #[test]
     fn retrieved_substitution_always_replaces_images_with_valid_blocks() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = page_filter(PageStandIn::Latin, &[]);
+        for body in [
+            serde_json::json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,ImageCanary"}}]}]}),
+            serde_json::json!({"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"ImageCanary"}}]}]}),
+            serde_json::json!({"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"ImageCanary"}}]}]}),
+            serde_json::json!({"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"image/png","fileUri":"ImageCanary"}}]}]}),
+        ] {
+            let sent = adjusted(&filter, &body.to_string());
+            assert!(!sent.contains("ImageCanary"));
+            assert!(!sent.contains("inlineData"));
+            assert!(!sent.contains("fileData"));
+            assert!(!sent.contains("image_url"));
+            assert!(
+                sent.contains("[image]"),
+                "missing valid placeholder: {sent}"
+            );
+            assert_eq!(adjusted(&filter, &sent), sent);
+        }
     }
 
     #[test]
     fn retrieved_summary_hide_aliases_are_applied_once() {
+        let envelopes = |text: &str| {
+            [
+                (
+                    serde_json::json!({"messages": [{"role": "system", "content": text}]}),
+                    "/messages/0/content",
+                ),
+                (
+                    serde_json::json!({"instructions": text, "input": []}),
+                    "/instructions",
+                ),
+                (
+                    serde_json::json!({"system": [{"type": "text", "text": text}], "messages": []}),
+                    "/system/0/text",
+                ),
+                (
+                    serde_json::json!({"systemInstruction": {"parts": [{"text": text}]}, "contents": []}),
+                    "/systemInstruction/parts/0/text",
+                ),
+            ]
+        };
         let config = ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
+            page_stand_in: PageStandIn::Latin,
+            adjustments: vec![ContentAdjustment {
+                from: "child-image.png".into(),
+                to: "alias-child-image.png".into(),
+            }],
+            ..Default::default()
         };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = ProviderFilter::compile(&config).unwrap();
+        let raw = "Authored child-image.png\nSummary child-image.png RetrievedCanary";
+        let content = crate::image_content::ModelContent::text(raw).with_retrieved_spans(vec![
+            crate::retrieved_content::RetrievedSpan {
+                source: None,
+                start: raw.find("Summary").unwrap(),
+                end: raw.len(),
+            },
+        ]);
+        let canonical = content.clone();
+        let projected = content.project_retrieved(&filter).unwrap();
+        let encoded_summary = filter
+            .page
+            .as_ref()
+            .unwrap()
+            .encode_content("Summary alias-child-image.png RetrievedCanary", &[]);
+        for (body, pointer) in envelopes(projected.as_str().unwrap()) {
+            let bytes = filter
+                .prepare_request(&serde_json::to_vec(&body).unwrap())
+                .unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let text = sent.pointer(pointer).unwrap().as_str().unwrap();
+            assert!(
+                !text.contains("alias-alias-child-image.png"),
+                "retrieved projection was hidden a second time at {pointer}: {text}"
+            );
+            assert_eq!(
+                text,
+                format!("Authored alias-child-image.png\n{encoded_summary}")
+            );
+            assert!(!text.contains("RetrievedCanary"));
+            assert_eq!(filter.restore_text(text), raw);
+        }
+        assert_eq!(content, canonical);
+        assert_eq!(projected.project_retrieved(&filter).unwrap(), projected);
+
+        let pages_off = ProviderFilter::compile(&ProviderFilterConfig {
+            page_stand_in: PageStandIn::Off,
+            ..config.clone()
+        })
+        .unwrap();
+        let projected = content.project_retrieved(&pages_off).unwrap();
+        for (body, pointer) in envelopes(projected.as_str().unwrap()) {
+            let bytes = pages_off
+                .prepare_request(&serde_json::to_vec(&body).unwrap())
+                .unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let text = sent.pointer(pointer).unwrap().as_str().unwrap();
+            assert_eq!(
+                text,
+                "Authored alias-child-image.png\nSummary alias-child-image.png RetrievedCanary"
+            );
+            assert_eq!(pages_off.restore_text(text), raw);
+        }
+        assert_eq!(content, canonical);
+
+        let cascade = ProviderFilter::compile(&ProviderFilterConfig {
+            adjustments: vec![
+                ContentAdjustment {
+                    from: "child-image.png".into(),
+                    to: "alias-child-image.png".into(),
+                },
+                ContentAdjustment {
+                    from: "alias-child-image.png".into(),
+                    to: "public-image.png".into(),
+                },
+            ],
+            ..config
+        })
+        .unwrap();
+        let authored = crate::image_content::ModelContent::text("Authored child-image.png");
+        let projected = authored.project_retrieved(&cascade).unwrap();
+        for (body, pointer) in envelopes(projected.as_str().unwrap()) {
+            let bytes = cascade
+                .prepare_request(&serde_json::to_vec(&body).unwrap())
+                .unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(sent.pointer(pointer).unwrap(), "Authored public-image.png");
+        }
+        assert_eq!(authored.as_str().unwrap(), "Authored child-image.png");
     }
 
     #[test]
     fn restored_retrieved_spans_compose_hide_replacements_and_unicode_positions() {
-        let config = ProviderFilterConfig {
+        let filter = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
+            page_stand_in: PageStandIn::Latin,
+            adjustments: vec![ContentAdjustment {
+                from: "LongOriginal".into(),
+                to: "X".into(),
+            }],
             ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        })
+        .unwrap();
+        let page = filter.page.as_ref().unwrap();
+        let encoded = page.encode_content("é X 123", &[]);
+        let raw = format!("X says {encoded} after");
+        let (restored, spans) = filter.restore_text_with_spans(&raw);
+        assert_eq!(restored, filter.restore_text(&raw));
+        assert_eq!(restored, "LongOriginal says é LongOriginal 123 after");
+        let pieces: Vec<_> = spans
+            .iter()
+            .map(|span| &restored[span.start..span.end])
+            .collect();
+        assert_eq!(pieces, ["é", "LongOriginal", "123"]);
+        crate::retrieved_content::validate_spans(&restored, &spans).unwrap();
     }
 
     #[test]
     fn retrieved_substitution_reports_effective_images_even_when_option_is_false() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let filter = page_filter(PageStandIn::Latin, &[]);
+        assert!(filter.summary_line().contains("images on"));
+        assert!(filter.report().contains("images on"));
+        assert!(filter.replaces_images());
     }
 
     fn image_filter(enabled: bool, placeholder_images: bool) -> ProviderFilter {
@@ -7617,56 +8376,316 @@ to = \"plain\"
 
     #[test]
     fn placeholder_images_replace_outbound_pictures_only() {
-        let config = ProviderFilterConfig {
+        let on = image_filter(true, true);
+        assert!(on.shows_banner());
+        assert!(on.keeps_html_source());
+        let idle = image_filter(true, false);
+        assert!(idle.shows_banner());
+        assert!(!idle.keeps_html_source());
+        let disabled = image_filter(false, true);
+        assert!(!disabled.shows_banner());
+        assert!(!disabled.keeps_html_source());
+        let parsed: ProviderFilterConfig = toml::from_str("enabled = true\n").expect("toml");
+        assert!(!parsed.placeholder_images);
+
+        let chat = r#"{"zzz":1,"messages":[{"role":"user","content":[{"type":"text","text":"look at this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo"}}]}]}"#;
+        assert_eq!(
+            disabled.prepare_request(chat.as_bytes()).expect("disabled"),
+            chat.as_bytes()
+        );
+        let phrase_only = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
             phrases: vec!["secret".into()],
+            placeholder_images: false,
             ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        })
+        .expect("phrase only");
+        assert!(phrase_only.shows_banner());
+        assert!(!phrase_only.keeps_html_source());
+        let kept = String::from_utf8(phrase_only.prepare_request(chat.as_bytes()).expect("kept"))
+            .expect("utf8");
+        assert!(kept.contains("data:image/png;base64,iVBORw0KGgo"), "{kept}");
+
+        let once =
+            String::from_utf8(on.prepare_request(chat.as_bytes()).expect("chat")).expect("utf8");
+        assert!(once.contains(r#""zzz":1"#), "{once}");
+        assert!(!once.contains("data:image"), "{once}");
+        assert!(!once.contains("iVBORw0KGgo"), "{once}");
+        let chat_value: serde_json::Value = serde_json::from_str(&once).expect("chat json");
+        assert_eq!(
+            chat_value["messages"][0]["content"][0]["text"],
+            "look at this"
+        );
+        assert_eq!(chat_value["messages"][0]["content"][1]["type"], "text");
+        assert_eq!(chat_value["messages"][0]["content"][1]["text"], "[image]");
+        let twice =
+            String::from_utf8(on.prepare_request(once.as_bytes()).expect("twice")).expect("utf8");
+        assert_eq!(twice, once);
+        let pane = outbound_pane_text(once.as_bytes());
+        assert!(pane.contains("[image]"), "{pane}");
+        assert!(pane.contains("look at this"), "{pane}");
+        assert!(!pane.contains("iVBORw0KGgo"), "{pane}");
+
+        let responses = r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"look at this"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo"}]}]}"#;
+        let responses_out =
+            String::from_utf8(on.prepare_request(responses.as_bytes()).expect("responses"))
+                .expect("utf8");
+        assert!(!responses_out.contains("data:image"), "{responses_out}");
+        let responses_value: serde_json::Value =
+            serde_json::from_str(&responses_out).expect("responses json");
+        assert_eq!(
+            responses_value["input"][0]["content"][0]["text"],
+            "look at this"
+        );
+        assert_eq!(
+            responses_value["input"][0]["content"][1]["type"],
+            "input_text"
+        );
+        assert_eq!(responses_value["input"][0]["content"][1]["text"], "[image]");
+        let responses_pane = outbound_pane_text(responses_out.as_bytes());
+        assert!(responses_pane.contains("[image]"), "{responses_pane}");
+        assert!(responses_pane.contains("look at this"), "{responses_pane}");
+
+        let anthropic = r#"{"messages":[{"role":"user","content":[{"type":"text","text":"look at this"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo"}},{"type":"tool_use","id":"1","name":"view_image","input":{}},{"type":"image","name":"label"}]}]}"#;
+        let anthropic_out =
+            String::from_utf8(on.prepare_request(anthropic.as_bytes()).expect("anthropic"))
+                .expect("utf8");
+        assert!(!anthropic_out.contains("iVBORw0KGgo"), "{anthropic_out}");
+        let anthropic_value: serde_json::Value =
+            serde_json::from_str(&anthropic_out).expect("anthropic json");
+        let blocks = &anthropic_value["messages"][0]["content"];
+        assert_eq!(blocks[0]["text"], "look at this");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "[image]");
+        assert_eq!(blocks[2]["type"], "tool_use");
+        assert_eq!(blocks[2]["name"], "view_image");
+        assert_eq!(blocks[3]["type"], "image");
+        assert_eq!(blocks[3]["name"], "label");
+
+        let page = "See <img src=\"https://cdn.example/a.png\" alt=\"surgery\"> and <IMAGE src=\"https://cdn.example/b.png\"> and ![shot](data:image/png;base64,AAAA) and data:image/gif;base64,BBBB and https://example.com/surgery later. start <img src=\"nope\" end";
+        let fetched = fetch_request("hello", &[("c", "web_fetch", page)]);
+        let fetched_out =
+            String::from_utf8(on.prepare_request(fetched.as_bytes()).expect("page")).expect("utf8");
+        let fetched_page = tool_content(&fetched_out, "c");
+        assert_eq!(
+            fetched_page,
+            "See [image] and [image] and [image] and [image] and https://example.com/surgery later. start <img src=\"nope\" end"
+        );
+        assert_eq!(
+            placeholder_in_text("<img alt=\"a>b\" src=\"z\"> tail"),
+            "[image] tail"
+        );
+        let fetched_twice = String::from_utf8(
+            on.prepare_request(fetched_out.as_bytes())
+                .expect("page twice"),
+        )
+        .expect("utf8");
+        assert_eq!(tool_content(&fetched_twice, "c"), fetched_page);
+
+        let hidden = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            placeholder_images: true,
+            phrases: vec!["NEEDLE".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("needle");
+        let only_image = r#"{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"data:image/png;base64,NEEDLE"}}]}]}"#;
+        let hidden_out = String::from_utf8(
+            hidden
+                .prepare_request(only_image.as_bytes())
+                .expect("image phrase does not trip the request"),
+        )
+        .expect("utf8");
+        assert!(!hidden_out.contains("NEEDLE"), "{hidden_out}");
+        assert!(hidden_out.contains("[image]"), "{hidden_out}");
+        let alt_page = fetch_request(
+            "hello",
+            &[(
+                "c",
+                "web_fetch",
+                "before <img alt=\"NEEDLE\" src=\"https://cdn.example/a.png\"> after",
+            )],
+        );
+        let alt_out = String::from_utf8(
+            hidden
+                .prepare_request(alt_page.as_bytes())
+                .expect("alt phrase does not trip the request"),
+        )
+        .expect("utf8");
+        let alt_text = tool_content(&alt_out, "c");
+        assert_eq!(alt_text, "before [image] after");
+        assert!(!alt_out.contains("NEEDLE"), "{alt_out}");
+
+        let armed = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            placeholder_images: true,
+            phrases: vec!["NEEDLE".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("armed");
+        let error = armed
+            .prepare_request(br#"{"messages":[{"role":"user","content":"NEEDLE"}]}"#)
+            .unwrap_err();
+        assert!(matches!(error, ProviderError::PrivacyBlocked { .. }));
+
+        let page_and_image = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            placeholder_images: true,
+            page_stand_in: PageStandIn::Latin,
+            ..ProviderFilterConfig::default()
+        })
+        .expect("both");
+        let mixed = fetch_request(
+            "hello stays",
+            &[(
+                "c",
+                "web_fetch",
+                "before <img src=\"https://cdn.example/a.png\" alt=\"surgery\"> after",
+            )],
+        );
+        let mixed_out = tool_content(
+            &String::from_utf8(
+                page_and_image
+                    .prepare_request(mixed.as_bytes())
+                    .expect("mixed"),
+            )
+            .expect("utf8"),
+            "c",
+        );
+        assert!(mixed_out.contains("[image]"), "{mixed_out}");
+        assert!(!mixed_out.contains("cdn.example"), "{mixed_out}");
+        assert!(!mixed_out.contains("before"), "{mixed_out}");
+        assert!(!mixed_out.contains("surgery"), "{mixed_out}");
+        assert!(mixed_out.contains('«'), "{mixed_out}");
+        let user_out = String::from_utf8(
+            page_and_image
+                .prepare_request(fetch_request("hello stays", &[]).as_bytes())
+                .expect("user"),
+        )
+        .expect("utf8");
+        assert!(user_out.contains("hello stays"), "{user_out}");
     }
 
     #[test]
     fn obfuscation_patterns_rewrite_a_word_and_never_trip() {
-        let config = ProviderFilterConfig {
+        let rewrite = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            obfuscation_patterns: vec!["secret".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("rewrite");
+        assert!(rewrite.shows_banner());
+        assert!(rewrite.keeps_html_source());
+        let out = adjusted(&rewrite, "See SECRET now");
+        assert_eq!(out, "See ca-kw-01 now");
+        assert_eq!(rewrite.restore_text(&out), "See secret now");
+        assert!(rewrite.prepare_request(b"See SECRET now").is_ok());
+        let twice = adjusted(&rewrite, &out);
+        assert_eq!(twice, out);
+        let mut carry = Vec::new();
+        assert!(rewrite
+            .observe_response(&mut carry, b"SECRET came back")
+            .is_ok());
+
+        let disabled = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: false,
+            obfuscation_patterns: vec!["secret".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("disabled");
+        assert!(!disabled.shows_banner());
+        assert!(!disabled.keeps_html_source());
+        assert_eq!(
+            disabled
+                .prepare_request(b"See SECRET now")
+                .expect("unchanged"),
+            b"See SECRET now"
+        );
+        assert!(!ProviderFilterConfig {
+            obfuscation_patterns: vec!["secret".into()],
+            ..ProviderFilterConfig::default()
+        }
+        .is_disabled());
+
+        let kill = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            phrases: vec!["A-123".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("kill");
+        assert!(!kill.keeps_html_source());
+        assert_eq!(adjusted(&kill, "secret stays"), "secret stays");
+        let killed = kill.prepare_request(b"ticket A-123").unwrap_err();
+        assert_eq!(
+            killed,
+            ProviderError::PrivacyBlocked {
+                detail: "keyword filter stopped the request (phrase-1)".into()
+            }
+        );
+
+        let both = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            phrases: vec!["A-123".into()],
+            obfuscation_patterns: vec!["secret".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("both");
+        assert_eq!(adjusted(&both, "secret only"), "ca-kw-01 only");
+        assert!(both.prepare_request(b"secret only").is_ok());
+        let mut carry = Vec::new();
+        assert!(both
+            .observe_response(&mut carry, b"secret came back")
+            .is_ok());
+        let response = both.observe_response(&mut carry, b" A-123").unwrap_err();
+        assert_eq!(
+            response,
+            ProviderError::PrivacyBlocked {
+                detail: "keyword filter stopped the request (phrase-1)".into()
+            }
+        );
+
+        let overlap = ProviderFilter::compile(&ProviderFilterConfig {
             enabled: true,
             phrases: vec!["secret".into()],
+            obfuscation_patterns: vec!["secret".into()],
             ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
+        })
+        .expect("overlap");
+        assert_eq!(adjusted(&overlap, "SECRET"), "ca-kw-01");
+        assert!(overlap.prepare_request(b"SECRET").is_ok());
         let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let echoed = overlap.observe_response(&mut carry, b"secret").unwrap_err();
+        assert_eq!(
+            echoed,
+            ProviderError::PrivacyBlocked {
+                detail: "keyword filter stopped the request (phrase-1)".into()
+            }
+        );
+
+        let chosen = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            obfuscation_patterns: vec!["secret".into()],
+            adjustments: vec![ContentAdjustment {
+                from: "secret".into(),
+                to: "REDACTED".into(),
+            }],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("chosen");
+        assert_eq!(adjusted(&chosen, "SECRET"), "REDACTED");
+
+        let numbered = ProviderFilter::compile(&ProviderFilterConfig {
+            enabled: true,
+            obfuscate: true,
+            phrases: vec!["A-123".into()],
+            obfuscation_patterns: vec!["secret".into()],
+            ..ProviderFilterConfig::default()
+        })
+        .expect("numbered");
+        assert_eq!(
+            adjusted(&numbered, "secret then A-123"),
+            "ca-kw-02 then ca-kw-01"
+        );
     }
 
     fn count_ascii_keyword(text: &str, keyword: &str) -> usize {
@@ -7691,110 +8710,208 @@ to = \"plain\"
 
     #[test]
     fn legacy_file_still_rewrites_trips_and_keeps_url_prefixes() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let config: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+obfuscate = true
+phrases = [\"secret\"]
+urls = [\"http://stop.example/hidden\"]
+page_stand_in = \"latin\"
+[[adjustments]]
+from = \"http://files.example/docs\"
+to = \"http://go.example/docs\"
+",
+        )
+        .expect("legacy file parses");
+        let filter = ProviderFilter::compile(&config).expect("legacy file compiles");
+        assert_eq!(adjusted(&filter, "secret"), "ca-kw-01");
+        assert_eq!(
+            adjusted(&filter, "http://stop.example/hidden/more?q=1"),
+            "http://ca-r01.invalid/more?q=1"
+        );
+        assert_eq!(
+            adjusted(&filter, "http://files.example/docs/child"),
+            "http://go.example/docs/child"
+        );
+        let page = "alpha underwent surgery";
+        let body = tool_content(
+            &adjusted(&filter, &fetch_request("keep", &[("c", "web_fetch", page)])),
+            "c",
+        );
+        assert!(!body.contains("underwent"), "{body}");
+        assert_eq!(filter.restore_text(&body), page);
+        let error = filter
+            .observe_response(&mut Vec::new(), b"still secret")
+            .unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::PrivacyBlocked { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("phrase-1"), "{error}");
+        assert!(!error.to_string().contains("secret"));
+        let report = format_check(&config, None).expect("check");
+        assert!(report.contains("pages latin"), "{report}");
+        assert!(report.contains("prefix on (from adjustments)"), "{report}");
     }
 
     #[test]
     fn hide_url_is_exact_unless_prefix_is_on() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
+        let exact: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+[[hide.urls]]
+from = \"http://stop.com\"
+to = \"http://go.com\"
+",
+        )
+        .expect("exact hide url parses");
+        let filter = ProviderFilter::compile(&exact).expect("compiles");
+        assert_eq!(
+            adjusted(&filter, "see http://stop.com now"),
+            "see http://go.com now"
+        );
+        assert_eq!(
+            adjusted(&filter, "http://stop.com/child"),
+            "http://stop.com/child"
+        );
+        assert!(filter.admit_outbound(b"http://stop.com").is_ok());
+        assert!(filter
+            .observe_response(&mut Vec::new(), b"http://stop.com")
+            .is_ok());
         assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+
+        let prefixed: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+[[hide.urls]]
+from = \"http://stop.com\"
+to = \"http://go.com\"
+prefix = true
+",
+        )
+        .expect("prefix hide url parses");
+        let filter = ProviderFilter::compile(&prefixed).expect("compiles");
+        assert_eq!(
+            adjusted(&filter, "http://stop.com/child"),
+            "http://go.com/child"
+        );
+        assert!(filter
+            .observe_response(&mut Vec::new(), b"http://stop.com/child")
+            .is_ok());
     }
 
     #[test]
     fn the_same_word_in_stop_and_hide_fails_unless_both_lists_are_legacy() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let clash: ProviderFilterConfig = toml::from_str(
+            "\
+[stop]
+phrases = [\"secret\"]
+[hide]
+words = [\"secret\"]
+",
+        )
+        .expect("parses");
+        let error = clash.validate().unwrap_err().to_string();
+        assert!(error.contains("stop and hide"), "{error}");
+        assert!(error.contains("\"secret\""), "{error}");
+
+        let new_stop_old_hide: ProviderFilterConfig = toml::from_str(
+            "\
+obfuscation_patterns = [\"secret\"]
+[stop]
+phrases = [\"secret\"]
+",
+        )
+        .expect("parses");
+        let error = new_stop_old_hide.validate().unwrap_err().to_string();
+        assert!(error.contains("\"secret\""), "{error}");
+
+        let old_stop_new_hide: ProviderFilterConfig = toml::from_str(
+            "\
+phrases = [\"secret\"]
+[hide]
+words = [\"secret\"]
+",
+        )
+        .expect("parses");
+        let error = old_stop_new_hide.validate().unwrap_err().to_string();
+        assert!(error.contains("\"secret\""), "{error}");
+
+        let both_keys: ProviderFilterConfig = toml::from_str(
+            "\
+phrases = [\"secret\"]
+[stop]
+phrases = [\"other\"]
+",
+        )
+        .expect("parses");
+        let error = both_keys.validate().unwrap_err().to_string();
+        assert!(error.contains("phrases"), "{error}");
+        assert!(error.contains("stop.phrases"), "{error}");
+
+        let legacy: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+phrases = [\"secret\"]
+obfuscation_patterns = [\"secret\"]
+",
+        )
+        .expect("legacy overlap parses");
+        let filter = ProviderFilter::compile(&legacy).expect("legacy overlap compiles");
+        assert_eq!(adjusted(&filter, "secret"), "ca-kw-01");
+        let error = filter
+            .observe_response(&mut Vec::new(), b"secret")
+            .unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::PrivacyBlocked { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("phrase-1"), "{error}");
+        assert!(!error.to_string().contains("secret"));
+        let report = format_check(&legacy, None).expect("check");
+        assert!(
+            report.contains("masked stop (listed in phrases and obfuscation_patterns)"),
+            "{report}"
+        );
+        assert!(report.contains("\"secret\""), "{report}");
     }
 
     #[test]
     fn pages_list_round_trips_and_characters_still_load() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let words: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+pages = [\"alpha\", \"beta\"]
+",
+        )
+        .expect("word list parses");
+        let filter = ProviderFilter::compile(&words).expect("word list compiles");
+        let request = fetch_request("ab stays", &[("c", "web_fetch", "ab")]);
+        let page = tool_content(&adjusted(&filter, &request), "c");
+        assert_ne!(page, "ab");
+        assert!(page.starts_with('«') && page.ends_with('»'), "{page}");
+        assert_eq!(filter.restore_text(&page), "ab");
+        let report = format_check(&words, None).expect("check");
+        assert!(report.contains("pages 2 words"), "{report}");
+
+        let characters: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+page_stand_in = \"characters\"
+page_stand_ins = [\"xy\"]
+",
+        )
+        .expect("characters parse");
+        let filter = ProviderFilter::compile(&characters).expect("characters compile");
+        let page = tool_content(
+            &adjusted(
+                &filter,
+                &fetch_request("ab stays", &[("c", "web_fetch", "ab")]),
+            ),
+            "c",
+        );
+        assert_eq!(page, "«xyyxxxxyxyyxxxyxy»");
+        assert_eq!(filter.restore_text(&page), "ab");
     }
 
     #[test]
@@ -7808,8 +8925,9 @@ phrases = [\"secret\", \"http://stop.com/stop\"]
         )
         .expect("parses");
         let checked = format_check(&config, Some("see secret")).expect("send check");
-        assert!(checked.contains("would send: see secret"), "{checked}");
-        assert!(!checked.contains("would stop"), "{checked}");
+        assert!(checked.contains("would stop"), "{checked}");
+        assert!(checked.contains("phrase-1"), "{checked}");
+        assert!(!checked.contains("see secret"), "{checked}");
         let sent = format_check(&config, Some("hello")).expect("send check");
         assert!(sent.contains("would send: hello"), "{sent}");
         let named = format_check(&config, None).expect("names");
@@ -7820,17 +8938,16 @@ phrases = [\"secret\", \"http://stop.com/stop\"]
 
         let fetched = ProviderFilter::compile(&config).expect("compiles");
         let error = fetched.admit_fetched_page(b"page secret").unwrap_err();
-        assert_eq!(error, ProviderError::Protocol("provider filter".into()));
+        assert!(error.to_string().contains("phrase-1"), "{error}");
         assert!(!error.to_string().contains("secret"));
         assert_eq!(
             fetched.local_stop_notice().as_deref(),
-            Some("stopped on \"secret\", in the fetched page")
+            Some("stopped on phrase-1")
         );
 
         let reply = ProviderFilter::compile(&config).expect("compiles");
-        assert!(reply.observe_response(&mut Vec::new(), b"secret").is_ok());
-        assert!(!reply.is_tripped());
-        assert!(reply.local_stop_notice().is_none());
+        assert!(reply.observe_response(&mut Vec::new(), b"secret").is_err());
+        assert!(reply.is_tripped());
 
         let masked: ProviderFilterConfig = toml::from_str(
             "\
@@ -7842,17 +8959,19 @@ mask = true
         )
         .expect("masked stop parses");
         let filter = ProviderFilter::compile(&masked).expect("masked stop compiles");
-        assert_eq!(adjusted(&filter, "secret"), "secret");
+        assert_eq!(adjusted(&filter, "secret"), "ca-kw-01");
         let sent = format_check(&masked, Some("secret")).expect("masked sample");
-        assert!(sent.contains("would send: secret"), "{sent}");
-        assert!(filter.observe_response(&mut Vec::new(), b"secret").is_ok());
-        assert!(!filter.is_tripped());
+        assert!(sent.contains("would send: ca-kw-01"), "{sent}");
+        assert!(!sent.contains("would send: secret"), "{sent}");
+        assert!(filter.observe_response(&mut Vec::new(), b"secret").is_err());
+        assert!(filter.is_tripped());
 
         let idle: ProviderFilterConfig = toml::from_str("enabled = true\n").expect("enabled only");
         let report = format_check(&idle, None).expect("idle check");
         assert!(report.contains("filter on, nothing armed"), "{report}");
         let filter = ProviderFilter::compile(&idle).expect("idle compiles");
-        assert!(!filter.shows_banner());
+        assert!(filter.shows_banner());
+        assert_eq!(filter.presentation().status, FilterStatus::Empty);
     }
 
     #[test]
@@ -7887,64 +9006,67 @@ mask = true
         let idle = ProviderFilter::compile(&idle).expect("idle compiles");
         assert_eq!(command_report(&idle), "filter on, nothing armed\n");
 
-        assert!(armed.observe_response(&mut Vec::new(), b"secret").is_ok());
-        assert!(!armed.is_tripped());
+        assert!(armed.observe_response(&mut Vec::new(), b"secret").is_err());
+        assert!(armed.is_tripped());
         let page = command_report(&armed);
         assert!(!page.contains("/filter on"), "{page}");
     }
 
     #[test]
     fn arm_loaded_enables_this_process_and_keeps_the_first_rules() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        with_process_filter(|| {
+            let _restore = ProcessFilterRestore::capture();
+            let config: ProviderFilterConfig =
+                toml::from_str("phrases = [\"secret\"]\n").expect("phrase parses");
+            replace_process_filter(
+                ProviderFilter::compile(&config).expect("startup filter compiles"),
+            );
+            assert!(!current().enabled);
+
+            let status = arm_loaded(&config).expect("arm");
+            assert_eq!(
+                status,
+                "filter loaded: stop 1 word. Restart ca to change it."
+            );
+            assert!(current().enabled);
+            assert!(current().watches());
+            assert!(
+                current().report().contains("secret"),
+                "{}",
+                current().report()
+            );
+
+            let again = arm_loaded(&config).expect("second arm");
+            assert_eq!(again, "filter already on: stop 1 word.");
+
+            let other: ProviderFilterConfig =
+                toml::from_str("phrases = [\"other-word\"]\n").expect("other parses");
+            let stayed = arm_loaded(&other).expect("different rules stay off");
+            assert_eq!(stayed, "filter already on: stop 1 word.");
+            let active = current();
+            let report = active.report();
+            assert!(report.contains("secret"), "{report}");
+            assert!(!report.contains("other-word"), "{report}");
+        });
     }
 
     #[test]
     fn arm_loaded_with_nothing_configured_stays_quiet() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        with_process_filter(|| {
+            let _restore = ProcessFilterRestore::capture();
+            let empty = ProviderFilterConfig::default();
+            replace_process_filter(ProviderFilter::compile(&empty).expect("empty compiles"));
+            assert!(!current().enabled);
+            let status = arm_loaded(&empty).expect("arm");
+            assert_eq!(status, "filter on, nothing armed");
+            assert!(current().enabled);
+            assert!(current().shows_banner());
+            assert_eq!(current().presentation().detail, "nothing armed");
+            assert_eq!(
+                arm_loaded(&empty).expect("again"),
+                "filter already on, nothing armed"
+            );
+        });
     }
 
     #[test]
@@ -7957,16 +9079,17 @@ mask = true
                 ProviderFilter::compile(&config).expect("startup filter compiles"),
             );
             arm_loaded(&config).expect("arm");
-            assert!(current()
+            current()
                 .observe_response(&mut Vec::new(), b"secret")
-                .is_ok());
-            assert!(!current().is_tripped());
+                .expect_err("reply trips");
+            assert!(current().is_tripped());
 
             let other: ProviderFilterConfig =
                 toml::from_str("phrases = [\"other-word\"]\n").expect("other parses");
-            let status = arm_loaded(&other).expect("already on");
-            assert_eq!(status, "filter already on: stop 1 word.");
-            assert!(!current().is_tripped());
+            let status = arm_loaded(&other).expect("trip stays");
+            assert!(status.contains("stays stopped"), "{status}");
+            assert!(!status.contains("secret"), "{status}");
+            assert!(current().is_tripped());
             let active = current();
             let report = active.report();
             assert!(report.contains("secret"), "{report}");
@@ -7976,29 +9099,26 @@ mask = true
 
     #[test]
     fn prepare_page_text_rewrites_hide_words_and_page_stand_ins_on_raw_html() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
+        let config: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+[hide]
+words = [\"iPhone\"]
+[pages]
+stand_in = \"latin\"
+",
+        )
+        .expect("parses");
         let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let page = "<html><body><h1>iPhone</h1><p>See iphone and widgets</p></body></html>";
+        let sent = filter.prepare_page_text(page).expect("page sends");
+        assert!(!sent.contains("iPhone"), "{sent}");
+        assert!(!sent.contains("iphone"), "{sent}");
+        assert!(sent.contains("ca-kw-"), "{sent}");
+        assert!(sent.contains("<html>"), "{sent}");
+        assert!(sent.contains('«'), "{sent}");
+        let restored = filter.restore_text(&sent);
+        assert!(restored.contains("iPhone"), "{restored}");
     }
 
     #[test]
@@ -8012,42 +9132,38 @@ phrases = [\"secret\"]
         )
         .expect("parses");
         let filter = ProviderFilter::compile(&stop).expect("compiles");
-        assert_eq!(
-            filter.prepare_page_text("<p>page secret here</p>").unwrap(),
-            "<p>page secret here</p>"
-        );
-        assert!(!filter.is_tripped());
+        assert!(filter.prepare_page_text("<p>page secret here</p>").is_err());
+        assert!(filter.is_tripped());
         let report = format_check_page(&stop, "<p>page secret here</p>").expect("page report");
-        assert!(report.contains("would send:"), "{report}");
-        assert!(report.contains("<p>page secret here</p>"), "{report}");
-        assert!(!report.contains("would stop"), "{report}");
+        assert!(report.contains("would stop"), "{report}");
+        assert!(report.contains("phrase-1"), "{report}");
+        assert!(!report.contains("page secret here"), "{report}");
     }
 
     #[test]
     fn format_check_page_sends_rewritten_html_and_truncates_long_bodies() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let config: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+[hide]
+words = [\"iPhone\"]
+[pages]
+stand_in = \"latin\"
+",
+        )
+        .expect("parses");
+        let report = format_check_page(&config, "<p>iPhone Pro</p>").expect("send report");
+        let send = report
+            .split("would send: ")
+            .nth(1)
+            .expect("would send line");
+        assert!(!send.contains("iPhone"), "{report}");
+        assert!(send.contains("<p>"), "{report}");
+        assert!(send.contains("ca-kw-"), "{report}");
+
+        let long = "x".repeat(OUTBOUND_PANE_TEXT_LIMIT + 64);
+        let truncated = format_check_page(&config, &long).expect("truncated report");
+        assert!(truncated.contains("[truncated]"), "{truncated}");
     }
 
     #[test]
@@ -8086,218 +9202,268 @@ phrases = [\"secret\"]
 
     #[test]
     fn filename_alias_config_is_opt_in_and_separate_from_explicit_pair_quota() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
+        let defaults = ProviderFilterConfig::default();
+        assert!(!defaults.hide.filenames);
+        assert!(defaults.hide.is_empty());
+        let encoded = toml::to_string(&defaults).unwrap();
+        assert!(!encoded.contains("filenames"));
+        let mut config: ProviderFilterConfig =
+            toml::from_str("enabled = true\n[hide]\nfilenames = true\n").unwrap();
+        assert!(!config.hide.is_empty());
+        config.hide.pairs = (0..MAX_RULES)
+            .map(|index| ContentAdjustment {
+                from: format!("original-{index}"),
+                to: format!("replacement-{index}"),
+            })
+            .collect();
+        config.validate().unwrap();
+        let filter = ProviderFilter::compile(&config).unwrap();
         assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        assert_eq!(filter.presentation().status, FilterStatus::Active);
+        assert!(filter.report().contains("hide filenames"));
+        assert!(format_check(&config, Some("sample")).is_ok());
+        assert!(format_check_page(&config, "sample").is_ok());
+        assert!(format_check(&config, None).is_ok());
     }
 
     #[test]
     fn filename_alias_preview_discovers_and_masks_without_saving_state() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        let path = root.path().join("src/PrivateCustomerModule.rs");
+        let original = "fn public_function() {}\n";
+        std::fs::write(&path, original).unwrap();
         let config = ProviderFilterConfig {
             enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
+            hide: FilterHide {
+                filenames: true,
+                ..Default::default()
+            },
+            ..Default::default()
         };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let sample = "Read src/PrivateCustomerModule.rs and PrivateCustomerModule.rs";
+        let error = format_check_filenames(&config, root.path(), Some(sample), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("filename preview is disabled"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("src")).unwrap().count(),
+            1
+        );
     }
 
     #[test]
     fn hide_all_urls_preserves_builtin_tool_schema_identifiers() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
+        let config: ProviderFilterConfig = toml::from_str(
+            "enabled = true\n[hide]\nall_urls = true\n[pages]\nstand_in = \"latin\"\nimages = true\n",
+        )
+        .unwrap();
+        let filter = ProviderFilter::compile(&config).unwrap();
+        let tools = crate::agent::tools::default_tool_defs();
+        let original = serde_json::json!({
+            "model": "deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "See https://example.test/private/page"}],
+            "tools": tools,
+            "stream": true
+        });
+        let sent = filter
+            .prepare_request(&serde_json::to_vec(&original).unwrap())
+            .unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        let read_file = |value: &serde_json::Value| {
+            value["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["function"]["name"] == "read_file")
+                .unwrap()["function"]["parameters"]
+                .clone()
         };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let schema = read_file(&original);
+        assert!(schema["$schema"].is_string());
+        assert_eq!(read_file(&sent), schema);
+        assert!(!sent["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("example.test"));
+        assert_eq!(
+            filter.restore_value(&sent)["messages"],
+            original["messages"]
+        );
     }
 
     #[test]
     fn hide_all_urls_preserves_schema_validation_and_hides_annotations() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let config: ProviderFilterConfig = toml::from_str(
+            "enabled = true\n[hide]\nall_urls = true\n[pages]\nstand_in = \"latin\"\n",
+        )
+        .unwrap();
+        let filter = ProviderFilter::compile(&config).unwrap();
+        let schema = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": "https://schema.test/schema",
+            "type": "object",
+            "description": "See https://annotation.test/private/page",
+            "properties": {
+                "description": {
+                    "$ref": "https://schema.test/definition",
+                    "enum": ["https://validation.test/enum"],
+                    "const": {"description": "https://validation.test/constant"},
+                    "default": {"title": "https://validation.test/default"},
+                    "description": "See https://annotation.test/property"
+                },
+                "const": {"title": "See https://annotation.test/title"}
+            },
+            "$defs": {"title": {"const": "https://validation.test/definition"}}
+        });
+        for wrapper in [
+            serde_json::json!({"tools": [{"function": {"parameters": schema}}]}),
+            serde_json::json!({"tools": [{"input_schema": schema}]}),
+            serde_json::json!({"text": {"format": {"schema": schema}}}),
+        ] {
+            let sent = filter
+                .prepare_request(&serde_json::to_vec(&wrapper).unwrap())
+                .unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            let text = sent.to_string();
+            assert!(!text.contains("annotation.test"), "{sent}");
+            assert!(text.contains("validation.test/constant"), "{sent}");
+            assert!(text.contains("validation.test/enum"), "{sent}");
+            assert!(text.contains("schema.test/schema"), "{sent}");
+            assert_eq!(filter.restore_value(&sent), wrapper);
+        }
+        let body = serde_json::json!({
+            "messages": [{"role": "assistant", "tool_calls": [{"function": {
+                "name": "read_file", "arguments": "{\"schema\":\"https://content.test/private\",\"description\":\"https://content.test/other\"}"
+            }}]}]
+        });
+        let sent = filter
+            .prepare_request(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&sent).contains("content.test"));
     }
 
     #[test]
     fn hide_all_urls_unicode_authorities_round_trip() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let config: ProviderFilterConfig =
+            toml::from_str("enabled=true\n[hide]\nall_urls=true\n").expect("parses");
+        for scheme in ["http", "https", "HtTp", "HtTpS"] {
+            for host in ["例え.テスト", "éxample.test", "𐐀.test"] {
+                let filter = ProviderFilter::compile(&config).expect("compiles");
+                let path = "/café?q=東京#résumé";
+                let url = format!("{scheme}://{host}{path}");
+                let opaque = format!("{}://ca-r01.invalid{path}", scheme.to_ascii_lowercase());
+                let restored = format!("{}://{host}{path}", scheme.to_ascii_lowercase());
+                let request = serde_json::json!({"messages":[{"role":"user","content":url}]});
+                let sent = filter
+                    .prepare_request(&serde_json::to_vec(&request).unwrap())
+                    .expect("request sends");
+                let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+                assert_eq!(sent["messages"][0]["content"], opaque);
+                assert_eq!(filter.restore_text(&opaque), restored);
+
+                let page = format!("<a href=\"{url}\">link</a>");
+                let sent = filter.prepare_page_text(&page).expect("page sends");
+                assert_eq!(sent, format!("<a href=\"{opaque}\">link</a>"));
+                assert_eq!(
+                    filter.restore_text(&sent),
+                    format!("<a href=\"{restored}\">link</a>")
+                );
+            }
+        }
     }
 
     #[test]
     fn hide_all_urls_rewrites_page_urls_and_restores_them() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
+        let config: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+[hide]
+words = [\"iPhone\"]
+all_urls = true
+[pages]
+stand_in = \"latin\"
+",
+        )
+        .expect("parses");
         let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let page = "<a href=\"https://en.wikipedia.org/wiki/IPhone_16_Pro\">iPhone</a> see https://example.com/a and https://example.com/a again.";
+        let sent = filter.prepare_page_text(page).expect("page sends");
+        assert!(!sent.contains("wikipedia.org"), "{sent}");
+        assert!(!sent.contains("example.com"), "{sent}");
+        assert!(!sent.contains("iPhone"), "{sent}");
+        assert!(sent.contains("https://ca-r01.invalid"), "{sent}");
+        assert!(sent.contains("https://ca-r02.invalid"), "{sent}");
+        assert!(sent.contains("https://ca-r01.invalid/"), "{sent}");
+        assert!(!sent.contains("/wiki/"), "{sent}");
+        assert!(sent.contains("_16_"), "{sent}");
+        assert!(sent.contains("https://ca-r02.invalid/"), "{sent}");
+        assert_eq!(sent.matches("https://ca-r02.invalid").count(), 2, "{sent}");
+        let restored = filter.restore_text(&sent);
+        assert!(
+            restored.contains("https://en.wikipedia.org/wiki/"),
+            "{restored}"
+        );
+        assert!(restored.contains("16_Pro"), "{restored}");
+        assert!(restored.contains("https://example.com/a"), "{restored}");
+        assert!(restored.contains("iPhone"), "{restored}");
+
+        let report = format_check_page(&config, page).expect("report");
+        assert!(
+            report.contains("hide urls") || report.contains("hide "),
+            "{report}"
+        );
+        assert!(!report.contains("wikipedia.org"), "{report}");
     }
 
     #[test]
     fn page_stand_in_preserves_structural_attributes() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
+        let config: ProviderFilterConfig = toml::from_str(
+            "\
+enabled = true
+[pages]
+stand_in = \"latin\"
+",
+        )
+        .expect("parses");
         let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        let page = "<a class=\"structItem--thread\" rel=\"next\" id=\"thread-65\" data-author=\"M. Davis\">The thread</a>";
+        let sent = filter.prepare_page_text(page).expect("page sends");
+        assert!(sent.contains("structItem--thread"), "{sent}");
+        assert!(sent.contains("rel=\"next\""), "{sent}");
+        assert!(sent.contains("id=\"thread-65\""), "{sent}");
+        assert!(!sent.contains("M. Davis"), "{sent}");
+        assert!(!sent.contains("The thread"), "{sent}");
+        assert!(sent.contains('«'), "{sent}");
     }
 
     #[test]
     fn structural_startup_setting_matches_filter_flag_without_legacy_page_encoding() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        with_process_filter(|| {
+            let _restore = ProcessFilterRestore::capture();
+            force_flag().store(false, Ordering::SeqCst);
+            structural_flag().store(false, Ordering::SeqCst);
+            let config: ProviderFilterConfig = toml::from_str(
+                "enabled = true\nstructural = true\npages = 'latin'\n[hide]\nfilenames = true\nwords = ['PrivateStartupCanary']\n",
+            ).unwrap();
+            let saved = ProviderFilter::compile(&config).unwrap();
+            assert!(saved.selected_values_only());
+            assert!(!saved.filenames());
+            assert!(!saved.substitutes_retrieved());
+            let without_setting: ProviderFilterConfig = toml::from_str(
+                "enabled = true\npages = 'latin'\n[hide]\nfilenames = true\nwords = ['PrivateStartupCanary']\n",
+            ).unwrap();
+            force_structural_filter();
+            let explicit = ProviderFilter::compile(&without_setting).unwrap();
+            assert_eq!(saved.report(), explicit.report());
+            let body = serde_json::json!({"messages":[{"role":"tool","content":"const PrivateStartupCanary = value + 1;"}]}).to_string();
+            assert_eq!(
+                saved.prepare_request(body.as_bytes()).unwrap(),
+                explicit.prepare_request(body.as_bytes()).unwrap()
+            );
+        });
     }
 
     #[test]
@@ -8328,29 +9494,28 @@ phrases = [\"secret\"]
 
     #[test]
     fn selected_filter_suppresses_legacy_encoding_and_preserves_valid_identifier_aliases() {
-        let config = ProviderFilterConfig {
-            enabled: true,
-            phrases: vec!["secret".into()],
-            ..ProviderFilterConfig::default()
-        };
-        let filter = ProviderFilter::compile(&config).expect("compiles");
-        let raw = br#"{"messages":[{"role":"user","content":"secret redactme"}]}"#;
-        assert_eq!(filter.prepare_request(raw).expect("prepare"), raw);
-        assert!(filter.admit_outbound(raw).is_ok());
-        let mut carry = Vec::new();
-        assert!(filter.admit_outbound_chunk(&mut carry, raw).is_ok());
-        assert!(filter.admit_outbound_chunk(&mut carry, b"").is_ok());
-        assert!(!filter.shows_banner());
-        assert_eq!(filter.presentation().status, FilterStatus::Off);
-        assert!(!filter.filenames());
-        assert!(!filter.selected_values_only());
-        assert!(!filter.replaces_images());
-        assert!(!filter.keeps_html_source());
-        assert!(!filter.is_tripped());
-        let page = "secret <b>redactme</b>";
-        assert_eq!(filter.prepare_page_text(page).expect("page"), page);
-        assert_eq!(filter.restore_text(page), page);
-        assert_eq!(filter.encode_retrieved(page), page);
+        with_process_filter(|| {
+            let _restore = ProcessFilterRestore::capture();
+            force_structural_filter();
+            let config: ProviderFilterConfig =
+                toml::from_str("pages = 'latin'\n[hide]\nwords = ['PrivateCanary']\n").unwrap();
+            let filter = ProviderFilter::compile(&config).unwrap();
+            assert!(filter.selected_values_only());
+            assert!(!filter.substitutes_retrieved());
+            let original = "fn PrivateCanary(value: i64) -> bool { value > 0 && true }";
+            let body =
+                serde_json::json!({"messages":[{"role":"tool","content":original}]}).to_string();
+            let sent = filter.prepare_request(body.as_bytes()).unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            let code = sent["messages"][0]["content"].as_str().unwrap();
+            assert!(
+                code.starts_with("fn __CA_FILTER_VALUE_01__(value: i64)"),
+                "{code}"
+            );
+            assert!(code.contains("value > 0 && true"));
+            assert!(!code.contains('«'));
+            assert_eq!(filter.restore_text(code), original);
+        });
     }
 
     struct ProcessFilterRestore {

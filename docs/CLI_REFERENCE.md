@@ -46,6 +46,8 @@ Options:
           Permit approved network-capable tools in headless mode
       --trace
           Persist a redacted provider exchange trace for this run
+      --outbound-redaction
+          Replace detected secrets with reversible placeholders before provider requests
       --output-last-message <PATH>
           Atomically write the terminal assistant message to a file
       --check

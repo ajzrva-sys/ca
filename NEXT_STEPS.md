@@ -1,5 +1,13 @@
 # Next steps
 
+## PRIV-outbound-redaction
+
+Status: Done on `privacy/outbound-redaction`
+Priority: High
+
+Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5021 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
+
+
 ## TUI transcript multi-click selection
 
 Status: Done

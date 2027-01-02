@@ -2411,10 +2411,10 @@ mod tests {
         let wire = wire.as_str().unwrap();
         assert!(wire.contains("Main specimen identifier:"));
         assert!(wire.contains("Child specimen identifier:"));
-        assert!(wire.contains(specimen));
-        assert!(wire.contains(child));
-        assert!(wire.contains("bdbea875-df18-456e-9323-6301369d5ce3"));
-        assert!(wire.contains("Agent IDs:"));
+        assert!(!wire.contains(specimen));
+        assert!(!wire.contains(child));
+        assert!(!wire.contains("bdbea875-df18-456e-9323-6301369d5ce3"));
+        assert!(!wire.contains("Agent IDs:"));
         assert_eq!(serde_json::to_vec(&(canonical, checkpoint)).unwrap(), saved);
     }
 
@@ -2493,9 +2493,9 @@ mod tests {
             .unwrap();
         let wire = wire.as_str().unwrap();
         assert!(wire.contains("Specimen label 2:"));
-        assert!(wire.contains("naïf"));
-        assert!(wire.contains("évidence"));
-        assert!(wire.contains("青い鳥"));
+        assert!(!wire.contains("naïf"));
+        assert!(!wire.contains("évidence"));
+        assert!(!wire.contains("青い鳥"));
         assert_eq!(serde_json::to_vec(&covered).unwrap(), before);
     }
 
@@ -2813,11 +2813,10 @@ mod tests {
             },
         )
         .unwrap();
-        let projected = assembly.messages[1]
+        assert!(assembly.messages[1]
             .content
             .project_retrieved(&filter)
-            .unwrap();
-        assert!(projected.as_str().unwrap().contains("old b"));
+            .is_err());
         assert_eq!(messages[0].content, old_a);
 
         messages.push(message(Role::User, "Continue after reattaching A", 6));
@@ -2835,10 +2834,7 @@ mod tests {
         assert!(assembly.messages[1]
             .content
             .project_retrieved(&filter)
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .contains("old b"));
+            .is_err());
 
         let authored_b = "reattach @b.txt";
         let mut fresh_b = message(
@@ -2911,10 +2907,7 @@ mod tests {
         assert!(assembly.messages[7]
             .content
             .project_retrieved(&filter)
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .contains(old_a));
+            .is_err());
     }
 
     #[tokio::test]

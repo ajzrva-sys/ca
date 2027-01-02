@@ -63,7 +63,7 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /dashboard	Open the agent dashboard		Always
 /request	Inspect the latest prepared model request		Always
 /trace	Inspect or control persistent provider exchange tracing	[on|off|list|open <id>|delete <id>]	Always
-/filter	Report that the filter was removed		Always
+/filter	Show whether the keyword filter is active		Always
 /keymap	Inspect or edit global keyboard shortcuts	[filter]	IdleOnly
 /history	Search process input history	[filter]	Always
 /stash	Save or restore explicit composer drafts	[save]	Always
@@ -122,3 +122,4 @@ Reach a command with `/<name>`. Rows follow `COMMANDS` order.
 /connect	Sign in to OpenAI Codex via browser OAuth		IdleOnly
 /disconnect	Sign out of OpenAI Codex and revoke tokens		IdleOnly
 /browser	Take or release the attached local browser	take|release	Always
+/privacy	Show or toggle opt-in outbound secret redaction	[on|off|status]	Always

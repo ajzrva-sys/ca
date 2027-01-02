@@ -399,6 +399,15 @@ pub fn prepare_tool_invocation(
     registry
         .validate(name, arguments)
         .map_err(|error| WorkspaceError::InvalidArguments(error.to_string()))?;
+    let restored_paths;
+    let arguments = match crate::outbound_redaction::restore_path_arguments(name, arguments) {
+        Ok(Some(value)) => {
+            restored_paths = value;
+            &restored_paths
+        }
+        Ok(None) => arguments,
+        Err(error) => return Err(WorkspaceError::InvalidArguments(error)),
+    };
     if matches!(name, "select_files" | "move_files") {
         return Ok(PreparedToolInvocation {
             name: name.into(),

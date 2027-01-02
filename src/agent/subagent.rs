@@ -8765,7 +8765,7 @@ mod manager_tests {
                     assert!(first.contains("State summary:"));
                     assert!(first.contains("Read the fixture file and finish."));
                     assert!(first.contains("Authored skill guidance remains readable."));
-                    assert!(first.contains("CHILD_RETRIEVED_CONTEXT_SENTINEL"));
+                    assert!(!first.contains("CHILD_RETRIEVED_CONTEXT_SENTINEL"));
                     fixture::assert_filtered_continuation(&requests, &arguments);
                 });
         });
@@ -10515,7 +10515,7 @@ mod manager_tests {
             .unwrap();
             let projected = content.project_retrieved(&filter).unwrap();
             assert!(projected.as_str().unwrap().starts_with("Authored"));
-            assert!(projected.as_str().unwrap().contains("WillowQ7"));
+            assert!(!projected.as_str().unwrap().contains("WillowQ7"));
             let mut changed = arguments.clone();
             *changed.pointer_mut(pointer).unwrap() = json!("changed");
             assert!(manager_argument_spans(&changed, &original, &spans, pointer).is_err());
@@ -11297,7 +11297,7 @@ mod manager_tests {
                     None,
                     receipt
                 )
-                .is_ok());
+                .is_err());
             }
         });
     }
@@ -13199,7 +13199,7 @@ mod manager_tests {
         let projected = projected.as_str().unwrap();
         assert!(projected.starts_with("use the "));
         assert!(projected.ends_with(" path"));
-        assert!(projected.contains("narrower"));
+        assert!(!projected.contains("narrower"));
         assert!(matches!(
             event_rx.recv().await,
             Some(RunnerEvent::ApprovalRequired(_))

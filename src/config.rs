@@ -97,6 +97,11 @@ pub struct CaConfig {
         skip_serializing_if = "crate::ui_settings::UiConfig::is_default"
     )]
     pub ui: crate::ui_settings::UiConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::outbound_redaction::PrivacyConfig::is_default"
+    )]
+    pub privacy: crate::outbound_redaction::PrivacyConfig,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2175,6 +2180,7 @@ impl Default for CaConfig {
             email: EmailConfig::default(),
             goals: crate::goal::GoalConfig::default(),
             ui: crate::ui_settings::UiConfig::default(),
+            privacy: crate::outbound_redaction::PrivacyConfig::default(),
         }
     }
 }
@@ -3057,6 +3063,7 @@ impl ConfigStore {
         crate::precise_edit::install(&config);
         crate::context_pruning::install(&config);
         crate::prompt_cache_warm::install(&config);
+        crate::outbound_redaction::install(&config);
         Ok(config)
     }
 

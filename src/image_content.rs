@@ -735,6 +735,17 @@ impl ModelContent {
         &self.blocks
     }
 
+    pub(crate) fn map_text_blocks(&self, mut map: impl FnMut(&str) -> String) -> Self {
+        let mut cloned = self.clone();
+        for block in &mut cloned.blocks {
+            if let ModelContentBlock::Text(text) = block {
+                *text = map(text);
+            }
+        }
+        cloned.host_instructions = None;
+        cloned
+    }
+
     pub(crate) fn shrink_images_to(&mut self, max_bytes: usize) -> bool {
         let mut changed = false;
         for block in &mut self.blocks {
@@ -1166,7 +1177,7 @@ mod tests {
         let sent = projected.as_str().unwrap();
         assert!(sent.starts_with("Read this: "));
         assert!(sent.ends_with(" then explain."));
-        assert!(sent.contains("SecretCanary"));
+        assert!(!sent.contains("SecretCanary"));
         assert_eq!(projected.project_retrieved(&filter).unwrap(), projected);
         let extended = content.append_authored(" Authored suffix.");
         let extended_projection = extended.project_retrieved(&filter).unwrap();
@@ -1174,14 +1185,14 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with(" Authored suffix."));
-        assert!(extended_projection
+        assert!(!extended_projection
             .as_str()
             .unwrap()
             .contains("SecretCanary"));
         assert_eq!(content.as_str(), Some(raw));
         let legacy = ModelContent::text("look\n\n--- Attached file: a ---\nbody\n--- End file ---")
             .with_legacy_provenance();
-        assert!(legacy.project_retrieved(&filter).is_ok());
+        assert!(legacy.project_retrieved(&filter).is_err());
         assert!(ModelContent::text(raw)
             .with_retrieved_spans(vec![crate::retrieved_content::RetrievedSpan {
                 source: None,
@@ -1208,9 +1219,15 @@ mod tests {
         )
         .unwrap();
         let projected = content.project_retrieved(&filter).unwrap();
-        assert!(projected.has_images());
+        assert!(!projected.has_images());
         assert!(content.has_images());
-        assert_eq!(projected, content);
+        assert_eq!(
+            projected.blocks(),
+            &[
+                ModelContentBlock::Text("authored prompt".into()),
+                ModelContentBlock::Text("[image]".into())
+            ]
+        );
         let disabled =
             crate::provider_filter::ProviderFilter::compile(&Default::default()).unwrap();
         assert_eq!(content.project_retrieved(&disabled).unwrap(), content);

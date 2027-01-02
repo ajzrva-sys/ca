@@ -426,3 +426,17 @@ an exact session reference alone does not widen that scope.
 Optional formatter presets and custom commands transform native edit candidates before approval, recovery publication and LSP diagnostics. Enable them in configuration and authorize the formatter command policy. Formatter failures remain visible and keep the requested unformatted edit.
 
 Service clients can use `submit_input` to steer at the next safe boundary or queue work for the next idle boundary. Choose `start_persistent_session` to save history and inbox state, then `load_persistent_session` and `resume_inbox` to resume pending work explicitly. The ordinary ephemeral service remains the default. See the configuration guide and service protocol for interfaces and limits.
+
+## Outbound secret redaction
+
+Outbound redaction is off by default. Turn it on with `[privacy] outbound_redaction = true`, `ca --outbound-redaction`, or `/privacy on`. When it is on, CA copies each provider request, replaces detected secrets with placeholders such as `__CA_SECRET_APIKEY_7Q2M9K1B__`, and scans the serialized body before send. If a vaulted original is still present, the request is blocked and nothing is sent.
+
+The same secret maps to the same placeholder for the life of the process, so prompt-cache prefixes stay stable. The mapping stays in memory. It is not written to transcripts, traces, or disk.
+
+Local `write_file`, `edit_file`, `search_replace`, `apply_patch`, and `hashline_edit` restore placeholders before matching and writing. A write is blocked if a placeholder is unknown or was altered. Approval cards keep the placeholders. `run_command`, `web_fetch`, MCP, email, and subagent tasks keep the placeholders and do not receive the real value.
+
+Detection is best-effort. Known key formats, private-key blocks, JWTs, bearer or basic auth, credential URLs, values from workspace `.env` files, configured provider keys, user literals, and secret-looking assignments are covered first. Email and phone detectors stay off unless `[privacy] pii = true`. Encoded secrets, values split across lines, low-entropy passwords without context, images, and unlisted names can be missed. A placeholder still reveals that a secret of that kind was present. Local session files still hold the original text. This does not replace keeping secrets out of the workspace.
+
+## Keyword filter
+
+`[provider_filter] enabled = true` uses the same outbound copy. A stop phrase, URL, or rule blocks the send before the socket write, and a response match stops the stream. The error names the rule id only. Obfuscated keywords become stand-ins such as `ca-kw-01` and come back for local file edits. Matching folds case, applies NFKC, ignores zero-width characters, and expands `ß` to `ss`. Literal phrases need word boundaries, so a phrase glued to letters is not a match. A lookalike host does not match a URL rule. This is best-effort: a keyword split across distant response chunks, a homoglyph outside NFKC, a regex written for the original spelling, or a phrase broken by punctuation can be missed. Filename aliases from the old project-privacy system stay off. Shell, web, MCP, and send tools keep the stand-ins.
