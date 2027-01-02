@@ -114,6 +114,7 @@ mod harness_vm;
 mod harness_worker;
 mod headless;
 mod headless_contract;
+mod hold_order;
 mod hooks;
 mod host_evidence;
 mod host_instructions;
@@ -42736,6 +42737,25 @@ async fn execute_pending_tools_in_privacy_context(
             }
             continue;
         }
+        if let Some(reason) = crate::hold_order::mcp_drift_reason(
+            mcp_manager.map(std::sync::Arc::as_ref),
+            &tc.name,
+            &raw_args,
+        )
+        .await
+        {
+            results.push(ResolvedToolResult {
+                output_source: None,
+                tool_id: tc.id.clone(),
+                output: reason,
+                status: ResolvedToolStatus::Error,
+                image: None,
+                memory_proposal: None,
+                mutation: None,
+                command_observation: None,
+            });
+            continue;
+        }
         let is_mcp = match mcp_manager {
             Some(manager) => manager.has_active_tool(&tc.name).await,
             None => false,
@@ -42863,8 +42883,39 @@ async fn execute_pending_tools_in_privacy_context(
         }
         let provenance_hold = tc.name == "web_fetch"
             && crate::fetch_provenance::fetch_needs_provenance_prompt(&provenance_view, fetch_url);
-        let destructive_hold =
-            crate::precise_edit::approval_reason_in(workspace, &tc.name, &args).is_some();
+        let mcp_drift_reason = crate::hold_order::mcp_drift_reason(
+            mcp_manager.map(std::sync::Arc::as_ref),
+            &tc.name,
+            &args,
+        )
+        .await;
+        let holds = crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+            name: &tc.name,
+            arguments: &args,
+            workspace,
+            session_id,
+            tool_call_id: Some(&tc.id),
+            provenance_needed: provenance_hold,
+            mcp_drift_reason: mcp_drift_reason.as_deref(),
+        });
+        if let Some(hold) = crate::hold_order::blocking_hold(&holds) {
+            results.push(ResolvedToolResult {
+                output_source: None,
+                tool_id: tc.id.clone(),
+                output: hold.reason.clone(),
+                status: ResolvedToolStatus::Error,
+                image: None,
+                memory_proposal: None,
+                mutation: None,
+                command_observation: None,
+            });
+            continue;
+        }
+        let provenance_hold = provenance_hold
+            || crate::hold_order::has_kind(&holds, crate::hold_order::HoldKind::FetchProvenance);
+        let destructive_hold = crate::precise_edit::approval_reason_in(workspace, &tc.name, &args)
+            .is_some()
+            || crate::hold_order::has_kind(&holds, crate::hold_order::HoldKind::DestructiveEdit);
 
         // Outbound email always takes the typed exact-communication path.
         // Generic policy, Yolo, AutoReview, network approval, and session
@@ -43199,6 +43250,109 @@ async fn execute_pending_tools_async(
         &[],
     )
     .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn probe_tui_hold(
+    workspace: &workspace::WorkspaceContext,
+    name: &str,
+    arguments: serde_json::Value,
+    messages: &[Message],
+    session_id: Option<&str>,
+    mcp_manager: Option<&std::sync::Arc<mcp::McpManager>>,
+    tool_id: &str,
+) -> crate::hold_order::FrontEndHoldDecision {
+    let skills = std::sync::Arc::new(std::sync::Mutex::new(skills::SkillRegistry::empty()));
+    let work_state = std::sync::Arc::new(std::sync::Mutex::new(work::WorkState::default()));
+    let hook_runner = hooks::HookRunner::new(
+        vec![config::HookConfig {
+            event: hooks::HookEvent::PreToolUse.as_str().into(),
+            command:
+                r#"printf '%s' '{"permission":"deny","user_message":"execution stopped by test"}'"#
+                    .into(),
+            enabled: true,
+            timeout_secs: 5,
+            fail_closed: true,
+        }],
+        sandbox::SandboxMode::PolicyOnly,
+    );
+    let outcome = pin_execute_pending_tools_async_with_email(
+        &[ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: tool_id.into(),
+            name: name.into(),
+            arguments: arguments.to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }],
+        &ApprovalMode::RunEverything,
+        workspace,
+        5,
+        config::CommandOutputPolicy::Bounded,
+        &[],
+        &[],
+        &[],
+        sandbox::SandboxMode::PolicyOnly,
+        jobs::JobOwner::new(session_id.and_then(|value| uuid::Uuid::parse_str(value).ok())),
+        &skills,
+        &work_state,
+        None,
+        mcp_manager,
+        None,
+        None,
+        true,
+        &hook_runner,
+        session_id,
+        None,
+        messages,
+    )
+    .await;
+    if outcome.pending.iter().any(|pending| {
+        matches!(
+            pending,
+            crate::interaction::PendingManualResolution::Approval(_)
+        )
+    }) {
+        let kinds = crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+            name,
+            arguments: &arguments,
+            workspace,
+            session_id,
+            tool_call_id: Some(tool_id),
+            provenance_needed: name == "web_fetch"
+                && crate::fetch_provenance::fetch_needs_provenance_prompt(
+                    messages,
+                    arguments
+                        .get("url")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(""),
+                ),
+            mcp_drift_reason: None,
+        });
+        return crate::hold_order::FrontEndHoldDecision {
+            blocked: true,
+            kinds: crate::hold_order::hold_kinds(&kinds),
+        };
+    }
+    let text = outcome
+        .results
+        .first()
+        .map(|result| result.output.as_str())
+        .unwrap_or("");
+    let blocked = !text.contains("execution stopped by test")
+        && (text.contains(crate::hold_order::STALE_APPROVAL_REASON)
+            || text.contains("tool manifest drifted")
+            || text.contains("outside approved folders")
+            || text.contains("unknown tool")
+            || outcome.results.iter().any(|result| {
+                result.status == crate::app::ResolvedToolStatus::Error
+                    && !result.output.contains("execution stopped by test")
+            }));
+    crate::hold_order::decision_from_output(blocked, text, &[])
 }
 
 async fn run_privilege_post_hook(
@@ -44440,7 +44594,38 @@ fn reclassify_pending_approval(
             &approval.tool_name,
             &arguments,
         )
-        .is_some() =>
+        .is_some()
+            || crate::hold_order::has_kind(
+                &crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+                    name: &approval.tool_name,
+                    arguments: &arguments,
+                    workspace: &state.workspace,
+                    session_id: None,
+                    tool_call_id: Some(&approval.tool_id),
+                    provenance_needed: approval.tool_name == "web_fetch"
+                        && crate::fetch_provenance::fetch_needs_provenance_prompt(
+                            &state.messages,
+                            arguments
+                                .get("url")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(""),
+                        ),
+                    mcp_drift_reason: None,
+                }),
+                crate::hold_order::HoldKind::FetchProvenance,
+            )
+            || crate::hold_order::blocking_hold(&crate::hold_order::ordered_holds(
+                &crate::hold_order::HoldFacts {
+                    name: &approval.tool_name,
+                    arguments: &arguments,
+                    workspace: &state.workspace,
+                    session_id: None,
+                    tool_call_id: Some(&approval.tool_id),
+                    provenance_needed: false,
+                    mcp_drift_reason: None,
+                },
+            ))
+            .is_some() =>
         {
             return None;
         }
