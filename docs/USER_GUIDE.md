@@ -138,7 +138,9 @@ want for the helper. CA can discover exact configured identities with
 `list_agent_routes` and select a child `route` on `spawn_agent`, each
 `spawn_agent_batch` task, or `task`. Default thin and lazy prompts keep those
 spawn schemas out of the first request; start the helper through `execute_code`
-`ca_tool`. Eager mode still advertises the spawn tools. It then uses the same `list_agents`,
+`ca_tool`. Nested `ca_tool` calls keep the parent `execute_code` sandbox.
+Nested network stays off. Compile-time `include`, `include_str`, `include_bytes`,
+`env`, and `option_env` macros are rejected. Eager mode still advertises the spawn tools. It then uses the same `list_agents`,
 `await_agent`, `send_agent_message`, and `cancel_agent` controls across providers.
 The returned helper snapshots include their provider and model.
 
@@ -353,8 +355,13 @@ A write or edit that would delete more than half of a non-trivial existing file
 still asks, including under `/yolo`, auto-review, or an allow rule. The card
 names the loss, for example `removes 412 of 530 lines`. Approving the card
 applies the rewrite. Files with fewer than 20 lines and fewer than 512 bytes
-keep the previous auto-allow path. Headless runs with no approver fail the call
-instead of rewriting the file. `[agent] destructive_edit_loss_percent` and
+keep the previous auto-allow path. If the current file cannot be measured
+because it is over 1 MiB, not UTF-8, a symlink, or otherwise unreadable, the
+hold still asks and names that reason. Headless runs with no approver fail the
+call instead of rewriting the file. A service client that already allowed a
+generic write still gets a second approval for that destructive edit, with the
+loss summary and a bounded preview of the real proposed change.
+`[agent] destructive_edit_loss_percent` and
 `[agent] destructive_edit_min_lines` change the defaults.
 
 For result validation, `--output-schema FILE` requires a bounded local JSON
