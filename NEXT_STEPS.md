@@ -1,5 +1,10 @@
 # Next steps
 
+## execute_code nested sandbox and compile-time includes
+
+Status: Done
+Nested `execute_code` `ca_tool` calls keep the parent sandbox. Nested network stays off. Compile-time include and env macros are rejected. `rustc` is a resolved absolute compiler, not `RUSTC`. Required-mode compile uses the same sandbox. The plan is [SEC-execute-code-sandbox](docs/exec-plans/completed/SEC-execute-code-sandbox.md). This is not the queue.
+
 ## Untrusted `web_fetch` provenance gaps
 
 Status: Done

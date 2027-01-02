@@ -138,7 +138,9 @@ want for the helper. CA can discover exact configured identities with
 `list_agent_routes` and select a child `route` on `spawn_agent`, each
 `spawn_agent_batch` task, or `task`. Default thin and lazy prompts keep those
 spawn schemas out of the first request; start the helper through `execute_code`
-`ca_tool`. Eager mode still advertises the spawn tools. It then uses the same `list_agents`,
+`ca_tool`. Nested `ca_tool` calls keep the parent `execute_code` sandbox.
+Nested network stays off. Compile-time `include`, `include_str`, `include_bytes`,
+`env`, and `option_env` macros are rejected. Eager mode still advertises the spawn tools. It then uses the same `list_agents`,
 `await_agent`, `send_agent_message`, and `cancel_agent` controls across providers.
 The returned helper snapshots include their provider and model.
 
