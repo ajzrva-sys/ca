@@ -263,9 +263,9 @@ mod skill_curator;
 #[allow(dead_code)]
 mod skill_proximity;
 mod skills;
-mod startup_timing;
 #[cfg(test)]
 mod stale_approval_tests;
+mod startup_timing;
 #[allow(dead_code)]
 mod steer;
 mod stuck_shadow;
