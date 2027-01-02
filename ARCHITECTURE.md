@@ -7,7 +7,8 @@ Module ownership for the current tree. The previous long map is archived at
 
 | Area | Owner |
 |---|---|
-| CLI and turn loop | `src/main.rs` |
+| CLI and turn loop | `src/main.rs`. `run_tui` owns a `TurnCx` for the stream, tools, approval, and goal task handles. |
+| Turn interrupt and tool-batch finish | `src/turn/mod.rs`. `TurnCx` holds the four per-turn `JoinHandle`s. `ApprovalCx` binds the approval queue to `stream_generation` and rejects a late answer. `interrupt_active_turn`, `apply_requested_workflow_pause`, and `finish_tool_batch` live here. `stop_active_turn` and `prepare_interrupt_submission` stay in `src/main.rs`. |
 | Cold-start timing | `src/startup_timing.rs`. `ca --doctor --startup` reports config, plugin/MCP discovery, skill/AGENTS.md, memory, workspace, session, and terminal phases. Headless `ping` records the native revision and git baseline as deferred until after the first provider request. |
 | Crate-root unit tests | `src/main_tests.rs`. Child module `tests` of the crate root, loaded with `#[path]` so `use super::*` still reaches private `src/main.rs` items. |
 | Raw config API-key warning and migration | `src/config.rs` scan/migrate helpers and `src/config_secrets.rs`. `ca --doctor` and a rate-limited startup warning name the provider and config file without printing the key. `ca config migrate-secrets` moves raw keys into the provider secret store. |
@@ -81,7 +82,7 @@ Function names below were read from this tree. Line numbers drift. Search the na
 | Change | Start here |
 |---|---|
 | Process entry and CLI parse | `main` (`src/main.rs` line 274), `parse_launch_args` (1488), `parse_cli_args` (1879) |
-| TUI session | `run_tui` (`src/main.rs` line 4913) |
+| TUI session | `run_tui` (`src/main.rs` line 5140). Per-turn handles are `TurnCx` in `src/turn/mod.rs`. |
 | One model turn | `forward_turn_attempt` (`src/main.rs` line 35274) |
 | Streamed tool finalize | `finalize_streamed_tool_calls` and `StreamMsg::Finish` in `src/main.rs` |
 | Filter stop during a turn | `enforce_provider_filter_stop` (`src/main.rs` line 35746) |

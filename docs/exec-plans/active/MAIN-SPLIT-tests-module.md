@@ -137,5 +137,5 @@ Recovery: restore `src/main.rs` from git and delete `src/main_tests.rs`. No sess
 Changed files: `src/main.rs`, `src/main_tests.rs`, `scripts/pyramid-baseline.txt`, `ARCHITECTURE.md`, `CONTINUITY.md`, `NEXT_STEPS.md`, `TESTING.md` if selectors need a path note, `docs/.INDEX.md`, `docs/exec-plans/README.md`, this plan.
 Commands and results: `--list` 5046/5044 before and after; full `--bin ca` 5000 passed, 0 failed, 44 ignored, including a second run after restoring the uncommitted `src/main.rs` splice; fmt, pyramid, clippy, and build passed. Incremental bin rebuild 90.435s before, 91.259s after.
 Artifacts (receipt paths, logs): `/tmp/ca-baseline-list.txt`, `/tmp/ca-after-list.txt`, `/tmp/ca-full-tests.log`, `/tmp/ca-full-tests-restore.log`.
-Remaining risks: in-flight PRs that add tests to `src/main.rs` will need a rebase. Later crate-root test modules remain in `src/main.rs`. Production function splits are still unstarted.
+Remaining risks: in-flight PRs that add tests to `src/main.rs` will need a rebase. Later crate-root test modules remain in `src/main.rs`. The next production cut is [MAIN-SPLIT-turn-cx](MAIN-SPLIT-turn-cx.md).
 Harness updates: CONTINUITY, NEXT_STEPS, ARCHITECTURE, INDEX, exec-plan README.
