@@ -1163,7 +1163,10 @@ pub fn validate_role_run_tool_invocation(
             require_exact_argument_keys(object, &["path", "content"])?;
         }
         "read_file" => {
-            require_exact_argument_keys(object, &["path", "start_line", "end_line"])?;
+            require_exact_argument_keys(
+                object,
+                &["path", "start_line", "end_line", "around_line", "context"],
+            )?;
             validate_read_file_range(object)?;
         }
         "list_dir" => require_exact_argument_keys(object, &["path"])?,
@@ -1226,14 +1229,9 @@ fn require_exact_argument_keys(
 fn validate_read_file_range(
     object: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), RoleRunInvocationError> {
-    let start = object.get("start_line").and_then(serde_json::Value::as_u64);
-    let end = object.get("end_line").and_then(serde_json::Value::as_u64);
-    let start = start.unwrap_or(1);
-    let end = end.unwrap_or_else(|| start.saturating_add(199));
-    if start == 0 || end < start || end.saturating_sub(start).saturating_add(1) > 500 {
-        return Err(RoleRunInvocationError::InvalidArguments);
-    }
-    Ok(())
+    crate::agent::tools::read_file_range_from_args(&serde_json::Value::Object(object.clone()))
+        .map(|_| ())
+        .map_err(|_| RoleRunInvocationError::InvalidArguments)
 }
 
 fn validate_blame_range(
@@ -1608,16 +1606,12 @@ fn execute_role_run_read_blocking(
                 return Err(());
             }
             let contents = std::str::from_utf8(&bytes).map_err(|_| ())?;
-            let start = object
-                .get("start_line")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(1);
-            let end = object
-                .get("end_line")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or_else(|| start.saturating_add(199));
+            let (start_line, end_line) = crate::agent::tools::read_file_range_from_args(
+                &serde_json::Value::Object(object.clone()),
+            )
+            .map_err(|_| ())?;
+            let start = start_line.unwrap_or(1);
+            let end = end_line.unwrap_or_else(|| start.saturating_add(199));
             role_run_read_file_output(contents, &path, start, end)
         }
         "list_dir" => {

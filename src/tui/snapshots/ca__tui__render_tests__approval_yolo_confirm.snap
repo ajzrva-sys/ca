@@ -1,0 +1,59 @@
+---
+source: src/tui/render_tests.rs
+expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state, 60, 24))"
+---
+
+
+
+
+
+
+
+
+
+│ Switch to yolo for this session? a again to confirm
+┌ Approval ────────────────────────────────────────────────────────────────────────────────────────┐
+│  Approve command [1/1] — run_command                                                             │
+│    Reason: local process execution                                                               │
+│    Command: cargo test                                                                           │
+│    ▸ 1  run once  [y]                                                                            │
+│      2  grant this exact command for this run  [g]                                               │
+│      3  this tool always  [s]                                                                    │
+│      4  this path always  [p]                                                                    │
+│      5  edit the command  [e]                                                                    │
+│      6  yolo, a again confirms  [a]                                                              │
+│      7  always deny  [x]                                                                         │
+│      8  deny  [n]                                                                                │
+│    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny · v more                                │
+│    Switch to yolo for this session? a again to confirm                                           │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask anything…                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ca · model auto
+Switch to yolo for this session? a again to confirm
+-- narrow --
+
+
+
+│ Switch to yolo for this session? a again to confirm
+┌ Approval ────────────────────────────────────────────────┐
+│  Approve command [1/1] — run_command                     │
+│    Reason: local process execution                       │
+│    Command: cargo test                                   │
+│    ▸ 1  run once  [y]                                    │
+│      2  grant this exact command for this run  [g]       │
+│      3  this tool always  [s]                            │
+│      4  this path always  [p]                            │
+│      5  edit the command  [e]                            │
+│      6  yolo, a again confirms  [a]                      │
+│      7  always deny  [x]                                 │
+│      8  deny  [n]                                        │
+│    Enter confirm · ↑↓ select · 1-8 quick pick · Esc deny…│
+│    Switch to yolo for this session? a again to confirm   │
+└──────────────────────────────────────────────────────────┘
+╭──────────────────────────────────────────────────────────╮
+│› Ask anything…                                           │
+╰──────────────────────────────────────────────────────────╯
+ca · model auto
+Switch to yolo for this session? a again to confirm

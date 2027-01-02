@@ -185,6 +185,7 @@ pub fn child_network_profile(proxy_port: u16) -> Result<String, crate::sandbox::
         temporary_directory: std::path::PathBuf::from("/tmp/job"),
         network_allowed: true,
         host_credentials: false,
+        host_credentials_writable: false,
         proxy_port: Some(proxy_port),
         hide_other_processes: true,
     })

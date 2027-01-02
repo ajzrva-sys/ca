@@ -6595,11 +6595,40 @@ fn outside_rm_card_names_the_path_wraps_the_command_and_hides_yolo_when_already_
         "{yolo}"
     );
     assert!(yolo.contains("outside-rm-tail-marker"));
-    assert!(!yolo.contains("yolo, stop asking"), "{yolo}");
+    assert!(!yolo.contains("yolo, a again confirms"), "{yolo}");
     state.approval = crate::app::ApprovalMode::Allowlist;
     let allowlist = render_to_text(&state, 80, 24);
-    assert!(allowlist.contains("yolo, stop asking"), "{allowlist}");
+    assert!(allowlist.contains("yolo, a again confirms"), "{allowlist}");
     assert!(allowlist.contains("[a]"), "{allowlist}");
+}
+
+#[test]
+fn approval_card_first_a_shows_yolo_confirm_prompt() {
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![PendingApproval {
+        tool_name: "run_command".to_string(),
+        tool_args: r#"{"command":"cargo test"}"#.to_string(),
+        tool_id: "call-approval".to_string(),
+        network_requested: false,
+        email_preview: None,
+        email_draft_ref: None,
+    }]);
+    assert_eq!(
+        state
+            .approval_queue
+            .press_yolo_card_key(std::time::Instant::now()),
+        crate::app::YoloCardPress::Armed
+    );
+    state.status_message = Some(crate::app::YOLO_CONFIRM_PROMPT.into());
+    let text = render_to_text(&state, 100, 30);
+    assert!(text.contains(crate::app::YOLO_CONFIRM_PROMPT), "{text}");
+    insta::assert_snapshot!(
+        "approval_yolo_confirm",
+        wide_narrow(
+            render_to_text(&state, 100, 30),
+            render_to_text(&state, 60, 24)
+        )
+    );
 }
 
 #[test]
@@ -6807,6 +6836,46 @@ fn approval_edit_diff_snapshots() {
             render_to_text(&state, 100, 30),
             render_to_text(&state, 60, 24)
         )
+    );
+}
+
+#[test]
+fn model_preview_approval_card_shows_the_real_proposed_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("large.rs");
+    let before = (1..=40)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let after = (1..=8)
+        .map(|index| format!("line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, &before).unwrap();
+    let mut state = test_state();
+    state.approval_queue.begin_batch(vec![edit_approval(
+        "write_file",
+        &serde_json::json!({
+            "path": path,
+            "content": after,
+            "_ca_edit_preview": before,
+        })
+        .to_string(),
+    )]);
+    let text = render_to_text(&state, 100, 30);
+    assert!(
+        text.contains("removes 32 of 40 lines"),
+        "approval card omitted the destructive-edit reason:\n{text}"
+    );
+    assert!(
+        !text.contains("final edit contents"),
+        "approval card trusted a model preview:\n{text}"
+    );
+    assert!(
+        text.contains("-line 1") || text.contains("-line 9") || text.contains("@@"),
+        "approval card omitted the real proposed change:\n{text}"
     );
 }
 
@@ -11124,6 +11193,22 @@ fn jobs_list_snapshots() {
             render_to_text(&state, 60, 24)
         )
     );
+}
+
+#[test]
+fn jobs_list_and_detail_show_timing_comparison() {
+    let mut state = jobs_state();
+    let id = crate::jobs::JobId::new();
+    state.job_list[0].id = id;
+    state.job_list[0].status = crate::jobs::JobStatus::Completed { exit_code: 0 };
+    let line = "cargo test: 3m12s (median 2m40s over 5 runs, +20%)";
+    crate::jobs::set_timing_comparison_for_test(id, line);
+    let list = render_to_text(&state, 160, 30);
+    assert!(list.contains(line), "{list}");
+    state.job_detail_open = true;
+    let detail = render_to_text(&state, 160, 30);
+    assert!(detail.contains(&format!("Timing: {line}")), "{detail}");
+    crate::jobs::clear_timing_comparison_for_test(id);
 }
 
 #[test]
@@ -16553,6 +16638,42 @@ fn screen_reader_tool_states_are_words_and_spinners_are_static() {
 }
 
 #[test]
+fn screen_reader_main_screen_keeps_spoken_transcript_after_resize() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Keep this transcript on the main screen.".into(),
+        tool_calls: Some(vec![screen_reader_call(
+            "done-call",
+            "done_tool",
+            ToolStatus::Done,
+            Some("ok"),
+        )]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let wide = render_to_text(&state, 120, 36);
+    let narrow = render_to_text(&state, 80, 24);
+    assert!(
+        wide.contains("Keep this transcript on the main screen."),
+        "{wide}"
+    );
+    assert!(wide.contains("accepted done_tool"), "{wide}");
+    assert!(
+        narrow.contains("Keep this transcript on the main screen."),
+        "{narrow}"
+    );
+    assert!(narrow.contains("accepted done_tool"), "{narrow}");
+    insta::assert_snapshot!(
+        "screen_reader_main_screen_transcript",
+        wide_narrow(wide, narrow)
+    );
+}
+
+#[test]
 fn transcript_search_paints_match_colors_from_the_palette() {
     let mut state = test_state();
     state.viewport_width = 80;
@@ -16786,6 +16907,81 @@ fn transcript_link_mode_snapshot() {
     );
 }
 
+fn diagnostic_workspace_state() -> (tempfile::TempDir, AppState) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(
+        root.path().join("src/main.rs"),
+        "fn main() {}\nlet value = 1;\n",
+    )
+    .unwrap();
+    let mut state = test_state();
+    state.cwd = root.path().to_string_lossy().into_owned();
+    state.workspace = crate::workspace::WorkspaceContext::from_roots(root.path(), &[]).unwrap();
+    (root, state)
+}
+
+#[test]
+fn diagnostic_locations_in_user_and_tool_text_receive_link_hints() {
+    let (_root, mut state) = diagnostic_workspace_state();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::User,
+        content: "please inspect src/main.rs:2:1".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "cargo failed".into(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "lint-1".into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"cargo check"}"#.into(),
+            status: ToolStatus::Done,
+            output: Some("error[E0425]\n  --> src/main.rs:2:5\n".into()),
+            started_at: None,
+        }]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let _ = render_to_text(&state, 80, 24);
+    let hints = state.transcript_cache.hinted_links();
+    assert!(
+        hints
+            .iter()
+            .any(|link| link.label.contains("src/main.rs:2")),
+        "{hints:?}"
+    );
+    assert!(
+        hints.iter().any(|link| link.destination.contains("#L2")),
+        "{hints:?}"
+    );
+}
+
+#[test]
+fn diagnostic_location_outside_workspace_gets_no_hint() {
+    let (_root, mut state) = diagnostic_workspace_state();
+    state
+        .messages
+        .push(transcript_link_message("see /etc/passwd:1:1"));
+    let _ = render_to_text(&state, 80, 24);
+    let hints = state.transcript_cache.hinted_links();
+    assert!(
+        hints
+            .iter()
+            .all(|link| !link.destination.contains("passwd")),
+        "{hints:?}"
+    );
+}
+
 struct TestLiveWaits;
 
 impl Drop for TestLiveWaits {
@@ -16919,4 +17115,158 @@ fn exploration_group_shows_path_lock_wait_for_the_waiting_read() {
         text.contains("waiting for src/main.rs lock · held by write_file · 12s"),
         "{text}"
     );
+}
+
+#[test]
+fn frame_build_with_200_activity_rows_timing() {
+    let mut state = test_state();
+    let turn_id = uuid::Uuid::from_u128(42);
+    let now = fixed_time();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "launched helpers".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: now,
+        response_items: Vec::new(),
+    });
+    state.transcript_annotations = vec![crate::app::TranscriptMessageAnnotation {
+        message_timestamp: now,
+        turn_id,
+        reasoning_duration_ms: None,
+        provider: None,
+        model: None,
+        total_turn_duration_ms: None,
+        terminal_outcome: None,
+    }];
+    state.live_agent_activity = (0..200)
+        .map(|index| {
+            std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+                id: crate::agent::subagent::AgentId(uuid::Uuid::from_u128(index as u128 + 1)),
+                parent_turn: turn_id,
+                parent: None,
+                origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+                purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+                status: crate::agent::subagent::AgentStatus::Running,
+                task: format!("inspect helper {index}"),
+                role: Some("Explorer".into()),
+                model: Some("fixture-model".into()),
+                provider: Some("fixture".into()),
+                phase: crate::agent::subagent::AgentExecutionPhase::Tool,
+                current_action: Some("read_file".into()),
+                created_at: now,
+                updated_at: now,
+                result_summary: None,
+                recent_output: "read_file: inspected src/main.rs\n".repeat(8),
+                events: vec![crate::agent::subagent::AgentEvent {
+                    sequence: 1,
+                    at: now,
+                    message: format!("started helper {index}"),
+                }],
+            })
+        })
+        .collect();
+    crate::tui::render::clear_activity_row_cache();
+    let first_rows = crate::tui::render::time_agent_activity_rows(&state, turn_id);
+    let second_rows = crate::tui::render::time_agent_activity_rows(&state, turn_id);
+    let started = std::time::Instant::now();
+    let first = render_to_text(&state, 120, 40);
+    let first_elapsed = started.elapsed();
+    state.agent_activity_now = now + chrono::Duration::seconds(1);
+    let started = std::time::Instant::now();
+    let second = render_to_text(&state, 120, 40);
+    let second_elapsed = started.elapsed();
+    assert!(first.contains("inspect helper 0"), "{first}");
+    assert!(second.contains("inspect helper 0"), "{second}");
+    eprintln!(
+        "frame_build_after rows=200 first_us={} second_after_clock_us={} row_build_first_us={} row_build_reuse_us={}",
+        first_elapsed.as_micros(),
+        second_elapsed.as_micros(),
+        first_rows.as_micros(),
+        second_rows.as_micros()
+    );
+}
+
+#[test]
+fn activity_rows_rebuild_only_when_inputs_change() {
+    let mut state = test_state();
+    let turn_id = uuid::Uuid::from_u128(7);
+    let now = fixed_time();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "helpers".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: now,
+        response_items: Vec::new(),
+    });
+    state.transcript_annotations = vec![crate::app::TranscriptMessageAnnotation {
+        message_timestamp: now,
+        turn_id,
+        reasoning_duration_ms: None,
+        provider: None,
+        model: None,
+        total_turn_duration_ms: None,
+        terminal_outcome: None,
+    }];
+    let first_id = crate::agent::subagent::AgentId(uuid::Uuid::from_u128(1));
+    let second_id = crate::agent::subagent::AgentId(uuid::Uuid::from_u128(2));
+    state.live_agent_activity = vec![
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+            id: first_id,
+            parent_turn: turn_id,
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status: crate::agent::subagent::AgentStatus::Running,
+            task: "keep this row".into(),
+            role: Some("Explorer".into()),
+            model: Some("fixture-model".into()),
+            provider: Some("fixture".into()),
+            phase: crate::agent::subagent::AgentExecutionPhase::Tool,
+            current_action: Some("read_file".into()),
+            created_at: now,
+            updated_at: now,
+            result_summary: None,
+            recent_output: "kept output".into(),
+            events: Vec::new(),
+        }),
+        std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+            id: second_id,
+            parent_turn: turn_id,
+            parent: None,
+            origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+            purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+            status: crate::agent::subagent::AgentStatus::Running,
+            task: "change this row".into(),
+            role: Some("Explorer".into()),
+            model: Some("fixture-model".into()),
+            provider: Some("fixture".into()),
+            phase: crate::agent::subagent::AgentExecutionPhase::Tool,
+            current_action: Some("read_file".into()),
+            created_at: now,
+            updated_at: now,
+            result_summary: None,
+            recent_output: "old output".into(),
+            events: Vec::new(),
+        }),
+    ];
+    crate::tui::render::clear_activity_row_cache();
+    let first = render_to_text(&state, 120, 24);
+    assert!(first.contains("keep this row"), "{first}");
+    assert!(first.contains("change this row"), "{first}");
+    assert_eq!(crate::tui::render::activity_row_builds(), 2);
+    crate::tui::render::reset_activity_row_builds();
+    state.agent_activity_now = now + chrono::Duration::seconds(1);
+    let second = render_to_text(&state, 120, 24);
+    assert!(second.contains("keep this row"), "{second}");
+    assert_eq!(crate::tui::render::activity_row_builds(), 0);
+    std::sync::Arc::make_mut(&mut state.live_agent_activity[1]).recent_output = "new output".into();
+    state.transcript_cache.invalidate();
+    crate::tui::render::reset_activity_row_builds();
+    let third = render_to_text(&state, 120, 24);
+    assert!(third.contains("keep this row"), "{third}");
+    assert_eq!(crate::tui::render::activity_row_builds(), 1);
 }

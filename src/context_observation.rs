@@ -549,14 +549,10 @@ pub async fn revalidate_saved_call(
     {
         return false;
     }
-    let start_line = arguments
-        .get("start_line")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok());
-    let end_line = arguments
-        .get("end_line")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok());
+    let Ok((start_line, end_line)) = crate::agent::tools::read_file_range_from_args(&arguments)
+    else {
+        return false;
+    };
     let hashes = arguments
         .get("include_line_hashes")
         .and_then(serde_json::Value::as_bool)
