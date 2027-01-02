@@ -5,6 +5,16 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## TUI transcript paint cost
+
+Status: Done
+Transcript paint no longer walks every conversation cell to apply the theme fallback. Fallback colors are applied when transcript lines, empty-session guidance, and control lines are built, and unused fallback-buffer cells are prefilled with the theme surface. Cursor blink scans only rows painted this frame. Link matching skips an empty link list. Rendered snapshots stay byte-identical. This is not the queue.
+
+## Partial search results on timeout
+
+Status: Done
+When `search_files` or `glob` hits its time or size budget, the tool returns the matches found so far plus `partial: searched N of M files; K skipped (timeout)`, the top skipped directories, and a path-filter retry hint. A timeout is not a bare error. Existing query limits stay the same. This is not the queue.
+
 ## web_fetch SSRF hardening
 
 Status: Done

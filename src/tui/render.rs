@@ -1512,6 +1512,31 @@ fn painted(fg: Color, bg: Color) -> Style {
     }
 }
 
+pub(super) fn transcript_fallback_style(theme: ThemePalette) -> Style {
+    painted(theme.text, theme.surface)
+}
+
+pub(super) fn apply_transcript_fallback_style(mut style: Style, theme: ThemePalette) -> Style {
+    if theme.text != Color::Reset && matches!(style.fg, None | Some(Color::Reset)) {
+        style.fg = Some(theme.text);
+    }
+    if theme.surface != Color::Reset && matches!(style.bg, None | Some(Color::Reset)) {
+        style.bg = Some(theme.surface);
+    }
+    style
+}
+
+pub(super) fn apply_transcript_fallback_line(
+    mut line: Line<'static>,
+    theme: ThemePalette,
+) -> Line<'static> {
+    line.style = apply_transcript_fallback_style(line.style, theme);
+    for span in &mut line.spans {
+        span.style = apply_transcript_fallback_style(span.style, theme);
+    }
+    line
+}
+
 fn markdown_palette(theme: ThemePalette) -> markdown::MarkdownPalette {
     markdown::MarkdownPalette {
         text: theme.text,
@@ -9710,8 +9735,13 @@ fn paint_empty_session_guidance(frame: &mut ratatui::Frame, area: Rect, state: &
             "  / shows commands · /help for help · /keymap for keys",
             muted,
         )),
-    ];
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    ]
+    .into_iter()
+    .map(|line| apply_transcript_fallback_line(line, theme))
+    .collect::<Vec<_>>();
+    let paragraph = Paragraph::new(lines)
+        .style(transcript_fallback_style(theme))
+        .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, area);
 }
 
@@ -9724,18 +9754,6 @@ fn render_conversation(
     let scroll = state.transcript_cache.render(frame, area, state, focused);
     if session_transcript_is_empty(state) && !has_modal_overlay(state) {
         paint_empty_session_guidance(frame, area, state);
-    }
-    let theme = palette(state);
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut frame.buffer_mut()[(x, y)];
-            if theme.surface != Color::Reset && cell.bg == Color::Reset {
-                cell.bg = theme.surface;
-            }
-            if theme.text != Color::Reset && cell.fg == Color::Reset {
-                cell.fg = theme.text;
-            }
-        }
     }
     paint_pinned_prompt(frame, area, state, scroll);
     scroll
@@ -9796,7 +9814,7 @@ pub(super) fn apply_hyperlinks(
     links: &[crate::markdown::MarkdownLink],
     workspace: &crate::workspace::WorkspaceContext,
 ) {
-    if area.is_empty() {
+    if area.is_empty() || links.is_empty() {
         return;
     }
     let mut destinations = std::collections::HashMap::new();
@@ -20192,5 +20210,222 @@ mod production_no_color_tests {
         let mono = palette(&state);
         assert_eq!(mono, mono_palette());
         assert_ne!(mono, colorful);
+    }
+}
+
+#[cfg(test)]
+mod transcript_paint_cost_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::Terminal;
+
+    fn short_transcript_state() -> AppState {
+        let mut state = crate::tui::test_support::test_state();
+        state.messages.push(crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::User,
+            content: "paint cost probe".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            response_items: Vec::new(),
+        });
+        state.messages.push(crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::Assistant,
+            content: "Short reply for paint timing.".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::DateTime::from_timestamp(1, 0).unwrap(),
+            response_items: Vec::new(),
+        });
+        state
+    }
+
+    fn render_conversation_buffer(state: &AppState, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let theme = palette(state);
+                frame.render_widget(
+                    Block::default().style(painted(theme.text, theme.surface)),
+                    frame.area(),
+                );
+                render_conversation(frame, frame.area(), state, true);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn paint_conversation(state: &AppState, width: u16, height: u16) -> std::time::Duration {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                render_conversation(frame, frame.area(), state, true);
+            })
+            .unwrap();
+        let mut elapsed = std::time::Duration::ZERO;
+        terminal
+            .draw(|frame| {
+                let start = std::time::Instant::now();
+                render_conversation(frame, frame.area(), state, true);
+                elapsed = start.elapsed();
+            })
+            .unwrap();
+        elapsed
+    }
+
+    fn median_paint(state: &AppState, width: u16, height: u16) -> std::time::Duration {
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            samples.push(paint_conversation(state, width, height));
+        }
+        samples.sort();
+        samples[samples.len() / 2]
+    }
+
+    fn apply_legacy_transcript_fallback(buffer: &mut Buffer, theme: ThemePalette) {
+        for y in buffer.area.top()..buffer.area.bottom() {
+            for x in buffer.area.left()..buffer.area.right() {
+                let cell = &mut buffer[(x, y)];
+                if theme.surface != Color::Reset && cell.bg == Color::Reset {
+                    cell.bg = theme.surface;
+                }
+                if theme.text != Color::Reset && cell.fg == Color::Reset {
+                    cell.fg = theme.text;
+                }
+            }
+        }
+    }
+
+    fn assert_legacy_fallback_is_noop(state: &AppState) {
+        let theme = palette(state);
+        let mut buffer = render_conversation_buffer(state, 80, 24);
+        let before = buffer.clone();
+        apply_legacy_transcript_fallback(&mut buffer, theme);
+        assert_eq!(buffer, before);
+    }
+
+    #[test]
+    fn transcript_theme_fallback_colors_empty_and_plain_cells() {
+        let _color = ForceColorGuard::new();
+        let state = short_transcript_state();
+        let theme = palette(&state);
+        let buffer = render_conversation_buffer(&state, 80, 24);
+        let mut saw_plain = false;
+        let mut saw_surface_empty = false;
+        for y in 0..buffer.area.height {
+            let row = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>();
+            if row.contains("Short reply") {
+                saw_plain = true;
+            }
+            if !row.trim().is_empty() || buffer[(0, y)].bg == theme.title_hint_background {
+                continue;
+            }
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                if theme.surface != Color::Reset {
+                    assert_eq!(cell.bg, theme.surface, "empty bg at {x},{y}");
+                }
+                if theme.text != Color::Reset {
+                    assert_eq!(cell.fg, theme.text, "empty fg at {x},{y}");
+                }
+                saw_surface_empty = true;
+            }
+        }
+        assert!(saw_surface_empty, "expected unused transcript cells");
+        assert!(saw_plain, "expected painted transcript text");
+        assert_legacy_fallback_is_noop(&state);
+    }
+
+    fn assert_blank_row_uses_theme(state: &AppState) {
+        let theme = palette(state);
+        let buffer = render_conversation_buffer(state, 80, 24);
+        let blank = (0..buffer.area.height).find(|y| {
+            (0..buffer.area.width).all(|x| buffer[(x, *y)].symbol() == " ")
+                && buffer[(0, *y)].bg != theme.title_hint_background
+        });
+        let y = blank.expect("blank transcript row");
+        assert_eq!(buffer[(0, y)].bg, theme.surface);
+        assert_eq!(buffer[(0, y)].fg, theme.text);
+    }
+
+    #[test]
+    fn transcript_theme_fallback_holds_for_light_mono_and_no_color() {
+        {
+            let _color = ForceColorGuard::new();
+            let mut light = short_transcript_state();
+            light.terminal_theme_auto = true;
+            light.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+            assert_blank_row_uses_theme(&light);
+        }
+        {
+            let _color = ForceColorGuard::new();
+            let mut mono = short_transcript_state();
+            mono.ui_theme = crate::ui_settings::UiTheme::Mono;
+            assert_blank_row_uses_theme(&mono);
+        }
+        {
+            let _no_color = ForceColorGuard::no_color();
+            let state = short_transcript_state();
+            assert_eq!(palette(&state), mono_palette());
+            assert_blank_row_uses_theme(&state);
+            assert_legacy_fallback_is_noop(&state);
+        }
+        {
+            let _color = ForceColorGuard::new();
+            let mut light = short_transcript_state();
+            light.terminal_theme_auto = true;
+            light.terminal_appearance = Some(crate::terminal_awareness::TerminalAppearance::Light);
+            assert_legacy_fallback_is_noop(&light);
+        }
+        {
+            let _color = ForceColorGuard::new();
+            let mut mono = short_transcript_state();
+            mono.ui_theme = crate::ui_settings::UiTheme::Mono;
+            assert_legacy_fallback_is_noop(&mono);
+        }
+    }
+
+    #[test]
+    fn empty_session_guidance_keeps_theme_fallback_colors() {
+        let _color = ForceColorGuard::new();
+        let state = crate::tui::test_support::test_state();
+        assert!(state.messages.is_empty());
+        assert_legacy_fallback_is_noop(&state);
+        let theme = palette(&state);
+        let buffer = render_conversation_buffer(&state, 80, 24);
+        let guidance = (0..buffer.area.height).any(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .contains("Try one of these")
+        });
+        assert!(guidance, "expected empty-session guidance");
+        let blank = (0..buffer.area.height).find(|y| {
+            (0..buffer.area.width).all(|x| buffer[(x, *y)].symbol() == " ")
+                && buffer[(0, *y)].bg != theme.title_hint_background
+        });
+        let y = blank.expect("blank guidance row");
+        assert_eq!(buffer[(0, y)].bg, theme.surface);
+        assert_eq!(buffer[(0, y)].fg, theme.text);
+    }
+
+    #[test]
+    fn transcript_paint_timing_at_three_terminal_sizes() {
+        let _color = ForceColorGuard::new();
+        let state = short_transcript_state();
+        let small = median_paint(&state, 80, 24);
+        let medium = median_paint(&state, 200, 60);
+        let large = median_paint(&state, 400, 120);
+        eprintln!("transcript paint median 80x24={small:?} 200x60={medium:?} 400x120={large:?}");
+        assert!(small > std::time::Duration::ZERO);
+        assert!(medium > std::time::Duration::ZERO);
+        assert!(large > std::time::Duration::ZERO);
     }
 }
