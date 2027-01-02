@@ -37,6 +37,10 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+Stale approval after interrupt or workflow pause: `workflow_pause_invalidates_pending_approval_and_fences_the_call`, `cancelled_turn_does_not_present_a_queued_approval`, `late_approval_answer_after_workflow_pause_is_rejected`, `live_approval_stays_bound_to_the_current_turn_generation`, `steer_interrupt_clears_approval_and_pairs_cancelled`, `interrupt_pairs_unfinished_calls_and_rejects_late_approval`, `late_before_tool_after_cancel_is_rejected`.
+
+
+
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
 Auto-compact countdown and prompt-cache statusline selectors: `automatic_threshold_defaults_to_eighty_percent_only_for_known_windows`, `cache_life_counts_remaining_ttl_and_omits_unknown_routes`, `auto_compact_countdown_uses_the_published_threshold`, `prompt_cache_indicator_shows_warm_expiry_and_cold`.
