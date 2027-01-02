@@ -1,5 +1,10 @@
 # Next steps
 
+## Cold identity inventory delivery flake
+
+Status: Done
+A warmed identity scan no longer spends the 25 ms owned-write budget on cache SHA-256 verification or probe-cache lock wait. Recorded automation delivery can finish after preparing a cold inventory that includes a large unrelated legacy history. SHA-256 verification stays on when `max_uncached_bytes > 0`. Budget 0 stays stamp-only. This is not the queue.
+
 ## Hermetic ca-automation lib tests
 
 Status: Done
