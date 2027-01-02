@@ -636,6 +636,8 @@ pub struct SessionV4 {
     pub artifacts: crate::session_artifacts::SessionArtifactLedger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage_anchor: Option<ContextUsageAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_redaction_key: Option<String>,
 }
 
 pub type SessionV2 = SessionV4;
@@ -691,6 +693,7 @@ impl SessionV4 {
             mechanistic_capsules: MechanisticCapsuleIndexV1::default(),
             artifacts: crate::session_artifacts::SessionArtifactLedger::default(),
             context_usage_anchor: None,
+            outbound_redaction_key: None,
         }
     }
 
@@ -3411,6 +3414,7 @@ fn convert_v1(legacy: SessionV1, storage_key: &str) -> SessionV2 {
         mechanistic_capsules: MechanisticCapsuleIndexV1::default(),
         artifacts: crate::session_artifacts::SessionArtifactLedger::default(),
         context_usage_anchor: None,
+        outbound_redaction_key: None,
     }
 }
 

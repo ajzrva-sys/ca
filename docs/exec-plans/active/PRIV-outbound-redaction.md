@@ -2,7 +2,7 @@
 
 Status: ACTIVE
 Owner/session: privacy/outbound-redaction
-Last updated: 2027-01-01
+Last updated: 2027-01-02
 
 ## Goal
 
@@ -121,9 +121,9 @@ Blocked checks:
 - Decision: keep this work on `privacy/outbound-redaction` and never merge to `main`.
   Evidence: owner asked for a separate branch.
   Consequence: draft PR only.
-- Decision: restore write content at execution, not in `prepare_tool_invocation`.
-  Evidence: approval cards render prepared arguments.
-  Consequence: cards keep placeholders. Path fields restore before workspace checks.
+- Decision: restore write content at execution, and also restore a display copy for the local approval card.
+  Evidence: round 2 requires the card to show what will land on disk, marked restored. Stored tool arguments stay placeholders.
+  Consequence: the user approves the restored write. Unknown or altered placeholders still block. Path fields restore before workspace checks.
 - Decision: shell, web, MCP, email, and subagent tasks keep placeholders and are not blocked solely for containing a known placeholder.
   Evidence: a restored secret in those tools can leave the machine.
   Consequence: those calls fail or send the placeholder text.
@@ -150,7 +150,7 @@ Recovery: leave the branch unmerged. Do not install from this branch unless sepa
 ## Completion Record
 
 Changed files: `src/outbound_redaction.rs`, `src/keyword_filter.rs`, `src/provider_filter.rs`, `src/filter_removed.rs`, request/tool/TUI/config/doctor hooks, and the docs named in Scope.
-Commands and results: `cargo build --locked --offline --bin ca` finished. `cargo fmt --all -- --check` passed. `python3 scripts/check-pyramid.py` passed. `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed. `cargo test --locked --offline --bin ca` finished 5021 passed, 0 failed, 44 ignored.
+Commands and results: Round 2 `cargo build --locked --offline --bin ca` finished. `cargo fmt --all -- --check` passed. `python3 scripts/check-pyramid.py` passed. `cargo clippy --locked --offline --bin ca --no-deps -- -D warnings` passed. `cargo test --locked --offline --bin ca` finished 5033 passed, 0 failed, 44 ignored. `origin/main` was still `daa47b3`, so the merge was already up to date.
 Artifacts (receipt paths, logs): none. `./scripts/verify.sh` was not run.
 Remaining risks: detection and keyword matching are best-effort. A phrase glued to letters does not match. Filename aliases stay off. The removal archive directory is absent.
 Harness updates: `CONTINUITY.md`, `NEXT_STEPS.md`, `ARCHITECTURE.md`, `docs/.INDEX.md`, `docs/USER_GUIDE.md`, `docs/CONFIGURATION.md`, `docs/CLI_REFERENCE.md`.

@@ -117,7 +117,7 @@ If `enabled = true` and no keyword rule is armed, startup and `ca doctor` print 
 
 ## Outbound redaction
 
-`[privacy] outbound_redaction` defaults to `false`. When it is `true`, CA redacts a copy of every provider request before serialization. Related keys: `secrets` (default true), `env_files` (default true), `pii` (default false), `home_paths` (default false), `entropy` (default false), `min_length` (default 8), `literals`, `regexes`, and `allowlist`. `/privacy on|off|status` toggles the process flag. `ca --outbound-redaction` turns it on for that launch. Detection is best-effort; see the user guide.
+`[privacy] outbound_redaction` defaults to `false`. When it is `true`, CA redacts a copy of every provider request before serialization. Related keys: `secrets` (default true), `env_files` (default true), `pii` (default false), `home_paths` (default false), `entropy` (default false), `min_length` (default 8), `literals`, `regexes`, `allowlist`, and `extra_values_file`. `extra_values_file` is a local file of literal secrets, one per line. `entropy` checks long base64 or hex strings and stays off by default. `/privacy on|off|status` toggles the process flag. `ca --outbound-redaction` turns it on for that launch. Detection is best-effort; see the user guide. Approval cards show restored local writes and mark them restored.
 
 ## Profiles and process overrides
 

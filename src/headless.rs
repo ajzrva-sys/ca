@@ -3540,6 +3540,21 @@ async fn run_with_backend_inner<B: ChatBackend + ?Sized>(
             let mut execution = match execution_result {
                 Ok(result) => result,
                 Err(CallDecisionError::Approval(reason)) => {
+                    let arguments =
+                        serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
+                    let reason = match crate::outbound_redaction::approval_reason(
+                        &call.name, &arguments, &reason,
+                    ) {
+                        Ok(reason) => reason,
+                        Err(error) => {
+                            emit_or_pipe!(HeadlessEventV1::Failure {
+                                kind: HeadlessFailureKind::ProviderProtocol,
+                                message: error,
+                                exit_code: 6,
+                            });
+                            return finish_with_code(emitter, 6);
+                        }
+                    };
                     emit_or_pipe!(HeadlessEventV1::ApprovalRequired {
                         call_id: event_call_id,
                         name: call.name.clone(),
@@ -4836,7 +4851,22 @@ async fn run_verification<B: ChatBackend + ?Sized>(
                             crate::headless_contract::HeadlessEventV2::ApprovalRequired {
                                 call_id: call.id.clone(),
                                 name: call.name.clone(),
-                                reason: reason.clone(),
+                                reason: {
+                                    let arguments = serde_json::from_str(&call.arguments)
+                                        .unwrap_or(serde_json::Value::Null);
+                                    match crate::outbound_redaction::approval_reason(
+                                        &call.name, &arguments, &reason,
+                                    ) {
+                                        Ok(reason) => reason,
+                                        Err(error) => {
+                                            return Err(CheckFailure {
+                                                kind: HeadlessFailureKind::ProviderProtocol,
+                                                message: error,
+                                                code: 6,
+                                            });
+                                        }
+                                    }
+                                },
                             },
                         )
                         .map_err(check_emit_failure)?;

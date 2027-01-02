@@ -7888,7 +7888,9 @@ fn tool_display_arguments(name: &str, arguments: &str) -> String {
             &arguments.replace("password", "secret"),
         );
     }
-    crate::terminal_text::sanitize_terminal_text(arguments)
+    crate::terminal_text::sanitize_terminal_text(&crate::outbound_redaction::display_text(
+        arguments,
+    ))
 }
 
 fn tool_output_is_denial(output: &str) -> bool {
@@ -8705,7 +8707,7 @@ fn conversation_content(
                 if !msg.content.is_empty() {
                     let start = lines.len();
                     let rendered = render_safe_markdown_document(
-                        &msg.content,
+                        &crate::outbound_redaction::display_text(&msg.content),
                         width.saturating_sub(2),
                         state.show_line_numbers,
                         palette(state),
@@ -8907,7 +8909,7 @@ fn conversation_content(
         if !streaming.content.is_empty() {
             let start = lines.len();
             let rendered = render_safe_markdown_document(
-                &streaming.content,
+                &crate::outbound_redaction::display_text(&streaming.content),
                 width.saturating_sub(2),
                 state.show_line_numbers,
                 palette(state),
@@ -10017,7 +10019,32 @@ fn approval_argument_lines(
     if budget == 0 {
         return Vec::new();
     }
-    let arguments = serde_json::from_str::<serde_json::Value>(&pa.tool_args).ok();
+    let parsed = serde_json::from_str::<serde_json::Value>(&pa.tool_args).ok();
+    let previewed = parsed
+        .as_ref()
+        .map(|arguments| crate::outbound_redaction::approval_preview(&pa.tool_name, arguments));
+    if let Some(Err(error)) = previewed.as_ref() {
+        return vec![Line::from(fit_approval_row(
+            "    ",
+            &format!("blocked: {error}"),
+            width,
+        ))];
+    }
+    let restored = previewed
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .is_some_and(|(_, restored)| *restored);
+    let arguments = previewed
+        .and_then(|result| result.ok())
+        .map(|(arguments, _)| arguments)
+        .or(parsed);
+    let mut lines = Vec::new();
+    if restored {
+        lines.push(Line::from(Span::styled(
+            fit_approval_row("    ", "restored for local approval", width),
+            Style::default().fg(theme.approval_pending),
+        )));
+    }
     if let Some(preview) = arguments
         .as_ref()
         .and_then(|a| a.get("_ca_edit_preview"))
@@ -10027,13 +10054,15 @@ fn approval_argument_lines(
             .as_ref()
             .and_then(|a| a["path"].as_str())
             .unwrap_or("file");
-        return crate::terminal_text::sanitize_terminal_text(&format!(
-            "{path} — final edit contents:\n{preview}"
-        ))
-        .lines()
-        .take(budget.min(2))
-        .map(|line| Line::from(fit_approval_row("    ", line, width)))
-        .collect();
+        lines.extend(
+            crate::terminal_text::sanitize_terminal_text(&format!(
+                "{path} — final edit contents:\n{preview}"
+            ))
+            .lines()
+            .take(budget.min(2))
+            .map(|line| Line::from(fit_approval_row("    ", line, width))),
+        );
+        return lines;
     }
     if pa.tool_name == "run_command" {
         let command = arguments
@@ -10073,24 +10102,32 @@ fn approval_argument_lines(
                     Style::default().fg(theme.muted),
                 )));
             }
-            return rendered;
+            lines.extend(rendered);
+            return lines;
         }
     }
 
     if let Some(preview) = approval_diff_preview(&pa.tool_name, arguments.as_ref()) {
-        return approval_diff_lines(&preview, theme, width, budget);
+        lines.extend(approval_diff_lines(&preview, theme, width, budget));
+        return lines;
     }
 
-    crate::terminal_text::sanitize_terminal_text(&pa.tool_args)
-        .split('\n')
-        .take(budget.min(2))
-        .map(|line| {
-            Line::from(Span::styled(
-                fit_approval_row("    ", line, width),
-                Style::default().fg(theme.muted),
-            ))
-        })
-        .collect()
+    let shown = arguments
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| pa.tool_args.clone());
+    lines.extend(
+        crate::terminal_text::sanitize_terminal_text(&shown)
+            .split('\n')
+            .take(budget.min(2))
+            .map(|line| {
+                Line::from(Span::styled(
+                    fit_approval_row("    ", line, width),
+                    Style::default().fg(theme.muted),
+                ))
+            }),
+    );
+    lines
 }
 
 fn approval_diff_preview(

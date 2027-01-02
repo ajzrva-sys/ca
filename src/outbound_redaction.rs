@@ -45,6 +45,8 @@ pub struct PrivacyConfig {
     pub regexes: Vec<String>,
     #[serde(default)]
     pub allowlist: Vec<String>,
+    #[serde(default)]
+    pub extra_values_file: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -68,6 +70,7 @@ impl Default for PrivacyConfig {
             literals: Vec::new(),
             regexes: Vec::new(),
             allowlist: Vec::new(),
+            extra_values_file: None,
         }
     }
 }
@@ -344,6 +347,121 @@ pub fn restore_tool_arguments(name: &str, arguments: &Value) -> Result<Option<Va
     }
 }
 
+pub fn approval_preview(name: &str, arguments: &Value) -> Result<(Value, bool), String> {
+    match restore_tool_arguments(name, arguments)? {
+        Some(restored) => Ok((restored, true)),
+        None => Ok((arguments.clone(), false)),
+    }
+}
+
+pub fn approval_reason(name: &str, arguments: &Value, reason: &str) -> Result<String, String> {
+    let (preview, restored) = approval_preview(name, arguments)?;
+    if !restored {
+        return Ok(reason.to_string());
+    }
+    Ok(format!(
+        "{reason}. restored for local approval: {}",
+        preview
+    ))
+}
+
+pub fn display_text(text: &str) -> String {
+    if !enabled() || !text.contains(PLACEHOLDER_PREFIX) {
+        return text.to_string();
+    }
+    let session = read_session();
+    let mut output = text.to_string();
+    for (placeholder, original) in &session.vault {
+        output = output.replace(placeholder, original);
+    }
+    output
+}
+
+pub fn persist_text(text: &str) -> String {
+    if !enabled() {
+        return text.to_string();
+    }
+    let session = read_session();
+    let mut output = text.to_string();
+    for (placeholder, original) in &session.vault {
+        if !original.is_empty() {
+            output = output.replace(original, placeholder);
+        }
+    }
+    output
+}
+
+pub fn session_key_hex() -> String {
+    read_session()
+        .key
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn bind_session_key(saved: Option<&str>) {
+    let mut session = write_session();
+    if let Some(saved) = saved.and_then(parse_key_hex) {
+        if session.key != saved {
+            session.key = saved;
+            session.vault.clear();
+            session.reverse.clear();
+        }
+    }
+    if session.enabled {
+        if session.config.env_files {
+            learn_env_files_locked(&mut session);
+        }
+        learn_extra_values_locked(&mut session);
+        re_vault_workspace_locked(&mut session);
+    }
+}
+
+fn parse_key_hex(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (index, chunk) in value.as_bytes().chunks(2).enumerate() {
+        let text = std::str::from_utf8(chunk).ok()?;
+        key[index] = u8::from_str_radix(text, 16).ok()?;
+    }
+    Some(key)
+}
+
+fn re_vault_workspace_locked(session: &mut Session) {
+    let Some(workspace) = session.workspace.clone() else {
+        return;
+    };
+    let mut seen = 0usize;
+    let mut bytes = 0usize;
+    let Ok(entries) = std::fs::read_dir(&workspace) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if seen >= 64 || bytes >= 1_000_000 {
+            break;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() > 64 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        seen += 1;
+        bytes += text.len();
+        let mut counts = BTreeMap::new();
+        let _ = redact_text_locked(session, &text, &mut counts);
+    }
+}
+
 fn restore_tool_arguments_locked(
     session: &Session,
     name: &str,
@@ -475,8 +593,25 @@ fn refresh_known_locked(session: &mut Session, config: &crate::config::CaConfig)
     for literal in session.config.literals.clone() {
         remember_known(session, "LITERAL", &literal);
     }
+    learn_extra_values_locked(session);
     if session.config.env_files {
         learn_env_files_locked(session);
+    }
+}
+
+fn learn_extra_values_locked(session: &mut Session) {
+    let Some(path) = session.config.extra_values_file.clone() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        remember_known(session, "LITERAL", unquote(line));
     }
 }
 
@@ -780,6 +915,7 @@ fn redact_text_locked(
     if session.config.secrets {
         collect_format_matches(session, text, &mut matches);
         collect_assignment_matches(session, text, &mut matches);
+        collect_aws_pair_matches(session, text, &mut matches);
     }
     if session.config.pii {
         collect_pii_matches(session, text, &mut matches);
@@ -897,7 +1033,8 @@ fn collect_format_matches(
     matches: &mut Vec<(usize, usize, String, String)>,
 ) {
     for (kind, regex) in format_rules() {
-        for found in regex.find_iter(text) {
+        for captures in regex.captures_iter(text) {
+            let found = captures.get(1).or_else(|| captures.get(0)).unwrap();
             let value = found.as_str();
             if !usable_secret(session, value) && *kind != "PEM" {
                 continue;
@@ -932,6 +1069,10 @@ fn format_rules() -> &'static [(&'static str, Regex)] {
                 r"(?i)\b(?:authorization:\s*)?(?:bearer|basic)\s+[A-Za-z0-9._\-+/=]{8,}",
             ),
             ("URL", r#"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s:@]+@"#),
+            (
+                "AUTH",
+                r"(?i)\bauthorization:\s*bearer\s+[A-Za-z0-9._\-+/=]{8,}",
+            ),
             ("APIKEY", r"\bsk-ant-[A-Za-z0-9_\-]{16,}\b"),
             ("APIKEY", r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_\-]{20,}\b"),
             ("APIKEY", r"\bxai-[A-Za-z0-9]{16,}\b"),
@@ -944,12 +1085,50 @@ fn format_rules() -> &'static [(&'static str, Regex)] {
             ("TOKEN", r"\bnpm_[A-Za-z0-9]{20,}\b"),
             ("TOKEN", r"\bhf_[A-Za-z0-9]{20,}\b"),
             ("TOKEN", r"\bglpat-[A-Za-z0-9_\-]{16,}\b"),
+            ("TOKEN", r"\bgldt-[A-Za-z0-9_\-]{16,}\b"),
             ("TOKEN", r"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\b"),
+            ("TOKEN", r"\bxapp-[A-Za-z0-9\-]{10,}\b"),
+            ("TOKEN", r"\bxoxe-[A-Za-z0-9\-]{10,}\b"),
+            ("TOKEN", r"\bwhsec_[A-Za-z0-9]{16,}\b"),
+            (
+                "TOKEN",
+                r"(?i)\b(?:aws_secret_access_key|secret_access_key)\s*[:=]\s*['\x22]?([A-Za-z0-9/+=]{40})",
+            ),
+            (
+                "URL",
+                r#"(?i)\b(?:postgres|postgresql|mysql|mariadb|mongodb|mongodb\+srv|redis|rediss|amqp|amqps)://[^/\s:@]+:[^/\s:@]+@"#,
+            ),
         ];
         raw.iter()
             .filter_map(|(kind, pattern)| Regex::new(pattern).ok().map(|regex| (*kind, regex)))
             .collect()
     })
+}
+
+fn collect_aws_pair_matches(
+    session: &Session,
+    text: &str,
+    matches: &mut Vec<(usize, usize, String, String)>,
+) {
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    static SECRET: OnceLock<Regex> = OnceLock::new();
+    let key = KEY.get_or_init(|| Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").expect("aws key"));
+    let secret = SECRET.get_or_init(|| Regex::new(r"\b[A-Za-z0-9/+=]{40}\b").expect("aws secret"));
+    if !key.is_match(text) {
+        return;
+    }
+    for found in secret.find_iter(text) {
+        let value = found.as_str();
+        if !usable_secret(session, value) || !enough_character_mix(value) {
+            continue;
+        }
+        matches.push((
+            found.start(),
+            found.end(),
+            "TOKEN".into(),
+            value.to_string(),
+        ));
+    }
 }
 
 fn collect_assignment_matches(
@@ -1056,11 +1235,19 @@ fn collect_entropy_matches(
     matches: &mut Vec<(usize, usize, String, String)>,
 ) {
     static RULE: OnceLock<Regex> = OnceLock::new();
-    let regex =
-        RULE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/=_\-]{20,}").expect("entropy detector"));
+    let regex = RULE.get_or_init(|| {
+        Regex::new(r"(?:[A-Fa-f0-9]{32,}|[A-Za-z0-9+/=_\-]{40,})").expect("entropy detector")
+    });
     for found in regex.find_iter(text) {
         let value = found.as_str();
-        if is_allowlisted(session, value) || shannon_entropy(value) < 4.0 {
+        if is_allowlisted(session, value) || shannon_entropy(value) < 4.5 {
+            continue;
+        }
+        let hex = value.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let base64 = value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-')
+        });
+        if !hex && !base64 {
             continue;
         }
         matches.push((
@@ -1251,6 +1438,82 @@ pub fn keeps_placeholder(name: &str) -> bool {
             | "email_reply"
             | "use_tool"
     ) || name.contains("mcp")
+}
+
+#[cfg(test)]
+pub fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[cfg(test)]
+pub fn begin_test(config: PrivacyConfig) {
+    let mut session = write_session();
+    session.enabled = config.outbound_redaction;
+    session.config = config;
+    session.vault.clear();
+    session.reverse.clear();
+    session.known.clear();
+    session.last_counts.clear();
+    for literal in session.config.literals.clone() {
+        remember_known(&mut session, "LITERAL", &literal);
+    }
+    learn_extra_values_locked(&mut session);
+}
+
+#[cfg(test)]
+pub fn end_test() {
+    let mut session = write_session();
+    *session = Session::fresh(PrivacyConfig::default());
+}
+
+#[cfg(test)]
+pub fn with_test_redaction<T>(config: PrivacyConfig, body: impl FnOnce() -> T) -> T {
+    let _guard = lock_for_test();
+    let previous = {
+        let session = read_session();
+        (
+            session.enabled,
+            session.config.clone(),
+            session.key,
+            session.vault.clone(),
+            session.reverse.clone(),
+            session.known.clone(),
+            session.workspace.clone(),
+        )
+    };
+    {
+        let mut session = write_session();
+        session.enabled = config.outbound_redaction;
+        session.config = config;
+        session.vault.clear();
+        session.reverse.clear();
+        session.known.clear();
+        session.last_counts.clear();
+        for literal in session.config.literals.clone() {
+            remember_known(&mut session, "LITERAL", &literal);
+        }
+        learn_extra_values_locked(&mut session);
+    }
+    let result = body();
+    let mut session = write_session();
+    session.enabled = previous.0;
+    session.config = previous.1;
+    session.key = previous.2;
+    session.vault = previous.3;
+    session.reverse = previous.4;
+    session.known = previous.5;
+    session.workspace = previous.6;
+    result
+}
+
+#[cfg(test)]
+pub fn redact_for_test(text: &str) -> String {
+    let mut session = write_session();
+    let mut counts = BTreeMap::new();
+    redact_text_locked(&mut session, text, &mut counts)
 }
 
 #[cfg(test)]
@@ -1598,5 +1861,142 @@ mod tests {
         learn_env_files_locked(&mut session);
         let redacted = redact_text_for_test(&mut session, "found envfile-secret-value-99");
         assert!(!redacted.contains("envfile-secret-value-99"), "{redacted}");
+    }
+
+    #[test]
+    fn labeled_corpus_reports_recall_and_false_positives() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/outbound_redaction/corpus.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut session = test_session();
+        let mut hits = BTreeMap::<String, usize>::new();
+        let mut misses = BTreeMap::<String, usize>::new();
+        let mut false_positives = BTreeMap::<String, usize>::new();
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let kind = row["kind"].as_str().unwrap().to_string();
+            let sample = row["text"].as_str().unwrap();
+            let secret = row["secret"].as_str().unwrap();
+            let expect = row["expect"].as_str().unwrap();
+            let redacted = redact_text_for_test(&mut session, sample);
+            let caught = if expect == "hit" {
+                !redacted.contains(secret)
+            } else {
+                redacted != sample
+            };
+            match expect {
+                "hit" if caught => *hits.entry(kind).or_insert(0) += 1,
+                "hit" => *misses.entry(kind).or_insert(0) += 1,
+                _ if caught => *false_positives.entry(kind).or_insert(0) += 1,
+                _ => {}
+            }
+        }
+        assert!(misses.is_empty(), "misses {misses:?} hits {hits:?}");
+        assert!(
+            false_positives.is_empty(),
+            "false positives {false_positives:?}"
+        );
+        assert!(hits.values().sum::<usize>() >= 16, "{hits:?}");
+    }
+
+    #[test]
+    fn extra_values_file_literals_are_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.txt");
+        std::fs::write(&path, "declared-literal-secret-99\n").unwrap();
+        let mut config = PrivacyConfig::default();
+        config.outbound_redaction = true;
+        config.extra_values_file = Some(path);
+        with_test_redaction(config, || {
+            let redacted = redact_for_test("keep declared-literal-secret-99 here");
+            assert!(
+                !redacted.contains("declared-literal-secret-99"),
+                "{redacted}"
+            );
+        });
+    }
+
+    #[test]
+    fn entropy_stays_off_until_enabled() {
+        let sample = "blob dGhpc0lzQVZlcnlMb25nQmFzZTY0U2VjcmV0VmFsdWUxMjM0NTY3ODkw";
+        let mut session = test_session();
+        assert_eq!(redact_text_for_test(&mut session, sample), sample);
+        session.config.entropy = true;
+        let redacted = redact_text_for_test(&mut session, sample);
+        assert!(!redacted.contains("dGhpc0lzQVZlcnlMb25nQmFzZTY0U2VjcmV0VmFsdWUxMjM0NTY3ODkw"));
+    }
+
+    #[test]
+    fn approval_preview_restores_and_blocks_unknown_placeholders() {
+        let mut config = PrivacyConfig::default();
+        config.outbound_redaction = true;
+        with_test_redaction(config, || {
+            let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+            let placeholder = redact_for_test(secret);
+            let args =
+                serde_json::json!({"path":"notes.txt","content": format!("keep {placeholder}")});
+            let (preview, restored) = approval_preview("write_file", &args).unwrap();
+            assert!(restored);
+            assert!(preview["content"].as_str().unwrap().contains(secret));
+            let unknown = serde_json::json!({
+                "path":"notes.txt",
+                "content":"keep __CA_SECRET_APIKEY_01234567__"
+            });
+            let error = approval_preview("write_file", &unknown).unwrap_err();
+            assert!(error.contains("blocked"), "{error}");
+        });
+    }
+
+    #[test]
+    fn approval_preview_restores_keyword_stand_ins() {
+        let config: crate::provider_filter::ProviderFilterConfig =
+            toml::from_str("enabled = true\nobfuscate = true\nphrases = [\"secret-word\"]\n")
+                .unwrap();
+        crate::provider_filter::with_test_filter(&config, || {
+            let args = serde_json::json!({"path":"notes.txt","content":"keep ca-kw-01 here"});
+            let (preview, restored) = approval_preview("write_file", &args).unwrap();
+            assert!(restored);
+            assert!(
+                preview["content"].as_str().unwrap().contains("secret-word"),
+                "{preview}"
+            );
+        });
+    }
+
+    #[test]
+    fn display_restores_locally_and_persist_keeps_placeholders() {
+        let mut config = PrivacyConfig::default();
+        config.outbound_redaction = true;
+        with_test_redaction(config, || {
+            let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+            let placeholder = redact_for_test(secret);
+            let shown = display_text(&format!("model said {placeholder}"));
+            assert!(shown.contains(secret), "{shown}");
+            let stored = persist_text(&shown);
+            assert!(stored.contains(&placeholder), "{stored}");
+            assert!(!stored.contains(secret), "{stored}");
+        });
+    }
+
+    #[test]
+    fn resume_reuses_the_session_key_and_placeholder() {
+        let mut config = PrivacyConfig::default();
+        config.outbound_redaction = true;
+        config.literals.push("resume-secret-value-42".into());
+        with_test_redaction(config.clone(), || {
+            let first = redact_for_test("resume-secret-value-42");
+            let key = session_key_hex();
+            {
+                let mut session = write_session();
+                session.key = [7u8; 32];
+                session.vault.clear();
+                session.reverse.clear();
+            }
+            bind_session_key(Some(&key));
+            let second = redact_for_test("resume-secret-value-42");
+            assert_eq!(first, second);
+            let restored = display_text(&first);
+            assert!(restored.contains("resume-secret-value-42"), "{restored}");
+        });
     }
 }

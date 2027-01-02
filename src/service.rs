@@ -3127,6 +3127,11 @@ async fn wait_for_approval(
     reason: &str,
     network: bool,
 ) -> ApprovalDecision {
+    let arguments = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
+    let reason = match crate::outbound_redaction::approval_reason(&call.name, &arguments, reason) {
+        Ok(reason) => reason,
+        Err(_) => return ApprovalDecision::Deny,
+    };
     let request = PendingRequest {
         id: wire_request_id("apr"),
         kind: PendingKind::Approval,
@@ -3139,7 +3144,7 @@ async fn wait_for_approval(
             request,
             call_id: bounded_identifier(&call.id),
             name: bounded_identifier(&call.name),
-            reason: reason.into(),
+            reason,
             network,
             approval_digest: None,
             email: None,
@@ -3800,6 +3805,8 @@ impl LocalAgentFactory {
         let saved = crate::session::SessionStore::new(paths.sessions_dir)
             .load(&id.to_string())
             .map_err(|error| bounded_safe_text(&error.to_string(), &[]))?;
+        crate::outbound_redaction::set_workspace(&saved.workspace);
+        crate::outbound_redaction::bind_session_key(saved.outbound_redaction_key.as_deref());
         let requested_cwd = cwd
             .canonicalize()
             .map_err(|_| "ACP cwd must be an existing directory".to_string())?;

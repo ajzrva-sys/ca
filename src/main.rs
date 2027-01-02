@@ -160,6 +160,7 @@ mod multi_run;
 mod mutation_sensitivity;
 mod narrow_worker;
 mod network_broker;
+mod outbound_e2e;
 mod outbound_redaction;
 mod owned_tools;
 mod panes;
@@ -13418,10 +13419,19 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             let reasoning_duration = streaming.reasoning_duration;
                                             let response_items = streaming.response_items;
                                             let message_timestamp = chrono::Utc::now();
+                                            let tool_calls = tool_calls
+                                                .into_iter()
+                                                .map(|mut call| {
+                                                    call.arguments = outbound_redaction::persist_text(
+                                                        &call.arguments,
+                                                    );
+                                                    call
+                                                })
+                                                .collect::<Vec<_>>();
                                             state.messages.push(Message {
                                                 retrieved_spans: Some(content_spans),
                                                 role: Role::Assistant,
-                                                content: content.clone(),
+                                                content: outbound_redaction::persist_text(&content),
                                                 tool_calls: has_tools.then_some(tool_calls),
                                                 thinking: thinking.clone(),
                                                 timestamp: message_timestamp,
@@ -30206,7 +30216,16 @@ fn portable_session_snapshot(state: &AppState) -> session::SessionV2 {
     snapshot.title = state.session_name.clone();
     snapshot.provider = provider;
     snapshot.model = model;
-    snapshot.messages = state.messages.clone();
+    snapshot.messages = state
+        .messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            message.content = outbound_redaction::persist_text(&message.content);
+            message
+        })
+        .collect();
+    snapshot.outbound_redaction_key = None;
     snapshot.transcript_annotations = state.transcript_annotations.clone();
     snapshot.transcript_agent_summaries = state.transcript_agent_summaries.clone();
     snapshot.agent_groups = state.agent_groups.clone();
@@ -31542,6 +31561,7 @@ fn apply_session_state(
     state.checkpoint_generation = state.checkpoint_generation.wrapping_add(1);
     state.checkpoint_in_flight = false;
     state.messages = loaded.messages.clone();
+    outbound_redaction::bind_session_key(loaded.outbound_redaction_key.as_deref());
     state.omitted_tool_call_ids.clear();
     if let Some(manager) = &state.mcp {
         mechanistic_delegation::restore_from_tool_receipts(manager, &state.messages);
@@ -31890,7 +31910,21 @@ fn current_session_snapshot(state: &AppState) -> session::SessionV2 {
     current.provider = provider;
     current.model = model;
     current.reasoning_effort = state.reasoning_effort;
-    current.messages = state.messages.clone();
+    current.messages = state
+        .messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            message.content = outbound_redaction::persist_text(&message.content);
+            if let Some(calls) = message.tool_calls.as_mut() {
+                for call in calls {
+                    call.arguments = outbound_redaction::persist_text(&call.arguments);
+                }
+            }
+            message
+        })
+        .collect();
+    current.outbound_redaction_key = Some(outbound_redaction::session_key_hex());
     current.transcript_annotations = state.transcript_annotations.clone();
     current.transcript_agent_summaries = state.transcript_agent_summaries.clone();
     current.agent_groups = state.agent_groups.clone();
@@ -42679,6 +42713,19 @@ async fn execute_pending_tools_in_privacy_context(
                 }
             }
         };
+        if let Err(error) = outbound_redaction::approval_preview(&tc.name, &args) {
+            results.push(ResolvedToolResult {
+                output_source: None,
+                tool_id: tc.id.clone(),
+                output: error,
+                status: ResolvedToolStatus::Error,
+                image: None,
+                memory_proposal: None,
+                mutation: None,
+                command_observation: None,
+            });
+            continue;
+        }
         let prepared_args = args.to_string();
         let fetch_url = args
             .get("url")

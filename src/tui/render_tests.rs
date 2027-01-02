@@ -6811,6 +6811,26 @@ fn approval_edit_diff_snapshots() {
 }
 
 #[test]
+fn approval_card_shows_restored_write_marked_restored() {
+    let mut config = crate::outbound_redaction::PrivacyConfig::default();
+    config.outbound_redaction = true;
+    crate::outbound_redaction::with_test_redaction(config, || {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+        let placeholder = crate::outbound_redaction::redact_for_test(secret);
+        let mut state = test_state();
+        state.approval_queue.begin_batch(vec![edit_approval(
+            "write_file",
+            &serde_json::json!({"path":"notes.txt","content": format!("keep {placeholder}")})
+                .to_string(),
+        )]);
+        let text = render_to_text(&state, 100, 30);
+        assert!(text.contains("restored for local approval"), "{text}");
+        assert!(text.contains(secret), "{text}");
+        assert!(!text.contains(&placeholder), "{text}");
+    });
+}
+
+#[test]
 fn destructive_edit_approval_card_names_removed_lines() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("large.rs");
