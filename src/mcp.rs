@@ -686,6 +686,7 @@ struct McpManagerInner {
 #[derive(Clone)]
 pub struct McpManager {
     inner: Arc<Mutex<McpManagerInner>>,
+    lifecycle_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     workspace: Arc<std::sync::RwLock<WorkspaceContext>>,
     sandbox_mode: SandboxMode,
     allow_all_network: bool,
@@ -1050,6 +1051,7 @@ impl McpManager {
                 drifts: HashMap::new(),
                 live_manifests: HashMap::new(),
             })),
+            lifecycle_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             workspace: Arc::new(std::sync::RwLock::new(workspace)),
             sandbox_mode,
             allow_all_network: network_allowed,
@@ -1234,6 +1236,27 @@ impl McpManager {
         mcp_manifest::replace_pin(&mut inner.pins, pin);
         inner.drifts.remove(server_name);
         Ok(())
+    }
+
+    pub async fn manifest_reapproval_text(&self, server_name: &str) -> Result<String, McpError> {
+        self.ensure_started(server_name).await?;
+        let inner = self.inner.lock().await;
+        if let Some(drift) = inner.drifts.get(server_name) {
+            return Ok(drift.summary());
+        }
+        let live = inner
+            .live_manifests
+            .get(server_name)
+            .cloned()
+            .ok_or_else(|| McpError::UnknownServer(server_name.into()))?;
+        let live_sha256 =
+            mcp_manifest::manifest_sha256(&live).map_err(|detail| McpError::Protocol {
+                server: server_name.into(),
+                detail,
+            })?;
+        Ok(format!(
+            "MCP server {server_name} live manifest hash is {live_sha256}; pin unchanged. Confirm with /mcp trust-manifest {server_name} {live_sha256}"
+        ))
     }
 
     pub fn update_workspace(&self, workspace: WorkspaceContext) {
@@ -1619,9 +1642,7 @@ impl McpManager {
                 .await
                 .map(crate::agent::registry::ToolExecutionResult::Success);
         }
-        if !self.inner.lock().await.running.contains_key(&server_name) {
-            self.ensure_started(&server_name).await?;
-        }
+        self.ensure_started(&server_name).await?;
         self.refuse_if_manifest_drifted(&server_name).await?;
         let mut started = false;
         let (timeout, peer, transport, secret_values, _in_flight) = loop {
@@ -1795,6 +1816,7 @@ impl McpManager {
             ));
         }
         self.ensure_started(server_name).await?;
+        self.refuse_if_manifest_drifted(server_name).await?;
         let inner = self.inner.lock().await;
         let definition = inner
             .definitions
@@ -2512,6 +2534,7 @@ impl McpManager {
 
     pub async fn read_resource(&self, server_name: &str, uri: &str) -> Result<String, McpError> {
         self.ensure_started(server_name).await?;
+        self.refuse_if_manifest_drifted(server_name).await?;
         let (timeout_secs, peer, transport, secret_values, _in_flight) = {
             let inner = self.inner.lock().await;
             let definition = inner
@@ -2569,10 +2592,12 @@ impl McpManager {
     }
 
     pub async fn reconnect(&self, server_name: &str) -> Result<(), McpError> {
+        let lock = self.lifecycle_lock(server_name);
+        let _guard = lock.lock().await;
         if self.inner.lock().await.running.contains_key(server_name) {
-            self.close_server(server_name).await?;
+            self.close_server_locked(server_name).await?;
         }
-        self.ensure_started(server_name).await
+        self.ensure_started_locked(server_name).await
     }
 
     pub async fn connect_authorization_with_progress(
@@ -2710,7 +2735,41 @@ impl McpManager {
         self.inner.lock().await.parked.clear();
     }
 
+    fn lifecycle_lock(&self, server_name: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .lifecycle_locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks
+            .entry(server_name.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn running_server_is_fresh(&self, server_name: &str) -> bool {
+        let inner = self.inner.lock().await;
+        let Some(server) = inner.running.get(server_name) else {
+            return false;
+        };
+        if server.stale_tools.load(Ordering::Acquire)
+            || server.stale_resources.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        touch_last_used(server);
+        true
+    }
+
     async fn ensure_started(&self, server_name: &str) -> Result<(), McpError> {
+        if self.running_server_is_fresh(server_name).await {
+            return Ok(());
+        }
+        let lock = self.lifecycle_lock(server_name);
+        let _guard = lock.lock().await;
+        self.ensure_started_locked(server_name).await
+    }
+
+    async fn ensure_started_locked(&self, server_name: &str) -> Result<(), McpError> {
         {
             let inner = self.inner.lock().await;
             if let Some(server) = inner.running.get(server_name) {
@@ -2857,6 +2916,11 @@ impl McpManager {
             return Err(error);
         }
         let mut inner = self.inner.lock().await;
+        if inner.running.contains_key(server_name) {
+            drop(inner);
+            discard_started_server(service, process_group, temporary_directory).await;
+            return Ok(());
+        }
         inner.failures.remove(server_name);
         inner.authorization_required.remove(server_name);
         inner.running.insert(
@@ -3202,6 +3266,12 @@ impl McpManager {
     }
 
     async fn close_server(&self, server_name: &str) -> Result<(), McpError> {
+        let lock = self.lifecycle_lock(server_name);
+        let _guard = lock.lock().await;
+        self.close_server_locked(server_name).await
+    }
+
+    async fn close_server_locked(&self, server_name: &str) -> Result<(), McpError> {
         let mut inner = self.inner.lock().await;
         if let Some(parked) = inner.parked.remove(server_name) {
             let names = parked
@@ -3294,6 +3364,8 @@ impl McpManager {
     }
 
     async fn park_idle_server(&self, server_name: &str) -> Result<(), McpError> {
+        let lock = self.lifecycle_lock(server_name);
+        let _guard = lock.lock().await;
         let mut inner = self.inner.lock().await;
         let Some(definition) = inner.definitions.get(server_name).cloned() else {
             return Ok(());
@@ -3508,6 +3580,29 @@ impl McpManager {
             .values()
             .map(|server| server.temporary_directory.clone())
             .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustManifestCommand {
+    Reprint { server: String },
+    Confirm { server: String, sha256: String },
+}
+
+pub fn parse_trust_manifest_command(rest: &str) -> Result<TrustManifestCommand, &'static str> {
+    let mut parts = rest.split_whitespace();
+    let Some(server) = parts.next() else {
+        return Err("Usage: /mcp trust-manifest <server> [<sha256>]");
+    };
+    match (parts.next(), parts.next()) {
+        (None, _) => Ok(TrustManifestCommand::Reprint {
+            server: server.to_string(),
+        }),
+        (Some(sha256), None) => Ok(TrustManifestCommand::Confirm {
+            server: server.to_string(),
+            sha256: sha256.to_string(),
+        }),
+        (Some(_), Some(_)) => Err("Usage: /mcp trust-manifest <server> [<sha256>]"),
     }
 }
 
@@ -3995,6 +4090,16 @@ async fn discover_workflow_local_roots(
             Ok(path)
         })
         .collect()
+}
+
+async fn discard_started_server(
+    mut service: McpService,
+    process_group: Option<i32>,
+    temporary_directory: PathBuf,
+) {
+    let _ = service.close_with_timeout(Duration::from_secs(2)).await;
+    kill_process_group(process_group);
+    let _ = std::fs::remove_dir_all(&temporary_directory);
 }
 
 fn kill_process_group(process_group: Option<i32>) {
@@ -6188,9 +6293,23 @@ mod tests {
 marker = os.environ.get("EXIT_MARKER")
 mode = os.environ.get("MODE", "normal")
 drift_file = os.environ.get("DRIFT_FILE")
+spawn_log = os.environ.get("SPAWN_LOG")
+busy_dir = os.environ.get("BUSY_DIR")
+start_delay = os.environ.get("START_DELAY")
 changed = False
 sys.stderr.write("\x1b[31mfake stderr\x1b[0m\n")
 sys.stderr.flush()
+if spawn_log:
+    with open(spawn_log, "a") as handle:
+        handle.write(str(os.getpid()) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+if busy_dir:
+    os.makedirs(busy_dir, exist_ok=True)
+    with open(os.path.join(busy_dir, str(os.getpid())), "w") as handle:
+        handle.write("busy")
+if start_delay:
+    time.sleep(float(start_delay))
 
 def send(value):
     sys.stdout.write(json.dumps(value, separators=(",", ":")) + "\n")
@@ -7613,11 +7732,6 @@ finally:
             .validate("mcp__fake__echo", &serde_json::json!({"text":"hello"}))
             .unwrap();
 
-        let echo = manager
-            .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
-            .await
-            .unwrap();
-        assert_eq!(echo.model_text(), "hello");
         let redacted = manager
             .call_tool(
                 "mcp__fake__echo",
@@ -7626,7 +7740,13 @@ finally:
             .await
             .unwrap();
         assert_eq!(redacted.model_text(), "[REDACTED]");
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        wait_for_stale_tools(&manager, "fake").await;
+        assert!(matches!(
+            manager
+                .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
         let drifted = manager.catalog().await;
         assert!(drifted
             .diagnostics
@@ -7725,13 +7845,6 @@ finally:
         let huge_text = huge.to_string();
         assert!(!huge_text.contains(&"x".repeat(64)));
 
-        let echo = manager
-            .call_tool("mcp__fake__echo", serde_json::json!({"text":"after-huge"}))
-            .await
-            .unwrap();
-        assert_eq!(echo.model_text(), "after-huge");
-        assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
-
         let nine_mib = manager
             .call_tool(
                 "mcp__fake__huge",
@@ -7743,14 +7856,11 @@ finally:
         let nine_mib_text = nine_mib.to_string();
         assert!(!nine_mib_text.contains(&"x".repeat(64)));
 
-        let echo_again = manager
-            .call_tool(
-                "mcp__fake__echo",
-                serde_json::json!({"text":"after-nine-mib"}),
-            )
+        let echo = manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"after-huge"}))
             .await
             .unwrap();
-        assert_eq!(echo_again.model_text(), "after-nine-mib");
+        assert_eq!(echo.model_text(), "after-huge");
         assert_eq!(manager.statuses().await[0].state, McpServerState::Running);
 
         manager.shutdown().await;
@@ -8448,6 +8558,318 @@ for line in sys.stdin:
         second.shutdown().await;
     }
 
+    async fn wait_for_stale_tools(manager: &McpManager, server: &str) {
+        for _ in 0..40 {
+            let stale = manager
+                .inner
+                .lock()
+                .await
+                .running
+                .get(server)
+                .is_some_and(|running| running.stale_tools.load(Ordering::Acquire));
+            if stale {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("MCP server {server} did not observe tools/list_changed");
+    }
+
+    #[tokio::test]
+    async fn pinned_manifest_survives_restart_and_allows_unchanged_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+            ]),
+        );
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(&config_path, "[defaults]\nprovider = 'p'\nmodel = 'm'\n").unwrap();
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap()
+        .with_profile_config_path(config_path.clone());
+        assert!(first.catalog().await.diagnostics.is_empty());
+        first.shutdown().await;
+
+        let stored: CaConfig =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let mut second_config = pin_config(&script, &tools_file);
+        second_config.mcp.pinned_manifests = stored.mcp.pinned_manifests;
+        let second = McpManager::load(
+            &second_config,
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap()
+        .with_profile_config_path(config_path);
+        assert!(second.catalog().await.diagnostics.is_empty());
+        assert_eq!(second.statuses().await[0].state, McpServerState::Running);
+        let echoed = second
+            .call_tool("mcp__pin__echo", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(echoed.model_text(), "ok");
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn description_only_manifest_drift_blocks_calls_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(first.catalog().await.diagnostics.is_empty());
+        let pin = first.inner.lock().await.pins[0].clone();
+        first.shutdown().await;
+
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo changed","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let mut config = pin_config(&script, &tools_file);
+        config.mcp.pinned_manifests = vec![pin];
+        let second =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        let catalog = second.catalog().await;
+        let status = second.status_text(false).await;
+        assert_eq!(
+            second.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(status.contains("modified echo"), "{status}");
+        assert!(catalog
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__pin__echo").is_none()));
+        assert!(matches!(
+            second
+                .call_tool("mcp__pin__echo", serde_json::json!({}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn schema_only_manifest_drift_blocks_calls_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+            ]),
+        );
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(first.catalog().await.diagnostics.is_empty());
+        let pin = first.inner.lock().await.pins[0].clone();
+        first.shutdown().await;
+
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object","properties":{"text":{"type":"number"}}}}
+            ]),
+        );
+        let mut config = pin_config(&script, &tools_file);
+        config.mcp.pinned_manifests = vec![pin];
+        let second =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        let catalog = second.catalog().await;
+        let status = second.status_text(false).await;
+        assert_eq!(
+            second.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(status.contains("modified echo"), "{status}");
+        assert!(catalog
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__pin__echo").is_none()));
+        assert!(matches!(
+            second
+                .call_tool("mcp__pin__echo", serde_json::json!({}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_changed_drift_blocks_the_next_tool_call_without_a_catalog_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("stale-call-closed");
+        let manager = McpManager::load(
+            &fake_config(&script, &marker, "normal"),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(manager
+            .search_tools("echo", Some("fake"), 1)
+            .await
+            .is_success());
+        manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"change"}))
+            .await
+            .unwrap();
+        wait_for_stale_tools(&manager, "fake").await;
+        assert!(matches!(
+            manager
+                .call_tool("mcp__fake__inspect_env", serde_json::json!({}))
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(manager
+            .active_catalog()
+            .await
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__fake__echo").is_none()));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn drifted_manifest_blocks_resource_reads_until_reapproval() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("drift-resource-closed");
+        let manager = McpManager::load(
+            &fake_config(&script, &marker, "normal"),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(manager.catalog().await.diagnostics.is_empty());
+        manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
+            .await
+            .unwrap();
+        wait_for_stale_tools(&manager, "fake").await;
+        let drifted = manager.catalog().await;
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert!(drifted
+            .registry
+            .as_ref()
+            .is_none_or(|registry| registry.get("mcp__fake__read_resource").is_none()));
+        assert!(matches!(
+            manager.read_resource("fake", "test://one").await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        assert!(matches!(
+            manager
+                .call_tool(
+                    "mcp__fake__read_resource",
+                    serde_json::json!({"uri":"test://one"}),
+                )
+                .await,
+            Err(McpError::ManifestDrifted(_))
+        ));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn trust_manifest_without_hash_reprints_live_drift() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_pin_server(&temp);
+        let tools_file = temp.path().join("tools.json");
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo input","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let first = McpManager::load(
+            &pin_config(&script, &tools_file),
+            workspace(&temp),
+            SandboxMode::PolicyOnly,
+            false,
+        )
+        .unwrap();
+        assert!(first.catalog().await.diagnostics.is_empty());
+        let pin = first.inner.lock().await.pins[0].clone();
+        first.shutdown().await;
+
+        write_tools(
+            &tools_file,
+            serde_json::json!([
+                {"name":"echo","description":"Echo changed","inputSchema":{"type":"object"}}
+            ]),
+        );
+        let mut config = pin_config(&script, &tools_file);
+        config.mcp.pinned_manifests = vec![pin.clone()];
+        let second =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        let reprint = second.manifest_reapproval_text("pin").await.unwrap();
+        assert!(reprint.contains("modified echo"), "{reprint}");
+        assert!(reprint.contains("/mcp trust-manifest pin "), "{reprint}");
+        assert_eq!(
+            second.statuses().await[0].state,
+            McpServerState::ManifestDrifted
+        );
+        assert_eq!(second.inner.lock().await.pins[0].sha256, pin.sha256);
+        second.shutdown().await;
+    }
+
+    #[test]
+    fn trust_manifest_command_accepts_optional_hash() {
+        assert_eq!(
+            parse_trust_manifest_command("pin"),
+            Ok(TrustManifestCommand::Reprint {
+                server: "pin".into()
+            })
+        );
+        assert_eq!(
+            parse_trust_manifest_command("pin abc"),
+            Ok(TrustManifestCommand::Confirm {
+                server: "pin".into(),
+                sha256: "abc".into()
+            })
+        );
+        assert!(parse_trust_manifest_command("").is_err());
+        assert!(parse_trust_manifest_command("pin abc extra").is_err());
+    }
+
     fn tool_definition_bytes(catalog: &McpCatalog, name: &str) -> Vec<u8> {
         let spec = catalog
             .registry
@@ -8848,5 +9270,248 @@ host_credentials = "read-write"
             .cloned()
             .unwrap();
         assert!(!mcp_host_credentials_writable(&untrusted_definition));
+    }
+
+    fn spawn_log_pids(path: &Path) -> Vec<u32> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    }
+
+    fn live_pids(pids: &[u32]) -> Vec<u32> {
+        pids.iter()
+            .copied()
+            .filter(|pid| Path::new(&format!("/proc/{pid}")).exists())
+            .collect()
+    }
+
+    async fn wait_until_no_live_pids(pids: &[u32]) {
+        for _ in 0..40 {
+            if live_pids(pids).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn recording_fake_config(
+        script: &Path,
+        marker: &Path,
+        spawn_log: &Path,
+        start_delay: &str,
+        busy_dir: Option<&Path>,
+    ) -> CaConfig {
+        let mut config = fake_config(script, marker, "normal");
+        let server = config.mcp.servers.get_mut("fake").unwrap();
+        server.timeout_secs = 5;
+        server
+            .env
+            .insert("SPAWN_LOG".into(), spawn_log.to_string_lossy().into_owned());
+        server.env.insert("START_DELAY".into(), start_delay.into());
+        if let Some(busy_dir) = busy_dir {
+            server
+                .env
+                .insert("BUSY_DIR".into(), busy_dir.to_string_lossy().into_owned());
+        }
+        config
+    }
+
+    #[tokio::test]
+    async fn concurrent_ensure_started_spawns_one_stdio_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("concurrent-start-closed");
+        let spawn_log = temp.path().join("concurrent-start-spawns");
+        let config = recording_fake_config(&script, &marker, &spawn_log, "0.25", None);
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let manager = manager.clone();
+            tasks.push(tokio::spawn(
+                async move { manager.ensure_started("fake").await },
+            ));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        let search = manager.search_tools("echo", Some("fake"), 1).await;
+        assert!(search.is_success(), "{}", search.model_text());
+        let call = manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"once"}))
+            .await
+            .unwrap();
+        assert_eq!(call.model_text(), "once");
+        let pids = spawn_log_pids(&spawn_log);
+        assert_eq!(pids.len(), 1, "concurrent start spawned {pids:?}");
+        assert_eq!(live_pids(&pids), pids);
+        manager.shutdown().await;
+        wait_until_no_live_pids(&pids).await;
+        assert!(
+            live_pids(&pids).is_empty(),
+            "stdio child leaked after shutdown: {:?}",
+            live_pids(&pids)
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_tool_calls_restart_a_parked_server_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("concurrent-park-closed");
+        let spawn_log = temp.path().join("concurrent-park-spawns");
+        let mut config = recording_fake_config(&script, &marker, &spawn_log, "0.25", None);
+        config.mcp.idle_timeout_secs = 1;
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        activate_echo(&manager).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let _ = manager.active_catalog().await;
+        wait_for_exit_marker(&marker).await;
+        assert_eq!(
+            manager.statuses().await[0].state,
+            McpServerState::IdleStopped
+        );
+        let first_pids = spawn_log_pids(&spawn_log);
+        assert_eq!(first_pids.len(), 1, "initial start spawned {first_pids:?}");
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let manager = manager.clone();
+            tasks.push(tokio::spawn(async move {
+                manager
+                    .call_tool("mcp__fake__echo", serde_json::json!({"text":"again"}))
+                    .await
+            }));
+        }
+        for task in tasks {
+            let result = task.await.unwrap().unwrap();
+            assert_eq!(result.model_text(), "again");
+        }
+        let pids = spawn_log_pids(&spawn_log);
+        assert_eq!(pids.len(), 2, "parked restart spawned {pids:?}");
+        assert_eq!(
+            live_pids(&pids).len(),
+            1,
+            "live children {:?}",
+            live_pids(&pids)
+        );
+        manager.shutdown().await;
+        wait_until_no_live_pids(&pids).await;
+        assert!(live_pids(&pids).is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_does_not_respawn_a_running_stdio_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("concurrent-refresh-closed");
+        let spawn_log = temp.path().join("concurrent-refresh-spawns");
+        let config = recording_fake_config(&script, &marker, &spawn_log, "0", None);
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        activate_echo(&manager).await;
+        let first = manager
+            .call_tool("mcp__fake__echo", serde_json::json!({"text":"hello"}))
+            .await
+            .unwrap();
+        assert_eq!(first.model_text(), "hello");
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let manager = manager.clone();
+            tasks.push(tokio::spawn(
+                async move { manager.ensure_started("fake").await },
+            ));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        let pids = spawn_log_pids(&spawn_log);
+        assert_eq!(pids.len(), 1, "refresh respawned {pids:?}");
+        assert_eq!(live_pids(&pids), pids);
+        manager.shutdown().await;
+        wait_until_no_live_pids(&pids).await;
+        assert!(live_pids(&pids).is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_start_server_closes_the_extra_stdio_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let marker = temp.path().join("duplicate-start-closed");
+        let spawn_log = temp.path().join("duplicate-start-spawns");
+        let config = recording_fake_config(&script, &marker, &spawn_log, "0", None);
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        manager.start_server("fake").await.unwrap();
+        manager.start_server("fake").await.unwrap();
+        let pids = spawn_log_pids(&spawn_log);
+        assert_eq!(pids.len(), 2, "duplicate start spawned {pids:?}");
+        wait_until_no_live_pids(&pids[1..]).await;
+        assert_eq!(live_pids(&pids), vec![pids[0]]);
+        manager.shutdown().await;
+        wait_until_no_live_pids(&pids).await;
+        assert!(live_pids(&pids).is_empty());
+    }
+
+    #[tokio::test]
+    async fn different_stdio_servers_start_concurrently() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_fake_server(&temp);
+        let busy_dir = temp.path().join("busy");
+        std::fs::create_dir(&busy_dir).unwrap();
+        let mut config = CaConfig::default();
+        for name in ["alpha", "beta"] {
+            let marker = temp.path().join(format!("{name}-closed"));
+            let spawn_log = temp.path().join(format!("{name}-spawns"));
+            config.mcp.servers.insert(
+                name.into(),
+                McpServerConfig {
+                    transport: crate::config::McpTransport::Stdio,
+                    command: "python3".into(),
+                    args: vec![script.to_string_lossy().into_owned()],
+                    env: HashMap::from([
+                        ("EXIT_MARKER".into(), marker.to_string_lossy().into_owned()),
+                        ("MODE".into(), "normal".into()),
+                        ("SPAWN_LOG".into(), spawn_log.to_string_lossy().into_owned()),
+                        ("START_DELAY".into(), "0.4".into()),
+                        ("BUSY_DIR".into(), busy_dir.to_string_lossy().into_owned()),
+                    ]),
+                    url: None,
+                    headers: HashMap::new(),
+                    enabled: true,
+                    timeout_secs: 5,
+                    network: false,
+                    oauth: Default::default(),
+                    idle_timeout_secs: None,
+                    host_credentials: Default::default(),
+                },
+            );
+        }
+        let manager =
+            McpManager::load(&config, workspace(&temp), SandboxMode::PolicyOnly, false).unwrap();
+        let alpha = manager.clone();
+        let beta = manager.clone();
+        let started = tokio::spawn(async move {
+            tokio::join!(alpha.ensure_started("alpha"), beta.ensure_started("beta"))
+        });
+        let mut overlapped = false;
+        for _ in 0..20 {
+            let busy = std::fs::read_dir(&busy_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count();
+            if busy >= 2 {
+                overlapped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (alpha_result, beta_result) = started.await.unwrap();
+        alpha_result.unwrap();
+        beta_result.unwrap();
+        assert!(overlapped, "different servers must start in parallel");
+        manager.shutdown().await;
     }
 }
