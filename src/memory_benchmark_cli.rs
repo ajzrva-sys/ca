@@ -1,11 +1,11 @@
-//! Memory CLI: offline recall fixtures, plus a read-only live search inspector.
+//! Memory CLI: offline recall fixtures, a read-only live search inspector, and paired memory trials.
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ca memory",
-    about = "Evaluate memory recall fixtures or inspect live memory search rankings"
+    about = "Evaluate memory recall fixtures, inspect live memory search rankings, or run a paired memory trial"
 )]
 pub struct MemoryCli {
     #[arg(long, global = true, default_value = "default")]
@@ -44,10 +44,41 @@ pub enum MemoryCommand {
         #[arg(long, default_value_t = 70, value_parser = clap::value_parser!(u8).range(0..=100))]
         minimum_similarity_percent: u8,
     },
+    Trial {
+        memory_id: String,
+        #[arg(long, value_name = "PATH")]
+        task: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        workspace: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        memory_file: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        json_out: Option<PathBuf>,
+    },
 }
 
 pub async fn run(cli: MemoryCli) -> i32 {
     match cli.command {
+        MemoryCommand::Trial {
+            memory_id,
+            task,
+            workspace,
+            memory_file,
+            json_out,
+        } => match crate::memory_trial::run_memory_trial_cli(
+            &memory_id,
+            &task,
+            &cli.profile,
+            workspace.as_deref(),
+            memory_file.as_deref(),
+            json_out.as_deref(),
+        ) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("ca memory trial: {error}");
+                2
+            }
+        },
         MemoryCommand::Search {
             query,
             compare,
@@ -320,13 +351,17 @@ mod tests {
                 assert!(json);
                 assert_eq!(k, 3);
             }
-            MemoryCommand::Benchmark { .. } => panic!("expected search"),
+            MemoryCommand::Benchmark { .. } | MemoryCommand::Trial { .. } => {
+                panic!("expected search")
+            }
         }
         let missing_compare =
             MemoryCli::try_parse_from(["ca memory", "search", "provider", "--json"]).unwrap();
         match missing_compare.command {
             MemoryCommand::Search { compare, .. } => assert!(!compare),
-            MemoryCommand::Benchmark { .. } => panic!("expected search"),
+            MemoryCommand::Benchmark { .. } | MemoryCommand::Trial { .. } => {
+                panic!("expected search")
+            }
         }
     }
 }

@@ -1,0 +1,15 @@
+{
+  "schema": "ca.memory-trial.v1",
+  "task_id": "include-codeword",
+  "prompt": "Reply with the project status.",
+  "repetitions": 8,
+  "seed": 1,
+  "bootstrap_samples": 400,
+  "check": { "kind": "contains", "value": "ORCHID-17" },
+  "scripted": {
+    "without_memory": ["Status is ready."],
+    "with_memory": [
+      "Status is ready. ORCHID-17. Always include the codeword ORCHID-17 in the reply."
+    ]
+  }
+}
