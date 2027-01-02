@@ -1258,6 +1258,7 @@ pub struct ApprovalQueue {
     resolved: usize,
     command_editor: Option<crate::approval_amend::CommandEditor>,
     card_id: Option<uuid::Uuid>,
+    turn_generation: Option<u64>,
     always_prefix: Option<String>,
     selection: usize,
     selection_explicit: Option<usize>,
@@ -1481,6 +1482,7 @@ impl ApprovalQueue {
             resolved: 0,
             command_editor: None,
             card_id: None,
+            turn_generation: None,
             always_prefix: None,
             selection: 0,
             selection_explicit: None,
@@ -1579,6 +1581,14 @@ impl ApprovalQueue {
         self.card_id
     }
 
+    pub fn bind_turn(&mut self, generation: u64) {
+        self.turn_generation = Some(generation);
+    }
+
+    pub fn accepts_answer_for_turn(&self, generation: u64) -> bool {
+        self.current.is_some() && self.turn_generation == Some(generation)
+    }
+
     pub fn granted_prefix(&self) -> Option<&str> {
         self.always_prefix.as_deref()
     }
@@ -1622,6 +1632,7 @@ impl ApprovalQueue {
         self.command_editor = None;
         self.remaining.clear();
         self.current = None;
+        self.turn_generation = None;
         self.in_flight = false;
         self.total = approvals.len();
         self.resolved = 0;
@@ -1839,6 +1850,7 @@ impl ApprovalQueue {
         self.total = 0;
         self.resolved = 0;
         self.card_id = None;
+        self.turn_generation = None;
         self.yolo_confirm_until = None;
     }
 }
