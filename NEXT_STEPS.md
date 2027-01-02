@@ -1,5 +1,10 @@
 # Next steps
 
+## Parser fuzz tests for untrusted input
+
+Status: Done
+Deterministic property tests cover provider SSE chunk splits, tool-argument JSON repair, edit/patch round-trips, config TOML, and TUI diagnostic/link parsing. `summarize_git_status` no longer panics on a status line that starts with a multi-byte UTF-8 character. The plan is [TEST-parser-fuzz](docs/exec-plans/completed/TEST-parser-fuzz.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done

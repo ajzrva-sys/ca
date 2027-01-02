@@ -164,6 +164,8 @@ mod panes;
 mod parallel_parts;
 #[allow(dead_code)]
 mod parity_backend;
+#[cfg(test)]
+mod parser_fuzz_tests;
 mod path_lock;
 mod path_lookup;
 mod permission;
