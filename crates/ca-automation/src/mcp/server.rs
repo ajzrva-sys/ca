@@ -3365,7 +3365,6 @@ fn next_nul(bytes: &[u8], start: usize) -> Result<usize> {
 
 #[cfg(target_os = "linux")]
 fn inspect_live_process(process_id: i32) -> Result<LiveProcessSnapshot> {
-    use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
     if process_id <= 0 {

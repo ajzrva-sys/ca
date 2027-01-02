@@ -4,6 +4,10 @@
 
 Status: Done
 `cargo test --locked --offline -p ca-automation --lib` no longer needs host `rsync` or a networked Cargo registry. Local controller sync copies with `crates/ca-automation/src/local_sync.rs` and keeps archive semantics for permissions, symlinks, delete, keep-both backups, and file lists. Isolated cargo and rustc keep the rustup proxy name. Isolated rustup reads are limited to `settings.toml` and the active toolchain, and isolated Cargo still sees only the sanitized registry. Cross-filesystem private-move fixtures use `/dev/shm` when `/tmp` shares the build device. This is not the queue.
+## check-change Clippy without `--no-deps`
+
+Status: Done
+`python3 scripts/check-change.py` lints `ca` without `--no-deps`, so pre-existing `crates/ca-automation` Clippy findings failed the lint stage. Those findings are fixed in the crate. `evaluate_harness` is unchanged. This is not the queue.
 
 ## TUI transcript multi-click selection
 
