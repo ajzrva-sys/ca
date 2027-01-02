@@ -1808,6 +1808,40 @@ fn osc8_links_are_sanitized_without_consuming_layout_cells() {
     assert_eq!(buffer[(4, 0)].symbol(), " ");
 }
 
+#[test]
+fn memory_search_compare_pager_snapshots() {
+    let mut user = crate::memory::MemoryRecord::new(
+        crate::memory::MemoryScope::User,
+        crate::memory::MemoryKind::UserPreference,
+        "Keep final answers concise and outcome-first.",
+        crate::memory::MemoryProvenance::Manual,
+    )
+    .unwrap();
+    user.id = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+    let mut workspace = crate::memory::MemoryRecord::new(
+        crate::memory::MemoryScope::Workspace,
+        crate::memory::MemoryKind::ExternalFact,
+        "Provider retry uses hermetic loopback transport.",
+        crate::memory::MemoryProvenance::Manual,
+    )
+    .unwrap();
+    workspace.id = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
+    let report = crate::memory::compare_memory_search(
+        true,
+        true,
+        &[user],
+        &[workspace],
+        "provider retry",
+        3,
+        &crate::memory::MemorySearchSemanticInput::not_configured(),
+    )
+    .unwrap();
+    assert_lrn179_pager_snapshots(
+        "memory_search_compare",
+        &crate::memory::render_memory_search_compare(&report),
+    );
+}
+
 fn assert_lrn179_pager_snapshots(name: &str, content: &str) {
     let mut state = test_state();
     state.pager_open = true;

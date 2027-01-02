@@ -601,7 +601,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "memory",
         [],
         "Inspect and manage opt-in user or workspace memory",
-        "[filter|recall [query]|export <path>]",
+        "[filter|recall [query]|search <query> --compare [--k N]|export <path>]",
         General,
         IdleOnly,
         State,
@@ -2884,6 +2884,20 @@ mod tests {
             crate::memory::parse_memory_command("filter"),
             crate::memory::MemoryCommandRoute::Manager {
                 filter: "filter".into()
+            }
+        );
+        assert_eq!(
+            parse_command_line("/memory search provider retry --compare"),
+            Some(CommandAction {
+                id: CommandId::Memory,
+                args: "search provider retry --compare".into(),
+            })
+        );
+        assert_eq!(
+            crate::memory::parse_memory_command("search provider retry --compare"),
+            crate::memory::MemoryCommandRoute::SearchCompare {
+                query: "provider retry".into(),
+                k: 5
             }
         );
         let memory = find_command("memory").unwrap();
