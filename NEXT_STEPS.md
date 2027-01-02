@@ -5,6 +5,11 @@
 Status: Done
 Resuming a long saved session keeps conversation payloads on `AppState.messages` and length stubs on `current_session`. Bundle load attaches log records without a JSON round-trip of message bodies. Save metadata serializes session fields without history. Provider request bytes and the pinned TUI screen stayed the same on the 1,100-turn fixture. The plan is [MEM-long-session-rss](docs/exec-plans/completed/MEM-long-session-rss.md). This is not the queue.
 
+## Diagnostic location jump
+
+Status: Done
+Compiler and linter locations in the transcript (`path:line:col`, rustc `-->`, tsc, Go, ESLint, Python traces) are `/links` targets when the path stays in the workspace. `o` or Enter opens the file in the pager at that line. `read_file` accepts `around_line` with optional `context`. This is not the queue.
+
 ## TUI Ctrl+Z job control
 
 Status: Done
