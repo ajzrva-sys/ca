@@ -7714,21 +7714,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     }
                                                 }
                                             }
-                                            KeyCode::Char('A') => {
-                                                let card_id = state.approval_queue.current_card_id();
-                                                if let Some(id) = card_id {
-                                                    if state.approval_queue.bind_answer(
-                                                        id,
-                                                        crate::app::CardAnswer::Always,
-                                                    ) {
-                                                        let mut grants = state
-                                                            .session_grants
-                                                            .lock()
-                                                            .unwrap_or_else(|poison| poison.into_inner());
-                                                        state.approval_queue.remember_always_grant(&mut grants);
-                                                    }
-                                                }
-                                            }
                                             KeyCode::Char('n') | KeyCode::Esc => {
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     if checkpoint::is_turn_card(&pa.tool_id) {
@@ -44048,13 +44033,6 @@ fn reclassify_pending_approval(
         .primary()
         .map(|root| root.path.as_path())
         .unwrap_or(std::path::Path::new("."));
-    let prefix_granted = state.approval_queue.granted_prefix().is_some_and(|prefix| {
-        approval.tool_name == "run_command"
-            && arguments
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|command| command.split_whitespace().next() == Some(prefix))
-    });
     let yolo = state.approval == crate::app::ApprovalMode::RunEverything;
     let hold_auto_review_command = state.approval == crate::app::ApprovalMode::AutoReview
         && approval.tool_name == "run_command"
@@ -44085,15 +44063,6 @@ fn reclassify_pending_approval(
             .and_then(serde_json::Value::as_str)
             .is_some_and(|command| command.split_whitespace().any(|word| word == "rm"))
         && !yolo_workspace_rm(&approval.tool_name, &arguments, workspace_root);
-    if prefix_granted && !hold_auto_review_command {
-        return Some(crate::interaction::PendingExecution {
-            tool_name: approval.tool_name.clone(),
-            tool_args: approval.tool_args.clone(),
-            tool_id: approval.tool_id.clone(),
-            network_allowed: approval.network_requested,
-            pre_resolved: None,
-        });
-    }
     let pre_resolved = match decision {
         crate::approval::BrokerDecision::DeniedByRule => {
             Some(crate::agent::registry::ToolExecutionResult::Denied(
@@ -76452,5 +76421,122 @@ mod flt300_submission_tests {
             .events
             .iter()
             .any(|event| event.id.0 == event_id && event.succeeded));
+    }
+}
+
+#[cfg(test)]
+mod prefix_grant_approval_tests {
+    use super::*;
+
+    fn command_approval(command: &str, id: &str, cwd: &std::path::Path) -> PendingApproval {
+        PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: serde_json::json!({
+                "command": command,
+                "cwd": cwd,
+                "background": false,
+                "network": false
+            })
+            .to_string(),
+            tool_id: id.into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }
+    }
+
+    fn plant_prefix_grant(state: &mut AppState, command: &str, cwd: &std::path::Path) {
+        state
+            .approval_queue
+            .begin_batch(vec![command_approval(command, "prefix-grant", cwd)]);
+        let card_id = state
+            .approval_queue
+            .current_card_id()
+            .expect("prefix grant card");
+        assert!(state
+            .approval_queue
+            .bind_answer(card_id, crate::app::CardAnswer::Always));
+        assert_eq!(
+            state.approval_queue.granted_prefix(),
+            command.split_whitespace().next()
+        );
+    }
+
+    #[test]
+    fn deny_rule_still_denies_a_prefix_granted_command() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
+        state.approval = ApprovalMode::Allowlist;
+        plant_prefix_grant(&mut state, "echo granted", root.path());
+        let mut config = CaConfig::default();
+        config.permission_rules.push(permission::PermissionRule {
+            decision: permission::PermissionDecision::Deny,
+            matcher: permission::PermissionMatcher::CommandPrefix {
+                prefix: vec!["echo".into()],
+            },
+        });
+        let denied = reclassify_pending_approval(
+            &state,
+            &config,
+            &command_approval("echo later", "deny-later", root.path()),
+        )
+        .expect("deny rule must resolve instead of leaving a card");
+        assert!(
+            matches!(
+                denied.pre_resolved,
+                Some(crate::agent::registry::ToolExecutionResult::Denied(_))
+            ),
+            "prefix grant must not execute a deny-ruled command: {:?}",
+            denied.pre_resolved
+        );
+    }
+
+    #[test]
+    fn residual_command_under_a_prefix_grant_still_asks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
+        state.approval = ApprovalMode::Allowlist;
+        let config = CaConfig::default();
+        let sudo = command_approval("sudo ls", "residual-later", root.path());
+        assert!(
+            reclassify_pending_approval(&state, &config, &sudo).is_none(),
+            "sudo must ask before a prefix grant"
+        );
+        plant_prefix_grant(&mut state, "sudo granted", root.path());
+        assert!(
+            reclassify_pending_approval(&state, &config, &sudo).is_none(),
+            "prefix grant must not skip a residual ask"
+        );
+    }
+
+    #[test]
+    fn live_card_a_does_not_grant_a_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
+        state.cwd = root.path().to_string_lossy().into_owned();
+        let approval = command_approval("echo live", "live-a", root.path());
+        state.approval_queue.begin_batch(vec![approval]);
+        assert!(
+            !tui::input::approval_card_owns_key(&state, KeyCode::Char('A'), KeyModifiers::NONE),
+            "live card must not own A"
+        );
+        assert!(tui::input::handle_event(
+            &mut state,
+            &tui::event::Event::Key(KeyCode::Char('A'), KeyModifiers::NONE),
+            root.path().to_str().unwrap(),
+        ));
+        assert_eq!(state.input, "A");
+        assert!(state.approval_queue.is_active());
+        assert!(!state.approval_queue.is_in_flight());
+        assert_eq!(state.approval_queue.granted_prefix(), None);
+        assert!(state
+            .session_grants
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .grants()
+            .is_empty());
     }
 }

@@ -1,5 +1,10 @@
 # Next steps
 
+## Prefix-grant approval fast path
+
+Status: Done
+A stored command-prefix grant no longer executes a `run_command` before deny rules and later residual checks. The live card still does not own `A`. The plan is [SEC-prefix-granted-fast-path](docs/exec-plans/completed/SEC-prefix-granted-fast-path.md). This is not the queue.
+
 ## Host-key approval-hold bypass
 
 Status: Done
