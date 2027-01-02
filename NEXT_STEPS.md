@@ -1,5 +1,10 @@
 # Next steps
 
+## Isolated worker handshake publication
+
+Status: Done
+The isolated worker publishes `ready.json`, `dispatch.json`, and `result.json` by writing a sibling temp file and renaming it into place. Host and worker wait for a complete JSON handshake instead of treating a newly created empty file as ready. `release_worker_runs_one_command_only_after_confinement_and_acceptance` still requires `process-protection` before the command and still refuses a mismatched grant or a missing capability. The plan is [TEST-isolated-worker-handshake-race](docs/exec-plans/completed/TEST-isolated-worker-handshake-race.md). This is not the queue.
+
 ## TUI transcript multi-click selection
 
 Status: Done

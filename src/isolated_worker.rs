@@ -135,6 +135,40 @@ pub fn capabilities_satisfied(spec: &WorkerLaunchSpec, ready: &ReadyReport) -> b
         .all(|required| ready.capabilities.iter().any(|have| have == required))
 }
 
+fn channel_temp_path(path: &std::path::Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "channel".into());
+    path.with_file_name(format!(".{name}.tmp"))
+}
+
+/// Publish a handshake file so readers never observe a created-but-empty path.
+/// `std::fs::write` creates the destination before the bytes land, and a waiter
+/// that keys off `exists()` can then read a torn report.
+fn publish_channel_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = channel_temp_path(path);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn read_channel_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn clear_channel_handshake(channel: &std::path::Path) {
+    for name in ["ready.json", "dispatch.json", "result.json"] {
+        let path = channel.join(name);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(channel_temp_path(&path));
+    }
+}
+
 /// The worker writes its identity and waits. A model-selected command runs
 /// only after the host has accepted that identity and written a dispatch.
 fn serve_ready(spec: &WorkerLaunchSpec) -> i32 {
@@ -151,9 +185,9 @@ fn serve_ready(spec: &WorkerLaunchSpec) -> i32 {
         policy_generation: spec.policy_generation,
         capabilities: effective_capabilities(),
     };
-    if std::fs::write(
-        channel.join("ready.json"),
-        serde_json::to_vec(&ready).unwrap_or_default(),
+    if publish_channel_bytes(
+        &channel.join("ready.json"),
+        &serde_json::to_vec(&ready).unwrap_or_default(),
     )
     .is_err()
     {
@@ -162,18 +196,15 @@ fn serve_ready(spec: &WorkerLaunchSpec) -> i32 {
     let dispatch_path = channel.join("dispatch.json");
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(spec.limits.timeout_secs);
-    while !dispatch_path.exists() {
+    let dispatch = loop {
+        if let Some(dispatch) = read_channel_json::<Dispatch>(&dispatch_path) {
+            break dispatch;
+        }
         if std::time::Instant::now() > deadline {
             eprintln!("isolated worker refused: host did not accept the ready handshake");
             return 2;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let Ok(bytes) = std::fs::read(&dispatch_path) else {
-        return 2;
-    };
-    let Ok(dispatch) = serde_json::from_slice::<Dispatch>(&bytes) else {
-        return 2;
     };
     if dispatch.worker_id != spec.worker_id || dispatch.grant_digest != spec.grant_digest {
         eprintln!("isolated worker refused: dispatch identity does not match");
@@ -196,7 +227,7 @@ fn serve_ready(spec: &WorkerLaunchSpec) -> i32 {
         Err(_) => return 2,
     };
     stdout.stdout.truncate(spec.limits.output_bytes as usize);
-    if std::fs::write(channel.join("result.json"), &stdout.stdout).is_err() {
+    if publish_channel_bytes(&channel.join("result.json"), &stdout.stdout).is_err() {
         return 2;
     }
     i32::from(!stdout.status.success())
@@ -419,9 +450,7 @@ pub fn launch_confined(
     if !channel.is_dir() {
         return Err("isolated worker refused: channel is not a private directory".into());
     }
-    let _ = std::fs::remove_file(channel.join("ready.json"));
-    let _ = std::fs::remove_file(channel.join("dispatch.json"));
-    let _ = std::fs::remove_file(channel.join("result.json"));
+    clear_channel_handshake(&channel);
     if spec.backend != worker_backend() {
         return Err(format!(
             "isolated worker refused: backend {} is not the native confinement backend",
@@ -461,14 +490,17 @@ pub fn launch_confined(
     let ready_path = channel.join("ready.json");
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(spec.limits.timeout_secs);
-    while !ready_path.exists() {
+    let ready = loop {
+        if let Some(ready) = read_channel_json::<ReadyReport>(&ready_path) {
+            break ready;
+        }
         if std::time::Instant::now() > deadline {
             let pid = child.id() as i32;
+            let _ = child.kill();
             let mut detail = String::new();
             if let Some(mut stderr) = child.stderr.take() {
                 let _ = std::io::Read::read_to_string(&mut stderr, &mut detail);
             }
-            let _ = child.kill();
             let _ = child.wait();
             crate::child_mediation::untrack_worker_pid(pid);
             return Err(format!(
@@ -476,10 +508,7 @@ pub fn launch_confined(
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let ready: ReadyReport =
-        serde_json::from_slice(&std::fs::read(&ready_path).unwrap_or_default())
-            .map_err(|_| "isolated worker refused: ready identity is unreadable")?;
+    };
     Ok(LaunchedWorker {
         child,
         channel,
@@ -510,9 +539,9 @@ pub fn dispatch_accepted(
         grant_digest: expected.grant_digest.clone(),
         command: command.to_string(),
     };
-    std::fs::write(
-        worker.channel.join("dispatch.json"),
-        serde_json::to_vec(&dispatch).unwrap_or_default(),
+    publish_channel_bytes(
+        &worker.channel.join("dispatch.json"),
+        &serde_json::to_vec(&dispatch).unwrap_or_default(),
     )
     .map_err(|error| format!("isolated worker refused: {error}"))?;
     let pid = worker.child.id() as i32;
@@ -610,18 +639,23 @@ mod tests {
         let worker = std::thread::spawn(move || serve_ready(&launch));
         let ready_path = channel.join("ready.json");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !ready_path.exists() && std::time::Instant::now() < deadline {
+        let ready = loop {
+            if let Some(ready) = read_channel_json::<ReadyReport>(&ready_path) {
+                break ready;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not publish a complete ready handshake"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let ready: ReadyReport =
-            serde_json::from_slice(&std::fs::read(&ready_path).unwrap()).unwrap();
+        };
         let mut launch = spec();
         launch.channel = channel.to_string_lossy().into_owned();
         assert!(host_accepts(&launch, &ready));
         launch.grant_digest = "c".repeat(64);
         assert!(!host_accepts(&launch, &ready));
-        std::fs::write(
-            channel.join("dispatch.json"),
+        publish_channel_bytes(
+            &channel.join("dispatch.json"),
             br#"{"worker_id":"worker","grant_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","command":"echo ran > command-ran"}"#,
         )
         .unwrap();
@@ -677,20 +711,21 @@ mod tests {
             .unwrap();
         let ready_path = directory.path().join("ready.json");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !ready_path.exists() && std::time::Instant::now() < deadline {
+        let ready = loop {
+            if let Some(ready) = read_channel_json::<ReadyReport>(&ready_path) {
+                break ready;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not report ready before a command"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(
-            ready_path.exists(),
-            "worker did not report ready before a command"
-        );
-        let ready: ReadyReport =
-            serde_json::from_slice(&std::fs::read(&ready_path).unwrap()).unwrap();
+        };
         let mut mismatched = launch.clone();
         mismatched.grant_digest = "c".repeat(64);
         assert!(!host_accepts(&mismatched, &ready));
-        std::fs::write(
-            directory.path().join("dispatch.json"),
+        publish_channel_bytes(
+            &directory.path().join("dispatch.json"),
             br#"{"worker_id":"worker","grant_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","command":"echo ran"}"#,
         )
         .unwrap();
@@ -793,5 +828,75 @@ mod tests {
         let output = dispatch_accepted(accepted, &launch, &command).expect("accepted command");
         assert_eq!(output, b"ran");
         assert_eq!(std::fs::read(&marker).unwrap(), b"ran");
+    }
+
+    #[test]
+    fn empty_ready_file_is_not_a_complete_handshake() {
+        let directory = tempfile::tempdir().unwrap();
+        let ready_path = directory.path().join("ready.json");
+        std::fs::write(&ready_path, b"").unwrap();
+        assert!(ready_path.exists());
+        assert!(read_channel_json::<ReadyReport>(&ready_path).is_none());
+        let report = ReadyReport {
+            worker_id: "worker".into(),
+            owner_id: "owner".into(),
+            grant_digest: "b".repeat(64),
+            backend: "linux".into(),
+            policy_generation: 3,
+            capabilities: vec!["filesystem".into(), "process-protection".into()],
+        };
+        publish_channel_bytes(&ready_path, &serde_json::to_vec(&report).unwrap()).unwrap();
+        let loaded = read_channel_json::<ReadyReport>(&ready_path).expect("complete ready report");
+        assert_eq!(loaded, report);
+        assert!(loaded
+            .capabilities
+            .contains(&"process-protection".to_string()));
+    }
+
+    #[test]
+    fn published_handshake_file_is_complete_when_visible() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ready.json");
+        let payload = serde_json::to_vec(&ReadyReport {
+            worker_id: "worker".into(),
+            owner_id: "owner".into(),
+            grant_digest: "b".repeat(64),
+            backend: "linux".into(),
+            policy_generation: 3,
+            capabilities: vec!["filesystem".into(), "process-protection".into()],
+        })
+        .unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_torn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let path = path.clone();
+            let payload = payload.clone();
+            let stop = std::sync::Arc::clone(&stop);
+            let saw_torn = std::sync::Arc::clone(&saw_torn);
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        if bytes != payload {
+                            saw_torn.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            })
+        };
+        for _ in 0..400 {
+            let _ = std::fs::remove_file(&path);
+            publish_channel_bytes(&path, &payload).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert!(
+            !saw_torn.load(std::sync::atomic::Ordering::Relaxed),
+            "a waiter observed a handshake file before its bytes were complete"
+        );
+        let loaded = read_channel_json::<ReadyReport>(&path).expect("published ready report");
+        assert!(loaded
+            .capabilities
+            .contains(&"process-protection".to_string()));
     }
 }
