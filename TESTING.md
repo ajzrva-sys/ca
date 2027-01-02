@@ -37,7 +37,11 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+Hermetic `ca-automation` lib selectors: `local_sync`, `isolated_cargo_keeps_proxy_argv0_and_host_rustup_home`, `isolated_grants_omit_cargo_credentials_and_sibling_toolchains`, `trusted_proxy_rejects_symlink_to_non_executable_outside_trusted_dirs`, `automation_workflow`, `changed_file_selection_is_focused_except_for_cross_cutting_inputs`, `private_body_keeps_rmeta_while_public_signature_changes_it`, `private_batch_actual_cross_filesystem_metadata_and_faults`. Run `cargo test --locked --offline -p ca-automation --lib` with `< /dev/null`.
+
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
+
+Transcript paint-cost selectors: `transcript_theme_fallback_colors_empty_and_plain_cells`, `transcript_theme_fallback_holds_for_light_mono_and_no_color`, `empty_session_guidance_keeps_theme_fallback_colors`, `transcript_paint_timing_at_three_terminal_sizes`.
 
 Auto-compact countdown and prompt-cache statusline selectors: `automatic_threshold_defaults_to_eighty_percent_only_for_known_windows`, `cache_life_counts_remaining_ttl_and_omits_unknown_routes`, `auto_compact_countdown_uses_the_published_threshold`, `prompt_cache_indicator_shows_warm_expiry_and_cold`.
 
@@ -53,9 +57,15 @@ Mutation-sensitivity selectors: `mutation_sensitivity_caught_revert_passes`, `mu
 
 Literal tool-call repair selectors: `literal_json_read_file_repairs_when_schema_matches`, `xml_and_wrong_wrapper_tags_repair_when_unambiguous`, `literal_repair_rejects_missing_required_argument_and_unknown_tool`, `literal_repair_rejects_two_conflicting_tools`, `truncated_object_brace_repairs_and_open_string_does_not`, `fenced_tool_examples_are_not_repaired`, `literal_json_read_file_repairs_when_schema_matches_loopback`, `repaired_write_file_still_requires_headless_approval`, `literal_repair_falls_back_when_required_argument_is_missing`, `repaired_literal_write_file_still_requires_approval`, `invalid_literal_tool_call_does_not_execute`.
 
+Partial search timeout selectors: `search_timeout_returns_partial_matches_skipped_directories_and_path_filter`, `glob_timeout_returns_partial_matches_skipped_directories_and_path_filter`, `bounded_queries_handle_cancellation_and_deadline_without_false_complete`, `search_card_counts_hits_caps_lines_and_names_a_deadline`, `bounded_queries_report_result_and_file_limits_with_stable_order`.
+
 Paired eval-matrix comparison selectors: `eval_matrix_paired_sample_is_identical_across_variants_for_a_fixed_seed`, `eval_matrix_paired_difficulty_uses_metadata_then_historical_buckets`, `eval_matrix_paired_report_includes_stratum_rates_deltas_and_ci`, `eval_matrix_paired_nonsignificant_difference_is_reported`, `eval_matrix_paired_clear_gain_is_significant`, `eval_matrix_paired_rejects_unmatched_task_ids`, `eval_matrix_paired_cli_compare_writes_report_without_touching_config`.
 
 Cold-start selectors: `startup_timing_records_required_phases_in_order`, `startup_timing_marks_deferred_work`, `doctor_startup_flag_parses_and_ca_doctor_stays_a_prompt`. Integration: `cargo test --locked --offline --test cli doctor_startup_reports_phase_breakdown_without_rewriting_config -- --exact` and `cargo test --locked --offline --test cli headless_ping_records_deferred_repo_probe_before_first_request -- --exact`.
+
+Reviewed-session regression selectors: `eval_matrix_reviewed_session_capture_requires_reviewed_flag`, `eval_matrix_reviewed_session_capture_redacts_secrets_in_fixture_and_expectations`, `eval_matrix_reviewed_session_replay_checks_editable_expectations`, `eval_matrix_reviewed_session_mutate_fails_each_tool_call_mutant`, `eval_matrix_reviewed_session_mutate_reports_surviving_weak_fixture`, `eval_matrix_reviewed_session_cli_capture_and_mutate`, `eval_matrix_reviewed_session_cli_loads_session_id_from_sessions_dir`.
+`web_fetch` SSRF selectors: `ssrf_classifier_rejects_private_and_metadata_targets`, `production_policy_refuses_loopback_first_hop`, `rebinding_resolver_connects_only_to_checked_addresses`, `mixed_public_and_private_resolution_is_refused`, `test_policy_fetches_loopback_server`, `web_fetch_streams_chunked_text_through_cap_with_truthful_marker`, `web_fetch_rejects_status_binary_invalid_utf8_and_timeout_without_bodies`, `web_fetch_writes_an_oversized_page_and_does_not_cache_it`.
+Cold identity inventory delivery selectors: `recorded_delivery_prepares_cold_identity_inventory_without_repeating_execution`, `warmed_large_legacy_history_survives_short_identity_scan`, `warmed_identity_scan_waits_for_probe_cache_instead_of_missing`, `identity_probe_cache_rejects_same_length_rewrite_even_with_restored_mtime`.
 
 Destructive-edit selectors: `destructive_edit_threshold_edges_use_strictly_more_than_half`, `destructive_edit_small_files_are_exempt`, `destructive_edit_byte_loss_trips_when_lines_stay`, `destructive_edit_write_of_existing_file_reports_line_loss`, `destructive_edit_loss_percent_defaults_and_parses`, `destructive_edit_approval_card_names_removed_lines`, `yolo_destructive_write_requires_approval`, `auto_review_destructive_write_requires_approval`, `yolo_small_file_rewrite_stays_auto_allowed`, `deny_rule_still_blocks_destructive_write`, `allow_rule_destructive_write_still_requires_approval`, `yolo_reclassify_keeps_destructive_write_card`, `headless_yolo_destructive_write_fails_instead_of_rewriting`.
 
