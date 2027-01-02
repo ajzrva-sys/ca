@@ -97,7 +97,7 @@ Blocked checks: record host install if `codesign` or an installed `ca` is absent
 - [x] M1 baseline counts
 - [x] M2 structs and helper move
 - [x] M3 verification
-- [ ] PR opened, not merged
+- [x] PR opened, not merged: https://github.com/ajzrva-sys/ca/pull/134
 
 M1: `src/main.rs` was 51,576 lines. `--list | wc -l` was 5266 (5264 tests). Baseline full `--bin ca` finished 5220 passed, 0 failed, 44 ignored. The first baseline full run used `CARGO_TARGET_DIR=/tmp/ca-baseline-target` and failed `read_lints_runs_as_an_owned_managed_offline_job` with `Blocking waiting for file lock on build directory`; the same test passed in isolation, and the default-target rerun passed.
 M2: `src/main.rs` is 51,266 lines. `src/turn/mod.rs` is 388 lines.
