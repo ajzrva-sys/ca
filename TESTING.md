@@ -13,7 +13,7 @@ Current install identity is in `CONTINUITY.md`. The qualification sections below
 
 | Command | Status | What it validates |
 |---|---|---|
-| `python3 scripts/check-change.py --selector <name>` | Script in `scripts/check-change.py`. Repeat `--selector`. The admission selector passed in `scratch/check-change/runs/20261113T211937Z-53015/report.json`. | `python3 scripts/check-pyramid.py` on the stable checkout, then `cargo test --locked --offline --bin ca` with those filters, then `cargo fmt --all -- --check`, then `cargo clippy --locked --offline --bin ca -- -D warnings`. A selector does not skip the pyramid stage. Receipt under `scratch/check-change/runs/`. |
+| `python3 scripts/check-change.py --selector <name>` | Script in `scripts/check-change.py`. Repeat `--selector`. The admission selector passed in `scratch/check-change/runs/20261113T211937Z-53015/report.json`. `every_command_id_is_one_feature_map_row` passed in `scratch/check-change/runs/20270101T225854Z-81335/report.json`. | `python3 scripts/check-pyramid.py` on the stable checkout, then `cargo test --locked --offline --bin ca` with those filters, then `cargo fmt --all -- --check`, then `cargo clippy --locked --offline --bin ca -- -D warnings`. Lint includes workspace dependency crates. A selector does not skip the pyramid stage. Receipt under `scratch/check-change/runs/`. |
 | `python3 scripts/check-change.py --selector <name> --all-features --release` | Same script. `--all-features` and `--release` are argparse flags. | The pyramid stage, then the same test and clippy stages with `--all-features`, then `cargo build --release --bin ca --all-features`. |
 | `python3 scripts/check-change.py --prepare-only` | Same script. | Stable checkout and cache preparation. Not a test pass. |
 | `cargo fmt --all -- --check` | Listed in `docs/DEVELOPMENT.md` and `docs/QUALITY.md`. | Formatting. |
@@ -36,6 +36,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 `cargo test --locked --offline --bin ca` does not emit `target/debug/ca`. Linux confinement and isolated-worker unit tests build that helper once through `src/test_ca_bin.rs` (`cargo build --locked --offline --profile test --bin ca`, or `--release` for a release test binary). `CA_LINUX_CONFINE_BIN` and `CA_WORKER_TEST_BIN` still override the path when those files exist. Workspace `cargo test` already builds the binary for integration tests; the unit-test helper covers `--bin ca`.
 
 ## Focused change
+
+Hermetic `ca-automation` lib selectors: `local_sync`, `isolated_cargo_keeps_proxy_argv0_and_host_rustup_home`, `isolated_grants_omit_cargo_credentials_and_sibling_toolchains`, `trusted_proxy_rejects_symlink_to_non_executable_outside_trusted_dirs`, `automation_workflow`, `changed_file_selection_is_focused_except_for_cross_cutting_inputs`, `private_body_keeps_rmeta_while_public_signature_changes_it`, `private_batch_actual_cross_filesystem_metadata_and_faults`. Run `cargo test --locked --offline -p ca-automation --lib` with `< /dev/null`.
 
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
