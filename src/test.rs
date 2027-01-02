@@ -268,7 +268,7 @@ async fn run_agent_turn<B: agent::client::ChatBackend + ?Sized>(
         let mut stream = client.stream_prepared(&prepared).await?;
         let turn = agent::stream::consume_stream(&mut stream, |_| {})
             .await
-            .map_err(anyhow::Error::msg)?;
+            .map_err(|error| anyhow::anyhow!(error.turn_failure_message()))?;
         let retrieved_spans = turn.retrieved_spans;
         let content = turn.content;
         let reasoning = turn.reasoning;

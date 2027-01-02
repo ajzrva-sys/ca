@@ -5,6 +5,11 @@
 Status: Done
 TUI first frame no longer waits on identity-inventory warmup or unheld lock sweeps. Headless `ping` sends the first provider request before the native repository revision and git baseline finish, then joins that work before tools. `ca --doctor --startup` prints the phase breakdown. MCP catalogs are still resolved before tools are offered. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged. This is not the queue.
 
+## Incomplete streamed tool-call finalize
+
+Status: Done
+Interactive streamed tool finalize fails closed with `provider sent an incomplete tool call` when a call is missing id, name, or arguments, or when Finish sees a finalize mismatch. The plan is [BUG-incomplete-streamed-tool-call](docs/exec-plans/completed/BUG-incomplete-streamed-tool-call.md). This is not the queue.
+
 ## Durable turn-journal lock and persist errors
 
 Status: Done

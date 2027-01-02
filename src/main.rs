@@ -119,6 +119,8 @@ mod idle_learning;
 mod image_content;
 #[allow(dead_code)]
 mod image_reencode;
+#[cfg(test)]
+mod incomplete_tool_call_tests;
 mod inference;
 mod inference_artifacts;
 mod instruction_proximity;
@@ -13354,10 +13356,29 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     || state.workflow_execution.is_some(),
                                             )
                                         });
-                                        let repeated_unavailable = finalized_tool_calls
-                                            .as_ref()
-                                            .and_then(|result| result.as_ref().err())
-                                            .cloned();
+                                        if streamed_tool_finalize_is_incomplete(
+                                            state.streaming.is_some(),
+                                            finalized_tool_calls.as_ref(),
+                                        ) {
+                                            fail_interactive_incomplete_tool_call(&mut state);
+                                            let _ = fail_active_workflow_step(
+                                                &mut state,
+                                                &config,
+                                                &session_store,
+                                                &stream_tx,
+                                                &mut cancel_handle,
+                                                crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL,
+                                                true,
+                                            );
+                                            tui.draw(&state)?;
+                                            continue;
+                                        }
+                                        let repeated_unavailable = match finalized_tool_calls.as_ref() {
+                                            Some(Err(
+                                                FinalizeStreamedToolCallsError::RepeatedUnavailable(name),
+                                            )) => Some(name.clone()),
+                                            _ => None,
+                                        };
                                         if let Some(name) = repeated_unavailable {
                                             finish_active_usage(&state, usage::UsageOutcome::Failed);
                                             preserve_failed_assistant(&mut state);
@@ -13409,9 +13430,23 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                             streaming.generation_duration_at(std::time::Instant::now())
                                         });
                                         if let Some(streaming) = state.streaming.take() {
-                                            let (tool_calls, recovered_unavailable) = finalized_tool_calls
-                                                .expect("streaming tool calls were finalized above")
-                                                .expect("repeated unavailable calls returned before completion");
+                                            let Some(Ok((tool_calls, recovered_unavailable))) =
+                                                finalized_tool_calls
+                                            else {
+                                                state.streaming = Some(streaming);
+                                                fail_interactive_incomplete_tool_call(&mut state);
+                                                let _ = fail_active_workflow_step(
+                                                    &mut state,
+                                                    &config,
+                                                    &session_store,
+                                                    &stream_tx,
+                                                    &mut cancel_handle,
+                                                    crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL,
+                                                    true,
+                                                );
+                                                tui.draw(&state)?;
+                                                continue;
+                                            };
                                             let has_tools = !tool_calls.is_empty();
                                             if state.mechanistic_preflight_pending_assessment && !has_tools {
                                                 state.mechanistic_preflight_pending_assessment = false;
@@ -33979,6 +34014,9 @@ fn apply_stream_failure(
             || !streaming.tool_calls.is_empty()
     });
     preserve_failed_assistant(state);
+    if error.is_incomplete_tool_call() {
+        record_incomplete_tool_call_in_transcript(state);
+    }
     state.active_turn_route = None;
     state.turn_start = None;
     state.soft_pause.clear();
@@ -33992,45 +34030,59 @@ fn apply_stream_failure(
     state.retry_boundary = retry_boundary;
     state.active_turn_start_message_count = None;
     let paused = pause_active_goal(state, crate::goal::GoalPauseReason::EvaluationFailed);
-    let mut message = match error {
-        agent::stream::ProviderError::Http { status: 401, .. } => format!(
-            "Authentication rejected for {provider} (HTTP 401). Run /provider setup {provider}, then /retry"
-        ),
-        agent::stream::ProviderError::Http { status: 403, .. } => format!(
-            "Access denied for {provider} (HTTP 403). Check the key or account permissions in /provider setup {provider}, then /retry"
-        ),
-        agent::stream::ProviderError::MissingEnvironment(variable) => format!(
-            "Environment variable {variable} is not set for {provider}. Run /provider setup {provider}, then /retry"
-        ),
-        _ if output_started => format!("Output interrupted ({provider} · {}). /errors · /retry", category.label()),
-        agent::stream::ProviderError::Http {
-            status: 400,
-            body_excerpt,
-        } if dangling_failed_user_turn(state).is_some() => {
-            if let Some(excerpt) = body_excerpt
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-            {
-                let excerpt: String = excerpt.chars().take(96).collect();
-                format!("Request rejected (400) by {provider}: {excerpt}")
-            } else {
-                format!("Request rejected (400) by {provider}. Resend for a clean branch.")
+    let mut message = if error.is_incomplete_tool_call() {
+        crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL.to_string()
+    } else {
+        match error {
+            agent::stream::ProviderError::Http { status: 401, .. } => format!(
+                "Authentication rejected for {provider} (HTTP 401). Run /provider setup {provider}, then /retry"
+            ),
+            agent::stream::ProviderError::Http { status: 403, .. } => format!(
+                "Access denied for {provider} (HTTP 403). Check the key or account permissions in /provider setup {provider}, then /retry"
+            ),
+            agent::stream::ProviderError::MissingEnvironment(variable) => format!(
+                "Environment variable {variable} is not set for {provider}. Run /provider setup {provider}, then /retry"
+            ),
+            _ if output_started => format!(
+                "Output interrupted ({provider} · {}). /errors · /retry",
+                category.label()
+            ),
+            agent::stream::ProviderError::Http {
+                status: 400,
+                body_excerpt,
+            } if dangling_failed_user_turn(state).is_some() => {
+                if let Some(excerpt) = body_excerpt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    let excerpt: String = excerpt.chars().take(96).collect();
+                    format!("Request rejected (400) by {provider}: {excerpt}")
+                } else {
+                    format!("Request rejected (400) by {provider}. Resend for a clean branch.")
+                }
             }
+            agent::stream::ProviderError::Transport(_)
+            | agent::stream::ProviderError::Http {
+                status: 429 | 500 | 502 | 503 | 504,
+                ..
+            } if dangling_failed_user_turn(state).is_some() => {
+                format!(
+                    "No reply ({provider} · {}). /errors · /retry",
+                    category.label()
+                )
+            }
+            _ if dangling_failed_user_turn(state).is_some() => {
+                format!(
+                    "Request failed ({provider} · {}). /errors · /retry",
+                    category.label()
+                )
+            }
+            _ => format!(
+                "Continuation failed ({provider} · {}). /errors · /retry",
+                category.label()
+            ),
         }
-        agent::stream::ProviderError::Transport(_)
-        | agent::stream::ProviderError::Http {
-            status: 429 | 500 | 502 | 503 | 504,
-            ..
-        } if dangling_failed_user_turn(state).is_some() => {
-            format!(
-                "No reply ({provider} · {}). /errors · /retry", category.label()
-            )
-        }
-        _ if dangling_failed_user_turn(state).is_some() => {
-            format!("Request failed ({provider} · {}). /errors · /retry", category.label())
-        }
-        _ => format!("Continuation failed ({provider} · {}). /errors · /retry", category.label()),
     };
     if paused {
         message.push_str(". Goal paused; run /goal resume after repairing the failure");
@@ -34055,6 +34107,9 @@ fn safe_provider_failure(provider: &str, error: &agent::stream::ProviderError) -
             if detail.starts_with("Primary sign-in failed") =>
         {
             detail.clone()
+        }
+        error if error.is_incomplete_tool_call() => {
+            crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL.to_string()
         }
         _ => format!(
             "provider {provider} failed: {}",
@@ -37152,11 +37207,76 @@ fn streamed_tool_calls_for_finalization(streaming: &StreamingState) -> Vec<Parti
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FinalizeStreamedToolCallsError {
+    Incomplete,
+    RepeatedUnavailable(String),
+}
+
+fn streamed_partial_tool_call_complete(call: &PartialToolCall) -> bool {
+    call.id.as_deref().is_some_and(|id| !id.is_empty())
+        && call.name.as_deref().is_some_and(|name| !name.is_empty())
+        && agent::stream::normalized_tool_arguments(&call.arguments).is_ok()
+}
+
+fn streamed_tool_finalize_is_incomplete(
+    streaming_present: bool,
+    finalized: Option<&Result<(Vec<ToolCall>, bool), FinalizeStreamedToolCallsError>>,
+) -> bool {
+    matches!(
+        (streaming_present, finalized),
+        (true, Some(Err(FinalizeStreamedToolCallsError::Incomplete)))
+            | (true, None)
+            | (false, Some(_))
+    )
+}
+
+fn record_incomplete_tool_call_in_transcript(state: &mut AppState) {
+    let message = crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL;
+    if state
+        .messages
+        .last()
+        .is_some_and(|last| last.content == message)
+    {
+        return;
+    }
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: message.into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: chrono::Utc::now(),
+        response_items: Vec::new(),
+    });
+}
+
+fn fail_interactive_incomplete_tool_call(state: &mut AppState) {
+    finish_active_usage(state, usage::UsageOutcome::Failed);
+    preserve_failed_assistant(state);
+    record_incomplete_tool_call_in_transcript(state);
+    state.active_turn_route = None;
+    state.turn_start = None;
+    state.soft_pause.clear();
+    reset_loop_guard_state(state);
+    state.turn_lifecycle.fail();
+    state.outcome_tracker.record_failure();
+    state.retry_boundary = replay_retry_boundary(state);
+    state.active_turn_start_message_count = None;
+    state.status_message = Some(crate::agent::stream::INCOMPLETE_PROVIDER_TOOL_CALL.into());
+}
+
 fn finalize_streamed_tool_calls(
     partial: Vec<PartialToolCall>,
     advertised: &std::collections::HashSet<String>,
     recovery_already_used: bool,
-) -> Result<(Vec<ToolCall>, bool), String> {
+) -> Result<(Vec<ToolCall>, bool), FinalizeStreamedToolCallsError> {
+    if partial
+        .iter()
+        .any(|call| !streamed_partial_tool_call_complete(call))
+    {
+        return Err(FinalizeStreamedToolCallsError::Incomplete);
+    }
     let first_unavailable = partial.iter().find_map(|call| {
         call.name
             .as_ref()
@@ -37164,39 +37284,47 @@ fn finalize_streamed_tool_calls(
     });
     if recovery_already_used {
         if let Some(name) = first_unavailable {
-            return Err(name.clone());
+            return Err(FinalizeStreamedToolCallsError::RepeatedUnavailable(
+                name.clone(),
+            ));
         }
     }
     let recovered = first_unavailable.is_some();
     let rejection = recovered.then(|| unavailable_tool_result(advertised));
-    let calls = partial
-        .into_iter()
-        .map(|partial| {
-            let name = partial.name.unwrap_or_default();
-            let available = advertised.contains(name.as_str());
-            let (arguments, arguments_retrieved_spans) =
-                agent::stream::restored_tool_arguments_with_spans(&partial.arguments);
-            ToolCall {
-                observation: None,
-                output_source: None,
-                arguments_retrieved_spans,
-                id: partial.id.unwrap_or_default(),
-                name,
-                arguments,
-                status: if available {
-                    ToolStatus::Running
-                } else {
-                    ToolStatus::Error
-                },
-                output: (!available).then(|| {
-                    rejection
-                        .clone()
-                        .unwrap_or_else(|| unavailable_tool_result(advertised))
-                }),
-                started_at: Some(chrono::Utc::now()),
-            }
-        })
-        .collect();
+    let mut calls = Vec::with_capacity(partial.len());
+    for partial in partial {
+        let Some(id) = partial.id.filter(|id| !id.is_empty()) else {
+            return Err(FinalizeStreamedToolCallsError::Incomplete);
+        };
+        let Some(name) = partial.name.filter(|name| !name.is_empty()) else {
+            return Err(FinalizeStreamedToolCallsError::Incomplete);
+        };
+        let Ok(normalized) = agent::stream::normalized_tool_arguments(&partial.arguments) else {
+            return Err(FinalizeStreamedToolCallsError::Incomplete);
+        };
+        let available = advertised.contains(name.as_str());
+        let (arguments, arguments_retrieved_spans) =
+            agent::stream::restored_tool_arguments_with_spans(&normalized);
+        calls.push(ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans,
+            id,
+            name,
+            arguments,
+            status: if available {
+                ToolStatus::Running
+            } else {
+                ToolStatus::Error
+            },
+            output: (!available).then(|| {
+                rejection
+                    .clone()
+                    .unwrap_or_else(|| unavailable_tool_result(advertised))
+            }),
+            started_at: Some(chrono::Utc::now()),
+        });
+    }
     Ok((calls, recovered))
 }
 
@@ -58901,7 +59029,9 @@ model = "base"
 
         assert_eq!(
             finalize_streamed_tool_calls(partial, &advertised, true),
-            Err("search_files".to_string())
+            Err(FinalizeStreamedToolCallsError::RepeatedUnavailable(
+                "search_files".to_string()
+            ))
         );
     }
 
