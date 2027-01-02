@@ -34,6 +34,7 @@ fn runtime() -> &'static RwLock<Runtime> {
 #[cfg(test)]
 tokio::task_local! {
     static TEST_CONFIG: FormatterConfig;
+    static TEST_STDIN_WRITE_DELAY: std::time::Duration;
 }
 
 #[cfg(test)]
@@ -42,6 +43,14 @@ pub(crate) async fn with_test_config<T>(
     work: impl std::future::Future<Output = T>,
 ) -> T {
     TEST_CONFIG.scope(config, work).await
+}
+
+#[cfg(test)]
+async fn with_stdin_write_delay<T>(
+    delay: std::time::Duration,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    TEST_STDIN_WRITE_DELAY.scope(delay, work).await
 }
 impl FormatterConfig {
     pub fn is_default(&self) -> bool {
@@ -417,16 +426,19 @@ async fn run(
     let stdout = child.stdout.take().ok_or("formatter stdout unavailable")?;
     let work = async {
         let write = async {
-            stdin
-                .write_all(input.as_bytes())
-                .await
-                .map_err(|_| "formatter stdin failed")?;
-            stdin
-                .shutdown()
-                .await
-                .map_err(|_| "formatter stdin failed")?;
+            #[cfg(test)]
+            if let Ok(delay) = TEST_STDIN_WRITE_DELAY.try_with(|delay| *delay) {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            let write_result = async {
+                stdin_write(&mut stdin, input.as_bytes()).await?;
+                stdin_shutdown(&mut stdin).await
+            }
+            .await;
             drop(stdin);
-            Ok::<_, String>(())
+            write_result
         };
         let read = async {
             let mut bytes = Vec::new();
@@ -436,11 +448,13 @@ async fn run(
                 .await
                 .map_err(|_| "formatter output failed")?;
             if bytes.len() > crate::undo::MAX_UNDO_FILE_BYTES {
-                return Err("formatter output exceeds file-size bound".into());
+                return Err("formatter output exceeds file-size bound".to_string());
             }
-            String::from_utf8(bytes).map_err(|_| "formatter returned invalid UTF-8".into())
+            String::from_utf8(bytes).map_err(|_| "formatter returned invalid UTF-8".to_string())
         };
-        let (_, output) = tokio::try_join!(write, read)?;
+        let (write_result, read_result) = tokio::join!(write, read);
+        let output = read_result?;
+        write_result?;
         if !child
             .wait()
             .await
@@ -454,6 +468,26 @@ async fn run(
     tokio::time::timeout(std::time::Duration::from_secs(10), work)
         .await
         .map_err(|_| "formatter timed out".to_string())?
+}
+
+fn stdin_closed(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::BrokenPipe
+}
+
+async fn stdin_write(stdin: &mut tokio::process::ChildStdin, input: &[u8]) -> Result<(), String> {
+    match stdin.write_all(input).await {
+        Ok(()) => Ok(()),
+        Err(error) if stdin_closed(&error) => Ok(()),
+        Err(_) => Err("formatter stdin failed".into()),
+    }
+}
+
+async fn stdin_shutdown(stdin: &mut tokio::process::ChildStdin) -> Result<(), String> {
+    match stdin.shutdown().await {
+        Ok(()) => Ok(()),
+        Err(error) if stdin_closed(&error) => Ok(()),
+        Err(_) => Err("formatter stdin failed".into()),
+    }
 }
 
 #[cfg(test)]
@@ -541,16 +575,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("candidate.txt");
         let workspace = crate::workspace::WorkspaceContext::discover(temp.path()).unwrap();
-        assert!(run(
+        let oversized = run(
             &["/usr/bin/yes".into()],
             "candidate",
             &file,
             &workspace,
-            crate::sandbox::SandboxMode::PolicyOnly
+            crate::sandbox::SandboxMode::PolicyOnly,
         )
         .await
-        .unwrap_err()
-        .contains("bound"));
+        .unwrap_err();
+        assert!(
+            oversized.contains("bound"),
+            "oversized formatter output was not classified as a bound failure: {oversized}"
+        );
         assert!(run(
             &["/nonexistent/orc290-formatter".into()],
             "candidate",
@@ -560,16 +597,54 @@ mod tests {
         )
         .await
         .is_err());
-        assert!(run(
+        let invalid = run(
             &["/usr/bin/printf".into(), "\\377".into()],
             "candidate",
             &file,
             &workspace,
-            crate::sandbox::SandboxMode::PolicyOnly
+            crate::sandbox::SandboxMode::PolicyOnly,
         )
         .await
-        .unwrap_err()
-        .contains("UTF-8"));
+        .unwrap_err();
+        assert!(
+            invalid.contains("UTF-8"),
+            "invalid formatter output was not classified as UTF-8: {invalid}"
+        );
+        assert!(!file.exists());
+    }
+    #[tokio::test]
+    async fn orc290_formatter_classifies_stdout_after_child_closes_stdin() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("candidate.txt");
+        let workspace = crate::workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        with_stdin_write_delay(std::time::Duration::from_millis(50), async {
+            let invalid = run(
+                &["/usr/bin/printf".into(), "\\377".into()],
+                "candidate",
+                &file,
+                &workspace,
+                crate::sandbox::SandboxMode::PolicyOnly,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                invalid.contains("UTF-8"),
+                "closed stdin hid the UTF-8 classifier: {invalid}"
+            );
+            assert_eq!(
+                run(
+                    &["/usr/bin/printf".into(), "FORMATTED".into()],
+                    "candidate",
+                    &file,
+                    &workspace,
+                    crate::sandbox::SandboxMode::PolicyOnly
+                )
+                .await
+                .unwrap(),
+                "FORMATTED"
+            );
+        })
+        .await;
         assert!(!file.exists());
     }
     #[cfg(unix)]

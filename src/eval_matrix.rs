@@ -2,6 +2,8 @@
 //! catalog, the committed frozen suite, or a benchmark manifest that names a family.
 //! Failed-session regression fixtures capture recorded replies and rebuilt
 //! outbound requests, then replay them offline.
+//! Reviewed-session capture writes the same fixture plus an editable expectations
+//! file, and `--mutate` checks that tool-call mutants fail that fixture.
 //! Paired comparison samples one shared task set with a fixed seed, stratifies
 //! by difficulty, and reports pass rates, deltas, and confidence intervals.
 use anyhow::{bail, Context, Result};
@@ -13,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const FAILED_SESSION_REGRESSION_SCHEMA: &str = "ca.failed-session-regression.v1";
+pub const REVIEWED_SESSION_EXPECTATIONS_SCHEMA: &str = "ca.reviewed-session-expectations.v1";
 const REDACTED: &str = "[REDACTED]";
 const MAX_DIFF_CHARS: usize = 160;
 const VOLATILE_KEYS: &[&str] = &[
@@ -271,7 +274,7 @@ impl RegressionReplayReport {
 #[derive(Debug, Parser)]
 #[command(
     name = "ca eval-matrix",
-    about = "Export, replay, or compare offline eval-matrix fixtures"
+    about = "Export, capture, replay, mutate, or compare offline eval-matrix fixtures"
 )]
 pub struct EvalMatrixCliArgs {
     #[command(subcommand)]
@@ -285,10 +288,34 @@ enum EvalMatrixCommand {
         session_file: PathBuf,
         #[arg(long, value_name = "PATH")]
         out: PathBuf,
+        #[arg(long)]
+        reviewed: bool,
+        #[arg(long, value_name = "PATH")]
+        expectations: Option<PathBuf>,
+    },
+    Capture {
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        session_file: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        sessions_dir: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        #[arg(long)]
+        reviewed: bool,
+        #[arg(long, value_name = "PATH")]
+        expectations: Option<PathBuf>,
     },
     Replay {
         #[arg(long, value_name = "PATH")]
         fixture: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        expectations: Option<PathBuf>,
+        #[arg(long)]
+        mutate: bool,
+        #[arg(long, value_name = "PATH")]
+        workspace: Option<PathBuf>,
     },
     Compare {
         #[arg(long, value_name = "PATH")]
@@ -320,25 +347,89 @@ pub fn run_eval_matrix_cli(cli: EvalMatrixCliArgs) -> i32 {
 
 fn run_eval_matrix_cli_inner(cli: EvalMatrixCliArgs) -> Result<()> {
     match cli.command {
-        EvalMatrixCommand::Export { session_file, out } => {
-            let fixture = capture_failed_session_fixture_file(&session_file)?;
-            write_failed_session_fixture(&out, &fixture)?;
-            println!("wrote {} steps to {}", fixture.steps.len(), out.display());
-            Ok(())
+        EvalMatrixCommand::Export {
+            session_file,
+            out,
+            reviewed,
+            expectations,
+        } => {
+            if reviewed {
+                write_captured_session(
+                    &load_session_from_path(&session_file)?,
+                    &out,
+                    true,
+                    expectations.as_deref(),
+                )
+            } else {
+                let fixture = capture_failed_session_fixture_file(&session_file)?;
+                write_failed_session_fixture(&out, &fixture)?;
+                println!("wrote {} steps to {}", fixture.steps.len(), out.display());
+                Ok(())
+            }
         }
-        EvalMatrixCommand::Replay { fixture } => {
+        EvalMatrixCommand::Capture {
+            session,
+            session_file,
+            sessions_dir,
+            out,
+            reviewed,
+            expectations,
+        } => {
+            if !reviewed {
+                bail!("capture requires --reviewed after the session is reviewed");
+            }
+            let loaded = load_capture_session(
+                session.as_deref(),
+                session_file.as_deref(),
+                sessions_dir.as_deref(),
+            )?;
+            write_captured_session(&loaded, &out, true, expectations.as_deref())
+        }
+        EvalMatrixCommand::Replay {
+            fixture,
+            expectations,
+            mutate,
+            workspace,
+        } => {
             let loaded = load_failed_session_fixture(&fixture)?;
             let report = replay_failed_session_fixture(&loaded)?;
-            if report.passed {
-                println!("offline regression passed: {} steps", report.steps_checked);
-                Ok(())
-            } else {
+            if !report.passed {
                 bail!(
                     "{}",
                     report
                         .failure_message()
                         .unwrap_or_else(|| "offline regression failed".into())
                 )
+            }
+            let expectations_path = expectations
+                .clone()
+                .or_else(|| existing_expectations_path(&fixture));
+            if mutate {
+                let expected = match expectations_path.as_deref() {
+                    Some(path) => load_reviewed_expectations(path)?,
+                    None => expectations_from_fixture(&loaded),
+                };
+                let mutation = check_fixture_mutations(&loaded, &expected)?;
+                if mutation.passed {
+                    println!(
+                        "offline regression passed: {} steps; mutation check passed: {} mutants",
+                        report.steps_checked, mutation.mutants_checked
+                    );
+                    Ok(())
+                } else {
+                    bail!("{}", mutation.failure_message())
+                }
+            } else {
+                if let Some(path) = expectations_path.as_deref() {
+                    let expected = load_reviewed_expectations(path)?;
+                    let checked =
+                        check_reviewed_expectations(&loaded, &expected, workspace.as_deref())?;
+                    if !checked.passed {
+                        bail!("{}", checked.failure_message());
+                    }
+                }
+                println!("offline regression passed: {} steps", report.steps_checked);
+                Ok(())
             }
         }
         EvalMatrixCommand::Compare {
@@ -377,7 +468,21 @@ pub fn capture_failed_session_fixture_with_tools(
     session: &crate::session::SessionV2,
     tools: &[crate::agent::client::ToolDef],
 ) -> Result<FailedSessionRegressionFixture> {
-    if !session_failed(session) {
+    capture_session_fixture_with_tools(session, tools, false)
+}
+
+pub fn capture_reviewed_session_fixture(
+    session: &crate::session::SessionV2,
+) -> Result<FailedSessionRegressionFixture> {
+    capture_session_fixture_with_tools(session, &[], true)
+}
+
+pub fn capture_session_fixture_with_tools(
+    session: &crate::session::SessionV2,
+    tools: &[crate::agent::client::ToolDef],
+    reviewed: bool,
+) -> Result<FailedSessionRegressionFixture> {
+    if !reviewed && !session_failed(session) {
         bail!("session is not marked failed");
     }
     let projected = crate::context::messages_for_request(
@@ -446,6 +551,9 @@ pub fn capture_failed_session_fixture_with_tools(
         }
     }
     if !saw_reply {
+        if reviewed {
+            bail!("session has no recorded model reply");
+        }
         bail!("failed session has no recorded model reply");
     }
     Ok(FailedSessionRegressionFixture {
@@ -453,7 +561,7 @@ pub fn capture_failed_session_fixture_with_tools(
         session_id: session.id.to_string(),
         provider: session.provider.clone(),
         model: session.model.clone(),
-        failed: true,
+        failed: session_failed(session),
         tools: tools
             .iter()
             .map(|tool| serde_json::to_value(tool).unwrap_or(Value::Null))
@@ -464,10 +572,13 @@ pub fn capture_failed_session_fixture_with_tools(
 }
 
 pub fn capture_failed_session_fixture_file(path: &Path) -> Result<FailedSessionRegressionFixture> {
+    capture_failed_session_fixture(&load_session_from_path(path)?)
+}
+
+fn load_session_from_path(path: &Path) -> Result<crate::session::SessionV2> {
     let bytes =
         std::fs::read(path).with_context(|| format!("read session file {}", path.display()))?;
-    let session = load_session_from_bytes(&bytes)?;
-    capture_failed_session_fixture(&session)
+    load_session_from_bytes(&bytes)
 }
 
 pub fn write_failed_session_fixture(
@@ -503,6 +614,690 @@ pub fn parse_failed_session_fixture(bytes: &[u8]) -> Result<FailedSessionRegress
         bail!("regression fixture has no recorded steps");
     }
     Ok(fixture)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedToolCall {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedToolResult {
+    pub name: String,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FinalFileAssertion {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equals: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedSessionExpectations {
+    pub schema: String,
+    #[serde(default)]
+    pub expected_tool_sequence: Vec<ExpectedToolCall>,
+    #[serde(default)]
+    pub forbidden_tools: Vec<String>,
+    #[serde(default)]
+    pub expected_tool_results: Vec<ExpectedToolResult>,
+    #[serde(default)]
+    pub final_files: Vec<FinalFileAssertion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectationsReport {
+    pub passed: bool,
+    pub failure: Option<String>,
+}
+
+impl ExpectationsReport {
+    pub fn failure_message(&self) -> String {
+        self.failure
+            .clone()
+            .unwrap_or_else(|| "reviewed-session expectations failed".into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationCheckReport {
+    pub passed: bool,
+    pub mutants_checked: usize,
+    pub survivors: Vec<String>,
+    pub failure: Option<String>,
+}
+
+impl MutationCheckReport {
+    pub fn failure_message(&self) -> String {
+        if let Some(failure) = &self.failure {
+            return failure.clone();
+        }
+        if self.survivors.is_empty() {
+            "mutation check failed".into()
+        } else {
+            format!(
+                "weak fixture: mutant survived: {}",
+                self.survivors.join(", ")
+            )
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TraceMutant {
+    Drop { index: usize, name: String },
+    Reorder,
+    AlterArgs { index: usize, name: String },
+    SwapResults,
+}
+
+impl TraceMutant {
+    fn label(&self) -> String {
+        match self {
+            Self::Drop { index, name } => format!("drop[{index}:{name}]"),
+            Self::Reorder => "reorder".into(),
+            Self::AlterArgs { index, name } => format!("alter-args[{index}:{name}]"),
+            Self::SwapResults => "swap-results".into(),
+        }
+    }
+}
+
+pub fn default_expectations_path(fixture: &Path) -> PathBuf {
+    fixture.with_extension("expectations.json")
+}
+
+fn existing_expectations_path(fixture: &Path) -> Option<PathBuf> {
+    let path = default_expectations_path(fixture);
+    path.is_file().then_some(path)
+}
+
+fn load_capture_session(
+    session_id: Option<&str>,
+    session_file: Option<&Path>,
+    sessions_dir: Option<&Path>,
+) -> Result<crate::session::SessionV2> {
+    match (session_id, session_file) {
+        (Some(_), Some(_)) => bail!("pass either --session or --session-file"),
+        (None, None) => bail!("capture requires --session or --session-file"),
+        (None, Some(path)) => load_session_from_path(path),
+        (Some(id), None) => {
+            let dir = match sessions_dir {
+                Some(path) => path.to_path_buf(),
+                None => {
+                    crate::runtime::RuntimePaths::discover()
+                        .context("discover runtime paths")?
+                        .sessions_dir
+                }
+            };
+            crate::session::SessionStore::new(dir)
+                .load(id)
+                .with_context(|| format!("load session {id}"))
+        }
+    }
+}
+
+fn write_captured_session(
+    session: &crate::session::SessionV2,
+    out: &Path,
+    reviewed: bool,
+    expectations: Option<&Path>,
+) -> Result<()> {
+    let fixture = if reviewed {
+        capture_reviewed_session_fixture(session)?
+    } else {
+        capture_failed_session_fixture(session)?
+    };
+    write_failed_session_fixture(out, &fixture)?;
+    if reviewed {
+        let expected = expectations_from_fixture(&fixture);
+        let expectations_path = expectations
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_expectations_path(out));
+        write_reviewed_expectations(&expectations_path, &expected)?;
+        println!(
+            "wrote {} steps to {} and expectations to {}",
+            fixture.steps.len(),
+            out.display(),
+            expectations_path.display()
+        );
+    } else {
+        println!("wrote {} steps to {}", fixture.steps.len(), out.display());
+    }
+    Ok(())
+}
+
+pub fn expectations_from_fixture(
+    fixture: &FailedSessionRegressionFixture,
+) -> ReviewedSessionExpectations {
+    let mut expected_tool_sequence = Vec::new();
+    let mut expected_tool_results = Vec::new();
+    let mut final_files = BTreeMap::new();
+    for event in &fixture.events {
+        match event {
+            RegressionEvent::Assistant { tool_calls, .. } => {
+                for call in tool_calls {
+                    expected_tool_sequence.push(ExpectedToolCall {
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    });
+                    record_file_assertion(&mut final_files, call);
+                }
+            }
+            RegressionEvent::ToolResults { results } => {
+                for result in results {
+                    expected_tool_results.push(ExpectedToolResult {
+                        name: result.name.clone(),
+                        output: result.output.clone(),
+                        status: result.status.clone(),
+                    });
+                }
+            }
+            RegressionEvent::User { .. } => {}
+        }
+    }
+    ReviewedSessionExpectations {
+        schema: REVIEWED_SESSION_EXPECTATIONS_SCHEMA.into(),
+        expected_tool_sequence,
+        forbidden_tools: Vec::new(),
+        expected_tool_results,
+        final_files: final_files.into_values().collect(),
+    }
+}
+
+fn record_file_assertion(
+    final_files: &mut BTreeMap<String, FinalFileAssertion>,
+    call: &RecordedToolCall,
+) {
+    let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
+        return;
+    };
+    let Some(path) = args.get("path").and_then(Value::as_str) else {
+        return;
+    };
+    if call.name == "write_file" {
+        if let Some(content) = args.get("content").and_then(Value::as_str) {
+            final_files.insert(
+                path.to_string(),
+                FinalFileAssertion {
+                    path: path.to_string(),
+                    equals: Some(redact_text(content)),
+                    contains: None,
+                },
+            );
+        }
+        return;
+    }
+    if call.name == "edit_file" || call.name == "search_replace" {
+        if let Some(new_string) = args.get("new_string").and_then(Value::as_str) {
+            final_files.insert(
+                path.to_string(),
+                FinalFileAssertion {
+                    path: path.to_string(),
+                    equals: None,
+                    contains: Some(redact_text(new_string)),
+                },
+            );
+        }
+    }
+}
+
+pub fn write_reviewed_expectations(
+    path: &Path,
+    expectations: &ReviewedSessionExpectations,
+) -> Result<()> {
+    let mut value = serde_json::to_value(expectations).context("serialize expectations")?;
+    redact_and_strip_value(&mut value);
+    let mut bytes = serde_json::to_vec_pretty(&value).context("encode expectations")?;
+    bytes.push(b'\n');
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create expectations directory {}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, bytes)
+        .with_context(|| format!("write expectations {}", path.display()))?;
+    Ok(())
+}
+
+pub fn load_reviewed_expectations(path: &Path) -> Result<ReviewedSessionExpectations> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("read expectations {}", path.display()))?;
+    parse_reviewed_expectations(&bytes)
+}
+
+pub fn parse_reviewed_expectations(bytes: &[u8]) -> Result<ReviewedSessionExpectations> {
+    let expectations: ReviewedSessionExpectations =
+        serde_json::from_slice(bytes).context("expectations JSON")?;
+    if expectations.schema != REVIEWED_SESSION_EXPECTATIONS_SCHEMA {
+        bail!("unsupported reviewed-session expectations schema");
+    }
+    Ok(expectations)
+}
+
+pub fn check_reviewed_expectations(
+    fixture: &FailedSessionRegressionFixture,
+    expectations: &ReviewedSessionExpectations,
+    workspace: Option<&Path>,
+) -> Result<ExpectationsReport> {
+    if expectations.schema != REVIEWED_SESSION_EXPECTATIONS_SCHEMA {
+        bail!("unsupported reviewed-session expectations schema");
+    }
+    let observed = observed_trace(fixture);
+    if observed.sequence != expectations.expected_tool_sequence {
+        return Ok(ExpectationsReport {
+            passed: false,
+            failure: Some(format!(
+                "expected tool sequence {:?}, observed {:?}",
+                tool_names(&expectations.expected_tool_sequence),
+                tool_names(&observed.sequence)
+            )),
+        });
+    }
+    if !expectations.expected_tool_results.is_empty()
+        && observed.results != expectations.expected_tool_results
+    {
+        return Ok(ExpectationsReport {
+            passed: false,
+            failure: Some("expected tool results diverged from the recorded trace".into()),
+        });
+    }
+    for forbidden in &expectations.forbidden_tools {
+        if observed.sequence.iter().any(|call| call.name == *forbidden) {
+            return Ok(ExpectationsReport {
+                passed: false,
+                failure: Some(format!("forbidden tool {forbidden} appeared in the trace")),
+            });
+        }
+    }
+    for assertion in &expectations.final_files {
+        if let Some(workspace) = workspace {
+            let path = workspace.join(&assertion.path);
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("read final file {}", path.display()))?;
+            if let Some(equals) = &assertion.equals {
+                if content != *equals {
+                    return Ok(ExpectationsReport {
+                        passed: false,
+                        failure: Some(format!(
+                            "final file {} did not match equals",
+                            assertion.path
+                        )),
+                    });
+                }
+            }
+            if let Some(contains) = &assertion.contains {
+                if !content.contains(contains) {
+                    return Ok(ExpectationsReport {
+                        passed: false,
+                        failure: Some(format!(
+                            "final file {} did not contain expected text",
+                            assertion.path
+                        )),
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some(equals) = &assertion.equals {
+            match observed.files.get(&assertion.path) {
+                Some(actual) if actual == equals => {}
+                Some(_) => {
+                    return Ok(ExpectationsReport {
+                        passed: false,
+                        failure: Some(format!(
+                            "final file {} content diverged from the recorded write",
+                            assertion.path
+                        )),
+                    });
+                }
+                None => {
+                    return Ok(ExpectationsReport {
+                        passed: false,
+                        failure: Some(format!(
+                            "final file {} was not written in the recorded trace",
+                            assertion.path
+                        )),
+                    });
+                }
+            }
+        }
+        if let Some(contains) = &assertion.contains {
+            match observed.files.get(&assertion.path) {
+                Some(actual) if actual.contains(contains) => {}
+                Some(_) => {
+                    return Ok(ExpectationsReport {
+                        passed: false,
+                        failure: Some(format!(
+                            "final file {} did not contain expected text",
+                            assertion.path
+                        )),
+                    });
+                }
+                None => {
+                    if !observed
+                        .edit_contains
+                        .get(&assertion.path)
+                        .is_some_and(|text| text.contains(contains) || contains.contains(text))
+                    {
+                        return Ok(ExpectationsReport {
+                            passed: false,
+                            failure: Some(format!(
+                                "final file {} has no recorded write or edit containing the expected text",
+                                assertion.path
+                            )),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(ExpectationsReport {
+        passed: true,
+        failure: None,
+    })
+}
+
+struct ObservedTrace {
+    sequence: Vec<ExpectedToolCall>,
+    results: Vec<ExpectedToolResult>,
+    files: BTreeMap<String, String>,
+    edit_contains: BTreeMap<String, String>,
+}
+
+fn observed_trace(fixture: &FailedSessionRegressionFixture) -> ObservedTrace {
+    let mut sequence = Vec::new();
+    let mut results = Vec::new();
+    let mut files = BTreeMap::new();
+    let mut edit_contains = BTreeMap::new();
+    for event in &fixture.events {
+        match event {
+            RegressionEvent::Assistant { tool_calls, .. } => {
+                for call in tool_calls {
+                    sequence.push(ExpectedToolCall {
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    });
+                    if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
+                        if let Some(path) = args.get("path").and_then(Value::as_str) {
+                            if call.name == "write_file" {
+                                if let Some(content) = args.get("content").and_then(Value::as_str) {
+                                    files.insert(path.to_string(), content.to_string());
+                                }
+                            }
+                            if call.name == "edit_file" || call.name == "search_replace" {
+                                if let Some(new_string) =
+                                    args.get("new_string").and_then(Value::as_str)
+                                {
+                                    edit_contains.insert(path.to_string(), new_string.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RegressionEvent::ToolResults { results: recorded } => {
+                for result in recorded {
+                    results.push(ExpectedToolResult {
+                        name: result.name.clone(),
+                        output: result.output.clone(),
+                        status: result.status.clone(),
+                    });
+                }
+            }
+            RegressionEvent::User { .. } => {}
+        }
+    }
+    ObservedTrace {
+        sequence,
+        results,
+        files,
+        edit_contains,
+    }
+}
+
+fn tool_names(calls: &[ExpectedToolCall]) -> Vec<&str> {
+    calls.iter().map(|call| call.name.as_str()).collect()
+}
+
+pub fn check_fixture_mutations(
+    fixture: &FailedSessionRegressionFixture,
+    expectations: &ReviewedSessionExpectations,
+) -> Result<MutationCheckReport> {
+    let baseline = check_reviewed_expectations(fixture, expectations, None)?;
+    if !baseline.passed {
+        return Ok(MutationCheckReport {
+            passed: false,
+            mutants_checked: 0,
+            survivors: Vec::new(),
+            failure: Some(format!(
+                "unmutated fixture failed expectations: {}",
+                baseline.failure_message()
+            )),
+        });
+    }
+    let mutants = trace_mutants(fixture);
+    if mutants.is_empty() {
+        bail!("mutation check requires at least one recorded tool call");
+    }
+    let mut survivors = Vec::new();
+    for mutant in &mutants {
+        let mutated = apply_trace_mutant(fixture, mutant)?;
+        let report = check_reviewed_expectations(&mutated, expectations, None)?;
+        if report.passed {
+            survivors.push(mutant.label());
+        }
+    }
+    Ok(MutationCheckReport {
+        passed: survivors.is_empty(),
+        mutants_checked: mutants.len(),
+        survivors,
+        failure: None,
+    })
+}
+
+fn trace_mutants(fixture: &FailedSessionRegressionFixture) -> Vec<TraceMutant> {
+    let calls = recorded_tool_calls(fixture);
+    let mut mutants = Vec::new();
+    for (index, call) in calls.iter().enumerate() {
+        mutants.push(TraceMutant::Drop {
+            index,
+            name: call.name.clone(),
+        });
+        mutants.push(TraceMutant::AlterArgs {
+            index,
+            name: call.name.clone(),
+        });
+    }
+    if calls.len() >= 2 {
+        mutants.push(TraceMutant::Reorder);
+        if recorded_tool_results_from_fixture(fixture).len() >= 2 {
+            mutants.push(TraceMutant::SwapResults);
+        }
+    }
+    mutants
+}
+
+fn recorded_tool_calls(fixture: &FailedSessionRegressionFixture) -> Vec<RecordedToolCall> {
+    fixture
+        .events
+        .iter()
+        .flat_map(|event| match event {
+            RegressionEvent::Assistant { tool_calls, .. } => tool_calls.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn recorded_tool_results_from_fixture(
+    fixture: &FailedSessionRegressionFixture,
+) -> Vec<RecordedToolResult> {
+    fixture
+        .events
+        .iter()
+        .flat_map(|event| match event {
+            RegressionEvent::ToolResults { results } => results.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn apply_trace_mutant(
+    fixture: &FailedSessionRegressionFixture,
+    mutant: &TraceMutant,
+) -> Result<FailedSessionRegressionFixture> {
+    let mut mutated = fixture.clone();
+    match mutant {
+        TraceMutant::Drop { index, .. } => drop_tool_call(&mut mutated, *index)?,
+        TraceMutant::Reorder => reorder_tool_calls(&mut mutated)?,
+        TraceMutant::AlterArgs { index, .. } => alter_tool_args(&mut mutated, *index)?,
+        TraceMutant::SwapResults => swap_tool_results(&mut mutated)?,
+    }
+    sync_step_tool_calls(&mut mutated);
+    Ok(mutated)
+}
+
+fn drop_tool_call(fixture: &mut FailedSessionRegressionFixture, index: usize) -> Result<()> {
+    let mut seen = 0usize;
+    let mut dropped_id = None;
+    for event in &mut fixture.events {
+        if let RegressionEvent::Assistant { tool_calls, .. } = event {
+            if seen + tool_calls.len() > index {
+                let local = index - seen;
+                dropped_id = Some(tool_calls.remove(local).id);
+                break;
+            }
+            seen += tool_calls.len();
+        }
+    }
+    let Some(id) = dropped_id else {
+        bail!("drop mutant index {index} is out of range");
+    };
+    for event in &mut fixture.events {
+        if let RegressionEvent::ToolResults { results } = event {
+            results.retain(|result| result.id != id);
+        }
+    }
+    Ok(())
+}
+
+fn reorder_tool_calls(fixture: &mut FailedSessionRegressionFixture) -> Result<()> {
+    let mut swapped = false;
+    for event in &mut fixture.events {
+        if let RegressionEvent::Assistant { tool_calls, .. } = event {
+            if tool_calls.len() >= 2 {
+                tool_calls.swap(0, 1);
+                swapped = true;
+                break;
+            }
+        }
+    }
+    if !swapped {
+        let mut calls = recorded_tool_calls(fixture);
+        if calls.len() < 2 {
+            bail!("reorder mutant requires two recorded tool calls");
+        }
+        calls.swap(0, 1);
+        rewrite_tool_calls(fixture, &calls);
+    }
+    Ok(())
+}
+
+fn rewrite_tool_calls(fixture: &mut FailedSessionRegressionFixture, calls: &[RecordedToolCall]) {
+    let mut next = 0usize;
+    for event in &mut fixture.events {
+        if let RegressionEvent::Assistant { tool_calls, .. } = event {
+            for slot in tool_calls.iter_mut() {
+                if let Some(call) = calls.get(next) {
+                    *slot = call.clone();
+                    next += 1;
+                }
+            }
+        }
+    }
+}
+
+fn alter_tool_args(fixture: &mut FailedSessionRegressionFixture, index: usize) -> Result<()> {
+    let mut seen = 0usize;
+    for event in &mut fixture.events {
+        if let RegressionEvent::Assistant { tool_calls, .. } = event {
+            if seen + tool_calls.len() > index {
+                let local = index - seen;
+                tool_calls[local].arguments = mutated_arguments(&tool_calls[local].arguments);
+                return Ok(());
+            }
+            seen += tool_calls.len();
+        }
+    }
+    bail!("alter-args mutant index {index} is out of range")
+}
+
+fn mutated_arguments(arguments: &str) -> String {
+    if let Ok(mut value) = serde_json::from_str::<Value>(arguments) {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("mutated".into(), Value::Bool(true));
+            return value.to_string();
+        }
+    }
+    format!("{arguments} mutated")
+}
+
+fn swap_tool_results(fixture: &mut FailedSessionRegressionFixture) -> Result<()> {
+    let mut positions = Vec::new();
+    for (event_index, event) in fixture.events.iter().enumerate() {
+        if let RegressionEvent::ToolResults { results } = event {
+            for result_index in 0..results.len() {
+                positions.push((event_index, result_index));
+            }
+        }
+    }
+    if positions.len() < 2 {
+        bail!("swap-results mutant requires two recorded tool results");
+    }
+    let (first_event, first_result) = positions[0];
+    let (second_event, second_result) = positions[1];
+    let first = match &fixture.events[first_event] {
+        RegressionEvent::ToolResults { results } => results[first_result].clone(),
+        _ => bail!("swap-results mutant lost the first tool result"),
+    };
+    let second = match &fixture.events[second_event] {
+        RegressionEvent::ToolResults { results } => results[second_result].clone(),
+        _ => bail!("swap-results mutant lost the second tool result"),
+    };
+    if let RegressionEvent::ToolResults { results } = &mut fixture.events[first_event] {
+        results[first_result].output = second.output;
+        results[first_result].status = second.status;
+    }
+    if let RegressionEvent::ToolResults { results } = &mut fixture.events[second_event] {
+        results[second_result].output = first.output;
+        results[second_result].status = first.status;
+    }
+    Ok(())
+}
+
+fn sync_step_tool_calls(fixture: &mut FailedSessionRegressionFixture) {
+    let mut replies = fixture.events.iter().filter_map(|event| match event {
+        RegressionEvent::Assistant { tool_calls, .. } => Some(tool_calls.clone()),
+        _ => None,
+    });
+    for step in &mut fixture.steps {
+        if let Some(tool_calls) = replies.next() {
+            step.reply.tool_calls = tool_calls;
+        }
+    }
 }
 
 pub fn replay_failed_session_fixture(
@@ -2496,5 +3291,229 @@ mod tests {
         assert_eq!(fs::read(&config).unwrap(), before);
         assert!(!report.config_written);
         assert_eq!(report.disposition, "measurement-only");
+    }
+
+    fn reviewed_session_fixture() -> crate::session::SessionV2 {
+        let user = crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::User,
+            content: "write two files".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        };
+        let assistant = crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![
+                crate::app::ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "call_1".into(),
+                    name: "write_file".into(),
+                    arguments: "{\"path\":\"notes.txt\",\"content\":\"hello\"}".into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: crate::app::ToolStatus::Done,
+                    output: Some("wrote notes.txt".into()),
+                    started_at: None,
+                },
+                crate::app::ToolCall {
+                    observation: None,
+                    output_source: None,
+                    id: "call_2".into(),
+                    name: "write_file".into(),
+                    arguments: "{\"path\":\"other.txt\",\"content\":\"world\"}".into(),
+                    arguments_retrieved_spans: Vec::new(),
+                    status: crate::app::ToolStatus::Done,
+                    output: Some("wrote other.txt".into()),
+                    started_at: None,
+                },
+            ]),
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        };
+        let follow = crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: crate::app::Role::Assistant,
+            content: "wrote the files".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        };
+        crate::session::SessionV4::new(
+            "reviewed regression",
+            ".",
+            "fixture",
+            "fixture-model",
+            vec![user, assistant, follow],
+        )
+    }
+
+    #[test]
+    fn eval_matrix_reviewed_session_capture_requires_reviewed_flag() {
+        let session = reviewed_session_fixture();
+        let error = capture_failed_session_fixture(&session)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("session is not marked failed"), "{error}");
+        let fixture = capture_reviewed_session_fixture(&session).unwrap();
+        assert!(!fixture.failed);
+        assert_eq!(fixture.steps.len(), 2);
+        let expected = expectations_from_fixture(&fixture);
+        assert_eq!(expected.expected_tool_sequence.len(), 2);
+        assert_eq!(expected.expected_tool_sequence[0].name, "write_file");
+        assert_eq!(expected.final_files.len(), 2);
+    }
+
+    #[test]
+    fn eval_matrix_reviewed_session_capture_redacts_secrets_in_fixture_and_expectations() {
+        let mut session = reviewed_session_fixture();
+        session.messages[0].content =
+            "write two files\napi_key=super-secret-token\nAuthorization: Bearer abc.def".into();
+        session.messages[1].tool_calls.as_mut().unwrap()[0].arguments =
+            "{\"path\":\"notes.txt\",\"content\":\"hello api_key=sk-live-secret\"}".into();
+        let fixture = capture_reviewed_session_fixture(&session).unwrap();
+        let expected = expectations_from_fixture(&fixture);
+        let temp = tempfile::tempdir().unwrap();
+        let fixture_path = temp.path().join("reviewed.regression.json");
+        let expectations_path = temp.path().join("reviewed.regression.expectations.json");
+        write_failed_session_fixture(&fixture_path, &fixture).unwrap();
+        write_reviewed_expectations(&expectations_path, &expected).unwrap();
+        let written_fixture = fs::read_to_string(&fixture_path).unwrap();
+        let written_expectations = fs::read_to_string(&expectations_path).unwrap();
+        for secret in ["super-secret-token", "abc.def", "sk-live-secret"] {
+            assert!(
+                !written_fixture.contains(secret),
+                "fixture leaked {secret}: {written_fixture}"
+            );
+            assert!(
+                !written_expectations.contains(secret),
+                "expectations leaked {secret}: {written_expectations}"
+            );
+        }
+        assert!(written_fixture.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn eval_matrix_reviewed_session_replay_checks_editable_expectations() {
+        let session = reviewed_session_fixture();
+        let fixture = capture_reviewed_session_fixture(&session).unwrap();
+        let replay = replay_failed_session_fixture(&fixture).unwrap();
+        assert!(replay.passed, "{:?}", replay.failure_message());
+        let mut expected = expectations_from_fixture(&fixture);
+        let passed = check_reviewed_expectations(&fixture, &expected, None).unwrap();
+        assert!(passed.passed, "{}", passed.failure_message());
+        expected.forbidden_tools.push("write_file".into());
+        let failed = check_reviewed_expectations(&fixture, &expected, None).unwrap();
+        assert!(!failed.passed);
+        assert!(failed
+            .failure_message()
+            .contains("forbidden tool write_file"));
+        expected.forbidden_tools.clear();
+        expected.expected_tool_sequence[0].name = "read_file".into();
+        let sequence = check_reviewed_expectations(&fixture, &expected, None).unwrap();
+        assert!(!sequence.passed);
+        assert!(sequence
+            .failure_message()
+            .contains("expected tool sequence"));
+    }
+
+    #[test]
+    fn eval_matrix_reviewed_session_mutate_fails_each_tool_call_mutant() {
+        let session = reviewed_session_fixture();
+        let fixture = capture_reviewed_session_fixture(&session).unwrap();
+        let expected = expectations_from_fixture(&fixture);
+        let report = check_fixture_mutations(&fixture, &expected).unwrap();
+        assert!(report.passed, "{}", report.failure_message());
+        assert!(report.mutants_checked >= 4, "{}", report.mutants_checked);
+        assert!(report.survivors.is_empty());
+    }
+
+    #[test]
+    fn eval_matrix_reviewed_session_mutate_reports_surviving_weak_fixture() {
+        let session = reviewed_session_fixture();
+        let fixture = capture_reviewed_session_fixture(&session).unwrap();
+        let mut weak = expectations_from_fixture(&fixture);
+        weak.expected_tool_results.clear();
+        weak.final_files.clear();
+        let report = check_fixture_mutations(&fixture, &weak).unwrap();
+        assert!(!report.passed);
+        assert!(!report.survivors.is_empty());
+        assert!(report.failure_message().contains("weak fixture"));
+        assert!(report.failure_message().contains("mutant survived"));
+    }
+
+    #[test]
+    fn eval_matrix_reviewed_session_cli_capture_and_mutate() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = reviewed_session_fixture();
+        let session_path = temp.path().join("session.json");
+        fs::write(&session_path, serde_json::to_vec(&session).unwrap()).unwrap();
+        let fixture_path = temp.path().join("reviewed.regression.json");
+        let capture = parse_eval_matrix_cli([
+            "ca eval-matrix",
+            "capture",
+            "--session-file",
+            session_path.to_str().unwrap(),
+            "--reviewed",
+            "--out",
+            fixture_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(run_eval_matrix_cli(capture), 0);
+        let expectations_path = default_expectations_path(&fixture_path);
+        assert!(fixture_path.is_file());
+        assert!(expectations_path.is_file());
+        let replay = parse_eval_matrix_cli([
+            "ca eval-matrix",
+            "replay",
+            "--fixture",
+            fixture_path.to_str().unwrap(),
+            "--mutate",
+        ])
+        .unwrap();
+        assert_eq!(run_eval_matrix_cli(replay), 0);
+
+        let denied = parse_eval_matrix_cli([
+            "ca eval-matrix",
+            "capture",
+            "--session-file",
+            session_path.to_str().unwrap(),
+            "--out",
+            fixture_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(run_eval_matrix_cli(denied), 1);
+    }
+
+    #[test]
+    fn eval_matrix_reviewed_session_cli_loads_session_id_from_sessions_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let mut session = reviewed_session_fixture();
+        let store = crate::session::SessionStore::new(&sessions);
+        store.save(&mut session).unwrap();
+        let fixture_path = temp.path().join("from-id.regression.json");
+        let capture = parse_eval_matrix_cli([
+            "ca eval-matrix",
+            "capture",
+            "--session",
+            &session.id.to_string(),
+            "--sessions-dir",
+            sessions.to_str().unwrap(),
+            "--reviewed",
+            "--out",
+            fixture_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(run_eval_matrix_cli(capture), 0);
+        let loaded = load_failed_session_fixture(&fixture_path).unwrap();
+        assert_eq!(loaded.session_id, session.id.to_string());
+        assert!(!loaded.failed);
     }
 }
