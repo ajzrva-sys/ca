@@ -1158,7 +1158,7 @@ struct RawCliArgs {
     #[arg(long)]
     show_thinking: bool,
 
-    /// Automatically execute read-only tools in headless mode using CA-local safe-tool evaluation (not a remote classifier)
+    /// Auto-run local tools, including file writes and shell commands, inside the sandbox. Still asks for network, privilege, external communication, destructive edits, provenance-held fetches, checkpoints, and deny/ask rules. Headless defaults to require-approval unless this flag or --yolo is set. CA-local evaluation, not a remote classifier
     #[arg(long, conflicts_with = "yolo")]
     auto_review: bool,
 
@@ -7512,6 +7512,9 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 other
                                             }
                                         };
+                                        if !matches!(resolved, KeyCode::Char('a')) {
+                                            state.approval_queue.clear_yolo_confirm();
+                                        }
                                         if hold_allow_when_hidden_command(
                                             &mut state,
                                             resolved,
@@ -7851,10 +7854,19 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }
                                             }
                                             KeyCode::Char('a') => {
-                                                state.approval = ApprovalMode::RunEverything;
+                                                if !apply_approval_yolo_press(
+                                                    &mut state,
+                                                    std::time::Instant::now(),
+                                                ) {
+                                                    tui.draw(&state)?;
+                                                    continue;
+                                                }
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     if state.approval_queue.mark_in_flight() {
-                                                        state.status_message = Some(format!("Executing {} (YOLO)…", pa.tool_name));
+                                                        state.status_message = Some(format!(
+                                                            "Yolo on for this session · executing {}…",
+                                                            pa.tool_name
+                                                        ));
                                                         let tx = stream_tx.clone();
                                                         let gen = state.stream_generation;
                                                         let workspace = state.workspace.clone();
@@ -10466,18 +10478,20 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                         if let Some(boundary) = state.soft_pause.take_resume() {
                                             match boundary {
                                                 activity::SoftPauseBoundary::Tools => {
-                                                    tool_task_handle = start_completed_tool_batch(
-                                                        &mut state,
-                                                        &config,
-                                                        &stream_tx,
-                                                        &hook_runner,
-                                                    );
-                                                    if tool_task_handle.is_none() {
-                                                        state.turn_lifecycle.fail();
-                                                        state.outcome_tracker.record_failure();
-                                                        state.status_message = Some(
-                                                            "Could not resume tools; use /retry to branch".into(),
+                                                    if !state.tool_batch_in_flight {
+                                                        tool_task_handle = start_completed_tool_batch(
+                                                            &mut state,
+                                                            &config,
+                                                            &stream_tx,
+                                                            &hook_runner,
                                                         );
+                                                        if tool_task_handle.is_none() {
+                                                            state.turn_lifecycle.fail();
+                                                            state.outcome_tracker.record_failure();
+                                                            state.status_message = Some(
+                                                                "Could not resume tools; use /retry to branch".into(),
+                                                            );
+                                                        }
                                                     }
                                                 }
                                                 activity::SoftPauseBoundary::Provider => {
@@ -12745,12 +12759,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         open_hook_manager(&mut state, String::new());
                                                     }
                                                 } else if has_tools {
-                                                    tool_task_handle = start_completed_tool_batch_or_pause(
-                                                        &mut state,
-                                                        &config,
-                                                        &stream_tx,
-                                                        &hook_runner,
-                                                    );
+                                                    if !state.tool_batch_in_flight {
+                                                        tool_task_handle = start_completed_tool_batch_or_pause(
+                                                            &mut state,
+                                                            &config,
+                                                            &stream_tx,
+                                                            &hook_runner,
+                                                        );
+                                                    }
                                                 } else if state.mechanistic_verification_failed {
                                                     block_unresolved_mechanistic_verification(&mut state);
                                                 } else {
@@ -13491,12 +13507,14 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                 }));
                                                 state.active_hook_abort = hook_task_handle.as_ref().map(tokio::task::JoinHandle::abort_handle);
                                             } else if has_tools {
-                                                tool_task_handle = start_completed_tool_batch_or_pause(
-                                                    &mut state,
-                                                    &config,
-                                                    &stream_tx,
-                                                    &hook_runner,
-                                                );
+                                                if !state.tool_batch_in_flight {
+                                                    tool_task_handle = start_completed_tool_batch_or_pause(
+                                                        &mut state,
+                                                        &config,
+                                                        &stream_tx,
+                                                        &hook_runner,
+                                                    );
+                                                }
                                             } else if state.mechanistic_verification_failed {
                                                 block_unresolved_mechanistic_verification(&mut state);
                                             } else {
@@ -13932,6 +13950,8 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     }
                                     StreamMsg::ToolBatch(outcome, _) => {
                                         tool_task_handle = None;
+                                        state.tool_batch_in_flight = false;
+                                        state.tool_batch_cancel = None;
                                         if let Some(routed) = outcome.routed_capsule.as_ref() {
                                             state.mechanistic_capsules.entries.push(
                                                 session::MechanisticCapsuleIndexEntryV1 {
@@ -19583,6 +19603,23 @@ struct ApprovalAmendmentResult {
     prepared: Result<workspace::PreparedToolInvocation, String>,
 }
 
+fn apply_approval_yolo_press(state: &mut AppState, now: std::time::Instant) -> bool {
+    if state.approval == ApprovalMode::RunEverything {
+        return true;
+    }
+    match state.approval_queue.press_yolo_card_key(now) {
+        crate::app::YoloCardPress::Armed => {
+            state.status_message = Some(crate::app::YOLO_CONFIRM_PROMPT.into());
+            false
+        }
+        crate::app::YoloCardPress::Confirmed => {
+            state.approval = ApprovalMode::RunEverything;
+            state.status_message = Some("Yolo on for this session".into());
+            true
+        }
+    }
+}
+
 fn hold_allow_when_hidden_command(
     state: &mut AppState,
     resolved: KeyCode,
@@ -20714,7 +20751,7 @@ fn open_config_hub(
                 ),
                 setting_choice(
                     "Auto-review",
-                    "Allow the local safe-tool check",
+                    "Auto-run local tools inside the sandbox",
                     crate::app::ConfigHubAction::ApprovalSave(true),
                     None,
                 ),
@@ -23422,7 +23459,7 @@ fn execute_command_action(
                 (
                     ApprovalMode::AutoReview,
                     "auto-review",
-                    "Auto-review on · CA-local safe-tool/command evaluation (not a remote classifier)",
+                    "Auto-review on · local tools including writes and commands run inside the sandbox; network, privilege, and other gates still ask (not a remote classifier)",
                 )
             };
             if !state.run_capabilities.config_writes {
@@ -34263,6 +34300,10 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) -> Op
     }
     state.prepared_memory_query = None;
     state.discovery_batch = None;
+    state.tool_batch_in_flight = false;
+    if let Some(cancel) = state.tool_batch_cancel.take() {
+        let _ = cancel.send(true);
+    }
     if state
         .turn_recovery
         .context
@@ -39376,12 +39417,115 @@ fn update_agent_request_options(state: &AppState, config: &CaConfig) {
     }
 }
 
+#[cfg(test)]
+struct ToolBatchTestGate {
+    entered: tokio::sync::watch::Sender<bool>,
+    release: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+struct ToolBatchTestGateHandle {
+    call_id: String,
+    entered: tokio::sync::watch::Receiver<bool>,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(test)]
+impl ToolBatchTestGateHandle {
+    async fn wait_until_entered(&mut self) {
+        while !*self.entered.borrow() {
+            if self.entered.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn release(&self) {
+        let _ = self.release.send(true);
+    }
+}
+
+#[cfg(test)]
+impl Drop for ToolBatchTestGateHandle {
+    fn drop(&mut self) {
+        self.release();
+        tool_batch_test_gates()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&self.call_id);
+    }
+}
+
+#[cfg(test)]
+fn tool_batch_test_gates(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ToolBatchTestGate>>>
+{
+    static GATES: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ToolBatchTestGate>>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    &GATES
+}
+
+#[cfg(test)]
+fn install_tool_batch_test_gate(call_id: &str) -> ToolBatchTestGateHandle {
+    let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    tool_batch_test_gates()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(
+            call_id.to_string(),
+            std::sync::Arc::new(ToolBatchTestGate {
+                entered: entered_tx,
+                release: release_rx,
+            }),
+        );
+    ToolBatchTestGateHandle {
+        call_id: call_id.to_string(),
+        entered: entered_rx,
+        release: release_tx,
+    }
+}
+
+#[cfg(test)]
+async fn wait_for_tool_batch_test_gate(tool_calls: &[ToolCall]) {
+    let Some(call_id) = tool_calls.first().map(|call| call.id.clone()) else {
+        return;
+    };
+    let gate = tool_batch_test_gates()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&call_id)
+        .cloned();
+    let Some(gate) = gate else {
+        return;
+    };
+    let _ = gate.entered.send(true);
+    let mut release = gate.release.clone();
+    while !*release.borrow() {
+        if release.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+struct ToolBatchCancelOnDrop(tokio::sync::watch::Sender<bool>);
+
+impl Drop for ToolBatchCancelOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 fn start_completed_tool_batch(
     state: &mut AppState,
     config: &CaConfig,
     stream_tx: &mpsc::UnboundedSender<StreamMsg>,
     hook_runner: &hooks::HookRunner,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    if state.tool_batch_in_flight {
+        return None;
+    }
     if state.discovery_batch.is_none() {
         state.discovery_batch = Some(state.owned_tools.discovery.begin_batch());
     }
@@ -39523,56 +39667,87 @@ fn start_completed_tool_batch(
         });
     let finish = state.local_finish.clone();
     let runtime = tokio::runtime::Handle::current();
-    std::thread::Builder::new()
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
         .name("ca-tool-batch".into())
         .stack_size(32 * 1024 * 1024)
         .spawn(move || {
             let _entered = runtime.enter();
             let outcome = owned_tools::run_owned(owned_tools, async move {
-                let run = async move {
-                    pin_execute_pending_tools_async_with_email(
-                        &tool_calls,
-                        &approval,
-                        &workspace,
-                        timeout,
-                        command_output_policy,
-                        &approval_rules,
-                        &permission_rules,
-                        &session_grants,
-                        sandbox_mode,
-                        job_owner,
-                        &skills,
-                        &work_state,
-                        agents.as_ref(),
-                        mcp_manager.as_ref(),
-                        lsp_manager.as_ref(),
-                        email_manager.as_ref(),
-                        privilege_enabled,
-                        &hook_runner,
-                        session_id.as_deref(),
-                        workflow_exact_invocations.as_deref(),
-                        &messages,
-                    )
-                    .await
-                };
-                let outcome = local_finish::scope(finish, async move {
-                    local_copy_span::scope(local_copy, async move {
-                        if let Some(index) = loop_index {
-                            loop_refine::scope_index(index, run).await
-                        } else {
-                            run.await
+                let mut cancel_rx = cancel_rx;
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        loop {
+                            if *cancel_rx.borrow() {
+                                break;
+                            }
+                            if cancel_rx.changed().await.is_err() {
+                                break;
+                            }
                         }
-                    })
-                    .await
-                })
-                .await;
-                outcome
+                    } => None,
+                    outcome = async move {
+                        let run = async move {
+                            #[cfg(test)]
+                            wait_for_tool_batch_test_gate(&tool_calls).await;
+                            pin_execute_pending_tools_async_with_email(
+                                &tool_calls,
+                                &approval,
+                                &workspace,
+                                timeout,
+                                command_output_policy,
+                                &approval_rules,
+                                &permission_rules,
+                                &session_grants,
+                                sandbox_mode,
+                                job_owner,
+                                &skills,
+                                &work_state,
+                                agents.as_ref(),
+                                mcp_manager.as_ref(),
+                                lsp_manager.as_ref(),
+                                email_manager.as_ref(),
+                                privilege_enabled,
+                                &hook_runner,
+                                session_id.as_deref(),
+                                workflow_exact_invocations.as_deref(),
+                                &messages,
+                            )
+                            .await
+                        };
+                        let outcome = local_finish::scope(finish, async move {
+                            local_copy_span::scope(local_copy, async move {
+                                if let Some(index) = loop_index {
+                                    loop_refine::scope_index(index, run).await
+                                } else {
+                                    run.await
+                                }
+                            })
+                            .await
+                        })
+                        .await;
+                        Some(outcome)
+                    } => outcome,
+                }
             });
-            let _ = tx.send(StreamMsg::ToolBatch(outcome, generation));
-            runtime.spawn(async {})
-        })
-        .ok()
-        .and_then(|thread| thread.join().ok())
+            if let Some(outcome) = outcome {
+                let _ = tx.send(StreamMsg::ToolBatch(outcome, generation));
+            }
+            let _ = done_tx.send(());
+        });
+    match spawned {
+        Ok(_thread) => {
+            state.tool_batch_in_flight = true;
+            state.tool_batch_cancel = Some(cancel_tx.clone());
+            Some(tokio::spawn(async move {
+                let _cancel = ToolBatchCancelOnDrop(cancel_tx);
+                let _ = done_rx.await;
+            }))
+        }
+        Err(_) => None,
+    }
 }
 
 fn start_completed_tool_batch_or_pause(
@@ -44613,7 +44788,9 @@ fn try_certified_reuse(
         .tool_calls
         .get_or_insert_with(Vec::new)
         .push(tool_call);
-    let _ = start_completed_tool_batch(state, config, stream_tx, &runner);
+    if !state.tool_batch_in_flight {
+        let _ = start_completed_tool_batch(state, config, stream_tx, &runner);
+    }
     true
 }
 
@@ -62927,6 +63104,257 @@ model = "base"
             Some("Waiting for managed job…")
         );
         assert!(handle.is_some());
+        if let Some(handle) = handle {
+            handle.await.unwrap();
+        }
+    }
+
+    fn gated_tool_batch_state(call_id: &str) -> AppState {
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.cwd = "/workspace/ca".into();
+        state.turn_lifecycle.begin();
+        state.stream_generation = 7;
+        state.messages.push(Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![ToolCall {
+                observation: None,
+                output_source: None,
+                arguments_retrieved_spans: Vec::new(),
+                id: call_id.into(),
+                name: "await_job".into(),
+                arguments: r#"{"job_id":"00000000-0000-0000-0000-000000000001"}"#.into(),
+                status: ToolStatus::Running,
+                output: None,
+                started_at: Some(chrono::Utc::now()),
+            }]),
+            thinking: None,
+            timestamp: chrono::Utc::now(),
+            response_items: Vec::new(),
+        });
+        state
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_batch_loop_handles_tick_and_esc_while_batch_runs() {
+        let call_id = "tool-batch-loop-tick-esc";
+        let mut gate = install_tool_batch_test_gate(call_id);
+        let mut state = gated_tool_batch_state(call_id);
+        let config = CaConfig::default_config();
+        let runner = test_hook_runner();
+        let (tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let store = session::SessionStore::new(
+            std::env::temp_dir().join(format!("ca-tool-batch-loop-{}", uuid::Uuid::new_v4())),
+        );
+
+        let started = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            start_completed_tool_batch(&mut state, &config, &tx, &runner)
+        })
+        .await
+        .expect("start_completed_tool_batch returned while the batch was held");
+        let mut tool_task_handle = started;
+        assert!(tool_task_handle.is_some());
+        gate.wait_until_entered().await;
+
+        event_tx.send(tui::Event::Tick).unwrap();
+        event_tx
+            .send(tui::Event::Key(
+                KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            ))
+            .unwrap();
+
+        let mut saw_tick = false;
+        let mut saw_esc = false;
+        let mut redraws = 0usize;
+        let mut cancel_handle = None;
+        let mut approval_task_handle = None;
+        let mut goal_task_handle = None;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !(saw_tick && saw_esc) {
+                tokio::select! {
+                    Some(event) = event_rx.recv() => {
+                        if matches!(event, tui::Event::Tick) {
+                            state.advance_cursor_blink();
+                            let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+                            redraws += 1;
+                            saw_tick = true;
+                        } else {
+                            let cwd = state.cwd.clone();
+                            tui::input::handle_event(&mut state, &event, &cwd);
+                            if matches!(
+                                state.pending_input_action,
+                                Some(tui::commands::InputAction::StopTurn)
+                            ) {
+                                state.pending_input_action = None;
+                                stop_active_turn(
+                                    &mut state,
+                                    &store,
+                                    TurnTaskHandles {
+                                        stream: &mut cancel_handle,
+                                        tools: &mut tool_task_handle,
+                                        approval: &mut approval_task_handle,
+                                        goal: &mut goal_task_handle,
+                                    },
+                                );
+                                saw_esc = true;
+                            }
+                        }
+                    }
+                    Some(msg) = stream_rx.recv() => {
+                        if let StreamMsg::ToolBatch(_, generation) = msg {
+                            if generation == state.stream_generation {
+                                panic!("held batch finished before tick and Esc");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("loop processed tick and Esc while the batch was held");
+
+        assert!(saw_tick);
+        assert_eq!(redraws, 1);
+        assert!(saw_esc);
+        assert_eq!(
+            state.turn_lifecycle.outcome,
+            activity::TurnOutcome::Cancelled
+        );
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Stopped · draft kept")
+        );
+        assert_ne!(state.stream_generation, 7);
+
+        gate.release();
+        let stale = tokio::time::timeout(std::time::Duration::from_secs(2), stream_rx.recv()).await;
+        let applied_status = state.status_message.clone();
+        if let Ok(Some(StreamMsg::ToolBatch(outcome, generation))) = stale {
+            assert_ne!(
+                generation, state.stream_generation,
+                "cancelled batch outcome must stay on the old generation"
+            );
+            if generation == state.stream_generation {
+                for result in &outcome.results {
+                    apply_tool_result(
+                        &mut state,
+                        &result.tool_id,
+                        &result.output,
+                        ToolStatus::Done,
+                    );
+                }
+            }
+        }
+        assert_eq!(state.status_message, applied_status);
+        assert_eq!(
+            state.messages[0].tool_calls.as_ref().unwrap()[0].status,
+            ToolStatus::Running
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_batch_loop_ignores_stale_outcome_after_cancel() {
+        let call_id = "tool-batch-loop-stale-cancel";
+        let mut gate = install_tool_batch_test_gate(call_id);
+        let mut state = gated_tool_batch_state(call_id);
+        let config = CaConfig::default_config();
+        let runner = test_hook_runner();
+        let (tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let store = session::SessionStore::new(
+            std::env::temp_dir().join(format!("ca-tool-batch-stale-{}", uuid::Uuid::new_v4())),
+        );
+        let started_generation = state.stream_generation;
+
+        let mut tool_task_handle = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            start_completed_tool_batch(&mut state, &config, &tx, &runner)
+        })
+        .await
+        .expect("start_completed_tool_batch returned while the batch was held");
+        gate.wait_until_entered().await;
+
+        let mut cancel_handle = None;
+        let mut approval_task_handle = None;
+        let mut goal_task_handle = None;
+        stop_active_turn(
+            &mut state,
+            &store,
+            TurnTaskHandles {
+                stream: &mut cancel_handle,
+                tools: &mut tool_task_handle,
+                approval: &mut approval_task_handle,
+                goal: &mut goal_task_handle,
+            },
+        );
+        assert_ne!(state.stream_generation, started_generation);
+        assert_eq!(
+            state.turn_lifecycle.outcome,
+            activity::TurnOutcome::Cancelled
+        );
+
+        gate.release();
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream_rx.recv()).await;
+        match received {
+            Ok(Some(StreamMsg::ToolBatch(outcome, generation))) => {
+                assert_eq!(generation, started_generation);
+                assert_ne!(generation, state.stream_generation);
+                if generation == state.stream_generation {
+                    for result in &outcome.results {
+                        apply_tool_result(
+                            &mut state,
+                            &result.tool_id,
+                            &result.output,
+                            ToolStatus::Error,
+                        );
+                    }
+                }
+            }
+            Ok(None) | Err(_) => {}
+            Ok(Some(_)) => panic!("expected a tool-batch outcome or a cancelled worker"),
+        }
+        let _ = tx.send(StreamMsg::ToolBatch(
+            crate::interaction::ToolBatchOutcome {
+                results: vec![crate::app::ResolvedToolResult {
+                    output_source: None,
+                    tool_id: call_id.into(),
+                    output: "late cancelled batch".into(),
+                    status: crate::app::ResolvedToolStatus::Done,
+                    image: None,
+                    memory_proposal: None,
+                    mutation: None,
+                    command_observation: None,
+                }],
+                pending: Vec::new(),
+                repository_revision_before: None,
+                routed_capsule: None,
+            },
+            started_generation,
+        ));
+        let StreamMsg::ToolBatch(outcome, generation) = stream_rx.recv().await.unwrap() else {
+            panic!("expected injected stale tool batch");
+        };
+        assert_ne!(generation, state.stream_generation);
+        if generation == state.stream_generation {
+            apply_tool_result(
+                &mut state,
+                &outcome.results[0].tool_id,
+                &outcome.results[0].output,
+                ToolStatus::Done,
+            );
+        }
+        assert_eq!(
+            state.messages[0].tool_calls.as_ref().unwrap()[0]
+                .output
+                .as_deref(),
+            None
+        );
+        assert_eq!(
+            state.messages[0].tool_calls.as_ref().unwrap()[0].status,
+            ToolStatus::Running
+        );
     }
 
     #[test]
@@ -75056,10 +75484,159 @@ tools = ["read_file", "search_files", "list_dir"]
     #[test]
     fn interactive_auto_review_label_is_local_not_remote_classifier() {
         // Characterization of CA-owned status copy for /auto-review enable path.
-        let on = "Auto-review on · CA-local safe-tool/command evaluation (not a remote classifier)";
+        let on = "Auto-review on · local tools including writes and commands run inside the sandbox; network, privilege, and other gates still ask (not a remote classifier)";
         let off = "Auto-review off · CA-local ask for unmatched tools";
-        assert!(on.contains("CA-local") && on.contains("not a remote classifier"));
+        let source = include_str!("main.rs");
+        assert!(source.contains(on), "live /auto-review enable copy drifted");
+        assert!(
+            source.contains(off),
+            "live /auto-review disable copy drifted"
+        );
+        assert!(on.contains("writes and commands") && on.contains("not a remote classifier"));
+        assert!(!on.to_ascii_lowercase().contains("read-only"));
         assert!(off.contains("CA-local"));
+    }
+
+    fn auto_review_flag_help(text: &str) -> &str {
+        let after = text
+            .split("--auto-review")
+            .nth(1)
+            .expect("help lists --auto-review");
+        after
+            .split("\n      --yolo")
+            .next()
+            .expect("help lists --yolo after --auto-review")
+    }
+
+    fn assert_honest_auto_review_help(label: &str, auto: &str) {
+        let auto_lower = auto.to_ascii_lowercase();
+        assert!(
+            !auto_lower.contains("read-only"),
+            "{label} auto-review help still says read-only:\n{auto}"
+        );
+        assert!(
+            auto_lower.contains("file writes") && auto_lower.contains("shell commands"),
+            "{label} auto-review help must name local writes and commands:\n{auto}"
+        );
+        assert!(
+            auto_lower.contains("sandbox") && auto_lower.contains("network"),
+            "{label} auto-review help must name the sandbox and remaining asks:\n{auto}"
+        );
+        assert!(
+            auto_lower.contains("destructive") && auto_lower.contains("checkpoint"),
+            "{label} auto-review help must name remaining approval gates:\n{auto}"
+        );
+    }
+
+    fn repo_doc(name: &str) -> Option<String> {
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+        if !docs.is_dir() {
+            return None;
+        }
+        Some(
+            std::fs::read_to_string(docs.join(name))
+                .unwrap_or_else(|error| panic!("read docs/{name}: {error}")),
+        )
+    }
+
+    #[test]
+    fn auto_review_help_does_not_claim_read_only() {
+        use clap::CommandFactory;
+        let help = RawCliArgs::command().render_long_help().to_string();
+        assert_honest_auto_review_help("clap", auto_review_flag_help(&help));
+        if let Some(reference) = repo_doc("CLI_REFERENCE.md") {
+            assert_honest_auto_review_help("CLI_REFERENCE", auto_review_flag_help(&reference));
+        }
+        if let Some(guide) = repo_doc("USER_GUIDE.md") {
+            assert!(
+                guide.contains("TUI sessions default to auto-review"),
+                "USER_GUIDE must document the TUI auto-review default"
+            );
+            assert!(
+                guide.contains("Headless runs default to require-approval"),
+                "USER_GUIDE must document the headless require-approval default"
+            );
+            assert!(
+                guide.contains("press `a` again to confirm"),
+                "USER_GUIDE must document the card a confirm"
+            );
+        }
+        if let Some(started) = repo_doc("GETTING_STARTED.md") {
+            assert!(
+                started.contains("ca --mode ask"),
+                "GETTING_STARTED must keep the read-only example on --mode ask"
+            );
+            let started_auto = started
+                .split("--auto-review")
+                .nth(1)
+                .expect("GETTING_STARTED mentions --auto-review");
+            assert!(
+                !started_auto.to_ascii_lowercase().contains("read-only"),
+                "GETTING_STARTED auto-review copy still says read-only:\n{started_auto}"
+            );
+        }
+    }
+
+    fn yolo_card_state() -> AppState {
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.approval = ApprovalMode::AutoReview;
+        state.approval_queue.begin_batch(vec![PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: r#"{"command":"true"}"#.into(),
+            tool_id: "call-yolo-card".into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }]);
+        state
+    }
+
+    #[test]
+    fn yolo_card_first_a_does_not_switch_or_run() {
+        let mut state = yolo_card_state();
+        let pending = state.approval_queue.current().cloned();
+        assert!(!apply_approval_yolo_press(
+            &mut state,
+            std::time::Instant::now()
+        ));
+        assert_eq!(state.approval, ApprovalMode::AutoReview);
+        assert_eq!(state.approval_queue.current().cloned(), pending);
+        assert!(!state.approval_queue.is_in_flight());
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some(crate::app::YOLO_CONFIRM_PROMPT)
+        );
+    }
+
+    #[test]
+    fn yolo_card_second_a_switches_to_yolo_for_this_session() {
+        let mut state = yolo_card_state();
+        let now = std::time::Instant::now();
+        assert!(!apply_approval_yolo_press(&mut state, now));
+        assert!(apply_approval_yolo_press(
+            &mut state,
+            now + std::time::Duration::from_secs(1)
+        ));
+        assert_eq!(state.approval, ApprovalMode::RunEverything);
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Yolo on for this session")
+        );
+        assert!(state.approval_queue.is_active());
+        assert!(!state.approval_queue.is_in_flight());
+    }
+
+    #[test]
+    fn yolo_card_expired_confirm_requires_another_first_press() {
+        let mut state = yolo_card_state();
+        let now = std::time::Instant::now();
+        assert!(!apply_approval_yolo_press(&mut state, now));
+        assert!(!apply_approval_yolo_press(
+            &mut state,
+            now + crate::app::YOLO_CONFIRM_WINDOW
+        ));
+        assert_eq!(state.approval, ApprovalMode::AutoReview);
+        assert!(state.approval_queue.is_active());
     }
 
     #[test]
