@@ -11,6 +11,8 @@ mod approval;
 mod approval_amend;
 mod approval_display;
 mod attachments;
+#[cfg(test)]
+mod audit_cli_tests;
 mod automatic_review;
 mod automatic_tasks;
 mod automation;
@@ -91,6 +93,7 @@ mod harness_generation;
 mod harness_guidance;
 mod harness_hints;
 mod harness_idle;
+mod harness_lint;
 mod harness_manifest;
 mod harness_personality;
 mod harness_promotion;
@@ -1445,6 +1448,14 @@ struct RawAuditArgs {
     /// Select the active profile whose configured harness surfaces are audited
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
+
+    /// Print the audit report as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Treat lint warnings as errors
+    #[arg(long)]
+    strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1731,6 +1742,8 @@ where
             })?;
         return Ok(LaunchArgs::Audit(security_audit::AuditCliArgs {
             active_profile,
+            json: raw.json,
+            strict: raw.strict,
         }));
     }
     if command.as_deref() == Some("runtime") {
