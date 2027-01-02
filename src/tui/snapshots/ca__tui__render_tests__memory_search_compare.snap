@@ -1,0 +1,59 @@
+---
+source: src/tui/render_tests.rs
+expression: "wide_narrow(render_to_text(&state, 100, 30), render_to_text(&state, 60, 24))"
+---
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Memory search compare                                                                             │
+│Read-only: memories and ranking config are unchanged.                                             │
+│Query: provider retry                                                                             │
+│k: 3                                                                                              │
+│                                                                                                  │
+│BM25                                                                                              │
+│mode: bm25                                                                                        │
+│1. score=0.5754 drop_prev=0.0000 drop_top=0.0000 rel=1.000 scope=workspace kind=external fact     │
+│id=22222222-2222-2222-2222-222222222222                                                           │
+│  Provider retry uses hermetic loopback transport.                                                │
+│drop-off: 0.5754 -> 0.5754 (abs 0.0000, rel 0.000)                                                │
+│                                                                                                  │
+│Semantic                                                                                          │
+│unavailable: embeddings are not configured                                                        │
+│                                                                                                  │
+│Hybrid                                                                                            │
+│mode: lexical fallback                                                                            │
+│1. score=0.5754 drop_prev=0.0000 drop_top=0.0000 rel=1.000 scope=workspace kind=external fact     │
+│id=22222222-2222-2222-2222-222222222222                                                           │
+│  Provider retry uses hermetic loopback transport.                                                │
+│drop-off: 0.5754 -> 0.5754 (abs 0.0000, rel 0.000)                                                │
+│                                                                                                  │
+│ j/k ↓↑ · g/G top/bottom · space/f page · q/Esc close | 1/19                                      │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+-- narrow --
+┌──────────────────────────────────────────────────────────┐
+│Memory search compare                                     │
+│Read-only: memories and ranking config are unchanged.     │
+│Query: provider retry                                     │
+│k: 3                                                      │
+│                                                          │
+│BM25                                                      │
+│mode: bm25                                                │
+│1. score=0.5754 drop_prev=0.0000 drop_top=0.0000 rel=1.000│
+│scope=workspace kind=external fact                        │
+│id=22222222-2222-2222-2222-222222222222                   │
+│  Provider retry uses hermetic loopback transport.        │
+│drop-off: 0.5754 -> 0.5754 (abs 0.0000, rel 0.000)        │
+│                                                          │
+│Semantic                                                  │
+│unavailable: embeddings are not configured                │
+│                                                          │
+│Hybrid                                                    │
+│mode: lexical fallback                                    │
+│1. score=0.5754 drop_prev=0.0000 drop_top=0.0000 rel=1.000│
+│scope=workspace kind=external fact                        │
+│id=22222222-2222-2222-2222-222222222222                   │
+│  Provider retry uses hermetic loopback transport.        │
+└──────────────────────────────────────────────────────────┘

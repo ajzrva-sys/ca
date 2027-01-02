@@ -23230,6 +23230,40 @@ fn execute_command_action(
         CommandId::Hooks => open_hook_manager(state, action.args),
         CommandId::Permissions => open_permission_manager(state, config, action.args),
         CommandId::Memory => match memory::parse_memory_command(&action.args) {
+            memory::MemoryCommandRoute::SearchUsage => {
+                state.status_message =
+                    Some("Usage: /memory search <query> --compare [--k N]".into());
+            }
+            memory::MemoryCommandRoute::SearchCompare { query, k } => {
+                let user_enabled = config.memory.user.recall;
+                let workspace_enabled =
+                    config.memory.workspace.recall && !state.exclude_workspace_context;
+                let workspace_records = if state.exclude_workspace_context {
+                    &[]
+                } else {
+                    state.workspace_memory_records.as_slice()
+                };
+                match memory::compare_loaded_memory_search_blocking(
+                    &state.memory_recall,
+                    user_enabled,
+                    workspace_enabled,
+                    &state.user_memory_records,
+                    workspace_records,
+                    &query,
+                    k,
+                ) {
+                    Ok(report) => {
+                        state.pager_content = memory::render_memory_search_compare(&report);
+                        state.pager_scroll = 0;
+                        state.pager_open = true;
+                        state.memory_manager = None;
+                        state.status_message = Some("Memory search compare".into());
+                    }
+                    Err(error) => {
+                        state.status_message = Some(error);
+                    }
+                }
+            }
             memory::MemoryCommandRoute::Recall { query } => {
                 let user_enabled = config.memory.user.recall;
                 let workspace_enabled =
@@ -77498,6 +77532,9 @@ mod flt300_submission_tests {
             .any(|event| event.id.0 == event_id && event.succeeded));
     }
 }
+
+#[cfg(test)]
+mod memory_search_compare_command_tests;
 
 #[cfg(test)]
 mod jobs_history_cli_tests {

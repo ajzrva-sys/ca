@@ -55,6 +55,7 @@ Module ownership for the current tree. The previous long map is archived at
 | Skills and learning | `src/skills.rs`, `src/skill_cli.rs`, `src/learning.rs`, `src/learning_journey.rs` |
 | Harness audit and lint | `src/security_audit.rs`, `src/harness_lint.rs`. `ca audit` scans harness security surfaces and lints `AGENTS.md` plus skill bundles without executing scripts. |
 | Memory recall manifest | `src/memory.rs` `recall_manifest`. `/memory recall [query]` is a read-only pager view of prompt recall inclusion, exclusion reasons, and token estimates. |
+| Memory search compare | `src/memory.rs` `compare_memory_search`. `/memory search <query> --compare` and `ca memory search --compare` show BM25, semantic, and hybrid top-k ranks, scores, and drop-off. Read-only. |
 | Checkpoints | `src/context.rs`, checkpoint functions in `src/main.rs`. Local continuation fallback `compact_tool_continuation` seeds `parity_backend::local_compaction_summary_with_calls`, which keeps topic lines and a host-recorded dropped-call breadcrumb. |
 | Harness evaluation | `crates/ca-automation/src/self_improvement/harness.rs` |
 | Failed-session offline replay | `src/eval_matrix.rs`. Capture rebuilds outbound requests from a failed session and replays recorded replies without a live model. |
