@@ -349,6 +349,7 @@ async fn execute_step(record: &WorktreeRecord, step: &SetupStep) -> Result<(), S
                 temporary_directory: temporary.path().to_path_buf(),
                 network_allowed: step.network,
                 host_credentials: true,
+                host_credentials_writable: true,
                 proxy_port: None,
                 hide_other_processes: true,
             },

@@ -12,7 +12,8 @@ pub const ACTIVE_SKILL_TOKEN_BUDGET: usize = 12_000;
 pub const ACTIVATE_SKILL_TOOL_NAME: &str = "activate_skill";
 const MAX_CATALOG_ENTRIES: usize = 64;
 const MAX_CATALOG_CHARS: usize = 16 * 1024;
-const MAX_DESCRIPTION_CHARS: usize = 1024;
+pub const MAX_SKILL_DESCRIPTION_CHARS: usize = 1024;
+const MAX_DESCRIPTION_CHARS: usize = MAX_SKILL_DESCRIPTION_CHARS;
 pub const MAX_SKILL_TREE_FILES: usize = 256;
 pub const MAX_SKILL_TREE_DEPTH: usize = 8;
 pub const MAX_SKILL_RESOURCE_BYTES: u64 = 1024 * 1024;
@@ -4317,6 +4318,27 @@ fn load_skill(path: &Path) -> Result<(ParsedSkill, String), SkillError> {
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| SkillError::Invalid("skill is not valid UTF-8".into()))?;
     Ok((parse_skill(text)?, sha256))
+}
+
+pub(crate) struct SkillLintDocument {
+    pub name: String,
+    pub body: String,
+}
+
+pub(crate) fn parse_skill_document(text: &str) -> Result<SkillLintDocument, String> {
+    match parse_portable_skill(text) {
+        Ok(parsed) => Ok(SkillLintDocument {
+            name: parsed.metadata.name,
+            body: parsed.body,
+        }),
+        Err(portable_error) => match parse_skill(text) {
+            Ok(parsed) => Ok(SkillLintDocument {
+                name: parsed.id,
+                body: parsed.body,
+            }),
+            Err(_) => Err(portable_error.to_string()),
+        },
+    }
 }
 
 fn parse_skill(text: &str) -> Result<ParsedSkill, SkillError> {
