@@ -856,6 +856,7 @@ async fn handle_stub(
         sandbox_mode,
         job_owner,
         skills,
+        None,
     )
     .await
     {
@@ -885,6 +886,7 @@ async fn stub_result(
     sandbox_mode: crate::sandbox::SandboxMode,
     job_owner: crate::jobs::JobOwner,
     skills: &std::sync::Arc<std::sync::Mutex<crate::skills::SkillRegistry>>,
+    tool_call_id: Option<&str>,
 ) -> Result<String, String> {
     if name == "execute_code" {
         return Err("execute_code cannot call execute_code".into());
@@ -901,9 +903,23 @@ async fn stub_result(
     if matches!(name, "spawn_agent" | "spawn_agent_batch") {
         return spawn_from_script(name, args, runtime, workspace).await;
     }
+    let provenance_needed = script_fetch_needs_provenance(runtime, name, args);
+    let holds = crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+        name,
+        arguments: args,
+        workspace,
+        session_id: runtime.session_id.as_deref(),
+        tool_call_id,
+        provenance_needed,
+        mcp_drift_reason: None,
+    });
+    if let Some(hold) = crate::hold_order::blocking_hold(&holds) {
+        return Err(hold.reason.clone());
+    }
     if crate::tool_needs_approval(name, args, &runtime.approval)
         || crate::precise_edit::approval_reason_in(workspace, name, args).is_some()
-        || script_fetch_needs_provenance(runtime, name, args)
+        || provenance_needed
+        || crate::hold_order::prompt_hold(&holds).is_some()
     {
         return Err(APPROVAL_REQUIRED.into());
     }
@@ -1569,5 +1585,79 @@ fn main() {{
             "typed URL should not trip the provenance hold: {text}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn probe_execute_code_hold(
+    workspace: &crate::workspace::WorkspaceContext,
+    name: &str,
+    arguments: &Value,
+    provenance: crate::fetch_provenance::SessionFetchProvenance,
+    session_id: Option<String>,
+    tool_id: &str,
+) -> crate::hold_order::FrontEndHoldDecision {
+    let owner = crate::jobs::JobOwner::new(
+        session_id
+            .as_deref()
+            .and_then(|value| Uuid::parse_str(value).ok()),
+    );
+    let _guard = bind_script_runtime(
+        owner.run_id,
+        ApprovalMode::RunEverything,
+        None,
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        session_id,
+    );
+    refresh_script_fetch_provenance(owner.run_id, provenance);
+    let runtime = runtimes()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&owner.run_id)
+        .cloned()
+        .expect("script runtime");
+    let skills = std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty()));
+    match stub_result(
+        name,
+        arguments,
+        &runtime,
+        workspace,
+        5,
+        crate::sandbox::SandboxMode::PolicyOnly,
+        owner,
+        &skills,
+        Some(tool_id),
+    )
+    .await
+    {
+        Ok(_) => crate::hold_order::FrontEndHoldDecision {
+            blocked: false,
+            kinds: Vec::new(),
+        },
+        Err(error) => {
+            let kinds = crate::hold_order::classify_output(&error);
+            let blocked = error.contains(APPROVAL_REQUIRED)
+                || !kinds.is_empty()
+                || error.contains("unknown tool");
+            let kinds = if kinds.is_empty() && error.contains(APPROVAL_REQUIRED) {
+                crate::hold_order::hold_kinds(&crate::hold_order::ordered_holds(
+                    &crate::hold_order::HoldFacts {
+                        name,
+                        arguments,
+                        workspace,
+                        session_id: runtime.session_id.as_deref(),
+                        tool_call_id: Some(tool_id),
+                        provenance_needed: script_fetch_needs_provenance(&runtime, name, arguments),
+                        mcp_drift_reason: None,
+                    },
+                ))
+            } else {
+                kinds
+            };
+            crate::hold_order::FrontEndHoldDecision { blocked, kinds }
+        }
     }
 }

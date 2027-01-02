@@ -1,5 +1,10 @@
 # Next steps
 
+## Shared hold order
+
+Status: Done
+TUI, headless, service, subagent, and `execute_code` now take the ordered hold list from `src/hold_order.rs`. A hold present on any previous site applies everywhere. Service provenance runs after a generic or network approval. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged except that holds only got stricter. The plan is [SEC-shared-hold-order](docs/exec-plans/active/SEC-shared-hold-order.md). This is not the queue.
+
 ## Cold-start latency
 
 Status: Done

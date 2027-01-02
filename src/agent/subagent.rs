@@ -1543,6 +1543,20 @@ impl AgentRunner for ProviderAgentRunner {
                     &name,
                     &parsed,
                 );
+                let session_id = crate::hold_order::session_id_text(owner.session_id);
+                let holds = crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+                    name: &name,
+                    arguments: &parsed,
+                    workspace: &workspace,
+                    session_id: session_id.as_deref(),
+                    tool_call_id: Some(&call_id),
+                    provenance_needed: false,
+                    mcp_drift_reason: None,
+                });
+                if let Some(hold) = crate::hold_order::blocking_hold(&holds) {
+                    cleanup_owned_jobs(owner).await;
+                    return Err(hold.reason.clone());
+                }
                 let policy_prompt = matches!(
                     child_decision,
                     Ok(crate::approval::BrokerDecision::ExplicitPrompt)
@@ -1550,10 +1564,14 @@ impl AgentRunner for ProviderAgentRunner {
                 ) || (!matches!(
                     child_decision,
                     Ok(crate::approval::BrokerDecision::DeniedByRule)
-                ) && crate::precise_edit::approval_reason_in(
+                ) && (crate::precise_edit::approval_reason_in(
                     &workspace, &name, &parsed
                 )
-                .is_some());
+                .is_some()
+                    || crate::hold_order::has_kind(
+                        &holds,
+                        crate::hold_order::HoldKind::DestructiveEdit
+                    )));
                 let admitted_grant = context.request.admitted.clone();
                 let native_context = ChildToolContext {
                     runner: self,
@@ -1564,6 +1582,7 @@ impl AgentRunner for ProviderAgentRunner {
                     workspace: &workspace,
                     policy_approved: false,
                     frozen_policy: frozen_policy.as_deref(),
+                    tool_call_id: Some(&call_id),
                 };
                 let result = if let Some(result) = prefetched_reads.remove(&call_index) {
                     result
@@ -1732,6 +1751,7 @@ impl AgentRunner for ProviderAgentRunner {
                                         workspace: &workspace,
                                         policy_approved: true,
                                         frozen_policy: frozen_policy.as_deref(),
+                                        tool_call_id: Some(&call_id),
                                     },
                                     &name,
                                     &parsed,
@@ -1764,6 +1784,7 @@ impl AgentRunner for ProviderAgentRunner {
                                     workspace: &workspace,
                                     policy_approved: false,
                                     frozen_policy: frozen_policy.as_deref(),
+                                    tool_call_id: Some(&call_id),
                                 },
                                 &name,
                                 &parsed,
@@ -1922,6 +1943,7 @@ async fn narrow_host_tool(
     timeout_secs: u64,
     turn: u64,
 ) -> Result<crate::agent::registry::ToolExecutionResult, String> {
+    let call_id = format!("host-repair-{turn}-{name}");
     let decision = child_permission_decision(
         runner,
         context.frozen_policy.as_deref(),
@@ -1933,13 +1955,27 @@ async fn narrow_host_tool(
     if decision == crate::approval::BrokerDecision::DeniedByRule {
         return Err(format!("narrow repair {name} denied by permission policy"));
     }
+    let session_id = crate::hold_order::session_id_text(context.job_owner.session_id);
+    let holds = crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+        name,
+        arguments,
+        workspace: &context.request.workspace,
+        session_id: session_id.as_deref(),
+        tool_call_id: Some(&call_id),
+        provenance_needed: false,
+        mcp_drift_reason: None,
+    });
+    if let Some(hold) = crate::hold_order::blocking_hold(&holds) {
+        return Err(hold.reason.clone());
+    }
     let policy_prompt = matches!(
         decision,
         crate::approval::BrokerDecision::ExplicitPrompt
             | crate::approval::BrokerDecision::NetworkPrompt
     ) || (decision != crate::approval::BrokerDecision::DeniedByRule
-        && crate::precise_edit::approval_reason_in(&context.request.workspace, name, arguments)
-            .is_some());
+        && (crate::precise_edit::approval_reason_in(&context.request.workspace, name, arguments)
+            .is_some()
+            || crate::hold_order::has_kind(&holds, crate::hold_order::HoldKind::DestructiveEdit)));
     if policy_prompt {
         if runner
             .manager_link
@@ -1964,6 +2000,43 @@ async fn narrow_host_tool(
             return Err(format!("narrow repair {name} denied by parent approval"));
         }
     }
+    if name == "web_fetch" {
+        let url = arguments
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let parent = runner
+            .manager_link
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|manager| manager.parent_fetch_provenance())
+            .unwrap_or_default();
+        if crate::fetch_provenance::child_fetch_needs_provenance_prompt(&parent, &[], url) {
+            if runner
+                .manager_link
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|manager| {
+                    manager
+                        .headless_noninteractive
+                        .load(std::sync::atomic::Ordering::Acquire)
+                })
+            {
+                return Err(crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR.into());
+            }
+            if !await_child_approval(
+                context,
+                format!(
+                    "{} ({url})",
+                    crate::fetch_provenance::HEADLESS_PROVENANCE_ERROR
+                ),
+            )
+            .await?
+            {
+                return Err("Denied by parent approval".into());
+            }
+        }
+    }
     if let Some(budget) = &context.graph_budget {
         budget
             .reserve_tool_call()
@@ -1983,6 +2056,7 @@ async fn narrow_host_tool(
         workspace: &context.request.workspace,
         policy_approved: policy_prompt,
         frozen_policy: context.frozen_policy.as_deref(),
+        tool_call_id: Some(&call_id),
     };
     let arguments = if let Some(privacy) = crate::privacy::for_owner(context.job_owner) {
         // These arguments were assembled by the frozen host contract, rather
@@ -2057,7 +2131,7 @@ async fn narrow_host_tool(
     }
     let _ = context.events.send(RunnerEvent::ToolEvidence {
         turn,
-        call_id: format!("host-repair-{turn}-{name}"),
+        call_id: call_id.clone(),
         name: name.into(),
         succeeded: result.is_success(),
         denied: matches!(
@@ -2789,6 +2863,7 @@ struct ChildToolContext<'a> {
     workspace: &'a crate::workspace::WorkspaceContext,
     policy_approved: bool,
     frozen_policy: Option<&'a FrozenChildPolicy>,
+    tool_call_id: Option<&'a str>,
 }
 
 fn execute_child_discovery(
@@ -2876,10 +2951,26 @@ fn prepare_child_tool(
             ),
         ));
     }
+    let session_id = crate::hold_order::session_id_text(context.owner.session_id);
+    let holds = crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+        name,
+        arguments: &prepared.arguments,
+        workspace: context.workspace,
+        session_id: session_id.as_deref(),
+        tool_call_id: context.tool_call_id,
+        provenance_needed: false,
+        mcp_drift_reason: None,
+    });
+    if let Some(hold) = crate::hold_order::blocking_hold(&holds) {
+        return Err(Box::new(
+            crate::agent::registry::ToolExecutionResult::Failure(hold.reason.clone()),
+        ));
+    }
     if !context.policy_approved
         && decision != crate::approval::BrokerDecision::DeniedByRule
-        && crate::precise_edit::approval_reason_in(context.workspace, name, &prepared.arguments)
+        && (crate::precise_edit::approval_reason_in(context.workspace, name, &prepared.arguments)
             .is_some()
+            || crate::hold_order::has_kind(&holds, crate::hold_order::HoldKind::DestructiveEdit))
     {
         return Err(Box::new(
             crate::agent::registry::ToolExecutionResult::Denied(
@@ -9194,6 +9285,7 @@ mod manager_tests {
                 frozen_policy: context.frozen_policy.as_deref(),
 
                 admitted: None,
+                tool_call_id: None,
             };
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
@@ -11993,6 +12085,7 @@ mod manager_tests {
                     frozen_policy: None,
 
                     admitted: None,
+                    tool_call_id: None,
                 },
                 &arguments,
             )
@@ -14008,6 +14101,7 @@ mod manager_tests {
             workspace: &workspace,
             policy_approved: true,
             frozen_policy: None,
+            tool_call_id: None,
         };
         let posted = execute_child_tool(
             context,
@@ -14030,6 +14124,7 @@ mod manager_tests {
                 workspace: &workspace,
                 policy_approved: true,
                 frozen_policy: None,
+                tool_call_id: None,
             },
             "send_peer_message",
             &serde_json::json!({"to": peer.to_string(), "message": "hello peer"}),
@@ -14051,6 +14146,7 @@ mod manager_tests {
                 workspace: &workspace,
                 policy_approved: true,
                 frozen_policy: None,
+                tool_call_id: None,
             },
             "read_group_log",
             &serde_json::json!({}),
@@ -14078,6 +14174,7 @@ mod manager_tests {
                 workspace: &workspace,
                 policy_approved: true,
                 frozen_policy: None,
+                tool_call_id: None,
             },
             "post_group_entry",
             &serde_json::json!({"kind":"message","body":"ok"}),
@@ -14102,6 +14199,7 @@ mod manager_tests {
                 workspace: &workspace,
                 policy_approved: true,
                 frozen_policy: None,
+                tool_call_id: None,
             },
             "read_group_log",
             &serde_json::json!({}),
@@ -14123,6 +14221,7 @@ mod manager_tests {
                 workspace: &workspace,
                 policy_approved: true,
                 frozen_policy: None,
+                tool_call_id: None,
             },
             "read_group_log",
             &serde_json::json!({}),
@@ -14242,6 +14341,7 @@ mod manager_tests {
                         workspace,
                         policy_approved: true,
                         frozen_policy: None,
+                        tool_call_id: None,
                     },
                     "post_group_entry",
                     &serde_json::json!({"kind": kind, "body": body}),
@@ -14272,6 +14372,7 @@ mod manager_tests {
                 workspace: &workspace,
                 policy_approved: true,
                 frozen_policy: None,
+                tool_call_id: None,
             },
             "send_peer_message",
             &serde_json::json!({"to": peer.id.to_string(), "message": "hello peer"}),
@@ -14948,6 +15049,7 @@ mod manager_tests {
             frozen_policy: None,
 
             admitted: None,
+            tool_call_id: None,
         };
         assert!(prepare_child_tool(
             &image_context,
@@ -14988,6 +15090,7 @@ mod manager_tests {
                 frozen_policy: None,
 
                 admitted: None,
+                tool_call_id: None,
             },
             "read_file",
             &serde_json::json!({"path":allowed}),
@@ -15005,6 +15108,7 @@ mod manager_tests {
                 frozen_policy: None,
 
                 admitted: None,
+                tool_call_id: None,
             },
             "read_file",
             &serde_json::json!({"path":outside_read}),
@@ -15035,6 +15139,7 @@ mod manager_tests {
                     frozen_policy: None,
 
                     admitted: None,
+                    tool_call_id: None,
                 },
                 "read_file",
                 &serde_json::json!({"path":allowed}),
@@ -15053,6 +15158,7 @@ mod manager_tests {
                 frozen_policy: None,
 
                 admitted: None,
+                tool_call_id: None,
             },
             "read_file",
             &serde_json::json!({"path":allowed}),
@@ -15071,6 +15177,7 @@ mod manager_tests {
                     workspace: &workspace,
                     policy_approved: false,
                     frozen_policy: None,
+                    tool_call_id: None,
                 },
                 "read_file",
                 &serde_json::json!({"path":denied}),
@@ -15090,6 +15197,7 @@ mod manager_tests {
                     frozen_policy: None,
 
                     admitted: None,
+                    tool_call_id: None,
                 },
                 "write_file",
                 &serde_json::json!({"path":denied,"content":"blocked"}),
@@ -15109,6 +15217,7 @@ mod manager_tests {
                     frozen_policy: None,
 
                     admitted: None,
+                    tool_call_id: None,
                 },
                 "run_command",
                 &serde_json::json!({"command":"printf wider"}),
@@ -15128,6 +15237,7 @@ mod manager_tests {
                     frozen_policy: None,
 
                     admitted: None,
+                    tool_call_id: None,
                 },
                 "run_command",
                 &serde_json::json!({"command":"printf scoped", "network":true}),
@@ -15207,6 +15317,7 @@ mod manager_tests {
                 policy_approved: true,
                 frozen_policy: None,
                 admitted: None,
+                tool_call_id: None,
             },
             "run_command",
             &serde_json::json!({"command":"printf scoped"}),
@@ -15336,6 +15447,7 @@ mod manager_tests {
             policy_approved: true,
             frozen_policy: None,
             admitted: Some(&admitted),
+            tool_call_id: None,
         };
         let first = execute_child_tool(
             context,
@@ -15360,6 +15472,7 @@ mod manager_tests {
             policy_approved: true,
             frozen_policy: None,
             admitted: Some(&admitted),
+            tool_call_id: None,
         });
         let proxy_port = job_policy
             .proxy_port()
@@ -15374,6 +15487,7 @@ mod manager_tests {
                 policy_approved: true,
                 frozen_policy: None,
                 admitted: Some(&admitted),
+                tool_call_id: None,
             },
             "http_request",
             &serde_json::json!({
@@ -15397,6 +15511,7 @@ mod manager_tests {
                 policy_approved: true,
                 frozen_policy: None,
                 admitted: Some(&admitted),
+                tool_call_id: None,
             },
             "http_request",
             &serde_json::json!({
@@ -15423,6 +15538,7 @@ mod manager_tests {
                 policy_approved: true,
                 frozen_policy: None,
                 admitted: Some(&admitted),
+                tool_call_id: None,
             },
             "http_request",
             &serde_json::json!({
@@ -15445,6 +15561,7 @@ mod manager_tests {
                 policy_approved: true,
                 frozen_policy: None,
                 admitted: Some(&admitted),
+                tool_call_id: None,
             },
             "http_request",
             &serde_json::json!({
@@ -15467,6 +15584,7 @@ mod manager_tests {
                 policy_approved: true,
                 frozen_policy: None,
                 admitted: Some(&admitted),
+                tool_call_id: None,
             },
             "git_operation",
             &serde_json::json!({
@@ -15506,6 +15624,7 @@ mod manager_tests {
                 policy_approved: true,
                 frozen_policy: None,
                 admitted: Some(&admitted),
+                tool_call_id: None,
             },
             "http_request",
             &serde_json::json!({
@@ -15543,6 +15662,7 @@ mod manager_tests {
                 policy_approved: true,
                 frozen_policy: None,
                 admitted: Some(&admitted),
+                tool_call_id: None,
             },
             "http_request",
             &serde_json::json!({
@@ -15734,6 +15854,7 @@ mod manager_tests {
                 workspace: &workspace,
                 policy_approved: true,
                 frozen_policy: None,
+                tool_call_id: None,
             },
             &serde_json::json!({"task":"revoked descendant","tools":["read_file"]}),
         )
@@ -16472,6 +16593,7 @@ mod manager_tests {
             policy_approved: false,
             frozen_policy: None,
             admitted: Some(admitted),
+            tool_call_id: None,
         }
     }
 
@@ -16804,6 +16926,7 @@ mod manager_tests {
                 policy_approved: false,
                 frozen_policy: Some(&frozen),
                 admitted: None,
+                tool_call_id: None,
             },
             "read_file",
             &serde_json::json!({ "path": path }),
@@ -16820,6 +16943,7 @@ mod manager_tests {
                 policy_approved: false,
                 frozen_policy: Some(&frozen),
                 admitted: None,
+                tool_call_id: None,
             },
             "write_file",
             &serde_json::json!({
@@ -16847,6 +16971,7 @@ mod manager_tests {
                 policy_approved: false,
                 frozen_policy: Some(&frozen),
                 admitted: None,
+                tool_call_id: None,
             },
             "delete_file",
             &serde_json::json!({
@@ -17054,5 +17179,135 @@ mod manager_tests {
             count >= 2,
             "a URL only in the child task must not count as user-typed: {count} {messages:?} result={result:?}"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn probe_child_hold(
+    workspace: &crate::workspace::WorkspaceContext,
+    name: &str,
+    arguments: &serde_json::Value,
+    parent_provenance: crate::fetch_provenance::SessionFetchProvenance,
+    session_id: Option<uuid::Uuid>,
+    tool_id: &str,
+) -> crate::hold_order::FrontEndHoldDecision {
+    let runner = ProviderAgentRunner {
+        client: crate::agent::AgentClient::new(
+            &crate::config::ProviderConfig {
+                google: None,
+                tool_schema_policy: Default::default(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: "test".into(),
+                protocol: crate::agent::ProviderProtocol::default(),
+                prompt_cache_mode: crate::config::PromptCacheMode::Implicit,
+                models: vec!["fake".into()],
+                timeout: crate::config::ProviderTimeoutConfig::default(),
+            },
+            "fake",
+        ),
+        route_clients: AgentRouteClients::default(),
+        sandbox_mode: crate::sandbox::SandboxMode::PolicyOnly,
+        command_timeout_secs: 1,
+        approval_rules: Vec::new(),
+        permission_rules: Vec::new(),
+        session_grants: Arc::new(std::sync::Mutex::new(
+            crate::permission::SessionGrantStore::default(),
+        )),
+        skills: Arc::new(std::sync::Mutex::new(crate::skills::SkillRegistry::empty())),
+        task_skill_snapshot: Arc::new(std::sync::Mutex::new(String::new())),
+        manager_link: Arc::new(std::sync::OnceLock::new()),
+        usage_recorder: crate::usage::UsageRecorder::new(
+            Arc::new(std::sync::Mutex::new(crate::usage::UsageLedger::default())),
+            crate::usage::UsageKind::Subagent,
+            "test",
+            "fake",
+        ),
+        tool_policy: crate::tool_selection::ToolSelectionPolicy::default(),
+        skills_enabled: true,
+        images_supported: false,
+        pricing: Arc::new(std::collections::HashMap::new()),
+        resume_rate_limited: false,
+    };
+    let manager = AgentManager::new(Arc::new(runner.clone()), AgentLimits::default());
+    manager.set_parent_fetch_provenance(parent_provenance.clone());
+    let _ = runner.manager_link.set(Arc::downgrade(&manager));
+    let frozen = FrozenChildPolicy {
+        approval: crate::app::ApprovalMode::RunEverything,
+        approval_rules: Vec::new(),
+        permission_rules: Vec::new(),
+        session_grants: Vec::new(),
+    };
+    let grant = AgentGrant {
+        tools: vec![
+            "read_file".into(),
+            "write_file".into(),
+            "web_fetch".into(),
+            name.into(),
+        ],
+        workspace_root_ids: Vec::new(),
+        path_scopes: Vec::new(),
+        command_scopes: Vec::new(),
+        network: true,
+    };
+    let owner = crate::jobs::JobOwner::new(session_id);
+    let session_text = crate::hold_order::session_id_text(session_id);
+    let url = arguments
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let provenance_needed = name == "web_fetch"
+        && crate::fetch_provenance::child_fetch_needs_provenance_prompt(
+            &parent_provenance,
+            &[],
+            url,
+        );
+    let holds = crate::hold_order::ordered_holds(&crate::hold_order::HoldFacts {
+        name,
+        arguments,
+        workspace,
+        session_id: session_text.as_deref(),
+        tool_call_id: Some(tool_id),
+        provenance_needed,
+        mcp_drift_reason: None,
+    });
+    if provenance_needed {
+        return crate::hold_order::FrontEndHoldDecision {
+            blocked: true,
+            kinds: vec![crate::hold_order::HoldKind::FetchProvenance],
+        };
+    }
+    let result = execute_child_tool(
+        ChildToolContext {
+            runner: &runner,
+            id: AgentId::new(),
+            owner,
+            grant: &grant,
+            admitted: None,
+            workspace,
+            policy_approved: false,
+            frozen_policy: Some(&frozen),
+            tool_call_id: Some(tool_id),
+        },
+        name,
+        arguments,
+    )
+    .await;
+    if result.is_success() {
+        crate::hold_order::FrontEndHoldDecision {
+            blocked: false,
+            kinds: Vec::new(),
+        }
+    } else {
+        let text = result.model_text().to_string();
+        let mut kinds = crate::hold_order::classify_output(&text);
+        if text.contains("Child permission requires parent approval")
+            && crate::hold_order::has_kind(&holds, crate::hold_order::HoldKind::DestructiveEdit)
+        {
+            kinds.push(crate::hold_order::HoldKind::DestructiveEdit);
+        }
+        let blocked = !kinds.is_empty()
+            || text.contains("unknown tool")
+            || text.contains("unavailable subagent tool");
+        crate::hold_order::FrontEndHoldDecision { blocked, kinds }
     }
 }
