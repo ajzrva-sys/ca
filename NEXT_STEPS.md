@@ -5,7 +5,7 @@
 Status: Done on `privacy/outbound-redaction`
 Priority: High
 
-Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 3 adds a 564-row corpus, a private 0600 HMAC key file, a disk grep for vault originals, a bounded ignore-aware resume scan, and a release overhead table. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5037 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
+Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
 ## MCP concurrent start serialization
 
