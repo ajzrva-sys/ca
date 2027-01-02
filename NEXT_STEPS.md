@@ -5,6 +5,11 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## Isolated worker handshake publication
+
+Status: Done
+The isolated worker publishes `ready.json`, `dispatch.json`, and `result.json` by writing a sibling temp file and renaming it into place. Host and worker wait for a complete JSON handshake instead of treating a newly created empty file as ready. `release_worker_runs_one_command_only_after_confinement_and_acceptance` still requires `process-protection` before the command and still refuses a mismatched grant or a missing capability. The plan is [TEST-isolated-worker-handshake-race](docs/exec-plans/completed/TEST-isolated-worker-handshake-race.md). This is not the queue.
+
 ## TUI transcript paint cost
 
 Status: Done
@@ -293,7 +298,7 @@ The agent dashboard puts approvals, then questions, then failed runs first. `Ctr
 ## OBS-339: Finished-turn receipt
 
 Status: Done
-The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison, a new one-command worktree implementer/reviewer, and `ca audit` lint for AGENTS.md and skill bundles. The harness-config eval matrix is the offline `eval-matrix` proposal on the ca-automation CLI. It does not promote, activate, or write config.
+The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339-finished-turn-receipt.md). An idle turn shows a host-only card. It does not replace SES-292. Still open from the Dec 11 review: a live thin-context comparison and a new one-command worktree implementer/reviewer. `ca audit` lint for AGENTS.md and skill bundles is [OBS-339-audit-agents-skills-lint](docs/exec-plans/completed/OBS-339-audit-agents-skills-lint.md). The harness-config eval matrix is the offline `eval-matrix` proposal on the ca-automation CLI. It does not promote, activate, or write config.
 
 ## TUI-AX8: Screen-reader mode
 
