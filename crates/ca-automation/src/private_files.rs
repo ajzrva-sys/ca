@@ -174,8 +174,18 @@ pub struct MoveControl<'a> {
 fn reference(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
+fn unix_mode_bits(mode: libc::mode_t) -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        mode
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        mode as u32
+    }
+}
 fn supported_file_resource(fp: &Fingerprint) -> bool {
-    fp.mode & libc::S_IFMT as u32 != libc::S_IFDIR as u32
+    fp.mode & unix_mode_bits(libc::S_IFMT) != unix_mode_bits(libc::S_IFDIR)
 }
 fn public_type(path: &Path) -> &'static str {
     match path
