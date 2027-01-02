@@ -39,6 +39,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
+Pinned-prompt frame-cost selectors: `pinned_prompt_reuses_cached_conversation_content`, `pinned_prompt_rebuilds_after_transcript_invalidate`, `frame_build_with_long_transcript_timing`, `renderer_folds_a_tool_run_and_pins_the_user_prompt`.
+
 Auto-compact countdown and prompt-cache statusline selectors: `automatic_threshold_defaults_to_eighty_percent_only_for_known_windows`, `cache_life_counts_remaining_ttl_and_omits_unknown_routes`, `auto_compact_countdown_uses_the_published_threshold`, `prompt_cache_indicator_shows_warm_expiry_and_cold`.
 
 Command-output selectors: `command_output_classification_is_closed_and_rejects_shell_ambiguity`, `command_output_classifies_pytest_jest_vitest_tsc_go_and_gh`, `command_output_summaries_are_typed_bounded_and_truthful`, `command_output_summaries_cover_pytest_jest_vitest_tsc_go_and_gh`, `command_output_unrecognized_new_tool_output_falls_back_and_failures_stay_visible`, `command_output_bounded_policy_and_stored_log_stay_exact_for_new_tools`, `model_result_is_condensed_only_by_explicit_semantic_policy`, `bounded_policy_shortens_only_passing_recognized_verification`, `hrs317_semantic_command_keeps_log_diagnosis_and_host_observation`.

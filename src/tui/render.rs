@@ -8452,57 +8452,9 @@ pub(crate) fn pinned_prompt_text(
     viewport_top: u32,
     viewport_rows: Option<u16>,
 ) -> Option<(i32, String)> {
-    let window = viewport_rows.map(|rows| {
-        transcript_message_window(
-            state.messages.len(),
-            rows,
-            state.transcript_scroll.bottom_offset(),
-            state
-                .messages
-                .iter()
-                .rposition(|message| message.role == Role::User),
-        )
-    });
-    let content = conversation_content(state, width.max(1), false, false, window);
-    let mut heights = vec![1_u32; content.lines.len()];
-    for card in &content.user_prompt_cards {
-        let start = card.first_line;
-        if start >= heights.len() {
-            continue;
-        }
-        let card_height = u32::try_from(card.height).unwrap_or(1).max(1);
-        heights[start] = card_height;
-        for line in (start + 1)..start.saturating_add(card.height).min(heights.len()) {
-            heights[line] = 0;
-        }
-    }
-    let prompts = content
-        .user_prompt_cards
-        .iter()
-        .map(|card| card.first_line)
-        .collect::<Vec<_>>();
-    let place = crate::tui::transcript::sticky_prompt_placement(&heights, &prompts, viewport_top)?;
-    let height = content
-        .user_prompt_cards
-        .iter()
-        .find(|card| card.first_line == place.prompt_row)
-        .map(|card| card.height)
-        .unwrap_or(1);
-    let end = place
-        .prompt_row
-        .saturating_add(height)
-        .min(content.lines.len());
-    let text = content.lines[place.prompt_row..end]
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.clone())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some((place.offset, text))
+    state
+        .transcript_cache
+        .pinned_prompt_text(state, width, viewport_top, viewport_rows)
 }
 
 fn conversation_content(
@@ -20161,5 +20113,219 @@ mod production_no_color_tests {
         let mono = palette(&state);
         assert_eq!(mono, mono_palette());
         assert_ne!(mono, colorful);
+    }
+}
+
+#[cfg(test)]
+mod pinned_prompt_cache_tests {
+    use super::*;
+
+    fn prompt_state() -> AppState {
+        let mut state = crate::tui::test_support::test_state();
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        state.messages.push(crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::User,
+            content: "PINNED_PROMPT_CACHE_MARKER".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: now,
+            response_items: Vec::new(),
+        });
+        state.messages.push(crate::app::Message {
+            retrieved_spans: Some(Vec::new()),
+            role: Role::Assistant,
+            content: "## Notes\n\n```rust\nfn cached() {}\n```\n".into(),
+            tool_calls: None,
+            thinking: None,
+            timestamp: now + chrono::Duration::seconds(1),
+            response_items: Vec::new(),
+        });
+        state
+    }
+
+    #[test]
+    fn pinned_prompt_reuses_cached_conversation_content() {
+        let state = prompt_state();
+        let first = pinned_prompt_text(&state, 80, 10_000, None).expect("prompt");
+        assert!(
+            first.1.contains("PINNED_PROMPT_CACHE_MARKER"),
+            "{}",
+            first.1
+        );
+        let builds = state.transcript_cache.pinned_builds();
+        let second = pinned_prompt_text(&state, 80, 10_000, None).expect("prompt");
+        assert_eq!(first, second);
+        assert_eq!(state.transcript_cache.pinned_builds(), builds);
+    }
+
+    #[test]
+    fn pinned_prompt_rebuilds_after_transcript_invalidate() {
+        let mut state = prompt_state();
+        let first = pinned_prompt_text(&state, 80, 10_000, None).expect("prompt");
+        let builds = state.transcript_cache.pinned_builds();
+        state.messages[0].content = "PINNED_PROMPT_UPDATED_MARKER".into();
+        state.transcript_cache.invalidate();
+        let updated = pinned_prompt_text(&state, 80, 10_000, None).expect("prompt");
+        assert!(
+            first.1.contains("PINNED_PROMPT_CACHE_MARKER"),
+            "{}",
+            first.1
+        );
+        assert!(
+            updated.1.contains("PINNED_PROMPT_UPDATED_MARKER"),
+            "{}",
+            updated.1
+        );
+        assert_eq!(state.transcript_cache.pinned_builds(), builds + 1);
+    }
+}
+
+#[cfg(test)]
+mod long_transcript_frame_timing_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::time::Instant;
+
+    fn markdown_body(index: usize) -> String {
+        format!(
+            "## Step {index}\n\nInspected `src/module_{index}.rs` and compared the helper.\n\n```rust\nfn helper_{index}(value: u32) -> u32 {{\n    value.saturating_add({index})\n}}\n```\n\nSee [docs](https://example.com/step/{index}) for the remaining notes.\n"
+        )
+    }
+
+    fn tool_call(index: usize) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            id: format!("call-{index}"),
+            name: if index % 3 == 0 {
+                "read_file".into()
+            } else if index % 3 == 1 {
+                "search_files".into()
+            } else {
+                "run_command".into()
+            },
+            arguments: if index % 3 == 2 {
+                format!(r#"{{"command":"cargo test helper_{index}"}}"#)
+            } else {
+                format!(r#"{{"path":"src/module_{index}.rs"}}"#)
+            },
+            arguments_retrieved_spans: Vec::new(),
+            status: ToolStatus::Done,
+            output: Some(format!(
+                "ok {index}\nline two of the tool card\n```text\nresult {index}\n```"
+            )),
+            started_at: None,
+        }
+    }
+
+    fn long_transcript_state() -> AppState {
+        let mut state = crate::tui::test_support::test_state();
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        state.agent_activity_now = now + chrono::Duration::seconds(90);
+        let turn_id = uuid::Uuid::from_u128(42);
+        for index in 0..80 {
+            let stamp = now + chrono::Duration::seconds(index as i64 * 2);
+            state.messages.push(crate::app::Message {
+                retrieved_spans: Some(Vec::new()),
+                role: Role::User,
+                content: format!("Please inspect module {index} and keep the notes."),
+                tool_calls: None,
+                thinking: None,
+                timestamp: stamp,
+                response_items: Vec::new(),
+            });
+            state.messages.push(crate::app::Message {
+                retrieved_spans: Some(Vec::new()),
+                role: Role::Assistant,
+                content: markdown_body(index),
+                tool_calls: Some(vec![tool_call(index)]),
+                thinking: Some(format!("Need to read module {index} before answering.")),
+                timestamp: stamp + chrono::Duration::seconds(1),
+                response_items: Vec::new(),
+            });
+            state
+                .transcript_annotations
+                .push(crate::app::TranscriptMessageAnnotation {
+                    message_timestamp: stamp + chrono::Duration::seconds(1),
+                    turn_id,
+                    reasoning_duration_ms: Some(1_200),
+                    provider: Some("fixture".into()),
+                    model: Some("fixture-model".into()),
+                    total_turn_duration_ms: Some(2_400),
+                    terminal_outcome: None,
+                });
+        }
+        state.live_agent_activity = (0..200)
+            .map(|index| {
+                std::sync::Arc::new(crate::agent::subagent::AgentActivitySnapshot {
+                    id: crate::agent::subagent::AgentId(uuid::Uuid::from_u128(index as u128 + 1)),
+                    parent_turn: turn_id,
+                    parent: None,
+                    origin: crate::agent::subagent::AgentRunOrigin::Conversation,
+                    purpose: crate::agent::subagent::AgentRunPurpose::Subagent,
+                    status: crate::agent::subagent::AgentStatus::Completed,
+                    task: format!("inspect helper {index}"),
+                    role: Some("Explorer".into()),
+                    model: Some("fixture-model".into()),
+                    provider: Some("fixture".into()),
+                    phase: crate::agent::subagent::AgentExecutionPhase::Finished,
+                    current_action: None,
+                    created_at: now,
+                    updated_at: now + chrono::Duration::seconds(12),
+                    result_summary: Some(format!("helper {index} finished")),
+                    recent_output: String::new(),
+                    events: Vec::new(),
+                })
+            })
+            .collect();
+        state
+    }
+
+    fn median_us(mut samples: Vec<u128>) -> u128 {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    fn time_full_frame(state: &AppState, width: u16, height: u16) -> u128 {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let started = Instant::now();
+        terminal
+            .draw(|frame| crate::tui::render::render(frame, state))
+            .unwrap();
+        started.elapsed().as_micros()
+    }
+
+    #[test]
+    fn frame_build_with_long_transcript_timing() {
+        let state = long_transcript_state();
+        let width = 200;
+        let height = 60;
+        let first = time_full_frame(&state, width, height);
+        let mut warm = Vec::new();
+        for _ in 0..9 {
+            warm.push(time_full_frame(&state, width, height));
+        }
+        let _ = pinned_prompt_text(&state, width, 400, Some(height));
+        let pinned_builds = state.transcript_cache.pinned_builds();
+        let pinned_started = Instant::now();
+        let pinned = pinned_prompt_text(&state, width, 400, Some(height));
+        let pinned_us = pinned_started.elapsed().as_micros();
+        assert!(pinned.is_some());
+        assert_eq!(state.transcript_cache.pinned_builds(), pinned_builds);
+        let frame = crate::tui::test_support::render_to_text(&state, width, height);
+        assert!(
+            frame.contains("Please inspect module 79"),
+            "latest prompt should stay visible:\n{frame}"
+        );
+        eprintln!(
+            "frame_build_long_transcript size=200x60 messages={} activity_rows=200 first_us={} warm_median_us={} pinned_reuse_us={}",
+            state.messages.len(),
+            first,
+            median_us(warm),
+            pinned_us
+        );
     }
 }
