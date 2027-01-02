@@ -397,14 +397,18 @@ Options:
 ### `ca audit`
 
 ```text
-Audit local agent-harness surfaces without executing them. The scan includes project `.ca/mcp.toml` and reports secret-looking MCP literals by file, server, field, and key without printing the value. `ca --doctor` and `/doctor` run the same redacted MCP secret checks against the profile `config.toml` and workspace `.ca/mcp.toml`.
+Audit local agent-harness surfaces without executing them. The scan includes project `.ca/mcp.toml` and reports secret-looking MCP literals by file, server, field, and key without printing the value. `ca --doctor` and `/doctor` run the same redacted MCP secret checks against the profile `config.toml` and workspace `.ca/mcp.toml`. The same command also lints `AGENTS.md` files and skill bundles: instruction size against the 64 KiB harness-file budget, broken relative links, missing file or command references, cheap nested-rule conflicts, skill frontmatter, duplicate names, oversize bodies, missing helper files, non-executable scripts, and descriptions longer than the 1024-character catalog limit. Skill scripts are never executed.
 
-Usage: ca [OPTIONS]
+Usage: ca audit [OPTIONS]
 
 Options:
       --profile <NAME>  Select the active profile whose configured harness surfaces are audited
+      --json            Print the report as JSON
+      --strict          Treat lint warnings as errors
   -h, --help            Print help
 ```
+
+The default output is human-readable text. Errors, including high or critical security findings, exit non-zero. Warnings exit 0 unless `--strict` is set.
 
 ### `ca session export-review`
 
