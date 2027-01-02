@@ -16,7 +16,9 @@ press `o` or Enter to open an `http` or `https` destination. Esc leaves that
 mode and keeps the composer unchanged. Questions and approvals sit
 above the composer. Esc parks a choice there; a second Esc cancels it. On
 macOS, a non-empty draft shows Shift+Enter and Ctrl+J for a newline. Alt+Enter
-still queues the draft. Use the help menu for the rest of the keys.
+still queues the draft. Ctrl+Z suspends ca on Unix and restores the terminal;
+`fg` continues the same session. Windows shows a status hint instead. Use the
+help menu for the rest of the keys.
 
 TUI sessions default to auto-review. Auto-review auto-runs local tools, including
 file writes and shell commands, inside the sandbox. It still asks for network,
@@ -281,7 +283,10 @@ unpainted and keeps ANSI accents. `NO_COLOR` still selects Mono.
 `[ui] screen_reader = true` or `CA_SCREEN_READER=1` turns off syntax color,
 writes approval and tool state as pending, accepted, denied, or failed, wraps a
 color-only selection in `⟦ ⟧`, and draws spinners as static text. The session
-still uses the alternate screen; leaving that screen is a follow-up.
+stays on the terminal's main screen instead of the alternate screen, so a
+screen reader and the terminal scrollback can keep the transcript. After exit,
+suspend, or an external editor handoff, the last frame remains on that main
+screen. Default mode still uses the alternate screen.
 
 Fenced code and diff fences use a syntax theme chosen for the active palette.
 The automatic light palette uses a light syntax theme. Mono and `NO_COLOR`

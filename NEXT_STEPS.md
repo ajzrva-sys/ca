@@ -5,6 +5,11 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## TUI Ctrl+Z job control
+
+Status: Done
+Ctrl+Z in the interactive TUI restores the terminal on Unix, raises `SIGTSTP` for the process group, and re-enters with a full redraw after continue. Pending approvals, running jobs, and the agent turn stay untouched. Windows shows a status hint. The plan is [TUI-ctrl-z-job-control](docs/exec-plans/completed/TUI-ctrl-z-job-control.md). This is not the queue.
+
 ## Opt-in job timing history
 
 Status: Done
@@ -373,7 +378,12 @@ The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339
 ## TUI-AX8: Screen-reader mode
 
 Status: Done
-The plan is [TUI-AX8-screen-reader-mode.md](docs/exec-plans/completed/TUI-AX8-screen-reader-mode.md). Focused `screen_reader` tests passed (5). Leaving the alternate screen is the follow-up and is not this task.
+The plan is [TUI-AX8-screen-reader-mode.md](docs/exec-plans/completed/TUI-AX8-screen-reader-mode.md). Focused `screen_reader` tests passed (5).
+
+## TUI-AX8: Leave the alternate screen
+
+Status: Done
+When screen-reader mode is on, the TUI stays on the terminal's main screen. Enter, exit, resize, suspend/resume, panic restore, and external editor handoff skip `EnterAlternateScreen` and `LeaveAlternateScreen`. Default mode still uses the alternate screen. The plan is [TUI-AX8-leave-alternate-screen.md](docs/exec-plans/completed/TUI-AX8-leave-alternate-screen.md).
 
 ## TUI-14: Reduced motion
 
