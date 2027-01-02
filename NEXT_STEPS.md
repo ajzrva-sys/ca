@@ -372,7 +372,12 @@ The plan is [OBS-339-finished-turn-receipt.md](docs/exec-plans/completed/OBS-339
 ## TUI-AX8: Screen-reader mode
 
 Status: Done
-The plan is [TUI-AX8-screen-reader-mode.md](docs/exec-plans/completed/TUI-AX8-screen-reader-mode.md). Focused `screen_reader` tests passed (5). Leaving the alternate screen is the follow-up and is not this task.
+The plan is [TUI-AX8-screen-reader-mode.md](docs/exec-plans/completed/TUI-AX8-screen-reader-mode.md). Focused `screen_reader` tests passed (5).
+
+## TUI-AX8: Leave the alternate screen
+
+Status: Done
+When screen-reader mode is on, the TUI stays on the terminal's main screen. Enter, exit, resize, suspend/resume, panic restore, and external editor handoff skip `EnterAlternateScreen` and `LeaveAlternateScreen`. Default mode still uses the alternate screen. The plan is [TUI-AX8-leave-alternate-screen.md](docs/exec-plans/completed/TUI-AX8-leave-alternate-screen.md).
 
 ## TUI-14: Reduced motion
 
