@@ -11,6 +11,8 @@ mod approval;
 mod approval_amend;
 mod approval_display;
 mod attachments;
+#[cfg(test)]
+mod audit_cli_tests;
 mod automatic_review;
 mod automatic_tasks;
 mod automation;
@@ -91,6 +93,7 @@ mod harness_generation;
 mod harness_guidance;
 mod harness_hints;
 mod harness_idle;
+mod harness_lint;
 mod harness_manifest;
 mod harness_personality;
 mod harness_promotion;
@@ -1445,6 +1448,14 @@ struct RawAuditArgs {
     /// Select the active profile whose configured harness surfaces are audited
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
+
+    /// Print the audit report as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Treat lint warnings as errors
+    #[arg(long)]
+    strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1731,6 +1742,8 @@ where
             })?;
         return Ok(LaunchArgs::Audit(security_audit::AuditCliArgs {
             active_profile,
+            json: raw.json,
+            strict: raw.strict,
         }));
     }
     if command.as_deref() == Some("runtime") {
@@ -11224,21 +11237,26 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         let _ = manager.catalog().await;
                                                         Ok(())
                                                     } else if let Some(rest) = request.strip_prefix("trust-manifest ") {
-                                                        let mut parts = rest.split_whitespace();
-                                                        let server = parts.next().unwrap_or("");
-                                                        let sha256 = parts.next().unwrap_or("");
-                                                        if server.is_empty() || sha256.is_empty() || parts.next().is_some() {
-                                                            Err("Usage: /mcp trust-manifest <server> <sha256>".into())
-                                                        } else {
-                                                            manager
-                                                                .trust_manifest(server, sha256)
-                                                                .await
-                                                                .map_err(|error| error.to_string())?;
-                                                            let _ = manager.catalog().await;
-                                                            Ok(())
+                                                        match mcp::parse_trust_manifest_command(rest) {
+                                                            Ok(mcp::TrustManifestCommand::Reprint { server }) => {
+                                                                manager
+                                                                    .manifest_reapproval_text(&server)
+                                                                    .await
+                                                                    .map_err(|error| error.to_string())?;
+                                                                Ok(())
+                                                            }
+                                                            Ok(mcp::TrustManifestCommand::Confirm { server, sha256 }) => {
+                                                                manager
+                                                                    .trust_manifest(&server, &sha256)
+                                                                    .await
+                                                                    .map_err(|error| error.to_string())?;
+                                                                let _ = manager.catalog().await;
+                                                                Ok(())
+                                                            }
+                                                            Err(usage) => Err(usage.into()),
                                                         }
                                                     } else {
-                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]".into())
+                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> [<sha256>]]".into())
                                                     }
                                                 }
                                                 .await;
@@ -42491,6 +42509,15 @@ async fn execute_pending_tools_in_privacy_context(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         let provenance_view = crate::fetch_provenance::with_resolved_batch(messages, tcs, &results);
+        let session_provenance =
+            crate::fetch_provenance::SessionFetchProvenance::from_messages(&provenance_view);
+        crate::execute_code::refresh_script_fetch_provenance(
+            job_owner.run_id,
+            session_provenance.clone(),
+        );
+        if let Some(manager) = agents {
+            manager.set_parent_fetch_provenance(session_provenance);
+        }
         let provenance_hold = tc.name == "web_fetch"
             && crate::fetch_provenance::fetch_needs_provenance_prompt(&provenance_view, fetch_url);
         let destructive_hold =
@@ -48287,6 +48314,7 @@ async fn run_graph_verifier_command(
         temporary_directory,
         network_allowed: definition.grant.network,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };

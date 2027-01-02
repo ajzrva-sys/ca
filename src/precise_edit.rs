@@ -15,6 +15,7 @@ pub const DEFAULT_LOSS_PERCENT: u8 = 50;
 pub const DEFAULT_MIN_LINES: usize = 20;
 pub const MIN_NONEMPTY_BYTES: usize = 512;
 pub const HEADLESS_DESTRUCTIVE_PREFIX: &str = "destructive edit requires approval:";
+pub const SERVICE_PREVIEW_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DestructiveEditPolicy {
@@ -86,7 +87,8 @@ fn approval_reason_from(cwd: Option<&Path>, name: &str, arguments: &Value) -> Op
     let path = edit_path(arguments, cwd)?;
     let before = match crate::undo::read_file_state(&path) {
         Ok(crate::undo::FileState::Utf8(content)) => content,
-        _ => return None,
+        Ok(crate::undo::FileState::Missing) => return None,
+        Err(_) => return Some(cannot_measure_reason(&path)),
     };
     let after = proposed_content(name, arguments, &before)?;
     destructive_loss_reason(&before, &after, current_policy())
@@ -115,6 +117,225 @@ pub fn card_contents(name: &str, arguments: &Value) -> Option<(String, String, S
         }
     };
     Some((path.to_string_lossy().into_owned(), before, after))
+}
+
+fn cannot_measure_reason(path: &Path) -> String {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return "cannot measure change: file could not be inspected".into(),
+    };
+    if metadata.file_type().is_symlink() {
+        return "cannot measure change: symlink".into();
+    }
+    if !metadata.is_file() {
+        return "cannot measure change: not a regular file".into();
+    }
+    if metadata.len() > crate::undo::MAX_UNDO_FILE_BYTES as u64 {
+        return format!(
+            "cannot measure change: file is {}",
+            format_file_size(metadata.len())
+        );
+    }
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.len() > crate::undo::MAX_UNDO_FILE_BYTES => format!(
+            "cannot measure change: file is {}",
+            format_file_size(bytes.len() as u64)
+        ),
+        Ok(bytes) if std::str::from_utf8(&bytes).is_err() => {
+            "cannot measure change: not UTF-8".into()
+        }
+        Ok(_) | Err(_) => "cannot measure change: file could not be read".into(),
+    }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestructiveServiceApproval {
+    pub loss_summary: String,
+    pub preview: String,
+}
+
+pub fn destructive_service_approval_in(
+    workspace: &crate::workspace::WorkspaceContext,
+    name: &str,
+    arguments: &Value,
+) -> Option<DestructiveServiceApproval> {
+    let loss_summary = approval_reason_in(workspace, name, arguments)?;
+    Some(DestructiveServiceApproval {
+        preview: bounded_real_edit_preview(Some(workspace.cwd()), name, arguments),
+        loss_summary,
+    })
+}
+
+fn bounded_real_edit_preview(cwd: Option<&Path>, name: &str, arguments: &Value) -> String {
+    let Some(path) = edit_path(arguments, cwd) else {
+        return "proposed change could not be resolved".into();
+    };
+    let display = path.display().to_string();
+    let before = match crate::undo::read_file_state(&path) {
+        Ok(crate::undo::FileState::Utf8(content)) => Some(content),
+        _ => None,
+    };
+    let after = before
+        .as_deref()
+        .and_then(|before| real_proposed_content(name, arguments, before))
+        .or_else(|| real_proposed_without_before(name, arguments));
+    let preview = match (before.as_deref(), after.as_deref()) {
+        (Some(before), Some(after)) => bounded_line_diff(&display, before, after),
+        (None, Some(after)) => {
+            format!("current file could not be read\nproposed {display}:\n{after}")
+        }
+        (Some(before), None) => format!("current {display}:\n{before}"),
+        (None, None) => format!("current file {display} could not be previewed"),
+    };
+    truncate_preview(&crate::terminal_text::sanitize_terminal_text(&preview))
+}
+
+fn real_proposed_content(name: &str, arguments: &Value, before: &str) -> Option<String> {
+    match name {
+        "write_file" => Some(
+            arguments
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+        "edit_file" | "search_replace" => {
+            let old = arguments.get("old_string").and_then(Value::as_str)?;
+            let new = arguments
+                .get("new_string")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let replace_all = arguments
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            apply(before, old, new, replace_all)
+                .ok()
+                .map(|edit| edit.content)
+        }
+        "hashline_edit" => crate::agent::tools::apply_hashline_edit(
+            before,
+            arguments
+                .get("start_anchor")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            arguments
+                .get("end_anchor")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            arguments
+                .get("replacement")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .ok()
+        .map(|edited| edited.content),
+        "apply_patch" => crate::agent::tools::apply_unified_patch(
+            before,
+            arguments.get("patch").and_then(Value::as_str).unwrap_or(""),
+        )
+        .ok(),
+        "delete_file" => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn real_proposed_without_before(name: &str, arguments: &Value) -> Option<String> {
+    match name {
+        "write_file" => Some(
+            arguments
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+        "delete_file" => Some(String::new()),
+        "edit_file" | "search_replace" => arguments
+            .get("new_string")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        "hashline_edit" => arguments
+            .get("replacement")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        "apply_patch" => arguments
+            .get("patch")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn bounded_line_diff(path: &str, before: &str, after: &str) -> String {
+    let before_lines: Vec<&str> = before.lines().collect();
+    let after_lines: Vec<&str> = after.lines().collect();
+    let mut prefix = 0;
+    while prefix < before_lines.len()
+        && prefix < after_lines.len()
+        && before_lines[prefix] == after_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < before_lines.len().saturating_sub(prefix)
+        && suffix < after_lines.len().saturating_sub(prefix)
+        && before_lines[before_lines.len() - 1 - suffix]
+            == after_lines[after_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mut out = format!("--- {path}\n+++ {path}\n");
+    let context_start = prefix.saturating_sub(2);
+    for line in &before_lines[context_start..prefix] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &before_lines[prefix..before_lines.len() - suffix] {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &after_lines[prefix..after_lines.len() - suffix] {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    let context_end = suffix.min(2);
+    if context_end > 0 {
+        for line in &after_lines[after_lines.len() - context_end..] {
+            out.push(' ');
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn truncate_preview(value: &str) -> String {
+    if value.len() <= SERVICE_PREVIEW_BYTES {
+        return value.to_string();
+    }
+    let marker = format!(
+        "\n[… {} bytes omitted]",
+        value.len().saturating_sub(SERVICE_PREVIEW_BYTES)
+    );
+    let mut end = SERVICE_PREVIEW_BYTES
+        .saturating_sub(marker.len())
+        .min(value.len());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &value[..end], marker)
 }
 
 fn edit_path(arguments: &Value, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -755,6 +976,65 @@ mod tests {
             Some("removes 32 of 40 lines")
         );
         let _ = crate::formatting::consume("write_file", &ticketed);
+    }
+
+    #[test]
+    fn destructive_edit_unreadable_existing_file_requires_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let oversize = temp.path().join("huge.rs");
+        std::fs::write(&oversize, vec![b'a'; crate::undo::MAX_UNDO_FILE_BYTES + 1]).unwrap();
+        let oversize_reason = approval_reason(
+            "write_file",
+            &serde_json::json!({
+                "path": oversize,
+                "content": "fn x() {}\n",
+            }),
+        )
+        .expect("oversize existing file must hold");
+        assert!(
+            oversize_reason.starts_with("cannot measure change:"),
+            "{oversize_reason}"
+        );
+        assert!(
+            oversize_reason.contains("MiB") || oversize_reason.contains("byte"),
+            "{oversize_reason}"
+        );
+
+        let binary = temp.path().join("binary.rs");
+        std::fs::write(&binary, [0xff, 0xfe, 0xfd, 0x00, b'x']).unwrap();
+        assert_eq!(
+            approval_reason(
+                "write_file",
+                &serde_json::json!({
+                    "path": binary,
+                    "content": "fn x() {}\n",
+                }),
+            )
+            .as_deref(),
+            Some("cannot measure change: not UTF-8")
+        );
+
+        let target = temp.path().join("target.rs");
+        std::fs::write(&target, numbered_lines(40)).unwrap();
+        let link = temp.path().join("link.rs");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            approval_reason(
+                "write_file",
+                &serde_json::json!({
+                    "path": link,
+                    "content": numbered_lines(8),
+                }),
+            )
+            .as_deref(),
+            Some("cannot measure change: symlink")
+        );
+
+        let missing = serde_json::json!({
+            "path": temp.path().join("new.rs"),
+            "content": "fn x() {}\n",
+        });
+        assert_eq!(approval_reason("write_file", &missing), None);
     }
 
     #[test]
