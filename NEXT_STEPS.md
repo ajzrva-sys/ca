@@ -1,5 +1,10 @@
 # Next steps
 
+## TUI transcript markdown memo
+
+Status: Done
+Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
+
 ## Long-session retained memory
 
 Status: Done

@@ -37,6 +37,8 @@ Crate-root `tests::` names live in `src/main_tests.rs`. Selectors still match th
 
 ## Focused change
 
+Transcript markdown memo selectors: `conversation_content_reuses_markdown_for_unchanged_messages`, `conversation_content_markdown_invalidates_on_content_width_theme_and_color`, `conversation_content_markdown_invalidates_when_thinking_expands`, `streaming_markdown_stays_uncached_and_follows_new_content`, `markdown_memo_stays_within_payload_budget`, `conversation_content_long_transcript_markdown_timing`. Snapshot identity uses `tui::render` with `NO_COLOR` unset and `NO_COLOR=1`.
+
 Long-session memory selectors: `long_session_memory`, `session_metadata_value_omits_messages_without_changing_other_fields`, `release_history_payloads_keeps_message_count_and_drops_tool_output`, `oracle_failed_commit_keeps_the_committed_history_baseline`, `paged_session_history_prepends_in_order_and_blocks_partial_save`. Run the memory fixture with `--nocapture --test-threads=1` so the `LONG_SESSION_MEMORY` payload and RSS lines stay readable.
 
 HTTP fallback isolation selectors: `http_fallback_allows_429_but_not_auth_route_or_protocol_failures`, `http_fallback_401_ignores_a_foreign_429_cooldown_on_a_reused_loopback_port`.
@@ -46,10 +48,10 @@ Ctrl+Z job-control selectors: `job_control_restore_stop_and_reenter_matches_life
 
 Stale approval after interrupt or workflow pause: `workflow_pause_invalidates_pending_approval_and_fences_the_call`, `cancelled_turn_does_not_present_a_queued_approval`, `late_approval_answer_after_workflow_pause_is_rejected`, `live_approval_stays_bound_to_the_current_turn_generation`, `steer_interrupt_clears_approval_and_pairs_cancelled`, `interrupt_pairs_unfinished_calls_and_rejects_late_approval`, `late_before_tool_after_cancel_is_rejected`.
 
-
 Incomplete streamed tool-call selectors: `incomplete_tool_call`, `shared_scripted_incomplete_tool_call`, `headless_incomplete_tool_call`, `repeated_unavailable_tool_call_fails_closed`, `provider_failure_preserves_partial_text_without_unresolved_tools`.
 Turn-journal lock and persist selectors: `cancel_persist_failure_is_reported`, `close_persist_failure_is_reported_and_keeps_the_journal`, `portable_exclusive_file_lock_fails_closed_when_held`, `interrupt_reports_turn_journal_cancel_persist_failure`, `close_persist_warning_is_appended_to_status`, `resume_waits_out_a_brief_foreign_lock_holder`, `turn_journal`.
 Isolated-worker handshake selectors: `release_worker_runs_one_command_only_after_confinement_and_acceptance`, `empty_ready_file_is_not_a_complete_handshake`, `published_handshake_file_is_complete_when_visible`, `mismatched_ready_identity_runs_no_command`.
+
 Hermetic `ca-automation` lib selectors: `local_sync`, `isolated_cargo_keeps_proxy_argv0_and_host_rustup_home`, `isolated_grants_omit_cargo_credentials_and_sibling_toolchains`, `trusted_proxy_rejects_symlink_to_non_executable_outside_trusted_dirs`, `automation_workflow`, `changed_file_selection_is_focused_except_for_cross_cutting_inputs`, `private_body_keeps_rmeta_while_public_signature_changes_it`, `private_batch_actual_cross_filesystem_metadata_and_faults`. Run `cargo test --locked --offline -p ca-automation --lib` with `< /dev/null`.
 
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
