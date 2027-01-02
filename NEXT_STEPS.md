@@ -5,6 +5,11 @@
 Status: Done
 Unchanged transcript messages reuse cached markdown lines. The cache key includes content, width, theme, `NO_COLOR`, and collapsed state. Streaming replies stay uncached. The plan is [TUI-markdown-memo](docs/exec-plans/active/TUI-markdown-memo.md). This is not the queue.
 
+## Diagnostic location jump
+
+Status: Done
+Compiler and linter locations in the transcript (`path:line:col`, rustc `-->`, tsc, Go, ESLint, Python traces) are `/links` targets when the path stays in the workspace. `o` or Enter opens the file in the pager at that line. `read_file` accepts `around_line` with optional `context`. This is not the queue.
+
 ## TUI Ctrl+Z job control
 
 Status: Done

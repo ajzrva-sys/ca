@@ -6818,6 +6818,42 @@ fn transcript_link_mode_open_refuses_file_and_mailto() {
 }
 
 #[test]
+fn transcript_link_mode_opens_a_diagnostic_location_in_the_pager() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(
+        root.path().join("src/main.rs"),
+        "fn main() {}\nlet value = 1;\n",
+    )
+    .unwrap();
+    let mut state = assistant_link_state("failed at src/main.rs:2:5");
+    state.cwd = root.path().to_string_lossy().into_owned();
+    state.workspace = crate::workspace::WorkspaceContext::from_roots(root.path(), &[]).unwrap();
+    let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+    crate::tui::link_hints::enter_transcript_link_mode(&mut state);
+    let _ = crate::tui::test_support::render_to_text(&state, 80, 24);
+    crate::tui::link_hints::handle_transcript_link_mode_with(
+        &mut state,
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    crate::tui::link_hints::handle_transcript_link_mode_with(
+        &mut state,
+        KeyCode::Char('o'),
+        KeyModifiers::NONE,
+        |_| Ok(()),
+        |_| panic!("diagnostic locations must not use the HTTP opener"),
+    );
+    assert!(state.pager_open);
+    assert!(state.pager_content.contains("let value = 1;"));
+    assert_eq!(state.pager_scroll, 1);
+    assert!(state.transcript_link_mode.is_none());
+    assert_eq!(state.status_message.as_deref(), Some("Opened main.rs:2"));
+}
+
+#[test]
 fn ctrl_z_does_not_insert_into_the_composer() {
     let mut state = state_with_input("draft", 5);
     let _ = handle_event(

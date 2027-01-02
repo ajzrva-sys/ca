@@ -16907,6 +16907,81 @@ fn transcript_link_mode_snapshot() {
     );
 }
 
+fn diagnostic_workspace_state() -> (tempfile::TempDir, AppState) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(
+        root.path().join("src/main.rs"),
+        "fn main() {}\nlet value = 1;\n",
+    )
+    .unwrap();
+    let mut state = test_state();
+    state.cwd = root.path().to_string_lossy().into_owned();
+    state.workspace = crate::workspace::WorkspaceContext::from_roots(root.path(), &[]).unwrap();
+    (root, state)
+}
+
+#[test]
+fn diagnostic_locations_in_user_and_tool_text_receive_link_hints() {
+    let (_root, mut state) = diagnostic_workspace_state();
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::User,
+        content: "please inspect src/main.rs:2:1".into(),
+        tool_calls: None,
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "cargo failed".into(),
+        tool_calls: Some(vec![ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "lint-1".into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"cargo check"}"#.into(),
+            status: ToolStatus::Done,
+            output: Some("error[E0425]\n  --> src/main.rs:2:5\n".into()),
+            started_at: None,
+        }]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let _ = render_to_text(&state, 80, 24);
+    let hints = state.transcript_cache.hinted_links();
+    assert!(
+        hints
+            .iter()
+            .any(|link| link.label.contains("src/main.rs:2")),
+        "{hints:?}"
+    );
+    assert!(
+        hints.iter().any(|link| link.destination.contains("#L2")),
+        "{hints:?}"
+    );
+}
+
+#[test]
+fn diagnostic_location_outside_workspace_gets_no_hint() {
+    let (_root, mut state) = diagnostic_workspace_state();
+    state
+        .messages
+        .push(transcript_link_message("see /etc/passwd:1:1"));
+    let _ = render_to_text(&state, 80, 24);
+    let hints = state.transcript_cache.hinted_links();
+    assert!(
+        hints
+            .iter()
+            .all(|link| !link.destination.contains("passwd")),
+        "{hints:?}"
+    );
+}
+
 struct TestLiveWaits;
 
 impl Drop for TestLiveWaits {

@@ -8706,6 +8706,10 @@ fn conversation_content(
                     crate::tui::transcript::SelectableKind::User(msg_idx),
                     &msg.content,
                 );
+                links.extend(crate::diagnostic_location::transcript_links(
+                    &msg.content,
+                    &state.workspace,
+                ));
             }
             Role::Assistant => {
                 let annotation = annotations.get(&msg.timestamp).copied();
@@ -8766,6 +8770,10 @@ fn conversation_content(
                         },
                     );
                     links.extend(rendered.links);
+                    links.extend(crate::diagnostic_location::transcript_links(
+                        &msg.content,
+                        &state.workspace,
+                    ));
                     lines.extend(rendered.lines);
                     remember_block(
                         &mut blocks,
@@ -8883,6 +8891,14 @@ fn conversation_content(
                         }
                         index += 1;
                     }
+                    for call in tcs {
+                        if let Some(output) = call.output.as_deref() {
+                            links.extend(crate::diagnostic_location::transcript_links(
+                                output,
+                                &state.workspace,
+                            ));
+                        }
+                    }
                 }
                 if let Some(annotation) = annotation {
                     let later_same_turn = last_turn_message
@@ -8978,6 +8994,10 @@ fn conversation_content(
                 },
             );
             links.extend(rendered.links);
+            links.extend(crate::diagnostic_location::transcript_links(
+                &streaming.content,
+                &state.workspace,
+            ));
             let mut rendered = rendered.lines;
             if include_transient {
                 let line = rendered.iter_mut().rfind(|line| line.width() > 0);

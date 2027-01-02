@@ -54,6 +54,7 @@ mod dashboard_presence;
 mod dashboard_snapshot;
 mod decision_graph;
 mod device_paths;
+mod diagnostic_location;
 mod direct_check;
 mod doctor;
 #[allow(dead_code)]
