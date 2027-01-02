@@ -6818,6 +6818,22 @@ fn transcript_link_mode_open_refuses_file_and_mailto() {
 }
 
 #[test]
+fn screen_reader_resize_updates_viewport() {
+    let mut state = state_with_input("", 0);
+    state.screen_reader = true;
+    state.viewport_width = 80;
+    state.viewport_height = 24;
+    assert!(handle_event(
+        &mut state,
+        &Event::Resize(120, 40),
+        "/tmp/screen-reader-resize",
+    ));
+    assert_eq!(state.viewport_width, 120);
+    assert_eq!(state.viewport_height, 40);
+    assert!(state.screen_reader);
+}
+
+#[test]
 fn transcript_links_command_parses() {
     assert_eq!(
         crate::tui::commands::parse_command_line("/links"),

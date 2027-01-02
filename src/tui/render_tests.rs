@@ -16638,6 +16638,42 @@ fn screen_reader_tool_states_are_words_and_spinners_are_static() {
 }
 
 #[test]
+fn screen_reader_main_screen_keeps_spoken_transcript_after_resize() {
+    let mut state = test_state();
+    state.screen_reader = true;
+    state.messages.push(Message {
+        retrieved_spans: Some(Vec::new()),
+        role: Role::Assistant,
+        content: "Keep this transcript on the main screen.".into(),
+        tool_calls: Some(vec![screen_reader_call(
+            "done-call",
+            "done_tool",
+            ToolStatus::Done,
+            Some("ok"),
+        )]),
+        thinking: None,
+        timestamp: fixed_time(),
+        response_items: Vec::new(),
+    });
+    let wide = render_to_text(&state, 120, 36);
+    let narrow = render_to_text(&state, 80, 24);
+    assert!(
+        wide.contains("Keep this transcript on the main screen."),
+        "{wide}"
+    );
+    assert!(wide.contains("accepted done_tool"), "{wide}");
+    assert!(
+        narrow.contains("Keep this transcript on the main screen."),
+        "{narrow}"
+    );
+    assert!(narrow.contains("accepted done_tool"), "{narrow}");
+    insta::assert_snapshot!(
+        "screen_reader_main_screen_transcript",
+        wide_narrow(wide, narrow)
+    );
+}
+
+#[test]
 fn transcript_search_paints_match_colors_from_the_palette() {
     let mut state = test_state();
     state.viewport_width = 80;
