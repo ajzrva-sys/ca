@@ -42509,6 +42509,15 @@ async fn execute_pending_tools_in_privacy_context(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         let provenance_view = crate::fetch_provenance::with_resolved_batch(messages, tcs, &results);
+        let session_provenance =
+            crate::fetch_provenance::SessionFetchProvenance::from_messages(&provenance_view);
+        crate::execute_code::refresh_script_fetch_provenance(
+            job_owner.run_id,
+            session_provenance.clone(),
+        );
+        if let Some(manager) = agents {
+            manager.set_parent_fetch_provenance(session_provenance);
+        }
         let provenance_hold = tc.name == "web_fetch"
             && crate::fetch_provenance::fetch_needs_provenance_prompt(&provenance_view, fetch_url);
         let destructive_hold =
