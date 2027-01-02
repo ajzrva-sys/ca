@@ -78,6 +78,7 @@ pub async fn run_isolated_worker<B: ChatBackend + ?Sized>(
         temporary_directory: temporary.path().into(),
         network_allowed: false,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };

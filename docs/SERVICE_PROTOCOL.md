@@ -48,7 +48,7 @@ Lifecycle events are `ready`, `session_started`, `session_ended`, `turn_started`
 
 Runner activity is nested in a `runner` event using the existing `HeadlessEventV1` vocabulary: `run_start`, `turn_start`, `assistant_output`, optional `reasoning_output`, `tool_start`, `tool_finish`, `usage`, `completion`, and `failure`. A client should treat the outer `turn_completed`, `turn_failed`, or `turn_cancelled` event as the terminal boundary.
 
-`approval_requested` supplies the exact request/call IDs, tool name, safe reason, and network flag. The preceding `tool_start` contains a bounded, terminal-safe, credential-field-redacted argument summary. `interaction_requested` contains the validated question, description, mode, choices, and `allow_other` flag; masked/secret interaction input is unsupported over stdio.
+`approval_requested` supplies the exact request/call IDs, tool name, safe reason, and network flag. A destructive file edit also sets optional `destructive: true` and includes `loss_summary` plus a bounded `preview` of the real proposed change. Those fields are omitted on ordinary approvals. A generic earlier allow does not satisfy that destructive hold. The preceding `tool_start` contains a bounded, terminal-safe, credential-field-redacted argument summary. `interaction_requested` contains the validated question, description, mode, choices, and `allow_other` flag; masked/secret interaction input is unsupported over stdio.
 
 ## Authority and persistence
 
