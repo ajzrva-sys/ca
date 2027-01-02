@@ -286,6 +286,8 @@ mod tool_selection;
 mod tui;
 mod turn_choice;
 mod turn_journal;
+#[cfg(test)]
+mod turn_journal_persist_tests;
 mod turn_ledger;
 mod turn_receipt;
 mod turn_recovery;
@@ -6921,12 +6923,15 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                     && state.streaming.is_some()
                                     && matches!(&event, tui::Event::Paste(_) | tui::Event::Key(KeyCode::Char(_), KeyModifiers::NONE | KeyModifiers::SHIFT))
                                 {
-                                    interrupt_active_turn(&mut state, TurnTaskHandles {
+                                    let journal_warning = interrupt_active_turn(&mut state, TurnTaskHandles {
                                         stream: &mut cancel_handle, tools: &mut tool_task_handle,
                                         approval: &mut approval_task_handle, goal: &mut goal_task_handle,
                                     });
                                     state.turn_recovery.notice = None;
                                     state.status_message = Some("Automatic replacement cancelled for your new draft".into());
+                                    if let Some(warning) = journal_warning {
+                                        append_turn_journal_persist_warning(&mut state, &warning);
+                                    }
                                 }
                                 if !matches!(event, tui::Event::Tick) { harness_idle.user_activity(); }
                                 let cursor_before_tick = state.cursor_blink_visible;
@@ -34422,9 +34427,23 @@ fn is_composer_stop_key(state: &AppState, event: &tui::Event) -> bool {
         && !any_overlay_open(state))
 }
 
+fn turn_journal_persist_warning(action: &str, error: &dyn std::fmt::Display) -> String {
+    format!("In-flight turn journal {action} failed: {error}")
+}
+
+fn append_turn_journal_persist_warning(state: &mut AppState, warning: &str) {
+    state.status_message = Some(match state.status_message.as_deref() {
+        Some(existing) if !existing.is_empty() && existing != warning => {
+            format!("{existing} · {warning}")
+        }
+        _ => warning.to_string(),
+    });
+}
+
 /// Cancel the old turn before validating or starting a replacement. Already
 /// queued stream/tool events are invalid as soon as the user interrupts.
-fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
+fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) -> Option<String> {
+    let mut journal_warning = None;
     state.task_filter_send_authorized = false;
     state
         .work_state
@@ -34496,7 +34515,12 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
             .iter()
             .map(|(id, name, arguments)| (id.as_str(), name.as_str(), arguments.as_str()))
             .collect::<Vec<_>>();
-        let _ = turn_journal::cancel_unfinished_tools(session_id, &pending_refs);
+        if let Err(error) = turn_journal::cancel_unfinished_tools(session_id, &pending_refs) {
+            let warning = turn_journal_persist_warning("cancel", &error);
+            eprintln!("ca: {warning}");
+            state.status_message = Some(warning.clone());
+            journal_warning = Some(warning);
+        }
     }
     state.plan_execute_requested = None;
     state.plan_execute_route = None;
@@ -34538,6 +34562,7 @@ fn interrupt_active_turn(state: &mut AppState, tasks: TurnTaskHandles<'_>) {
     state
         .restored_queue_ids
         .extend(state.input_queue.items().map(|item| item.id));
+    journal_warning
 }
 
 fn stop_active_turn(
@@ -34554,7 +34579,7 @@ fn stop_active_turn(
             .workflow_run
             .as_ref()
             .is_some_and(|run| !run.status.is_terminal());
-    interrupt_active_turn(state, tasks);
+    let journal_warning = interrupt_active_turn(state, tasks);
     if let Some(goal) = state.goal_state.as_mut().filter(|_| active_goal) {
         let _ = goal.stop(crate::goal::GoalStatus::Interrupted, chrono::Utc::now());
     }
@@ -34575,6 +34600,9 @@ fn stop_active_turn(
             state.status_message = Some(format!("Stopped · session save failed: {error}"));
         }
     }
+    if let Some(warning) = journal_warning {
+        append_turn_journal_persist_warning(state, &warning);
+    }
 }
 
 fn prepare_interrupt_submission(
@@ -34584,7 +34612,7 @@ fn prepare_interrupt_submission(
     session_store: &session::SessionStore,
     tasks: TurnTaskHandles<'_>,
 ) -> Option<String> {
-    interrupt_active_turn(state, tasks);
+    let journal_warning = interrupt_active_turn(state, tasks);
     // Keep a recoverable draft if validation, persistence, or a prompt hook fails.
     state.input = text.to_string();
     state.input_cursor = state.input.len();
@@ -34592,6 +34620,9 @@ fn prepare_interrupt_submission(
         Ok(expanded) => expanded,
         Err(error) => {
             state.status_message = Some(format!("Stopped · attachment validation failed: {error}"));
+            if let Some(warning) = journal_warning.as_deref() {
+                append_turn_journal_persist_warning(state, warning);
+            }
             return None;
         }
     };
@@ -34601,7 +34632,13 @@ fn prepare_interrupt_submission(
     }
     if let Err(error) = save_current_session(state, session_store) {
         state.status_message = Some(format!("Stopped · queue save failed: {error} · draft kept"));
+        if let Some(warning) = journal_warning.as_deref() {
+            append_turn_journal_persist_warning(state, warning);
+        }
         return None;
+    }
+    if let Some(warning) = journal_warning {
+        append_turn_journal_persist_warning(state, &warning);
     }
     state.input_history.push(text.to_string());
     if state.input_history.len() > 100 {
@@ -41552,8 +41589,13 @@ fn finalize_completed_plain_response(
     if let Err(error) = save_current_session(state, session_store) {
         state.status_message = Some(format!("Session save failed: {error}"));
     } else if let Some(session_id) = state.current_session.as_ref().map(|session| session.id) {
-        turn_journal::close(session_id);
-        state.inflight_resume = None;
+        if let Err(error) = turn_journal::close(session_id) {
+            let warning = turn_journal_persist_warning("close", &error);
+            eprintln!("ca: {warning}");
+            append_turn_journal_persist_warning(state, &warning);
+        } else {
+            state.inflight_resume = None;
+        }
     }
     if !state.checkpoint_in_flight {
         *checkpoint_task_handle = start_context_checkpoint(state, config, stream_tx, None);
@@ -65146,7 +65188,7 @@ tools = ["read_file", "search_files", "list_dir"]
         assert!(!text.contains("sk-live-SHOULD-NOT-PERSIST"));
         assert!(!text.contains("echo"));
         assert!(!state.approval_queue.is_active());
-        turn_journal::close(session_id);
+        turn_journal::close(session_id).unwrap();
     }
 
     #[test]
@@ -65262,7 +65304,7 @@ tools = ["read_file", "search_files", "list_dir"]
             turn_journal::ToolGate::Hold { .. }
         ));
         assert!(!state.approval_queue.is_active());
-        turn_journal::close(session_id);
+        turn_journal::close(session_id).unwrap();
     }
 
     #[test]
