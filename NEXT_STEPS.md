@@ -5,6 +5,11 @@
 Status: Done
 Resuming a long saved session keeps conversation payloads on `AppState.messages` and length stubs on `current_session`. Bundle load attaches log records without a JSON round-trip of message bodies. Save metadata serializes session fields without history. Provider request bytes and the pinned TUI screen stayed the same on the 1,100-turn fixture. The plan is [MEM-long-session-rss](docs/exec-plans/completed/MEM-long-session-rss.md). This is not the queue.
 
+## Memory ablation trial
+
+Status: Done
+`ca memory trial <memory-id> --task <fixture>` reruns one task with and without one saved memory. The with lane injects that record; the without lane does not. The report uses the existing paired bootstrap interval and McNemar check, then classifies the note as helps, no effect, ignored, or hurts. It also reports whether the with-memory replies referenced the record. The command never edits or deletes memories. This is not the queue.
+
 ## Memory search rank comparison
 
 Status: Done

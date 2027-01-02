@@ -160,6 +160,7 @@ mod mediated_ops;
 mod memory;
 mod memory_benchmark_cli;
 mod memory_observer;
+mod memory_trial;
 mod mermaid;
 mod mimo_auth;
 mod model_catalog;
