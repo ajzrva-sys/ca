@@ -1943,6 +1943,7 @@ pub async fn execute_script_only(
                 temporary_directory: temporary.path().to_path_buf(),
                 network_allowed: definition.allow_network,
                 host_credentials: true,
+                host_credentials_writable: true,
                 proxy_port: None,
                 hide_other_processes: false,
             },
