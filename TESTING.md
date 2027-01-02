@@ -37,6 +37,8 @@ Run one Cargo stage at a time against the shared `target/`. Two stages waiting o
 
 ## Focused change
 
+Long-session memory selectors: `long_session_memory`, `session_metadata_value_omits_messages_without_changing_other_fields`, `release_history_payloads_keeps_message_count_and_drops_tool_output`, `oracle_failed_commit_keeps_the_committed_history_baseline`, `paged_session_history_prepends_in_order_and_blocks_partial_save`. Run the memory fixture with `--nocapture --test-threads=1` so the `LONG_SESSION_MEMORY` payload and RSS lines stay readable.
+
 Hermetic TUI color selectors: `tui::render`, `palette`, `theme`, `no_color`, `catppuccin`, `inline_agent_activity`, `production_no_color_env_disables_palette_color`. Run them with `NO_COLOR=1` and with `NO_COLOR` unset.
 
 Auto-compact countdown and prompt-cache statusline selectors: `automatic_threshold_defaults_to_eighty_percent_only_for_known_windows`, `cache_life_counts_remaining_ttl_and_omits_unknown_routes`, `auto_compact_countdown_uses_the_published_threshold`, `prompt_cache_indicator_shows_warm_expiry_and_cold`.

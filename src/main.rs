@@ -135,6 +135,8 @@ mod local_automation;
 mod local_copy_span;
 mod local_finish;
 mod local_models;
+#[cfg(test)]
+mod long_session_memory_tests;
 mod loop_guard;
 mod loop_refine;
 mod lsp;
@@ -5589,6 +5591,7 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
         );
         session.id = requested;
         session.workspace_roots = state.workspace.persisted_additional_roots();
+        session.release_history_payloads();
         state.current_session = Some(session);
         state.status_message = Some(format!(
             "Fresh session {}",
@@ -22348,6 +22351,9 @@ fn prepare_filter_breakdown(
                 hub.set_session_id(Some(actual.id));
             }
             state.current_session = Some(actual);
+            if let Some(session) = state.current_session.as_mut() {
+                session.release_history_payloads();
+            }
             session_recall::invalidate_process();
         } else {
             state.messages.truncate(message_count);
@@ -30659,6 +30665,9 @@ fn apply_pane_close_save(state: &mut AppState, result: PaneCloseSaveResult) {
                     }
                 }
                 state.current_session = Some(source);
+                if let Some(session) = state.current_session.as_mut() {
+                    session.release_history_payloads();
+                }
             }
             state.pane_close_committed = true;
             state.pane_request = Some(panes::PaneRequest::Close);
@@ -31063,6 +31072,9 @@ fn apply_session_load_result(
                 }
                 state.job_owner.session_id = Some(source.id);
                 state.current_session = Some(source);
+                if let Some(session) = state.current_session.as_mut() {
+                    session.release_history_payloads();
+                }
             }
             if cancelled {
                 Err("Session switch cancelled; current session was saved".into())
@@ -31220,7 +31232,7 @@ fn apply_session_history_result(state: &mut AppState, result: SessionHistoryTask
             state.transcript_scroll.note_history_prepend(prepended);
             history.start_index = page.start_index;
             if let Some(current) = state.current_session.as_mut() {
-                current.messages = state.messages.clone();
+                current.messages = session::history_len_stubs(state.messages.len());
             }
             state.status_message = Some(format!(
                 "Loaded older history ({}/{})",
@@ -31249,7 +31261,7 @@ fn apply_session_history_result(state: &mut AppState, result: SessionHistoryTask
             );
             state.transcript_scroll.note_history_prepend(prepended);
             if let Some(current) = state.current_session.as_mut() {
-                current.messages = state.messages.clone();
+                current.messages = session::history_len_stubs(state.messages.len());
             }
             history.start_index = 0;
             state.status_message = Some(format!(
@@ -31390,15 +31402,15 @@ fn apply_session_state(
     state.job_owner.session_id = Some(loaded.id);
     state.checkpoint_generation = state.checkpoint_generation.wrapping_add(1);
     state.checkpoint_in_flight = false;
-    state.messages = loaded.messages.clone();
+    state.messages = std::mem::take(&mut loaded.messages);
     state.omitted_tool_call_ids.clear();
     if let Some(manager) = &state.mcp {
         mechanistic_delegation::restore_from_tool_receipts(manager, &state.messages);
     }
     sync_delegation_activity(state);
     state.transcript_scroll = tui::transcript::TranscriptScrollState::default();
-    state.transcript_annotations = loaded.transcript_annotations.clone();
-    state.transcript_agent_summaries = loaded.transcript_agent_summaries.clone();
+    state.transcript_annotations = std::mem::take(&mut loaded.transcript_annotations);
+    state.transcript_agent_summaries = std::mem::take(&mut loaded.transcript_agent_summaries);
     state.agent_groups = loaded.agent_groups.clone();
     state.active_agent_turn_id = None;
     state.live_agent_activity.clear();
@@ -31545,7 +31557,7 @@ fn apply_session_state(
     }
     loaded
         .mechanistic_capsules
-        .retain_valid(loaded.messages.len());
+        .retain_valid(state.messages.len());
     state.mechanistic_capsules = loaded.mechanistic_capsules.clone();
     state.mechanistic_pending_capsule = None;
     if foreign_import {
@@ -31641,7 +31653,7 @@ fn apply_session_state(
         ));
     }
     state.current_context_tokens = context::estimate_message_tokens(
-        &context::messages_for_request(&loaded.messages, loaded.context_checkpoint.as_ref()),
+        &context::messages_for_request(&state.messages, loaded.context_checkpoint.as_ref()),
     );
     state.current_context_window_tokens = None;
     state.current_auto_compact_threshold = None;
@@ -31666,6 +31678,7 @@ fn apply_session_state(
         }
     }
     let attachment = loaded.attached_worktree.clone();
+    loaded.messages = session::history_len_stubs(state.messages.len());
     state.current_session = Some(loaded);
     if let Some(hub) = &state.provider_trace {
         hub.set_session_id(state.current_session.as_ref().map(|session| session.id));
@@ -31801,6 +31814,9 @@ fn save_current_session(
     let id = current.id;
     state.job_owner.session_id = Some(id);
     state.current_session = Some(current);
+    if let Some(session) = state.current_session.as_mut() {
+        session.release_history_payloads();
+    }
     if let Some(hub) = &state.provider_trace {
         hub.set_session_id(Some(id));
     }
@@ -31842,6 +31858,9 @@ fn ensure_session_identity(state: &mut AppState) {
             model,
             state.messages.clone(),
         ));
+        if let Some(session) = state.current_session.as_mut() {
+            session.release_history_payloads();
+        }
     }
     let id = state
         .current_session
@@ -31862,11 +31881,7 @@ fn branch_current_session(
     title: Option<String>,
 ) -> std::io::Result<()> {
     save_current_session(state, store)?;
-    let source = state
-        .current_session
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| std::io::Error::other("current session is unavailable after save"))?;
+    let source = current_session_snapshot(state);
     let branch_title = title.unwrap_or_else(|| {
         let source_title = if source.title.is_empty() {
             "Untitled session"
@@ -31911,11 +31926,7 @@ fn prepare_failed_turn_replacement_branch(
         return Ok(false);
     };
     save_current_session(state, store)?;
-    let source = state
-        .current_session
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| std::io::Error::other("source session is unavailable after save"))?;
+    let source = current_session_snapshot(state);
     let branch_turn = session::completed_turns(&source.messages[..user_index]).len();
     let source_title = if source.title.is_empty() {
         "Untitled session"
@@ -31991,11 +32002,7 @@ fn prepare_retry_branch(
     }
 
     save_current_session(state, store)?;
-    let source = state
-        .current_session
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| std::io::Error::other("source session is unavailable after save"))?;
+    let source = current_session_snapshot(state);
     let branch_turn = session::completed_turns(&source.messages[..user_index]).len();
     let source_title = if source.title.is_empty() {
         "Untitled session"
