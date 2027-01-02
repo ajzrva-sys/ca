@@ -5,6 +5,16 @@
 Status: Done
 TUI first frame no longer waits on identity-inventory warmup or unheld lock sweeps. Headless `ping` sends the first provider request before the native repository revision and git baseline finish, then joins that work before tools. `ca --doctor --startup` prints the phase breakdown. MCP catalogs are still resolved before tools are offered. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged. This is not the queue.
 
+## Untrusted `web_fetch` provenance gaps
+
+Status: Done
+Child dispatch and `execute_code` stubs now re-check `web_fetch` provenance after outside reads. A typed URL matches only as a whole normalized token. The plan is [SEC-web-fetch-provenance-gaps](docs/exec-plans/completed/SEC-web-fetch-provenance-gaps.md). This is not the queue.
+
+## MCP and formatter host-credential writes
+
+Status: Done
+Networked stdio MCP servers read host Git, SSH, and GitHub credential files and cannot write them unless user config sets `host_credentials = "read-write"`. Project `.ca/mcp.toml` still needs the existing trust gate before that write grant applies. The formatter receives no host-credential grant. Ordinary `run_command` credential writes are unchanged. The plan is [SEC-mcp-credential-readonly](docs/exec-plans/completed/SEC-mcp-credential-readonly.md). This is not the queue.
+
 ## MCP concurrent start serialization
 
 Status: Done

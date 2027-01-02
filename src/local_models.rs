@@ -1079,6 +1079,7 @@ async fn start_server_with_resolved_mode(
                 temporary_directory: temporary.path().to_path_buf(),
                 network_allowed: true,
                 host_credentials: true,
+                host_credentials_writable: true,
                 proxy_port: None,
                 hide_other_processes: false,
             },
