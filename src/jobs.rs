@@ -1214,6 +1214,7 @@ impl JobManager {
                 temporary_directory: temporary_directory.clone(),
                 network_allowed,
                 host_credentials: execution_policy.grants_host_credentials(),
+                host_credentials_writable: execution_policy.grants_host_credentials(),
                 proxy_port: execution_policy.proxy_port(),
                 hide_other_processes: execution_policy.hide_other_processes || native_command,
             },

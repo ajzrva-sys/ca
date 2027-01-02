@@ -494,10 +494,7 @@ pub(crate) async fn workflow_verify_sha256(
         .syncs
         .get(profile_name)
         .with_context(|| format!("unknown sync profile `{profile_name}`"))?;
-    if profile.controller == "local"
-        && !profile.source.contains(':')
-        && !profile.destination.contains(':')
-    {
+    if profile.controller == "local" {
         let source = Path::new(&profile.source);
         let destination = Path::new(&profile.destination);
         let source_hashes = sha256_tree(source, maximum_files)?;
@@ -911,6 +908,27 @@ async fn run_rsync(
     backup_dir: Option<&str>,
     manifest: Option<&WorkflowFileManifest>,
 ) -> Result<Vec<u8>> {
+    if profile.controller == "local" {
+        let source = profile.source.clone();
+        let destination = profile.destination.clone();
+        let delete = profile.delete;
+        let timeout = Duration::from_secs(profile.timeout_seconds);
+        let backup = backup_dir.map(str::to_string);
+        let files = manifest.map(|value| value.entries.clone());
+        return tokio::task::spawn_blocking(move || {
+            crate::local_sync::run(
+                &source,
+                &destination,
+                delete,
+                dry_run,
+                backup.as_deref(),
+                files.as_deref(),
+                timeout,
+            )
+        })
+        .await
+        .context("local sync task failed")?;
+    }
     let mut args = rsync_arguments(profile, dry_run, backup_dir);
     if manifest.is_some() {
         let boundary = args
@@ -935,28 +953,19 @@ async fn run_rsync_arguments(
     args: Vec<OsString>,
     stdin_bytes: Option<Vec<u8>>,
 ) -> Result<Vec<u8>> {
-    let mut command = if profile.controller == "local" {
-        #[cfg(target_os = "freebsd")]
-        let executable =
-            fixed_executable(&["/usr/local/bin/rsync", "/usr/bin/rsync", "/bin/rsync"])?;
-        #[cfg(not(target_os = "freebsd"))]
-        let executable = fixed_executable(&["/usr/bin/rsync", "/bin/rsync"])?;
-        let mut command = Command::new(executable);
-        command.args(&args);
-        command
-    } else {
-        let host = config
-            .ssh_hosts
-            .get(&profile.controller)
-            .with_context(|| format!("unknown SSH controller `{}`", profile.controller))?;
-        let executable = fixed_executable(&["/usr/bin/ssh", "/bin/ssh"])?;
-        let mut command = Command::new(executable);
-        command.args(ssh_arguments(host));
-        command.arg("--");
-        command.arg(&host.destination);
-        command.arg(remote_rsync_command(&args));
-        command
-    };
+    if profile.controller == "local" {
+        bail!("local sync uses the portable archive transport");
+    }
+    let host = config
+        .ssh_hosts
+        .get(&profile.controller)
+        .with_context(|| format!("unknown SSH controller `{}`", profile.controller))?;
+    let executable = fixed_executable(&["/usr/bin/ssh", "/bin/ssh"])?;
+    let mut command = Command::new(executable);
+    command.args(ssh_arguments(host));
+    command.arg("--");
+    command.arg(&host.destination);
+    command.arg(remote_rsync_command(&args));
     command
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()

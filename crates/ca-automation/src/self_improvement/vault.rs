@@ -622,9 +622,9 @@ fn filesystem_space(path: &Path) -> Result<(u64, u64)> {
     }
     let stats = unsafe { stats.assume_init() };
     let block_size = stats.f_frsize;
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let (available, total) = (stats.f_bavail, stats.f_blocks);
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let (available, total) = (stats.f_bavail as u64, stats.f_blocks as u64);
     Ok((
         available.saturating_mul(block_size),

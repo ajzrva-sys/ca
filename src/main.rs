@@ -11,6 +11,8 @@ mod approval;
 mod approval_amend;
 mod approval_display;
 mod attachments;
+#[cfg(test)]
+mod audit_cli_tests;
 mod automatic_review;
 mod automatic_tasks;
 mod automation;
@@ -91,6 +93,7 @@ mod harness_generation;
 mod harness_guidance;
 mod harness_hints;
 mod harness_idle;
+mod harness_lint;
 mod harness_manifest;
 mod harness_personality;
 mod harness_promotion;
@@ -1448,6 +1451,14 @@ struct RawAuditArgs {
     /// Select the active profile whose configured harness surfaces are audited
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
+
+    /// Print the audit report as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Treat lint warnings as errors
+    #[arg(long)]
+    strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1734,6 +1745,8 @@ where
             })?;
         return Ok(LaunchArgs::Audit(security_audit::AuditCliArgs {
             active_profile,
+            json: raw.json,
+            strict: raw.strict,
         }));
     }
     if command.as_deref() == Some("runtime") {
@@ -7716,21 +7729,6 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                     }
                                                 }
                                             }
-                                            KeyCode::Char('A') => {
-                                                let card_id = state.approval_queue.current_card_id();
-                                                if let Some(id) = card_id {
-                                                    if state.approval_queue.bind_answer(
-                                                        id,
-                                                        crate::app::CardAnswer::Always,
-                                                    ) {
-                                                        let mut grants = state
-                                                            .session_grants
-                                                            .lock()
-                                                            .unwrap_or_else(|poison| poison.into_inner());
-                                                        state.approval_queue.remember_always_grant(&mut grants);
-                                                    }
-                                                }
-                                            }
                                             KeyCode::Char('n') | KeyCode::Esc => {
                                                 if let Some(pa) = state.approval_queue.current().cloned() {
                                                     if checkpoint::is_turn_card(&pa.tool_id) {
@@ -11239,21 +11237,26 @@ async fn run_tui(cli: CliArgs) -> Result<Option<String>> {
                                                         let _ = manager.catalog().await;
                                                         Ok(())
                                                     } else if let Some(rest) = request.strip_prefix("trust-manifest ") {
-                                                        let mut parts = rest.split_whitespace();
-                                                        let server = parts.next().unwrap_or("");
-                                                        let sha256 = parts.next().unwrap_or("");
-                                                        if server.is_empty() || sha256.is_empty() || parts.next().is_some() {
-                                                            Err("Usage: /mcp trust-manifest <server> <sha256>".into())
-                                                        } else {
-                                                            manager
-                                                                .trust_manifest(server, sha256)
-                                                                .await
-                                                                .map_err(|error| error.to_string())?;
-                                                            let _ = manager.catalog().await;
-                                                            Ok(())
+                                                        match mcp::parse_trust_manifest_command(rest) {
+                                                            Ok(mcp::TrustManifestCommand::Reprint { server }) => {
+                                                                manager
+                                                                    .manifest_reapproval_text(&server)
+                                                                    .await
+                                                                    .map_err(|error| error.to_string())?;
+                                                                Ok(())
+                                                            }
+                                                            Ok(mcp::TrustManifestCommand::Confirm { server, sha256 }) => {
+                                                                manager
+                                                                    .trust_manifest(&server, &sha256)
+                                                                    .await
+                                                                    .map_err(|error| error.to_string())?;
+                                                                let _ = manager.catalog().await;
+                                                                Ok(())
+                                                            }
+                                                            Err(usage) => Err(usage.into()),
                                                         }
                                                     } else {
-                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> <sha256>]".into())
+                                                        Err("Usage: /mcp [verbose|connect <server>|refresh <server>|disconnect <server>|reconnect <server>|trust-project [--network]|allow-network <server>|trust-manifest <server> [<sha256>]]".into())
                                                     }
                                                 }
                                                 .await;
@@ -42544,6 +42547,15 @@ async fn execute_pending_tools_in_privacy_context(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         let provenance_view = crate::fetch_provenance::with_resolved_batch(messages, tcs, &results);
+        let session_provenance =
+            crate::fetch_provenance::SessionFetchProvenance::from_messages(&provenance_view);
+        crate::execute_code::refresh_script_fetch_provenance(
+            job_owner.run_id,
+            session_provenance.clone(),
+        );
+        if let Some(manager) = agents {
+            manager.set_parent_fetch_provenance(session_provenance);
+        }
         let provenance_hold = tc.name == "web_fetch"
             && crate::fetch_provenance::fetch_needs_provenance_prompt(&provenance_view, fetch_url);
         let destructive_hold =
@@ -44074,13 +44086,6 @@ fn reclassify_pending_approval(
         .primary()
         .map(|root| root.path.as_path())
         .unwrap_or(std::path::Path::new("."));
-    let prefix_granted = state.approval_queue.granted_prefix().is_some_and(|prefix| {
-        approval.tool_name == "run_command"
-            && arguments
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|command| command.split_whitespace().next() == Some(prefix))
-    });
     let yolo = state.approval == crate::app::ApprovalMode::RunEverything;
     let hold_auto_review_command = state.approval == crate::app::ApprovalMode::AutoReview
         && approval.tool_name == "run_command"
@@ -44111,15 +44116,6 @@ fn reclassify_pending_approval(
             .and_then(serde_json::Value::as_str)
             .is_some_and(|command| command.split_whitespace().any(|word| word == "rm"))
         && !yolo_workspace_rm(&approval.tool_name, &arguments, workspace_root);
-    if prefix_granted && !hold_auto_review_command {
-        return Some(crate::interaction::PendingExecution {
-            tool_name: approval.tool_name.clone(),
-            tool_args: approval.tool_args.clone(),
-            tool_id: approval.tool_id.clone(),
-            network_allowed: approval.network_requested,
-            pre_resolved: None,
-        });
-    }
     let pre_resolved = match decision {
         crate::approval::BrokerDecision::DeniedByRule => {
             Some(crate::agent::registry::ToolExecutionResult::Denied(
@@ -48340,6 +48336,7 @@ async fn run_graph_verifier_command(
         temporary_directory,
         network_allowed: definition.grant.network,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     };
@@ -66664,6 +66661,132 @@ tools = ["read_file", "search_files", "list_dir"]
         }
     }
 
+    fn destructive_preview_write_call(
+        path: &std::path::Path,
+        content: &str,
+        preview: &str,
+    ) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "write-destructive-preview".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": path,
+                "content": content,
+                "_ca_edit_preview": preview,
+            })
+            .to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }
+    }
+
+    fn destructive_preview_delete_call(path: &std::path::Path, preview: &str) -> ToolCall {
+        ToolCall {
+            observation: None,
+            output_source: None,
+            arguments_retrieved_spans: Vec::new(),
+            id: "delete-destructive-preview".into(),
+            name: "delete_file".into(),
+            arguments: serde_json::json!({
+                "path": path,
+                "_ca_edit_preview": preview,
+            })
+            .to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            started_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn yolo_model_preview_cannot_hide_a_destructive_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = destructive_numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = execute_pending_tools_async_with_email(
+            &[destructive_preview_write_call(
+                &path,
+                &destructive_numbered_lines(8),
+                &before,
+            )],
+            &ApprovalMode::RunEverything,
+            &workspace,
+            5,
+            config::CommandOutputPolicy::Bounded,
+            &[],
+            &[],
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            &provenance_stop_hook(),
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(
+            destructive_card_path(&outcome).as_deref(),
+            Some(path.to_str().unwrap())
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn yolo_model_preview_cannot_hide_a_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.rs");
+        let before = destructive_numbered_lines(40);
+        std::fs::write(&path, &before).unwrap();
+        let workspace = workspace::WorkspaceContext::discover(temp.path()).unwrap();
+        let outcome = execute_pending_tools_async_with_email(
+            &[destructive_preview_delete_call(&path, &before)],
+            &ApprovalMode::RunEverything,
+            &workspace,
+            5,
+            config::CommandOutputPolicy::Bounded,
+            &[],
+            &[],
+            &[],
+            sandbox::SandboxMode::PolicyOnly,
+            jobs::JobOwner::process(),
+            &test_skill_registry(),
+            &test_work_state(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            &provenance_stop_hook(),
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert!(outcome.results.is_empty());
+        assert_eq!(outcome.pending.len(), 1);
+        match outcome.pending.as_slice() {
+            [crate::interaction::PendingManualResolution::Approval(approval)] => {
+                assert_eq!(approval.tool_name, "delete_file");
+            }
+            other => panic!("expected a delete approval card, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
     #[tokio::test]
     async fn yolo_destructive_write_requires_approval() {
         let temp = tempfile::tempdir().unwrap();
@@ -76351,5 +76474,122 @@ mod flt300_submission_tests {
             .events
             .iter()
             .any(|event| event.id.0 == event_id && event.succeeded));
+    }
+}
+
+#[cfg(test)]
+mod prefix_grant_approval_tests {
+    use super::*;
+
+    fn command_approval(command: &str, id: &str, cwd: &std::path::Path) -> PendingApproval {
+        PendingApproval {
+            tool_name: "run_command".into(),
+            tool_args: serde_json::json!({
+                "command": command,
+                "cwd": cwd,
+                "background": false,
+                "network": false
+            })
+            .to_string(),
+            tool_id: id.into(),
+            network_requested: false,
+            email_preview: None,
+            email_draft_ref: None,
+        }
+    }
+
+    fn plant_prefix_grant(state: &mut AppState, command: &str, cwd: &std::path::Path) {
+        state
+            .approval_queue
+            .begin_batch(vec![command_approval(command, "prefix-grant", cwd)]);
+        let card_id = state
+            .approval_queue
+            .current_card_id()
+            .expect("prefix grant card");
+        assert!(state
+            .approval_queue
+            .bind_answer(card_id, crate::app::CardAnswer::Always));
+        assert_eq!(
+            state.approval_queue.granted_prefix(),
+            command.split_whitespace().next()
+        );
+    }
+
+    #[test]
+    fn deny_rule_still_denies_a_prefix_granted_command() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
+        state.approval = ApprovalMode::Allowlist;
+        plant_prefix_grant(&mut state, "echo granted", root.path());
+        let mut config = CaConfig::default();
+        config.permission_rules.push(permission::PermissionRule {
+            decision: permission::PermissionDecision::Deny,
+            matcher: permission::PermissionMatcher::CommandPrefix {
+                prefix: vec!["echo".into()],
+            },
+        });
+        let denied = reclassify_pending_approval(
+            &state,
+            &config,
+            &command_approval("echo later", "deny-later", root.path()),
+        )
+        .expect("deny rule must resolve instead of leaving a card");
+        assert!(
+            matches!(
+                denied.pre_resolved,
+                Some(crate::agent::registry::ToolExecutionResult::Denied(_))
+            ),
+            "prefix grant must not execute a deny-ruled command: {:?}",
+            denied.pre_resolved
+        );
+    }
+
+    #[test]
+    fn residual_command_under_a_prefix_grant_still_asks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
+        state.approval = ApprovalMode::Allowlist;
+        let config = CaConfig::default();
+        let sudo = command_approval("sudo ls", "residual-later", root.path());
+        assert!(
+            reclassify_pending_approval(&state, &config, &sudo).is_none(),
+            "sudo must ask before a prefix grant"
+        );
+        plant_prefix_grant(&mut state, "sudo granted", root.path());
+        assert!(
+            reclassify_pending_approval(&state, &config, &sudo).is_none(),
+            "prefix grant must not skip a residual ask"
+        );
+    }
+
+    #[test]
+    fn live_card_a_does_not_grant_a_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(crate::context::ShellHistory::in_memory());
+        state.workspace = workspace::WorkspaceContext::discover(root.path()).unwrap();
+        state.cwd = root.path().to_string_lossy().into_owned();
+        let approval = command_approval("echo live", "live-a", root.path());
+        state.approval_queue.begin_batch(vec![approval]);
+        assert!(
+            !tui::input::approval_card_owns_key(&state, KeyCode::Char('A'), KeyModifiers::NONE),
+            "live card must not own A"
+        );
+        assert!(tui::input::handle_event(
+            &mut state,
+            &tui::event::Event::Key(KeyCode::Char('A'), KeyModifiers::NONE),
+            root.path().to_str().unwrap(),
+        ));
+        assert_eq!(state.input, "A");
+        assert!(state.approval_queue.is_active());
+        assert!(!state.approval_queue.is_in_flight());
+        assert_eq!(state.approval_queue.granted_prefix(), None);
+        assert!(state
+            .session_grants
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .grants()
+            .is_empty());
     }
 }

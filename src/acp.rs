@@ -712,8 +712,13 @@ async fn run_prompt(
                     name,
                     reason,
                     network,
+                    preview,
                 } => {
                     let cancellation = turn.cancellation();
+                    let reason = match preview {
+                        Some(preview) if !preview.is_empty() => format!("{reason}\n{preview}"),
+                        _ => reason,
+                    };
                     let decision = connection
                         .send_request(permission_request(
                             &request.session_id,

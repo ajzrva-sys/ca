@@ -32,6 +32,7 @@ pub(crate) async fn run(
         temporary_directory: "/Users/ca-runner/harness-probe/tmp".into(),
         network_allowed: false,
         host_credentials: true,
+        host_credentials_writable: true,
         proxy_port: None,
         hide_other_processes: true,
     })?;
