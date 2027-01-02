@@ -5,6 +5,11 @@
 Status: Done
 TUI first frame no longer waits on identity-inventory warmup or unheld lock sweeps. Headless `ping` sends the first provider request before the native repository revision and git baseline finish, then joins that work before tools. `ca --doctor --startup` prints the phase breakdown. MCP catalogs are still resolved before tools are offered. Approvals, `src/permission.rs`, sandbox, and `evaluate_harness` are unchanged. This is not the queue.
 
+## execute_code nested sandbox and compile-time includes
+
+Status: Done
+Nested `execute_code` `ca_tool` calls keep the parent sandbox. Nested network stays off. Compile-time include and env macros are rejected. `rustc` is a resolved absolute compiler, not `RUSTC`. Required-mode compile uses the same sandbox. The plan is [SEC-execute-code-sandbox](docs/exec-plans/completed/SEC-execute-code-sandbox.md). This is not the queue.
+
 ## Untrusted `web_fetch` provenance gaps
 
 Status: Done
@@ -89,6 +94,11 @@ Before enable, plugin show/enable lists declared programs, write paths, network 
 
 Status: Done
 An edit or write that would delete more than half of a non-trivial existing file asks again even under `/yolo`, auto-review, or an allow rule. The card names the loss. Headless yolo fails the call. The plan is [SEC-destructive-edit-approval](docs/exec-plans/completed/SEC-destructive-edit-approval.md). This is not the queue.
+
+## Destructive edit hold gaps
+
+Status: Done
+A generic service approval no longer satisfies the destructive-edit hold. The dedicated service approval event includes the loss summary and a bounded preview of the real proposed change. An existing file that cannot be measured also requires approval. The plan is [SEC-destructive-edit-hold-gaps](docs/exec-plans/completed/SEC-destructive-edit-hold-gaps.md). This is not the queue.
 
 ## Linux confinement helper for `--bin ca` tests
 
