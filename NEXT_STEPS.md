@@ -7,6 +7,11 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## Steer a running command into the background
+
+Status: Done
+When the user steers during a foreground `run_command`, `[agent] steer_running_command` can wait, cancel, or move that process into a managed job. Default `cancel` keeps the current interrupt. The plan is [STEER-running-command-background](docs/exec-plans/completed/STEER-running-command-background.md). This is not the queue.
+
 ## TUI tool-batch loop freeze
 
 Status: Done

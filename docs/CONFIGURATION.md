@@ -278,6 +278,13 @@ Older successful tool and MCP results can also drop generated-path runs, lockfil
 tool_noise_reduction = false
 ```
 
+`[agent] steer_running_command` defaults to `"cancel"`. Live steer still interrupts the turn, and aborting a foreground `run_command` still kills that command. `"wait"` keeps a running `run_command` in the foreground and applies the steer at the next tool boundary. `"background"` moves that same process into a managed job, returns a tool result with the job id and `await_job` usage, and then applies the steer. The command is not restarted and its approval is unchanged.
+
+```toml
+[agent]
+steer_running_command = "background"
+```
+
 `[agent] command_output` defaults to `bounded`. Under that default, a passing recognized `cargo test`, `cargo clippy`, pytest, Jest, Vitest, tsc, or `go test` result with zero failures is shortened to the existing semantic summary when that summary is shorter than the bounded text. Failures, Git, `gh`, unrecognized commands, and passing output whose warnings the summary would drop stay on the bounded text. Set it to `semantic` to collapse recognized Git, Cargo, pytest, Jest, Vitest, tsc, `go test`, and `gh pr checks` / `gh run view` output to a short summary. Ctrl+O still expands the original captured text. Unrecognized output stays bounded.
 
 ```toml
