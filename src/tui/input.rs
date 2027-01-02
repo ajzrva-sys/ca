@@ -1399,6 +1399,7 @@ fn shortcut_help(state: &crate::app::AppState) -> String {
         "/ · @ · path          inline completion".into(),
         "Esc                   stop current turn / dismiss active popup".into(),
         "Ctrl+C                stop current turn, even with a popup open".into(),
+        "Ctrl+Z                suspend ca and restore the terminal".into(),
         "Ctrl+N                next session that needs attention".into(),
         "Shift+Tab             cycle Normal / Plan / Auto-review / Yolo".into(),
         String::new(),

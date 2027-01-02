@@ -59,7 +59,7 @@ struct RawSupportBundleArgs {
 #[command(
     name = "ca config",
     bin_name = "ca config",
-    about = "Inspect effective local configuration metadata"
+    about = "Inspect effective local configuration metadata and migrate raw API keys"
 )]
 struct RawConfigArgs {
     #[command(subcommand)]
@@ -74,6 +74,15 @@ enum RawConfigCommand {
         selector: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
+    },
+    /// Move raw provider API keys from config into the secret store
+    MigrateSecrets {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
         #[arg(long, value_name = "NAME")]
         profile: Option<String>,
     },
@@ -125,6 +134,10 @@ where
                 json,
             })
         }
+        RawConfigCommand::MigrateSecrets { .. } => Err(RawConfigArgs::command().error(
+            clap::error::ErrorKind::InvalidSubcommand,
+            "use ca config migrate-secrets",
+        )),
     }
 }
 

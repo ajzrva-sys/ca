@@ -1,11 +1,11 @@
-//! Offline memory commands: recall fixture evaluation and paired memory trials.
+//! Memory CLI: offline recall fixtures, a read-only live search inspector, and paired memory trials.
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ca memory",
-    about = "Evaluate memory recall or run a paired memory trial"
+    about = "Evaluate memory recall fixtures, inspect live memory search rankings, or run a paired memory trial"
 )]
 pub struct MemoryCli {
     #[arg(long, global = true, default_value = "default")]
@@ -16,6 +16,17 @@ pub struct MemoryCli {
 
 #[derive(Debug, Subcommand)]
 pub enum MemoryCommand {
+    Search {
+        query: Vec<String>,
+        #[arg(long)]
+        compare: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = crate::memory::DEFAULT_MEMORY_SEARCH_COMPARE_K)]
+        k: usize,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     Benchmark {
         fixture: PathBuf,
         #[arg(long, default_value_t = 5)]
@@ -68,6 +79,13 @@ pub async fn run(cli: MemoryCli) -> i32 {
                 2
             }
         },
+        MemoryCommand::Search {
+            query,
+            compare,
+            json,
+            k,
+            workspace,
+        } => run_search(&cli.profile, query, compare, json, k, workspace).await,
         MemoryCommand::Benchmark {
             fixture,
             k,
@@ -121,6 +139,69 @@ pub async fn run(cli: MemoryCli) -> i32 {
                     2
                 }
             }
+        }
+    }
+}
+
+async fn run_search(
+    profile_name: &str,
+    query: Vec<String>,
+    compare: bool,
+    json: bool,
+    k: usize,
+    workspace: Option<PathBuf>,
+) -> i32 {
+    if !compare {
+        eprintln!("ca memory search: --compare is required");
+        return 2;
+    }
+    let query = query.join(" ");
+    let result = async {
+        let profile = crate::runtime::ActiveProfile::parse(Some(profile_name))
+            .map_err(|error| error.to_string())?;
+        let paths = crate::runtime::RuntimePaths::discover()
+            .map_err(|error| error.to_string())?
+            .for_profile(&profile);
+        let config =
+            crate::config::ConfigStore::for_process_only_load(&paths.config_file, profile.clone())
+                .load()
+                .map_err(|error| error.to_string())?;
+        let workspace = match workspace {
+            Some(path) => path,
+            None => std::env::current_dir().map_err(|error| error.to_string())?,
+        };
+        crate::memory::inspect_live_memory_search(
+            &paths,
+            &profile,
+            &config.memory,
+            &workspace,
+            &query,
+            k,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(report) => {
+            if json {
+                match crate::memory::render_memory_search_compare_json(&report) {
+                    Ok(body) => {
+                        println!("{body}");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("ca memory search: {error}");
+                        2
+                    }
+                }
+            } else {
+                print!("{}", crate::memory::render_memory_search_compare(&report));
+                0
+            }
+        }
+        Err(error) => {
+            eprintln!("ca memory search: {error}");
+            2
         }
     }
 }
@@ -242,5 +323,45 @@ mod tests {
             "101"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn memory_search_compare_cli_parses_query_json_and_k() {
+        let parsed = MemoryCli::try_parse_from([
+            "ca memory",
+            "search",
+            "provider",
+            "retry",
+            "--compare",
+            "--json",
+            "--k",
+            "3",
+        ])
+        .unwrap();
+        match parsed.command {
+            MemoryCommand::Search {
+                query,
+                compare,
+                json,
+                k,
+                ..
+            } => {
+                assert_eq!(query, vec!["provider", "retry"]);
+                assert!(compare);
+                assert!(json);
+                assert_eq!(k, 3);
+            }
+            MemoryCommand::Benchmark { .. } | MemoryCommand::Trial { .. } => {
+                panic!("expected search")
+            }
+        }
+        let missing_compare =
+            MemoryCli::try_parse_from(["ca memory", "search", "provider", "--json"]).unwrap();
+        match missing_compare.command {
+            MemoryCommand::Search { compare, .. } => assert!(!compare),
+            MemoryCommand::Benchmark { .. } | MemoryCommand::Trial { .. } => {
+                panic!("expected search")
+            }
+        }
     }
 }

@@ -712,8 +712,13 @@ async fn run_prompt(
                     name,
                     reason,
                     network,
+                    preview,
                 } => {
                     let cancellation = turn.cancellation();
+                    let reason = match preview {
+                        Some(preview) if !preview.is_empty() => format!("{reason}\n{preview}"),
+                        _ => reason,
+                    };
                     let decision = connection
                         .send_request(permission_request(
                             &request.session_id,
@@ -944,6 +949,7 @@ fn agent_component(state: AcpState) -> impl ConnectTo<Client> {
 }
 
 pub async fn run_production(args: AcpCliArgs) -> i32 {
+    crate::jobs::sweep_stale_session_temporary_directories();
     let state = AcpState::new(&args);
     let result = agent_component(state).connect_to(Stdio::new()).await;
     match result {

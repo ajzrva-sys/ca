@@ -330,9 +330,12 @@ pub fn safe_link_destination(raw: &str, workspace: &WorkspaceContext) -> Option<
                 .or_else(|| url.to_file_path().ok())?;
             let contained = contained_path(&path)?;
             workspace.root_relative(&contained)?;
-            url::Url::from_file_path(contained)
-                .ok()
-                .map(|url| url.to_string())
+            let mut sanitized = url::Url::from_file_path(contained).ok()?;
+            if let Some(fragment) = url.fragment() {
+                crate::diagnostic_location::parse_location_fragment(fragment)?;
+                sanitized.set_fragment(Some(fragment));
+            }
+            Some(sanitized.to_string())
         }
         _ => None,
     }
@@ -591,6 +594,11 @@ mod tests {
         assert!(safe_link_destination("file:file.rs", &workspace).is_some());
         assert!(safe_link_destination("file:///etc/passwd", &workspace).is_none());
         assert!(safe_link_destination("https://example.test/\x1b", &workspace).is_none());
+        let located = format!("{}#L1C1", file_url);
+        assert!(safe_link_destination(&located, &workspace)
+            .is_some_and(|destination| destination.contains("#L1C1")));
+        let bad_fragment = format!("{}#section", file_url);
+        assert!(safe_link_destination(&bad_fragment, &workspace).is_none());
     }
 
     fn env<'a>(

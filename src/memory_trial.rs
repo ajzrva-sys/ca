@@ -848,7 +848,9 @@ mod tests {
                 assert_eq!(task, PathBuf::from("fixture.json"));
                 assert_eq!(memory_file, Some(PathBuf::from("user.json")));
             }
-            MemoryCommand::Benchmark { .. } => panic!("expected trial command"),
+            MemoryCommand::Benchmark { .. } | MemoryCommand::Search { .. } => {
+                panic!("expected trial command")
+            }
         }
     }
 
