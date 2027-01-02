@@ -259,7 +259,10 @@ impl Layout {
                         + lines.len() * std::mem::size_of::<u32>();
                     Arc::new(Block {
                         bytes,
-                        ticket: crate::cache_memory::reserve_wait("transcript layout blocks", bytes),
+                        ticket: crate::cache_memory::reserve_wait(
+                            "transcript layout blocks",
+                            bytes,
+                        ),
                         lines: lines.to_vec(),
                         rows,
                         last_used: std::sync::atomic::AtomicU64::new(0),
