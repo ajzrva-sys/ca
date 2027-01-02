@@ -7,6 +7,11 @@ Priority: High
 
 Opt-in outbound secret redaction and the revived keyword filter are on `privacy/outbound-redaction`. Round 4 scores a frozen held-out set from gitleaks and detect-secrets, records before and after recall separately from the round-3 corpus, and merges `origin/main` at `e97e2d6`. Entropy-off held-out leak rate moved from 0.476 to 0.238. The branch stays unmerged. `cargo test --locked --offline --bin ca` finished 5079 passed, 0 failed, 44 ignored. The plan is [PRIV-outbound-redaction](docs/exec-plans/active/PRIV-outbound-redaction.md). This is not the queue.
 
+## TUI tool-batch loop freeze
+
+Status: Done
+The interactive loop no longer joins the tool-batch worker, so ticks, redraws, and Esc stay live while tools run. The batch still uses the 32 MiB `ca-tool-batch` stack and boxed futures. `StreamMsg::ToolBatch` resumes the turn, stale generations after cancel are ignored, and one batch runs at a time. The plan is [TUI-tool-batch-unjoin](docs/exec-plans/completed/TUI-tool-batch-unjoin.md). This is not the queue.
+
 ## Auto-review honesty and card yolo confirm
 
 Status: Done
